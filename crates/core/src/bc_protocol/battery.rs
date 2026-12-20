@@ -84,7 +84,7 @@ mod tests {
 					BcXml {
 						battery_info: Some(BatteryInfo {
 							battery_percent: 73,
-							temperature: 21,
+							temperature: Some(21),
 							charge_status: "chargeComplete".to_string(),
 							..Default::default()
 						}),
@@ -101,7 +101,7 @@ mod tests {
 			.await
 			.expect("battery_info should succeed");
 		assert_eq!(info.battery_percent, 73);
-		assert_eq!(info.temperature, 21);
+		assert_eq!(info.temperature, Some(21));
 		assert_eq!(info.charge_status, "chargeComplete");
 	}
 
