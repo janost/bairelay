@@ -737,6 +737,25 @@ pub struct SystemGeneral {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub device_name: Option<String>,
+
+	// `set_time` writes this whole block back. These four are strings so
+	// that it returns them exactly as the camera sent them.
+	/// Whether repeated failed logins lock the camera
+	#[serde(default, rename = "loginLock", skip_serializing_if = "Option::is_none")]
+	pub login_lock: Option<String>,
+	/// How long a login lock lasts
+	#[serde(default, rename = "lockTime", skip_serializing_if = "Option::is_none")]
+	pub lock_time: Option<String>,
+	/// Failed logins allowed before the lock
+	#[serde(
+		default,
+		rename = "allowedTimes",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub allowed_times: Option<String>,
+	/// Device id
+	#[serde(default, rename = "deviceId", skip_serializing_if = "Option::is_none")]
+	pub device_id: Option<String>,
 }
 
 /// Norm xml

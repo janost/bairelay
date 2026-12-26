@@ -437,6 +437,10 @@ mod tests {
 							time_format: Some(1),
 							language: Some("English".to_string()),
 							device_name: Some("Front gate".to_string()),
+							login_lock: Some("1".to_string()),
+							lock_time: Some("300".to_string()),
+							allowed_times: Some("5".to_string()),
+							device_id: Some("0".to_string()),
 						}),
 						..Default::default()
 					},
@@ -459,6 +463,10 @@ mod tests {
 				assert_eq!(g.time_format, Some(1));
 				assert_eq!(g.language.as_deref(), Some("English"));
 				assert_eq!(g.device_name.as_deref(), Some("Front gate"));
+				assert_eq!(g.login_lock.as_deref(), Some("1"));
+				assert_eq!(g.lock_time.as_deref(), Some("300"));
+				assert_eq!(g.allowed_times.as_deref(), Some("5"));
+				assert_eq!(g.device_id.as_deref(), Some("0"));
 				reply_200_empty(req)
 			})
 			.build()
