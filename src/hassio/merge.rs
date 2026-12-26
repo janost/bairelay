@@ -83,6 +83,7 @@ pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec
 			overlay_field!(entry, over, idle_disconnect_timeout_secs @opt);
 			overlay_field!(entry, over, defs, motion_wake_hold_secs);
 			overlay_field!(entry, over, stream_latency_ms @opt);
+			overlay_field!(entry, over, talk_config @opt);
 			overlay_field!(entry, over, defs, enabled);
 			overlay_field!(entry, over, defs, webhook);
 			// Whole-struct override: relies on build_base_config leaving
@@ -190,6 +191,15 @@ pub fn merge_top_level(mut base: Config, overlay: Config) -> Config {
 	if overlay.stream_prune_grace_secs != defaults.stream_prune_grace_secs {
 		base.stream_prune_grace_secs = overlay.stream_prune_grace_secs;
 	}
+	if overlay.cloud_account.is_some() {
+		base.cloud_account = overlay.cloud_account;
+	}
+	if overlay.cloud_password.is_some() {
+		base.cloud_password = overlay.cloud_password;
+	}
+	if overlay.talk_dir.is_some() {
+		base.talk_dir = overlay.talk_dir;
+	}
 
 	base
 }
@@ -260,6 +270,9 @@ mod tests {
 		let overlay_src = r#"
 			bind = "127.0.0.1"
 			stream_prune_grace_secs = 60
+			cloud_account = "me@example.com"
+			cloud_password = "secret"
+			talk_dir = "/media/talk"
 			cameras = []
 		"#;
 		let overlay = parse_overlay(overlay_src).unwrap();
@@ -267,6 +280,9 @@ mod tests {
 		assert_eq!(merged.bind_addr, "127.0.0.1", "overlay overrides bind_addr");
 		assert_eq!(merged.bind_port, 8554, "base bind_port preserved");
 		assert_eq!(merged.stream_prune_grace_secs, 60);
+		assert_eq!(merged.cloud_account.as_deref(), Some("me@example.com"));
+		assert_eq!(merged.cloud_password.as_deref(), Some("secret"));
+		assert_eq!(merged.talk_dir, Some("/media/talk".into()));
 	}
 
 	#[test]
@@ -284,6 +300,7 @@ mod tests {
 			CameraConfig {
 				name: "Hallway".into(),
 				channel_id: 1,
+				talk_config: Some(Default::default()),
 				..CameraConfig::default()
 			},
 			CameraConfig {
@@ -303,6 +320,7 @@ mod tests {
 			"base address preserved"
 		);
 		assert_eq!(hallway.channel_id, 1, "overlay channel applied");
+		assert!(hallway.talk_config.is_some(), "overlay talk_config applied");
 		assert_eq!(
 			hallway.password.as_deref(),
 			Some("secret"),
