@@ -15,6 +15,7 @@ use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::url::StreamKind;
 
 use crate::camera::CameraHandle;
+use crate::config::StreamConfig;
 use crate::wake_lock::WakeLockGuard;
 
 /// Return (should_await_audio, audio_bonus_window) based on the camera's
@@ -68,6 +69,21 @@ impl StreamProvider for CameraProvider {
 			if !permitted.is_empty() && !permitted.iter().any(|u| u == user) {
 				return Err(StreamError::AccessDenied);
 			}
+		}
+
+		// Before the wake lock: a refused stream must not wake the camera.
+		let configured = handle.config().stream;
+		let served = match configured {
+			StreamConfig::None => false,
+			StreamConfig::All => true,
+			StreamConfig::Main => kind == StreamKind::Main,
+			StreamConfig::Sub => kind == StreamKind::Sub,
+			StreamConfig::Extern => kind == StreamKind::Extern,
+		};
+		if !served {
+			return Err(StreamError::Unavailable(format!(
+				"camera {camera} does not serve {kind}: its `stream` option is {configured:?}"
+			)));
 		}
 
 		// Acquire a wake lock for the session. The guard rides inside
@@ -213,5 +229,35 @@ mod tests {
 			.err()
 			.expect("acl denies bob");
 		assert!(matches!(err, StreamError::AccessDenied));
+	}
+
+	#[tokio::test]
+	async fn subscribe_serves_only_the_configured_streams() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use StreamKind::{Extern, Main, Sub};
+		use tokio_util::sync::CancellationToken;
+		for (stream, served) in [
+			(StreamConfig::None, &[][..]),
+			(StreamConfig::All, &[Main, Sub, Extern]),
+			(StreamConfig::Main, &[Main]),
+			(StreamConfig::Sub, &[Sub]),
+			(StreamConfig::Extern, &[Extern]),
+		] {
+			// Cancelled, so a served stream fails at once in `stream_source`.
+			let cancel = CancellationToken::new();
+			cancel.cancel();
+			let mut cfg = minimal_camera_config("cam");
+			cfg.stream = stream;
+			let handle = Arc::new(CameraHandle::new(cfg, cancel, None));
+			let provider = CameraProvider::new(Arc::new(HashMap::from([("cam".into(), handle)])));
+			for kind in [Main, Sub, Extern] {
+				let err = provider.subscribe("cam", kind, None).await.err().unwrap();
+				assert_eq!(
+					!err.to_string().contains("does not serve"),
+					served.contains(&kind),
+					"{stream:?} {kind}: {err}"
+				);
+			}
+		}
 	}
 }
