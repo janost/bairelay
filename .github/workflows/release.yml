@@ -92,8 +92,8 @@ jobs:
       # Path-scrub for reproducibility: rewrite the cargo registry and
       # workspace paths that otherwise leak into panic strings + any
       # residual debug info. `strip = "symbols"` already removes the
-      # bulk; this closes the panic-message gap. Switch to the Cargo
-      # `trim-paths` profile key when it stabilises.
+      # bulk; this closes the panic-message gap. The Cargo `trim-paths`
+      # profile key, stable since 1.101, could replace it.
       - name: Set reproducible RUSTFLAGS (unix)
         if: runner.os != 'Windows'
         shell: bash

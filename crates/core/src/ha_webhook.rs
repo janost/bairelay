@@ -1,15 +1,15 @@
 //! Parsers for the HTTP webhook a camera's `<HaCfg>` setting points at.
 //!
 //! A camera with an armed webhook POSTs a small JSON body to a URL the
-//! relay serves. [`parse_http_request`](crate::ha_webhook::parse_http_request)
+//! relay serves. [`parse_http_request`]
 //! parses one HTTP/1.x request from the bytes a listener has read so far,
-//! [`parse_webhook_body`](crate::ha_webhook::parse_webhook_body) turns its
-//! body into a [`WebhookEvent`](crate::ha_webhook::WebhookEvent), and
-//! [`alarm_events_from_xml`](crate::ha_webhook::alarm_events_from_xml)
+//! [`parse_webhook_body`] turns its
+//! body into a [`WebhookEvent`], and
+//! [`alarm_events_from_xml`]
 //! turns the XML of a forwarded cmd 33 push into the input of
 //! [`classify_alarm_events`](crate::bc_protocol::classify_alarm_events).
 //!
-//! [`random_hex_token`](crate::ha_webhook::random_hex_token) makes the per-camera token in that URL's path.
+//! [`random_hex_token`] makes the per-camera token in that URL's path.
 //!
 //! Every parser here is pure and panic-free on any input. Each input
 //! is size-bounded by a named limit before any parsing work.
