@@ -18,6 +18,8 @@ Two-way audio (talk), ported from the neolink talk client:
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
+- mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
+- hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
 
 - talk: `talk` one-shot and `control/talk` topic
@@ -61,6 +63,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### RTSP fixes
 
+- ADPCM camera audio is decoded high nibble first; the wrong order distorted it
 - demux client interleaved data (RTCP RR over TCP) and pipelined requests instead of replying 400 and closing
 - PLAY response is written before media; RTP-Info carries the track URL and the SETUP-chosen seq
 - TCP writes time out after 5 s; one write per interleaved packet
