@@ -497,9 +497,9 @@ When `certificate` is set, `main.rs` spawns two `RtspServer::serve` tasks — on
 
 ### `rustls 0.23` crypto provider install
 
-`rustls 0.23` requires a default `CryptoProvider` to be installed once per process before any TLS config is built. Two providers are compiled in (aws-lc-rs, plus ring via a dependency), so rustls can't choose one itself and panics on first use. `main.rs` calls `bairelay_rtsp::server::install_crypto_provider()` (aws-lc-rs) unconditionally at startup, before the MQTT client is created — rumqttc's MQTT-over-TLS connect needs it as much as the RTSPS listener does.
+A TLS config built without naming a `CryptoProvider` needs a process-wide default. Two providers are compiled in (aws-lc-rs, plus ring via a dependency), so rustls can't choose one itself and panics on first use. `main.rs` calls `bairelay_rtsp::server::install_crypto_provider()` (aws-lc-rs) unconditionally at startup, before the MQTT client is created — rumqttc's MQTT-over-TLS connect needs it. The RTSPS listener doesn't: `TlsConfig::build` names aws-lc-rs itself, as rustls 0.23.49 deprecates the constructors that rely on the default.
 
-`install_default()` returns `Err(CryptoProvider)` if a provider is already installed; the helper ignores that behind a `OnceLock`, so repeated calls (tests sharing a process) are idempotent.
+`install_default()` returns `Err(CryptoProvider)` if a provider is already installed; the helper ignores that behind a `OnceLock`, so repeated calls are idempotent.
 
 ### MQTT broker TLS (`[mqtt] tls`, `ca`, `client_auth`)
 

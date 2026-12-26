@@ -110,7 +110,7 @@ pub enum Outcome {
 		/// Login username the camera scoped these abilities to.
 		username: String,
 		/// Re-serialised XML form of the camera's `AbilityInfo` reply.
-		/// Verbatim contents of the `quick_xml::se::to_writer` output —
+		/// Verbatim contents of the `quick_xml::se::to_string` output —
 		/// stable enough to drop into a fixture and cheap to grep through.
 		xml: String,
 		/// Flat list of every `(module, name, kind)` triple parsed out of

@@ -436,10 +436,7 @@ pub(crate) fn timeout_to_result<T>(
 /// Serialize a serde-compatible struct to XML string (matches neolink's
 /// quick-xml serialization for query responses).
 fn serialize_xml<T: serde::Serialize>(value: &T) -> Result<String, String> {
-	let mut buf = bytes::BytesMut::new();
-	quick_xml::se::to_writer(&mut buf, value)
-		.map_err(|e| format!("XML serialization failed: {e}"))?;
-	String::from_utf8(buf.to_vec()).map_err(|e| format!("XML encoding failed: {e}"))
+	quick_xml::se::to_string(value).map_err(|e| format!("XML serialization failed: {e}"))
 }
 
 #[cfg(test)]

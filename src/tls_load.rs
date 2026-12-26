@@ -506,13 +506,6 @@ mod tests {
 	use std::io::Write;
 	use tempfile::NamedTempFile;
 
-	fn install_crypto() {
-		// Forward to the shared `bairelay_rtsp::server::install_crypto_provider`
-		// helper so the OnceLock + Err-swallow semantics live in exactly one
-		// place across the workspace.
-		bairelay_rtsp::server::install_crypto_provider();
-	}
-
 	fn write_temp_pem(contents: &[u8]) -> NamedTempFile {
 		let mut f = NamedTempFile::new().unwrap();
 		f.write_all(contents).unwrap();
@@ -539,7 +532,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_happy_path_no_client_auth() {
-		install_crypto();
 		let (bundle, _ca) = ca_and_server_bundle();
 		let bundle_file = write_temp_pem(bundle.as_bytes());
 		let res = load_server_tls(
@@ -552,7 +544,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_happy_path_require_client_auth() {
-		install_crypto();
 		let (bundle, ca) = ca_and_server_bundle();
 		let bundle_file = write_temp_pem(bundle.as_bytes());
 		let ca_file = write_temp_pem(ca.as_bytes());
@@ -566,7 +557,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_missing_cert_file() {
-		install_crypto();
 		let res = load_server_tls("/nonexistent/path.pem", TlsClientAuth::None, None);
 		let err = res.expect_err("must fail").to_string();
 		assert!(err.contains("failed to read TLS cert PEM"), "got: {err}");
@@ -574,7 +564,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_pem_without_certificate() {
-		install_crypto();
 		let server_kp = KeyPair::generate().unwrap();
 		let key_only = server_kp.serialize_pem();
 		let f = write_temp_pem(key_only.as_bytes());
@@ -585,7 +574,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_pem_without_private_key() {
-		install_crypto();
 		// Mint a fresh server cert and write ONLY the cert (no key) so
 		// the failure mode under test is the operator's "I forgot to
 		// concatenate the key into the bundle" mistake, not "I fed the
@@ -608,7 +596,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_rejects_multiple_keys_in_bundle() {
-		install_crypto();
 		// `cat key1.pem key2.pem cert.pem` → previously last-key-wins,
 		// silently mismatched against the cert. Now an explicit error.
 		let (mut bundle, _ca) = ca_and_server_bundle();
@@ -622,7 +609,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_client_ca_empty() {
-		install_crypto();
 		let (bundle, _ca) = ca_and_server_bundle();
 		let bundle_file = write_temp_pem(bundle.as_bytes());
 		// Write a non-PEM file so certs() yields nothing.

@@ -29,11 +29,7 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 /// missing fields (`#[serde(default)]` everywhere); the serialiser
 /// emits whatever we received, modulo field-order normalisation.
 fn serialise_xml(info: &AbilityInfo) -> Result<String> {
-	let mut buf = bytes::BytesMut::new();
-	quick_xml::se::to_writer(&mut buf, info).context("re-serialise abilityInfo as XML")?;
-	let s = std::str::from_utf8(&buf)
-		.context("abilityInfo XML was not valid utf-8 — protocol corruption?")?;
-	Ok(s.to_owned())
+	quick_xml::se::to_string(info).context("re-serialise abilityInfo as XML")
 }
 
 /// Walk the per-module tokens collecting every `(module, name, kind)`

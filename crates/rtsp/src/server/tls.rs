@@ -62,7 +62,9 @@ impl TlsConfig {
 			return Err(TlsConfigError::EmptyCertChain);
 		}
 
-		let builder = rustls::ServerConfig::builder();
+		let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+		let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+			.with_safe_default_protocol_versions()?;
 
 		let server_config = match client_auth {
 			ClientAuthMode::None => builder
@@ -72,7 +74,7 @@ impl TlsConfig {
 				if roots.is_empty() {
 					return Err(TlsConfigError::EmptyClientAuthRoots);
 				}
-				let verifier = WebPkiClientVerifier::builder(roots)
+				let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider)
 					.allow_unauthenticated()
 					.build()?;
 				builder
@@ -83,7 +85,8 @@ impl TlsConfig {
 				if roots.is_empty() {
 					return Err(TlsConfigError::EmptyClientAuthRoots);
 				}
-				let verifier = WebPkiClientVerifier::builder(roots).build()?;
+				let verifier =
+					WebPkiClientVerifier::builder_with_provider(roots, provider).build()?;
 				builder
 					.with_client_cert_verifier(verifier)
 					.with_single_cert(cert_chain, key)?
@@ -96,15 +99,9 @@ impl TlsConfig {
 	}
 }
 
-/// Install the rustls aws-lc-rs default crypto provider once per
-/// process. Idempotent: a second call is a no-op (rustls returns
-/// `Err(CryptoProvider)` if a provider is already installed; the
-/// helper swallows it). Safe to call from production code (the
-/// `OnceLock` makes multi-bring-up paths a no-op) AND from every
-/// integration test sharing the cargo test binary.
-///
-/// Single canonical entry point — replaces three near-identical
-/// copies in `tls.rs` / `tls_load.rs` / `tls_handshake.rs`.
+/// Install aws-lc-rs as rustls's process-wide crypto provider, for TLS
+/// clients that build their config without naming one, such as rumqttc.
+/// Idempotent. [`TlsConfig::build`] does not need it.
 pub fn install_crypto_provider() {
 	use std::sync::OnceLock;
 	static INIT: OnceLock<()> = OnceLock::new();
@@ -114,11 +111,6 @@ pub fn install_crypto_provider() {
 		// or if some upstream initialiser ran first.
 		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 	});
-}
-
-#[cfg(test)]
-fn init_crypto_for_tests() {
-	install_crypto_provider();
 }
 
 #[cfg(test)]
@@ -137,7 +129,6 @@ mod tests {
 
 	#[test]
 	fn build_accepts_self_signed_no_client_auth() {
-		init_crypto_for_tests();
 		let (chain, key) = self_signed();
 		let cfg = TlsConfig::build(chain, key, ClientAuthMode::None).expect("build must succeed");
 		assert!(!cfg.server_config.crypto_provider().cipher_suites.is_empty());
@@ -145,7 +136,6 @@ mod tests {
 
 	#[test]
 	fn build_rejects_empty_cert_chain() {
-		init_crypto_for_tests();
 		let (_, key) = self_signed();
 		let err = TlsConfig::build(vec![], key, ClientAuthMode::None)
 			.expect_err("empty chain must reject");
@@ -154,7 +144,6 @@ mod tests {
 
 	#[test]
 	fn build_rejects_empty_request_roots() {
-		init_crypto_for_tests();
 		let (chain, key) = self_signed();
 		let roots = Arc::new(RootCertStore::empty());
 		let err = TlsConfig::build(chain, key, ClientAuthMode::Request { roots })
@@ -164,7 +153,6 @@ mod tests {
 
 	#[test]
 	fn build_rejects_empty_require_roots() {
-		init_crypto_for_tests();
 		let (chain, key) = self_signed();
 		let roots = Arc::new(RootCertStore::empty());
 		let err = TlsConfig::build(chain, key, ClientAuthMode::Require { roots })
@@ -174,7 +162,6 @@ mod tests {
 
 	#[test]
 	fn build_accepts_require_with_one_root() {
-		init_crypto_for_tests();
 		let (chain, key) = self_signed();
 		let mut roots = RootCertStore::empty();
 		roots.add(chain[0].clone()).unwrap();
@@ -185,7 +172,6 @@ mod tests {
 
 	#[test]
 	fn build_accepts_request_with_one_root() {
-		init_crypto_for_tests();
 		let (chain, key) = self_signed();
 		let mut roots = RootCertStore::empty();
 		roots.add(chain[0].clone()).unwrap();

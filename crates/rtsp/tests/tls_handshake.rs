@@ -26,15 +26,6 @@ use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::server::{ClientAuthMode, RtspServer, ServerConfig, TlsConfig};
 use bairelay_rtsp::url::StreamKind;
 
-fn install_crypto() {
-	// Forward to the shared `bairelay_rtsp::server::install_crypto_provider`
-	// helper so the OnceLock + Err-swallow semantics live in exactly one
-	// place. Wrapper kept (vs inlining the call) only because every test
-	// site already names the function `install_crypto`; renaming each call
-	// site would be churn for no behaviour change.
-	bairelay_rtsp::server::install_crypto_provider();
-}
-
 /// Empty provider — handshake tests stop before any RTSP request is sent.
 struct EmptyProvider;
 
@@ -125,12 +116,19 @@ async fn spawn_tls_server(tls: TlsConfig) -> (SocketAddr, CancellationToken) {
 	(addr, cancel)
 }
 
+fn client_builder() -> rustls::ConfigBuilder<RustlsClientConfig, rustls::WantsVerifier> {
+	let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+	RustlsClientConfig::builder_with_provider(provider)
+		.with_safe_default_protocol_versions()
+		.unwrap()
+}
+
 fn make_client_config(roots: &Arc<RootCertStore>) -> Arc<RustlsClientConfig> {
 	let mut store = RootCertStore::empty();
 	for c in roots.roots.iter() {
 		store.roots.push(c.clone());
 	}
-	let cfg = RustlsClientConfig::builder()
+	let cfg = client_builder()
 		.with_root_certificates(store)
 		.with_no_client_auth();
 	Arc::new(cfg)
@@ -145,7 +143,7 @@ fn make_client_config_with_cert(
 	for c in roots.roots.iter() {
 		store.roots.push(c.clone());
 	}
-	let cfg = RustlsClientConfig::builder()
+	let cfg = client_builder()
 		.with_root_certificates(store)
 		.with_client_auth_cert(chain, key)
 		.expect("with_client_auth_cert");
@@ -154,7 +152,6 @@ fn make_client_config_with_cert(
 
 #[tokio::test]
 async fn tls_handshake_completes_for_no_client_auth() {
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(pki.server_chain, pki.server_key, ClientAuthMode::None)
 		.expect("build TlsConfig");
@@ -172,7 +169,6 @@ async fn tls_handshake_completes_for_no_client_auth() {
 #[tokio::test]
 async fn require_mode_rejects_client_without_cert() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(
 		pki.server_chain,
@@ -213,7 +209,6 @@ async fn require_mode_rejects_client_without_cert() {
 
 #[tokio::test]
 async fn request_mode_accepts_client_without_cert() {
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(
 		pki.server_chain,
@@ -266,7 +261,6 @@ fn make_wrong_ca_client_chain() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<
 #[tokio::test]
 async fn require_mode_rejects_client_cert_signed_by_wrong_ca() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(
 		pki.server_chain,
@@ -313,7 +307,6 @@ async fn require_mode_rejects_client_cert_signed_by_wrong_ca() {
 #[tokio::test]
 async fn request_mode_rejects_client_cert_signed_by_wrong_ca() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(
 		pki.server_chain,
@@ -362,7 +355,6 @@ async fn request_mode_rejects_client_cert_signed_by_wrong_ca() {
 
 #[tokio::test]
 async fn require_mode_accepts_valid_client_cert() {
-	install_crypto();
 	let pki = make_pki();
 	let tls = TlsConfig::build(
 		pki.server_chain,
