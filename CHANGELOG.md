@@ -15,7 +15,13 @@ Two-way audio (talk), ported from the neolink talk client:
 - mqtt: battery entity gated on power source; retracted for mains
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
 
+- battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
+- battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
+- stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
+- set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
+
 - talk: `talk` one-shot and `control/talk` topic
+- talk: read a `TalkAbility` reply with several stream modes; pace the audio against a schedule so that late timers do not add up
 - talk: three-tier `TalkConfig` resolver (config table, camera `TalkAbility`, Reolink defaults)
 - talk: WAV reader and linear resampler; DVI4 IMA ADPCM encoder in `bairelay-rtsp` next to the decoder
 - config: `[cameras.talk_config]` table and `talk_dir` (absolute, existing directory), validated by `check-config`
@@ -36,8 +42,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### Toolchain and dependencies
 
-- Rust 1.100, edition 2024 (was 1.94.1 / 2021)
-- nom 8, rand 0.10, reqwest 0.13 (cloud HTTPS now verifies against the OS trust store), toml 1, aes/cfb-mode on cipher 0.5, x25519-dalek 3, rcgen 0.14, criterion 0.8, rtsp-types/rtp-types 0.2, sdp-types 0.3
+- Rust 1.101, edition 2024 (was 1.94.1 / 2021)
+- nom 8, rand 0.10, reqwest 0.13 (cloud HTTPS now verifies against the OS trust store), toml 1, aes/cfb-mode on cipher 0.5, x25519-dalek 3, rcgen 0.14, criterion 0.8, rtsp-types/rtp-types 0.2, sdp-types 0.3, quick-xml 0.43, rpassword 8
 - replace unmaintained `get_if_addrs` with `if-addrs` and `rustls-pemfile` with `rustls-pki-types`; drop `lazy_static`, `regex` and `crossbeam-channel`
 
 ### Protocol fixes
