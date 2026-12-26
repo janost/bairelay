@@ -104,6 +104,9 @@ pub struct CameraCapabilitiesView {
 	/// Battery — absent once the camera is known to run on mains.
 	/// Gates the battery sensor.
 	pub battery: Presence,
+	/// The camera disconnects when idle, so being disconnected does not
+	/// make its entities unavailable.
+	pub idle_disconnect: bool,
 }
 
 impl CameraCapabilitiesView {
@@ -125,6 +128,7 @@ impl CameraCapabilitiesView {
 			ai: self.ai.unknown_as_present(),
 			doorbell: self.doorbell.unknown_as_present(),
 			battery: self.battery.unknown_as_present(),
+			idle_disconnect: self.idle_disconnect,
 		}
 	}
 
@@ -423,20 +427,24 @@ fn unique(prefix: &str, cam: &str, suffix: &str) -> String {
 /// `StatusPublisher::publish_connection`) are up. The camera topic alone
 /// stays `connected` forever when bairelay dies without a clean
 /// shutdown; the LWT on the bridge topic covers that.
+///
+/// A camera that disconnects to sleep follows the bridge only: HA skips
+/// commands to unavailable entities, so nothing in HA could wake it.
 fn availability_block(ctx: &DiscoveryContext) -> DiscoveryAvailability {
+	let mut availability = vec![AvailabilityTopic {
+		topic: topics::bridge_status(ctx.topic_prefix),
+		payload_available: crate::client::BRIDGE_ONLINE,
+		payload_not_available: crate::client::BRIDGE_OFFLINE,
+	}];
+	if !ctx.capabilities.idle_disconnect {
+		availability.push(AvailabilityTopic {
+			topic: topics::status(ctx.topic_prefix, ctx.camera_name),
+			payload_available: "connected",
+			payload_not_available: "disconnected",
+		});
+	}
 	DiscoveryAvailability {
-		availability: vec![
-			AvailabilityTopic {
-				topic: topics::bridge_status(ctx.topic_prefix),
-				payload_available: crate::client::BRIDGE_ONLINE,
-				payload_not_available: crate::client::BRIDGE_OFFLINE,
-			},
-			AvailabilityTopic {
-				topic: topics::status(ctx.topic_prefix, ctx.camera_name),
-				payload_available: "connected",
-				payload_not_available: "disconnected",
-			},
-		],
+		availability,
 		availability_mode: "all",
 	}
 }
@@ -998,6 +1006,21 @@ mod tests {
 			])
 		);
 		assert_eq!(v["availability_mode"], "all");
+
+		// A camera that disconnects to sleep follows the bridge only.
+		let caps = CameraCapabilitiesView {
+			idle_disconnect: true,
+			..Default::default()
+		};
+		let (_, json) = build_floodlight_light(&f.ctx(&caps)).expect("emitted");
+		assert_eq!(
+			parse(&json)["availability"],
+			serde_json::json!([{
+				"topic": "bairelay/status",
+				"payload_available": "online",
+				"payload_not_available": "offline",
+			}])
+		);
 	}
 
 	#[test]
@@ -1267,6 +1290,7 @@ mod tests {
 			ai: Unknown,
 			doorbell: Present,
 			battery: Unknown,
+			idle_disconnect: false,
 		}
 		.unknown_as_present();
 		assert!(c.has_ptz);

@@ -649,8 +649,8 @@ impl CameraHandle {
 		}
 	}
 
-	/// HA discovery view of `caps` plus the battery presence implied by
-	/// [`Self::power`].
+	/// HA discovery view of `caps` plus the battery presence and idle
+	/// disconnect implied by [`Self::power`].
 	fn discovery_view(
 		&self,
 		caps: CameraCapabilities,
@@ -661,6 +661,7 @@ impl CameraHandle {
 			Power::Mains => crate::capabilities::Presence::Absent,
 			Power::Unknown => crate::capabilities::Presence::Unknown,
 		};
+		view.idle_disconnect = self.idle_disconnect();
 		view
 	}
 
@@ -3397,6 +3398,12 @@ mod tests {
 			None,
 		));
 		handle.battery_unsupported.store(true, Ordering::Release);
+		assert!(
+			handle
+				.discovery_view(CameraCapabilities::default())
+				.idle_disconnect,
+			"a sleeping battery camera stays available in HA"
+		);
 
 		tokio::time::timeout(
 			Duration::from_secs(30),

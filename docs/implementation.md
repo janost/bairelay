@@ -202,7 +202,7 @@ rumqttc drains its request channel only while connected, so `SharedMqttClient` b
 
 ### Last Will and HA availability
 
-MQTT supports only one Last Will per connection. The bridge sets a retained global LWT on `{topic_prefix}/status` with payload `"offline"`, and `MqttEventLoop::poll` publishes a retained `"online"` there on every ConnAck, ahead of anything else queued. bairelay never sends DISCONNECT, so the LWT also fires on a normal exit. Per-camera status is `"connected"` / `"disconnected"` on `{topic_prefix}/{cam}/status`; on a crash it keeps a stale `"connected"`. Every HA discovery payload therefore lists both topics under `availability` with `availability_mode: all`: an entity is available only while the bridge is `online` and its camera is `connected`.
+MQTT supports only one Last Will per connection. The bridge sets a retained global LWT on `{topic_prefix}/status` with payload `"offline"`, and `MqttEventLoop::poll` publishes a retained `"online"` there on every ConnAck, ahead of anything else queued. bairelay never sends DISCONNECT, so the LWT also fires on a normal exit. Per-camera status is `"connected"` / `"disconnected"` on `{topic_prefix}/{cam}/status`; on a crash it keeps a stale `"connected"`. The HA discovery payloads of an always-connected camera therefore list both topics under `availability` with `availability_mode: all`: an entity is available only while the bridge is `online` and its camera is `connected`. A camera with `idle_disconnect` lists the bridge topic only: it is `disconnected` whenever it sleeps, and HA skips commands to unavailable entities, so the camera could not be woken from HA.
 
 ### Topic prefix
 

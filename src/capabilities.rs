@@ -132,6 +132,7 @@ impl From<CameraCapabilities> for bairelay_mqtt::discovery::CameraCapabilitiesVi
 			doorbell: caps.doorbell,
 			// Filled from the power source by `CameraHandle`.
 			battery: Presence::Unknown,
+			idle_disconnect: false,
 		}
 	}
 }

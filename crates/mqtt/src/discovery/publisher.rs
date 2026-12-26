@@ -1,7 +1,7 @@
 //! HA discovery publisher — turns per-camera metadata into the
 //! retained `config` payloads HA expects, and removes them when a
 //! camera is really gone. Shutdown leaves them in place: availability
-//! (bridge LWT + per-camera status) marks the entities unavailable.
+//! (the bridge LWT) marks the entities unavailable.
 //!
 //! Tests exercise `compute_payloads` directly (no broker), then a
 //! separate pair of async tests drive `publish` / `unpublish` to
