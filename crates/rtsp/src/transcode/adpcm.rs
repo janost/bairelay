@@ -6,8 +6,9 @@
 //! - 1 byte: initial step index (0–88)
 //! - 1 byte: reserved (0)
 //!
-//! Followed by packed 4-bit nibbles, low nibble first. A block of `n`
-//! bytes carries `2 * (n - 4) + 1` samples.
+//! Followed by packed 4-bit nibbles. A block of `n` bytes carries
+//! `2 * (n - 4) + 1` samples. The camera sends the high nibble first,
+//! while talk audio goes out low nibble first.
 //!
 //! [`encode_dvi4`] writes the layout of GStreamer
 //! `adpcmenc layout=dvi blockalign=<n>`, which the neolink talk client
@@ -94,8 +95,8 @@ impl AdpcmDecoder {
 		for &byte in data {
 			let low = byte & 0x0F;
 			let high = (byte >> 4) & 0x0F;
-			out.push(self.decode_nibble(low));
 			out.push(self.decode_nibble(high));
+			out.push(self.decode_nibble(low));
 		}
 		Ok(())
 	}
@@ -300,7 +301,7 @@ mod tests {
 	fn known_sequence_matches_reference() {
 		// A short ramp-up sequence that a reference IMA decoder also produces.
 		// Block: predictor=0, step_index=0; nibbles: 4, 4, 4 → three ascending samples.
-		let block = &[0, 0, 0, 0, 0x44, 0x04]; // nibbles 4, 4, 4, 0
+		let block = &[0, 0, 0, 0, 0x44, 0x40]; // nibbles 4, 4, 4, 0
 		let mut d = AdpcmDecoder::new();
 		let samples = d.decode_block(block).unwrap();
 		// First sample is predictor=0, then three rising, then one more.
@@ -308,6 +309,18 @@ mod tests {
 		assert!(samples[1] > 0);
 		assert!(samples[2] > samples[1]);
 		assert!(samples[3] > samples[2]);
+	}
+
+	/// Two consecutive blocks captured from a camera: decoding the first
+	/// must end on the predictor and step index in the second's header.
+	#[test]
+	fn camera_block_decodes_to_the_next_block_header() {
+		let raw = include_bytes!("../../../core/src/bcmedia/samples/adpcm_0.raw");
+		let (block, next) = (&raw[12..256], &raw[268..]);
+		let mut d = AdpcmDecoder::new();
+		let last = *d.decode_block(block).unwrap().last().unwrap();
+		assert_eq!(last, i16::from_le_bytes([next[0], next[1]]));
+		assert_eq!(d.step_index, i32::from(next[2]));
 	}
 
 	#[test]
@@ -421,7 +434,12 @@ mod tests {
 			assert_eq!(i16::from_le_bytes([block[0], block[1]]), pcm[b * spb]);
 			assert_eq!(i32::from(block[2]), end_step, "block {b} step index");
 			assert_eq!(block[3], 0);
-			dec.extend(d.decode_block(block).unwrap());
+			// Talk packs nibbles the other way round from the camera.
+			let mut block = block.to_vec();
+			for byte in &mut block[BLOCK_HEADER_LEN..] {
+				*byte = byte.rotate_left(4);
+			}
+			dec.extend(d.decode_block(&block).unwrap());
 			end_step = d.step_index;
 		}
 		assert!(
