@@ -194,6 +194,9 @@ impl BcCamera {
 		const BLOCK_HEADER_SIZE: usize = 4;
 		const SAMPLES_PER_BYTE: usize = 2;
 
+		// When the audio sent so far ends. Pacing against it, not with
+		// relative sleeps, keeps late timers from adding up over the clip.
+		let mut audio_end = tokio::time::Instant::now();
 		for payload_bytes in adpcm.chunks(full_block_size as usize * BLOCK_PER_PAYLOAD) {
 			let mut payload = vec![];
 			for bytes in payload_bytes.chunks(full_block_size as usize) {
@@ -239,9 +242,17 @@ impl BcCamera {
 				* SAMPLES_PER_BYTE
 				+ blocks_in_payload;
 
-			// Time to play the sample in seconds
-			let play_length = samples_sent as f32 / sample_rate as f32;
-			tokio::time::sleep(std::time::Duration::from_secs_f32(play_length)).await;
+			// Time to play the sample
+			let play_length =
+				std::time::Duration::from_secs_f32(samples_sent as f32 / sample_rate as f32);
+			// After a stall longer than one payload the camera has run dry:
+			// restart the schedule instead of sending a burst.
+			let now = tokio::time::Instant::now();
+			if now > audio_end + play_length {
+				audio_end = now;
+			}
+			audio_end += play_length;
+			tokio::time::sleep_until(audio_end).await;
 		}
 
 		self.talk_stop().await?;
@@ -507,6 +518,30 @@ mod tests {
 			.await
 			.expect("no hang")
 			.expect("talk ok without the ability");
+	}
+
+	/// 100 payloads of 2.25 ms are 225 ms of audio. The timer has 1 ms
+	/// resolution, so a relative sleep per payload would take 300 ms.
+	#[tokio::test(start_paused = true)]
+	async fn talk_pacing_does_not_drift() {
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+		let mut mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty);
+		for _ in 0..100 {
+			mock = mock.expect_msg(MSG_ID_TALK).reply_none();
+		}
+		let mock = mock
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let start = tokio::time::Instant::now();
+		cam.talk(&[0u8; 3200], cfg).await.expect("talk ok");
+		let took = start.elapsed().as_millis();
+		assert!((225..=230).contains(&took), "took {took} ms");
 	}
 
 	/// A last payload with fewer than four blocks (here 40 bytes of
