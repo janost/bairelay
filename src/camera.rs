@@ -1442,9 +1442,11 @@ impl CameraHandle {
 			// camera has no battery. Skipping the respawn is what makes
 			// that verdict permanent rather than per-session — see
 			// `camera_tasks::battery_poller`. A mains camera never gets
-			// a poller: its `battery_info` probes would only fail.
+			// a poller: its `battery_info` probes would only fail. A known
+			// battery camera overrides the verdict.
+			let known_battery = self.power() == Power::Battery;
 			if self.config.mqtt.enable_battery
-				&& !self.battery_unsupported()
+				&& (known_battery || !self.battery_unsupported())
 				&& self.power() != Power::Mains
 			{
 				tasks.spawn(camera_tasks::battery_poller(
@@ -1455,7 +1457,7 @@ impl CameraHandle {
 					self.config.mqtt.battery_update,
 					session_cancel.clone(),
 					self.status_cache(),
-					Arc::clone(&self.battery_unsupported),
+					(!known_battery).then(|| Arc::clone(&self.battery_unsupported)),
 				));
 			}
 			if self.config.mqtt.enable_floodlight {
@@ -3356,6 +3358,57 @@ mod tests {
 				.iter()
 				.any(|t| t.contains("battery_level")),
 			"a camera known to have no battery must never publish a level"
+		);
+	}
+
+	/// A battery camera keeps its poller through a run of refusals, even
+	/// after an earlier session latched "no battery".
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn battery_latch_does_not_apply_to_a_known_battery_camera() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+
+		let mut config = minimal_camera_config("cam-bat");
+		config.power = Some(crate::config::PowerSource::Battery);
+		config.mqtt.enable_battery = true;
+		config.mqtt.battery_update = 10;
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+
+		let polls = std::sync::atomic::AtomicU32::new(0);
+		let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+			.with_battery_info(move || {
+				if polls.fetch_add(1, Ordering::Relaxed) < 5 {
+					return Err(camera_tasks::battery_refused());
+				}
+				Ok(bairelay_neolink_core::bc::xml::BatteryInfo {
+					battery_percent: 42,
+					..Default::default()
+				})
+			})
+			.with_support(|| Ok(bairelay_neolink_core::bc::xml::Support::default()))
+			.with_ledstate(|| Ok(bairelay_neolink_core::bc::xml::LedState::default()))
+			.with_linktype(|| Err(Error::Other("scripted link fail")))
+			.build();
+		let handle = Arc::new(CameraHandle::with_bcmedia_dump_and_prefix(
+			config,
+			CancellationToken::new(),
+			Some(mqtt),
+			"bairelay".to_string(),
+			None,
+		));
+		handle.battery_unsupported.store(true, Ordering::Release);
+
+		tokio::time::timeout(
+			Duration::from_secs(30),
+			handle.run_connected_session_for_test(driver, None),
+		)
+		.await
+		.expect("session ends");
+
+		assert!(
+			mock.published()
+				.iter()
+				.any(|(t, p, _)| t.ends_with("status/battery_level") && p == b"42")
 		);
 	}
 

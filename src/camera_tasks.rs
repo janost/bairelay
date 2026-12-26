@@ -583,6 +583,9 @@ pub(crate) fn advance_battery_counter(
 /// there, so a later run of malformed replies — which
 /// `classify_battery_tick` cannot distinguish from a refusal — can
 /// never silence a real battery.
+///
+/// `battery_unsupported` is `None` for a camera known to run on a battery:
+/// its refusals (an Argus answers 400 while it wakes) never end the poller.
 #[allow(clippy::too_many_arguments)]
 pub async fn battery_poller(
 	camera_name: String,
@@ -592,7 +595,7 @@ pub async fn battery_poller(
 	interval_ms: u64,
 	cancel: CancellationToken,
 	status_cache: Arc<StatusCache>,
-	battery_unsupported: Arc<AtomicBool>,
+	battery_unsupported: Option<Arc<AtomicBool>>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
@@ -643,8 +646,11 @@ pub async fn battery_poller(
 					}
 				}
 
-				if streak_tripped && !ever_succeeded {
-					battery_unsupported.store(true, Ordering::Release);
+				if streak_tripped
+					&& !ever_succeeded
+					&& let Some(flag) = &battery_unsupported
+				{
+					flag.store(true, Ordering::Release);
 					tracing::warn!(
 						camera = %camera_name,
 						"Camera refused every battery query — it appears to have no \
@@ -1388,6 +1394,26 @@ pub async fn publish_led_state(
 	}
 }
 
+/// Build the exact error `BcCamera::battery_info` raises when a camera
+/// answers the battery-info request with anything other than a 200
+/// carrying a `battery_info` payload — i.e. the camera refusing the
+/// command outright. A mains-powered camera returns this on every poll.
+#[cfg(test)]
+pub(crate) fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
+	use bairelay_neolink_core::bc::model::{Bc, BcMeta, MSG_ID_BATTERY_INFO};
+	bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
+		reply: Arc::new(Bc::new_from_meta(BcMeta {
+			msg_id: MSG_ID_BATTERY_INFO,
+			channel_id: 0,
+			stream_type: 0,
+			response_code: 400,
+			msg_num: 0,
+			class: 0x6414,
+		})),
+		why: "The camera did not accept the battery info (maybe no battery) command.",
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1515,7 +1541,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Some(Arc::new(AtomicBool::new(false))),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
@@ -1572,7 +1598,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Some(Arc::new(AtomicBool::new(false))),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
@@ -1593,25 +1619,6 @@ mod tests {
 			call.load(Ordering::Acquire) >= 2,
 			"closure should have been invoked at least twice (one Err, one Ok)"
 		);
-	}
-
-	/// Build the exact error `BcCamera::battery_info` raises when a camera
-	/// answers the battery-info request with anything other than a 200
-	/// carrying a `battery_info` payload — i.e. the camera refusing the
-	/// command outright. A mains-powered camera returns this on every poll.
-	fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
-		use bairelay_neolink_core::bc::model::{Bc, BcMeta, MSG_ID_BATTERY_INFO};
-		bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
-			reply: Arc::new(Bc::new_from_meta(BcMeta {
-				msg_id: MSG_ID_BATTERY_INFO,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 400,
-				msg_num: 0,
-				class: 0x6414,
-			})),
-			why: "The camera did not accept the battery info (maybe no battery) command.",
-		}
 	}
 
 	#[test]
@@ -1701,7 +1708,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::clone(&unsupported),
+			Some(Arc::clone(&unsupported)),
 		));
 
 		// The task must terminate WITHOUT anyone cancelling it. If it
@@ -1762,7 +1769,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::clone(&unsupported),
+			Some(Arc::clone(&unsupported)),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
@@ -1822,7 +1829,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::clone(&unsupported),
+			Some(Arc::clone(&unsupported)),
 		));
 
 		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
@@ -3552,7 +3559,7 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Some(Arc::new(AtomicBool::new(false))),
 		));
 		// Advance past the first tick (20 ms) plus the 10 s per-tick timeout.
 		tokio::time::advance(Duration::from_secs(11)).await;
@@ -3694,7 +3701,7 @@ mod tests {
 			10,
 			cancel.clone(),
 			empty_cache(),
-			Arc::new(AtomicBool::new(false)),
+			Some(Arc::new(AtomicBool::new(false))),
 		));
 		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
 		cancel.cancel();
