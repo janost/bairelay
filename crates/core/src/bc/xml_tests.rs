@@ -702,6 +702,7 @@ fn xml_talk_ability_roundtrip_preserves_all_fields() {
 		</duplexList>
 		<audioStreamModeList>
 		<audioStreamMode>followVideoStream</audioStreamMode>
+		<audioStreamMode>mixAudioStream</audioStreamMode>
 		</audioStreamModeList>
 		<audioConfigList>
 		<audioConfig>
@@ -718,6 +719,10 @@ fn xml_talk_ability_roundtrip_preserves_all_fields() {
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	let ta = parsed.talk_ability.as_ref().unwrap();
 	assert_eq!(ta.duplex_list.len(), 1);
+	assert_eq!(
+		ta.audio_stream_mode_list[0].audio_stream_mode,
+		["followVideoStream", "mixAudioStream"]
+	);
 	assert_eq!(ta.audio_config_list.len(), 1);
 }
 

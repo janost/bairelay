@@ -326,13 +326,13 @@ mod tests {
 						talk_ability: Some(TalkAbility {
 							version: "1.1".to_string(),
 							duplex_list: vec![DuplexList {
-								duplex: "FDX".to_string(),
+								duplex: vec!["FDX".to_string()],
 							}],
 							audio_stream_mode_list: vec![AudioStreamModeList {
-								audio_stream_mode: "followVideoStream".to_string(),
+								audio_stream_mode: vec!["followVideoStream".to_string()],
 							}],
 							audio_config_list: vec![AudioConfigList {
-								audio_config: ok_talk_config().audio_config,
+								audio_config: vec![ok_talk_config().audio_config],
 							}],
 						}),
 						..Default::default()

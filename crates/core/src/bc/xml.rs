@@ -1098,17 +1098,17 @@ pub struct TalkAbility {
 /// duplexList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct DuplexList {
-	/// The supported duplex known values are "FBX"
+	/// The supported duplexes, known values are "FBX"
 	#[serde(default)]
-	pub duplex: String,
+	pub duplex: Vec<String>,
 }
 
 /// audioStreamModeList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AudioStreamModeList {
-	/// The supported audio stream mode
+	/// The supported audio stream modes; a battery doorbell sends two
 	#[serde(default, rename = "audioStreamMode")]
-	pub audio_stream_mode: String,
+	pub audio_stream_mode: Vec<String>,
 }
 
 /// audioConfigList xml
@@ -1116,7 +1116,7 @@ pub struct AudioStreamModeList {
 pub struct AudioConfigList {
 	/// The supported audio configs
 	#[serde(default, rename = "audioConfig")]
-	pub audio_config: AudioConfig,
+	pub audio_config: Vec<AudioConfig>,
 }
 
 /// An XML that desctibes a list of events such as motion detection

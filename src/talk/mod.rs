@@ -76,15 +76,20 @@ pub fn resolve_talk_config(
 	if let Some(o) = override_cfg {
 		return (from_override(o), TalkConfigSource::ConfigOverride);
 	}
-	if let (Some(duplex), Some(mode), Some(audio)) = (
-		ability.duplex_list.first(),
-		ability.audio_stream_mode_list.first(),
-		ability.audio_config_list.first(),
+	if let (Some(duplex), Some(mode), Some(ac)) = (
+		ability.duplex_list.first().and_then(|l| l.duplex.first()),
+		ability
+			.audio_stream_mode_list
+			.first()
+			.and_then(|l| l.audio_stream_mode.first()),
+		ability
+			.audio_config_list
+			.first()
+			.and_then(|l| l.audio_config.first()),
 	) {
-		let ac = &audio.audio_config;
 		let as_table = TalkConfigOverride {
-			duplex: duplex.duplex.clone(),
-			audio_stream_mode: mode.audio_stream_mode.clone(),
+			duplex: duplex.clone(),
+			audio_stream_mode: mode.clone(),
 			audio_type: ac.audio_type.clone(),
 			sample_rate: ac.sample_rate,
 			sample_precision: ac.sample_precision,
@@ -96,8 +101,8 @@ pub fn resolve_talk_config(
 		match validate_talk_config(&as_table) {
 			Ok(()) => {
 				let cfg = TalkConfig {
-					duplex: duplex.duplex.clone(),
-					audio_stream_mode: mode.audio_stream_mode.clone(),
+					duplex: duplex.clone(),
+					audio_stream_mode: mode.clone(),
 					audio_config: ac.clone(),
 					..Default::default()
 				};
@@ -395,20 +400,20 @@ mod tests {
 	fn camera_ability() -> TalkAbility {
 		TalkAbility {
 			duplex_list: vec![DuplexList {
-				duplex: "HDX".into(),
+				duplex: vec!["HDX".into()],
 			}],
 			audio_stream_mode_list: vec![AudioStreamModeList {
-				audio_stream_mode: "mixAudioStream".into(),
+				audio_stream_mode: vec!["mixAudioStream".into()],
 			}],
 			audio_config_list: vec![AudioConfigList {
-				audio_config: AudioConfig {
+				audio_config: vec![AudioConfig {
 					priority: Some(0),
 					audio_type: "adpcm".into(),
 					sample_rate: 8000,
 					sample_precision: 16,
 					length_per_encoder: 512,
 					sound_track: "mono".into(),
-				},
+				}],
 			}],
 			..Default::default()
 		}
@@ -476,7 +481,7 @@ mod tests {
 			|a: &mut AudioConfig| a.length_per_encoder = 0,
 		] {
 			let mut ability = camera_ability();
-			bad(&mut ability.audio_config_list[0].audio_config);
+			bad(&mut ability.audio_config_list[0].audio_config[0]);
 			let (cfg, src) = resolve_talk_config(&ability, None);
 			assert_eq!(src, TalkConfigSource::Defaults);
 			assert_eq!(cfg, defaults());
