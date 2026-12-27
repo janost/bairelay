@@ -938,27 +938,6 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 	config.cloud_auth = Some(auth);
 }
 
-pub mod test_helpers {
-	use super::*;
-
-	pub fn minimal_camera_config(name: &str) -> CameraConfig {
-		CameraConfig {
-			name: name.to_string(),
-			address: Some("192.168.1.1:9000".to_string()),
-			username: "admin".to_string(),
-			password: Some("test".to_string()),
-			..Default::default()
-		}
-	}
-
-	pub fn two_camera_config() -> Config {
-		Config {
-			cameras: vec![minimal_camera_config("cam1"), minimal_camera_config("cam2")],
-			..Default::default()
-		}
-	}
-}
-
 pub(crate) fn warn_neolink_keys(config: &Config) {
 	if config.tokio_console.is_some() {
 		tracing::warn!(
@@ -1425,6 +1404,28 @@ pub fn validate_talk_config(t: &TalkConfigOverride) -> Result<(), String> {
 		));
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+	use super::*;
+
+	pub fn minimal_camera_config(name: &str) -> CameraConfig {
+		CameraConfig {
+			name: name.to_string(),
+			address: Some("192.168.1.1:9000".to_string()),
+			username: "admin".to_string(),
+			password: Some("test".to_string()),
+			..Default::default()
+		}
+	}
+
+	pub fn two_camera_config() -> Config {
+		Config {
+			cameras: vec![minimal_camera_config("cam1"), minimal_camera_config("cam2")],
+			..Default::default()
+		}
+	}
 }
 
 #[cfg(test)]
