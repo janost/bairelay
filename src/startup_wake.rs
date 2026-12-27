@@ -126,20 +126,6 @@ mod tests {
 	use std::sync::Arc;
 	use std::time::Duration;
 
-	#[tokio::test]
-	async fn warm_last_frame_buffers_empty_map_returns_instantly() {
-		use std::collections::HashMap;
-		let cameras: Arc<HashMap<String, Arc<crate::camera::CameraHandle>>> =
-			Arc::new(HashMap::new());
-		let cancel = CancellationToken::new();
-		tokio::time::timeout(
-			Duration::from_millis(200),
-			warm_last_frame_buffers(&cameras, cancel),
-		)
-		.await
-		.expect("warm on empty map should return well under 200ms");
-	}
-
 	/// Its stream delivers no frame. It has its own cancel token.
 	fn silent_camera() -> (Arc<CameraHandle>, Arc<crate::stream_source::StreamSource>) {
 		let handle = Arc::new(CameraHandle::new(

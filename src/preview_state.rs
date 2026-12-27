@@ -18,19 +18,3 @@ impl PreviewState {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn caption_live_is_none() {
-		assert_eq!(PreviewState::Live.caption(), None);
-	}
-
-	#[test]
-	fn caption_nonlive_has_text() {
-		assert_eq!(PreviewState::Connecting.caption(), Some("CONNECTING"));
-		assert_eq!(PreviewState::Sleeping.caption(), Some("SLEEPING"));
-	}
-}

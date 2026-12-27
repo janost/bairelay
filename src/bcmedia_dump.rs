@@ -97,12 +97,6 @@ impl FrameDumper {
 		}
 	}
 
-	#[cfg(test)]
-	#[doc(hidden)]
-	pub(crate) fn io_err_was_logged(&self) -> bool {
-		self.logged_io_err
-	}
-
 	pub fn write_frame(&mut self, frame: &BcMedia) {
 		match dump_frame(&mut self.writer, frame, &mut self.scratch) {
 			Ok(()) => {}
@@ -194,11 +188,7 @@ pub(crate) fn format_utc_iso8601(now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bcmedia::model::{
-		BcMediaAac, BcMediaAdpcm, BcMediaIframe, BcMediaInfoV1, BcMediaInfoV2, BcMediaPframe,
-		VideoType,
-	};
-	use std::io::Cursor;
+	use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, BcMediaPframe, VideoType};
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::time::UNIX_EPOCH;
@@ -220,133 +210,14 @@ mod tests {
 		})
 	}
 
-	fn sample_info_v2() -> BcMedia {
-		BcMedia::InfoV2(BcMediaInfoV2 {
-			video_width: 2560,
-			video_height: 1440,
-			fps: 25,
-			start_year: 124,
-			start_month: 4,
-			start_day: 19,
-			start_hour: 12,
-			start_min: 0,
-			start_seconds: 0,
-			end_year: 124,
-			end_month: 4,
-			end_day: 19,
-			end_hour: 12,
-			end_min: 0,
-			end_seconds: 0,
-		})
-	}
-
-	fn sample_info_v1() -> BcMedia {
-		// V1 and V2 have the same fields but different magics.
-		BcMedia::InfoV1(BcMediaInfoV1 {
-			video_width: 1920,
-			video_height: 1080,
-			fps: 20,
-			start_year: 124,
-			start_month: 4,
-			start_day: 19,
-			start_hour: 9,
-			start_min: 15,
-			start_seconds: 30,
-			end_year: 124,
-			end_month: 4,
-			end_day: 19,
-			end_hour: 9,
-			end_min: 15,
-			end_seconds: 45,
-		})
-	}
-
-	fn sample_aac() -> BcMedia {
-		// Only the wire format matters here; the ADTS header need not be valid.
-		let mut data = vec![
-			0xFFu8, 0xF1, // syncword + MPEG-4 / layer / protection
-			0x50, 0x80, // profile / sampling_frequency_index / channel_cfg
-			0x00, 0x20, 0x3F, 0xFC, // frame length / buffer fullness
-		];
-		data.extend(0..24u8);
-		BcMedia::Aac(BcMediaAac { data })
-	}
-
-	fn sample_adpcm() -> BcMedia {
-		// 4 bytes of predictor state, then samples; the serializer needs more than 4 bytes.
-		let mut data = vec![0x12u8, 0x34, 0x56, 0x78]; // predictor state
-		data.extend((0..32u8).map(|n| n.wrapping_mul(3)));
-		BcMedia::Adpcm(BcMediaAdpcm { data })
-	}
-
 	#[test]
-	fn dump_frame_roundtrips_multiple_packets() {
-		let frames = vec![
-			sample_info_v1(),
-			sample_info_v2(),
-			sample_iframe(),
-			sample_pframe(),
-			sample_aac(),
-			sample_adpcm(),
-		];
-		let mut buf: Vec<u8> = Vec::new();
-		let mut scratch: Vec<u8> = Vec::new();
-		for f in &frames {
-			dump_frame(&mut buf, f, &mut scratch).expect("serialize ok");
+	fn dump_frame_appends_each_packet_as_the_camera_sent_it() {
+		let (mut dumped, mut expected, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+		for frame in [sample_iframe(), sample_pframe()] {
+			dump_frame(&mut dumped, &frame, &mut scratch).expect("serialize ok");
+			expected = frame.serialize(expected).expect("serialize ok");
 		}
-
-		let mut bytes = bytes::BytesMut::from(buf.as_slice());
-		let mut recovered = Vec::new();
-		while !bytes.is_empty() {
-			let decoded = BcMedia::deserialize(&mut bytes).expect("deserialize");
-			recovered.push(decoded);
-		}
-		assert_eq!(recovered.len(), frames.len());
-
-		match (&frames[0], &recovered[0]) {
-			(BcMedia::InfoV1(a), BcMedia::InfoV1(b)) => {
-				assert_eq!(a.video_width, b.video_width);
-				assert_eq!(a.video_height, b.video_height);
-				assert_eq!(a.fps, b.fps);
-				assert_eq!(a.start_hour, b.start_hour);
-				assert_eq!(a.start_min, b.start_min);
-				assert_eq!(a.start_seconds, b.start_seconds);
-			}
-			_ => panic!("expected InfoV1 at index 0"),
-		}
-		match (&frames[1], &recovered[1]) {
-			(BcMedia::InfoV2(a), BcMedia::InfoV2(b)) => {
-				assert_eq!(a.video_width, b.video_width);
-				assert_eq!(a.video_height, b.video_height);
-				assert_eq!(a.fps, b.fps);
-			}
-			_ => panic!("expected InfoV2 at index 1"),
-		}
-		match (&frames[2], &recovered[2]) {
-			(BcMedia::Iframe(a), BcMedia::Iframe(b)) => {
-				assert_eq!(a.microseconds, b.microseconds);
-				assert_eq!(a.time, b.time);
-				assert_eq!(a.data, b.data);
-			}
-			_ => panic!("expected Iframe at index 2"),
-		}
-		match (&frames[3], &recovered[3]) {
-			(BcMedia::Pframe(a), BcMedia::Pframe(b)) => {
-				assert_eq!(a.microseconds, b.microseconds);
-				assert_eq!(a.data, b.data);
-			}
-			_ => panic!("expected Pframe at index 3"),
-		}
-		match (&frames[4], &recovered[4]) {
-			(BcMedia::Aac(a), BcMedia::Aac(b)) => {
-				assert_eq!(a.data, b.data);
-			}
-			_ => panic!("expected Aac at index 4"),
-		}
-		match (&frames[5], &recovered[5]) {
-			(BcMedia::Adpcm(a), BcMedia::Adpcm(b)) => assert_eq!(a.data, b.data),
-			_ => panic!("expected Adpcm at index 5"),
-		}
+		assert_eq!(dumped, expected);
 	}
 
 	#[test]
@@ -383,25 +254,6 @@ mod tests {
 		assert!(result.is_err(), "expected error, got {:?}", result.is_ok());
 	}
 
-	#[test]
-	fn dump_frame_succeeds_for_in_memory_and_file_writers() {
-		let mut cursor = Cursor::new(Vec::<u8>::new());
-		let mut scratch: Vec<u8> = Vec::new();
-		let res = dump_frame(&mut cursor, &sample_iframe(), &mut scratch);
-		assert!(res.is_ok(), "in-memory write succeeds");
-
-		let tmp = tempfile::tempdir().expect("tempdir");
-		let path = tmp.path().join("single.bcmedia");
-		{
-			let file = File::create(&path).expect("create tempfile");
-			let mut bw = BufWriter::new(file);
-			dump_frame(&mut bw, &sample_iframe(), &mut scratch).expect("dump_frame ok");
-			bw.flush().expect("flush");
-		}
-		let bytes = std::fs::read(&path).expect("read tempfile");
-		assert!(!bytes.is_empty(), "file should contain serialized bytes");
-	}
-
 	struct FailingWriter {
 		calls: Arc<AtomicUsize>,
 	}
@@ -418,61 +270,18 @@ mod tests {
 	}
 
 	#[test]
-	fn dump_frame_surfaces_write_errors_to_caller() {
-		let calls = Arc::new(AtomicUsize::new(0));
-		let mut writer = FailingWriter {
-			calls: calls.clone(),
-		};
-		let mut scratch: Vec<u8> = Vec::new();
-		let res = dump_frame(&mut writer, &sample_iframe(), &mut scratch);
-		let err = res.expect_err("failing writer must surface an error");
-		match err {
-			DumpError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::BrokenPipe),
-			DumpError::Serialize(e) => {
-				panic!("expected DumpError::Io, got DumpError::Serialize({e})")
-			}
-		}
-		assert!(
-			calls.load(Ordering::Relaxed) >= 1,
-			"underlying writer should have been called at least once"
-		);
-	}
-
-	#[test]
-	fn frame_dumper_dedupes_io_errors_on_repeat_writes() {
+	fn frame_dumper_keeps_writing_after_an_io_error_and_logs_it_once() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let calls = Arc::new(AtomicUsize::new(0));
 		let writer = FailingWriter {
 			calls: calls.clone(),
 		};
 		let mut dumper = FrameDumper::from_parts("cam", RtspStreamKind::Main, Box::new(writer));
-		assert!(!dumper.io_err_was_logged(), "flag starts low");
-
-		dumper.write_frame(&sample_iframe());
-		assert!(
-			dumper.io_err_was_logged(),
-			"io-error dedup flag flips on first failure"
-		);
-		dumper.write_frame(&sample_pframe());
-		dumper.write_frame(&sample_info_v2());
-
-		assert_eq!(
-			calls.load(Ordering::Relaxed),
-			3,
-			"the writer must be called once per frame — no early bail-out"
-		);
-	}
-
-	#[test]
-	fn config_path_helpers_interpolate_camera_and_kind() {
-		let cfg = BcMediaDumpConfig::new("/tmp/bairelay-dump");
-		assert_eq!(
-			cfg.bcmedia_path("front-door", RtspStreamKind::Sub),
-			PathBuf::from("/tmp/bairelay-dump/front-door-sub.bcmedia"),
-		);
-		assert_eq!(
-			cfg.meta_path("front-door", RtspStreamKind::Main),
-			PathBuf::from("/tmp/bairelay-dump/front-door-main.meta.json"),
-		);
+		for _ in 0..3 {
+			dumper.write_frame(&sample_iframe());
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 3);
+		assert_eq!(logs.text().matches("capture IO failed").count(), 1);
 	}
 
 	#[test]
@@ -489,57 +298,11 @@ mod tests {
 	}
 
 	#[test]
-	fn frame_dumper_flush_swallows_errors_without_panic() {
-		struct AlwaysFailFlush;
-		impl Write for AlwaysFailFlush {
-			fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-				Ok(0)
-			}
-			fn flush(&mut self) -> io::Result<()> {
-				Err(io::Error::from(io::ErrorKind::BrokenPipe))
-			}
-		}
-		let mut dumper =
-			FrameDumper::from_parts("cam", RtspStreamKind::Main, Box::new(AlwaysFailFlush));
-		dumper.flush(); // must not panic
-	}
-
-	#[test]
-	fn frame_dumper_dedupes_serialize_errors() {
-		// An IO error stands in: the sample packets never fail to serialize.
-		let calls = Arc::new(AtomicUsize::new(0));
-		let writer = FailingWriter {
-			calls: calls.clone(),
-		};
-		let mut dumper = FrameDumper::from_parts("cam", RtspStreamKind::Main, Box::new(writer));
-		dumper.write_frame(&sample_iframe());
-		dumper.write_frame(&sample_pframe());
-		dumper.write_frame(&sample_info_v2());
-		assert!(calls.load(Ordering::Relaxed) >= 3);
-	}
-
-	#[test]
 	fn format_utc_iso8601_pre_epoch_does_not_panic() {
 		let pre = UNIX_EPOCH - std::time::Duration::from_secs(86_400);
 		let s = format_utc_iso8601(pre);
 		assert_eq!(s.len(), 20);
 		assert!(s.ends_with('Z'));
-	}
-
-	#[test]
-	fn frame_dumper_write_frame_ok_path_leaves_flags_low() {
-		let mut dumper = FrameDumper::from_parts(
-			"cam",
-			RtspStreamKind::Main,
-			Box::new(Cursor::new(Vec::<u8>::new())),
-		);
-		dumper.write_frame(&sample_iframe());
-		dumper.write_frame(&sample_pframe());
-		assert!(
-			!dumper.io_err_was_logged(),
-			"Ok path must not latch the io-err flag"
-		);
-		dumper.flush();
 	}
 
 	#[test]

@@ -103,12 +103,6 @@ mod tests {
 	use crate::config::test_helpers::minimal_camera_config;
 	use crate::stream_source::StreamSource;
 
-	#[test]
-	fn camera_provider_implements_stream_provider() {
-		fn assert_impl<T: StreamProvider>() {}
-		assert_impl::<CameraProvider>();
-	}
-
 	fn provider_for(cfg: crate::config::CameraConfig) -> (CameraProvider, Arc<CameraHandle>) {
 		let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
 		let cameras = HashMap::from([("cam".to_string(), Arc::clone(&handle))]);

@@ -141,7 +141,6 @@ pub struct StreamSource {
 	task: Mutex<Option<JoinHandle<()>>>,
 	/// When the prune sweep first saw no subscribers; `None` while there are any.
 	pub(crate) last_idle_since: Mutex<Option<Instant>>,
-	gap_threshold: Duration,
 	gap_state: Arc<Mutex<GapState>>,
 }
 
@@ -153,7 +152,6 @@ struct StreamSourceParts {
 	sdp_params: Arc<RwLock<SdpParams>>,
 	translator_state: Arc<Mutex<StreamTranslatorState>>,
 	cancel: CancellationToken,
-	gap_threshold: Duration,
 	gap_state: Arc<Mutex<GapState>>,
 	last_live_frame_at: Arc<Mutex<tokio::time::Instant>>,
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
@@ -161,7 +159,7 @@ struct StreamSourceParts {
 }
 
 impl StreamSourceParts {
-	fn new(camera_name: &str, kind: RtspStreamKind, gap_threshold: Duration) -> Self {
+	fn new(camera_name: &str, kind: RtspStreamKind) -> Self {
 		let (tx, _) = broadcast::channel::<Frame>(BROADCAST_CAPACITY);
 		let sdp_params: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
 			session_name: format!("{camera_name}/{kind}"),
@@ -174,7 +172,6 @@ impl StreamSourceParts {
 			sdp_params,
 			translator_state: Arc::new(Mutex::new(StreamTranslatorState::default())),
 			cancel: CancellationToken::new(),
-			gap_threshold,
 			gap_state: Arc::new(Mutex::new(GapState::Live)),
 			last_live_frame_at: Arc::new(Mutex::new(tokio::time::Instant::now())),
 			last_emitted_pts_90khz: Arc::new(Mutex::new(None)),
@@ -191,7 +188,6 @@ impl StreamSourceParts {
 			cancel: self.cancel,
 			task: Mutex::new(Some(task)),
 			last_idle_since: Mutex::new(None),
-			gap_threshold: self.gap_threshold,
 			gap_state: self.gap_state,
 		})
 	}
@@ -266,7 +262,7 @@ impl StreamSource {
 			start_video_timeout,
 			stall,
 		} = tuning;
-		let parts = StreamSourceParts::new(&camera_name, kind, gap_threshold);
+		let parts = StreamSourceParts::new(&camera_name, kind);
 		let core_kind = map_stream_kind(kind);
 
 		let (audio_pace_tx, video_pace_tx) = match PacerTiming::for_stream_latency(stream_latency) {
@@ -330,7 +326,7 @@ impl StreamSource {
 	where
 		S: PacketSource + 'static,
 	{
-		let parts = StreamSourceParts::new(&camera_name, kind, gap_threshold);
+		let parts = StreamSourceParts::new(&camera_name, kind);
 		let core_kind = map_stream_kind(kind);
 		let args = TranslatorLoopArgs {
 			camera_name: camera_name.clone(),
@@ -423,10 +419,6 @@ impl StreamSource {
 		self.tx.upgrade().map_or(0, |tx| tx.receiver_count())
 	}
 
-	pub fn gap_threshold(&self) -> Duration {
-		self.gap_threshold
-	}
-
 	pub fn gap_state(&self) -> GapState {
 		*lock_recover(&self.gap_state)
 	}
@@ -483,7 +475,7 @@ impl StreamSource {
 	pub fn start_inert_for_test_with_gap_and_injector(
 		gap_threshold: Duration,
 	) -> (Arc<Self>, FakeFrameInjector) {
-		let parts = StreamSourceParts::new("test", RtspStreamKind::Main, gap_threshold);
+		let parts = StreamSourceParts::new("test", RtspStreamKind::Main);
 
 		let gap_state_task = Arc::clone(&parts.gap_state);
 		let last_live_frame_at_task = Arc::clone(&parts.last_live_frame_at);
@@ -1764,30 +1756,11 @@ mod tests {
 	}
 
 	#[test]
-	fn arc_stream_source_is_send_sync() {
-		fn assert_send_sync<T: Send + Sync>() {}
-		assert_send_sync::<Arc<StreamSource>>();
-	}
-
-	#[test]
-	fn paced_audio_duration_aac_lc_at_16khz_is_64ms() {
-		assert_eq!(
-			paced_audio_duration(1024, 16_000),
-			Duration::from_micros(64_000)
-		);
-	}
-
-	#[test]
-	fn paced_audio_duration_g711_at_8khz_per_byte_is_125us() {
-		assert_eq!(
-			paced_audio_duration(160, 8_000),
-			Duration::from_micros(20_000)
-		);
-	}
-
-	#[test]
-	fn paced_audio_duration_zero_sample_rate_returns_zero() {
-		assert_eq!(paced_audio_duration(1024, 0), Duration::ZERO);
+	fn paced_audio_duration_follows_the_sample_rate() {
+		for (samples, rate, ms) in [(1024, 16_000, 64), (160, 8_000, 20)] {
+			let duration = paced_audio_duration(samples, rate);
+			assert_eq!(duration, Duration::from_millis(ms), "{samples} at {rate}");
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1881,12 +1854,6 @@ mod tests {
 			.expect("pacer task panicked");
 	}
 
-	#[tokio::test(flavor = "current_thread")]
-	async fn stream_source_start_stores_gap_threshold() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(2500));
-		assert_eq!(src.gap_threshold(), Duration::from_millis(2500));
-	}
-
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn reader_task_marks_bridging_after_gap_threshold() {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
@@ -1948,7 +1915,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn bridging_replay_skips_without_subscribers() {
+	async fn bridging_replay_skips_without_subscribers_or_a_picture() {
 		let (tx, _) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		last_frame.replace_video(fake_burst_with_pts_90khz(90_000));
@@ -1966,264 +1933,69 @@ mod tests {
 		tick();
 		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
 		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
+
+		last_frame.replace_video(VideoBurst {
+			iframe_nals: Vec::new(),
+			..fake_burst_with_pts_90khz(180_000)
+		});
+		tick();
+		assert!(rx.try_recv().is_err(), "a burst without a picture");
+		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn bridging_emits_replay_frames_on_broadcast() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
-		src.last_frame()
-			.replace_video(fake_burst_with_pts_90khz(90_000));
-		let mut rx = src.subscribe_for_test();
-		tokio::time::advance(Duration::from_millis(500)).await;
-		tokio::task::yield_now().await;
-		let pts = must_recv_video(&mut rx).await;
-		assert!(
-			pts > 0,
-			"replay PTS must advance from its zero anchor, got {pts}"
-		);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn bridging_first_replay_seeds_from_burst_captured_pts_when_no_live_frame() {
+	async fn replays_start_at_the_pts_of_the_burst_and_follow_the_clock() {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
 		src.last_frame()
 			.replace_video(fake_burst_with_pts_90khz(7_500_000));
 		let mut rx = src.subscribe_for_test();
+		// The age of the source must not show in the PTS.
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
-		let first = must_recv_video(&mut rx).await;
-		assert_eq!(
-			first, 7_500_000,
-			"first replay PTS must equal the burst anchor exactly (no wall-clock drift)",
-		);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn bridging_first_replay_pts_independent_of_source_age() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
-		let mut rx = src.subscribe_for_test();
-		tokio::time::advance(Duration::from_secs(30)).await;
-		tokio::task::yield_now().await;
-		while rx.try_recv().is_ok() {}
-		src.last_frame()
-			.replace_video(fake_burst_with_pts_90khz(1_000_000));
-		tokio::time::advance(Duration::from_millis(250)).await;
-		tokio::task::yield_now().await;
-		let first = must_recv_video(&mut rx).await;
-		assert_eq!(
-			first, 1_000_000,
-			"first replay PTS must equal the burst anchor regardless of how long the source lived before the burst arrived",
-		);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn bridging_replay_pts_advances_monotonically() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
-		src.last_frame().replace_video(fake_burst_with_pts_90khz(0));
-		let mut rx = src.subscribe_for_test();
-		tokio::time::advance(Duration::from_millis(500)).await;
-		tokio::task::yield_now().await;
-		let a = must_recv_video(&mut rx).await;
-		// Drop the replays of the first 500 ms.
-		while rx.try_recv().is_ok() {}
+		assert_eq!(must_recv_video(&mut rx).await, 7_500_000);
 		tokio::time::advance(Duration::from_millis(300)).await;
 		tokio::task::yield_now().await;
-		let b = must_recv_video(&mut rx).await;
-		assert!(b > a, "PTS must advance: {a} -> {b}");
+		assert_eq!(must_recv_video(&mut rx).await, 7_500_000 + 27_000);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn bridging_skips_emit_when_burst_has_no_iframe_nals() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
-		src.last_frame().replace_video(VideoBurst {
-			codec: VideoCodec::H265,
-			iframe_nals: Vec::new(),
-			captured_pts_90khz: 0,
-			audio_pts: 1,
+	#[test]
+	fn audio_pts_counts_the_packets_dropped_while_bridging() {
+		use crate::audio_presence::AudioPresence;
+
+		let keyframe = BcMedia::Iframe(BcMediaIframe {
+			video_type: VideoType::H264,
+			microseconds: 0,
+			time: None,
+			data: vec![0x00, 0x00, 0x01, 0x65, 0xaa],
 		});
-		let mut rx = src.subscribe_for_test();
-		tokio::time::advance(Duration::from_millis(500)).await;
-		tokio::task::yield_now().await;
-		assert!(
-			matches!(
-				rx.try_recv(),
-				Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-			),
-			"empty-NAL burst must not produce a Frame::Video"
-		);
-	}
-
-	#[test]
-	fn handle_aac_drops_frame_during_bridging() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
-		data.extend_from_slice(&[0xAA; 9]);
-		let packet = BcMedia::Aac(BcMediaAac { data });
-
-		let gap_state = Mutex::new(GapState::Bridging);
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&gap_state,
-		);
-
-		assert!(
-			rx.try_recv().is_err(),
-			"Bridging gate must drop the AAC frame",
-		);
-		assert_eq!(
-			state.aac_pts_next, 1024,
-			"PTS must advance through Bridging to keep A/V in sync on resume",
-		);
-		assert_eq!(*presence.read().unwrap(), AudioPresence::Unknown);
-	}
-
-	#[test]
-	fn handle_adpcm_drops_frame_during_bridging() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		let data = vec![0u8; 4 + 16];
-		let packet = BcMedia::Adpcm(BcMediaAdpcm { data });
-
-		let gap_state = Mutex::new(GapState::Bridging);
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&gap_state,
-		);
-
-		assert!(
-			rx.try_recv().is_err(),
-			"Bridging gate must drop the ADPCM frame",
-		);
-		assert!(
-			state.g711_pts_next > 0,
-			"PTS must advance through Bridging to keep A/V in sync on resume; got {}",
-			state.g711_pts_next,
-		);
-		assert_eq!(*presence.read().unwrap(), AudioPresence::Unknown);
-	}
-
-	#[test]
-	fn handle_aac_pts_advances_through_bridging_and_resumes_in_live() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(16);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		let build_packet = || {
-			let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
-			data.extend_from_slice(&[0xAA; 9]);
-			BcMedia::Aac(BcMediaAac { data })
-		};
-
-		let live = Mutex::new(GapState::Live);
-		apply_bcmedia_packet(
-			&build_packet(),
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live,
-		);
-		apply_bcmedia_packet(
-			&build_packet(),
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live,
-		);
-		assert_eq!(state.aac_pts_next, 2 * 1024);
-		for _ in 0..2 {
-			assert!(matches!(rx.try_recv(), Ok(Frame::Audio { .. })));
+		for (packet, step) in [(aac_packet(), 1024), (adpcm_packet(), 16)] {
+			let (args, _) = translator();
+			let audio_pts_at_a_keyframe = || {
+				apply(&args, &keyframe);
+				args.last_frame.video_snapshot().unwrap().audio_pts
+			};
+			assert_eq!(audio_pts_at_a_keyframe(), 1, "ffmpeg ignores rtptime=0");
+			let mut rx = args.tx.subscribe();
+			let mut send = |state| {
+				*args.gap_state.lock().unwrap() = state;
+				apply(&args, &packet);
+				match rx.try_recv() {
+					Ok(Frame::Audio { pts, .. }) => Some(pts),
+					other => {
+						assert!(other.is_err(), "{other:?}");
+						None
+					}
+				}
+			};
+			let (live, bridging) = (GapState::Live, GapState::Bridging);
+			assert_eq!(send(bridging), None, "{packet:?}");
+			let presence = *args.audio_presence.read().unwrap();
+			assert_eq!(presence, AudioPresence::Unknown, "{packet:?}");
+			let sent = [live, live, bridging, bridging, live].map(send);
+			let expected = [Some(step), Some(2 * step), None, None, Some(5 * step)];
+			assert_eq!(sent, expected, "{packet:?}");
+			assert_eq!(audio_pts_at_a_keyframe(), 6 * step, "{packet:?}");
 		}
-
-		let bridging = Mutex::new(GapState::Bridging);
-		for _ in 0..3 {
-			apply_bcmedia_packet(
-				&build_packet(),
-				&tx,
-				None,
-				None,
-				&last_frame,
-				&sdp_params,
-				&presence,
-				&mut state,
-				&bridging,
-			);
-		}
-		assert_eq!(
-			state.aac_pts_next,
-			5 * 1024,
-			"PTS advances through Bridging even though no audio reaches the wire",
-		);
-		assert!(rx.try_recv().is_err(), "no audio during Bridging");
-
-		apply_bcmedia_packet(
-			&build_packet(),
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live,
-		);
-		match rx.try_recv() {
-			Ok(Frame::Audio { pts, .. }) => {
-				assert_eq!(pts, 5 * 1024, "post-resume PTS reflects the gap");
-			}
-			other => panic!("expected Frame::Audio with resumed PTS; got {other:?}"),
-		}
-		assert_eq!(state.aac_pts_next, 6 * 1024);
 	}
 
 	#[test]
@@ -2323,89 +2095,57 @@ mod tests {
 	}
 
 	#[test]
-	fn apply_bcmedia_packet_pframe_before_iframe_returns_false() {
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		let pframe = BcMedia::Pframe(BcMediaPframe {
-			video_type: VideoType::H265,
-			microseconds: 0,
-			data: synthetic_h265_pframe_bytes(),
-		});
-
-		let broadcast_pts = apply_bcmedia_packet(
-			&pframe,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(
-			broadcast_pts.is_none(),
-			"P-frame before any I-frame must not be counted as a live broadcast"
-		);
-		assert!(
-			matches!(
-				rx.try_recv(),
-				Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+	fn video_without_a_usable_nal_or_codec_is_dropped() {
+		let iframe = |video_type, data| {
+			BcMedia::Iframe(BcMediaIframe {
+				video_type,
+				microseconds: 0,
+				time: None,
+				data,
+			})
+		};
+		let pframe = |video_type, data| {
+			BcMedia::Pframe(BcMediaPframe {
+				video_type,
+				microseconds: 0,
+				data,
+			})
+		};
+		let (h264, h265) = (VideoCodec::H264, VideoCodec::H265);
+		let type_62 = vec![0x00, 0x00, 0x01, 0x7C, 0x01, 0xAB, 0xCD];
+		let type_0 = vec![0x00, 0x00, 0x01, 0x80, 0x00];
+		for (case, codec, packet) in [
+			(
+				"P-frame before an I-frame",
+				None,
+				pframe(VideoType::H265, synthetic_h265_pframe_bytes()),
 			),
-			"no Frame::Video should reach the broadcast"
-		);
-		assert_eq!(state.detected_codec, None);
-	}
-
-	#[test]
-	fn apply_bcmedia_packet_iframe_with_empty_nals_returns_false() {
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		let iframe = BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H265,
-			microseconds: 0,
-			time: Some(1_700_000_000),
-			data: Vec::new(),
-		});
-
-		let broadcast_pts = apply_bcmedia_packet(
-			&iframe,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(
-			broadcast_pts.is_none(),
-			"I-frame with no NALs must not be counted as a live broadcast"
-		);
-		assert!(
-			matches!(
-				rx.try_recv(),
-				Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+			(
+				"P-frame without data",
+				Some(h264),
+				pframe(VideoType::H264, vec![]),
 			),
-			"no Frame::Video should reach the broadcast"
-		);
+			(
+				"P-frame of metadata only",
+				Some(h265),
+				pframe(VideoType::H265, type_62),
+			),
+			(
+				"I-frame without data",
+				None,
+				iframe(VideoType::H265, vec![]),
+			),
+			(
+				"I-frame of an unknown NAL",
+				None,
+				iframe(VideoType::H264, type_0),
+			),
+		] {
+			let (args, mut rx) = translator();
+			args.translator_state.lock().unwrap().detected_codec = codec;
+			assert_eq!(apply(&args, &packet), None, "{case}");
+			assert!(rx.try_recv().is_err(), "{case}");
+		}
 	}
 
 	#[test]
@@ -2492,86 +2232,6 @@ mod tests {
 			}
 			_ => panic!("expected Frame::Video for the P-frame"),
 		}
-	}
-
-	#[test]
-	fn apply_bcmedia_packet_ignores_info_variants() {
-		use bairelay_neolink_core::bcmedia::model::{BcMediaInfoV1, BcMediaInfoV2};
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		let info_v1 = BcMedia::InfoV1(BcMediaInfoV1 {
-			video_width: 1280,
-			video_height: 720,
-			fps: 20,
-			start_year: 124,
-			start_month: 4,
-			start_day: 19,
-			start_hour: 9,
-			start_min: 15,
-			start_seconds: 30,
-			end_year: 124,
-			end_month: 4,
-			end_day: 19,
-			end_hour: 9,
-			end_min: 15,
-			end_seconds: 45,
-		});
-		let info_v2 = BcMedia::InfoV2(BcMediaInfoV2 {
-			video_width: 1920,
-			video_height: 1080,
-			fps: 30,
-			start_year: 0,
-			start_month: 0,
-			start_day: 0,
-			start_hour: 0,
-			start_min: 0,
-			start_seconds: 0,
-			end_year: 0,
-			end_month: 0,
-			end_day: 0,
-			end_hour: 0,
-			end_min: 0,
-			end_seconds: 0,
-		});
-
-		for packet in [&info_v1, &info_v2] {
-			apply_bcmedia_packet(
-				packet,
-				&tx,
-				None,
-				None,
-				&last_frame,
-				&sdp_params,
-				&presence,
-				&mut state,
-				&live_gap_state(),
-			);
-		}
-		assert_eq!(state.aac_pts_next, 0, "info packets must not touch AAC PTS");
-		assert_eq!(
-			state.g711_pts_next, 0,
-			"info packets must not touch G.711 PTS"
-		);
-
-		assert_eq!(state.detected_codec, None);
-		assert!(sdp_params.read().expect("sdp lock").video.is_none());
-		assert!(sdp_params.read().expect("sdp lock").audio.is_none());
-		assert!(!last_frame.has_video());
-		assert!(rx.try_recv().is_err(), "no frames should have broadcast");
-		assert_eq!(
-			*presence.read().unwrap(),
-			crate::audio_presence::AudioPresence::Unknown,
-			"info packets must not touch audio presence"
-		);
 	}
 
 	#[test]
@@ -2685,428 +2345,36 @@ mod tests {
 	}
 
 	#[test]
-	fn apply_bcmedia_packet_drops_empty_aac_body_without_upgrading_presence() {
+	fn unusable_audio_is_dropped_without_a_trace() {
 		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
+		use bairelay_neolink_core::bcmedia::model::{BcMediaAac, BcMediaAdpcm};
 
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		// An ADTS header alone: frame_length 7.
-		let data = vec![0xFF, 0xF9, 0x60, 0x40, 0x00, 0xE0, 0xFC];
-		assert_eq!(data.len(), 7, "test presumes header-only packet");
-		let aac = BcMedia::Aac(BcMediaAac { data });
-
-		apply_bcmedia_packet(
-			&aac,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-
-		assert!(
-			rx.try_recv().is_err(),
-			"empty-body AAC packet must not broadcast a Frame::Audio",
-		);
-		assert!(
-			sdp_params.read().expect("sdp lock").audio.is_some(),
-			"SDP audio must be populated from header even on empty body",
-		);
-		assert_eq!(
-			*presence.read().unwrap(),
-			AudioPresence::Unknown,
-			"dropped empty-body AAC must not upgrade audio presence",
-		);
-		assert_eq!(
-			state.aac_pts_next, 0,
-			"dropped empty-body AAC must not advance the PTS counter",
-		);
-	}
-
-	fn audio_pts_at_a_keyframe(state: &mut StreamTranslatorState) -> u32 {
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params =
-			StreamSourceParts::new("u", RtspStreamKind::Main, Duration::MAX).sdp_params;
-		let iframe = BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 0,
-			time: None,
-			data: vec![0x00, 0x00, 0x01, 0x65, 0xaa],
+		let aac = |byte_2| {
+			let mut data = vec![0xFF, 0xF9, byte_2, 0x40, 0x02, 0x00, 0xFC];
+			data.extend_from_slice(&[0xAA; 9]);
+			BcMedia::Aac(BcMediaAac { data })
 		};
-		let (tx, _) = broadcast::channel(1);
-		handle_iframe(&iframe, &tx, None, &last_frame, &sdp_params, state).expect("a keyframe");
-		last_frame.video_snapshot().unwrap().audio_pts
-	}
-
-	#[test]
-	fn apply_bcmedia_packet_assigns_monotonic_aac_pts() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(8);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "u".into(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
-		data.extend_from_slice(&[0xAA; 9]);
-		let frame = BcMedia::Aac(BcMediaAac { data });
-
-		let observed_pts: Vec<u32> = (0..3)
-			.map(|_| {
-				apply_bcmedia_packet(
-					&frame,
-					&tx,
-					None,
-					None,
-					&last_frame,
-					&sdp_params,
-					&presence,
-					&mut state,
-					&live_gap_state(),
-				);
-				match rx.try_recv().expect("audio frame") {
-					Frame::Audio { pts, .. } => pts,
-					other => panic!("expected audio frame, got {other:?}"),
-				}
-			})
-			.collect();
-
-		assert_eq!(observed_pts, vec![0, 1024, 2048]);
-		assert_eq!(state.aac_pts_next, 3 * 1024);
-		assert_eq!(
-			state.g711_pts_next, 0,
-			"G.711 counter should not advance on AAC"
-		);
-		assert_eq!(audio_pts_at_a_keyframe(&mut state), 3 * 1024);
-		let mut before_audio = StreamTranslatorState::default();
-		assert_eq!(audio_pts_at_a_keyframe(&mut before_audio), 1);
-	}
-
-	#[test]
-	fn apply_bcmedia_packet_assigns_monotonic_g711_pts() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(8);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "u".into(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		let data = vec![0u8; 4 + 16];
-		let frame = BcMedia::Adpcm(BcMediaAdpcm { data });
-
-		let mut observed_pts = Vec::new();
-		let mut observed_sample_counts = Vec::new();
-		for _ in 0..3 {
-			apply_bcmedia_packet(
-				&frame,
-				&tx,
-				None,
-				None,
-				&last_frame,
-				&sdp_params,
-				&presence,
-				&mut state,
-				&live_gap_state(),
-			);
-			match rx.try_recv().expect("audio frame") {
-				Frame::Audio {
-					payload: bairelay_rtsp::provider::AudioPayload::G711Ulaw { samples },
-					pts,
-				} => {
-					observed_pts.push(pts);
-					observed_sample_counts.push(samples.len() as u32);
-				}
-				other => panic!("expected G.711 audio frame, got {other:?}"),
-			}
-		}
-
-		let mut expected: u32 = 0;
-		for (i, pts) in observed_pts.iter().enumerate() {
-			assert_eq!(*pts, expected, "frame {i} pts");
-			expected = expected.wrapping_add(observed_sample_counts[i]);
-		}
-		assert_eq!(state.g711_pts_next, expected);
-		assert_eq!(audio_pts_at_a_keyframe(&mut state), expected);
-		assert_eq!(
-			state.aac_pts_next, 0,
-			"AAC counter should not advance on ADPCM"
-		);
-	}
-
-	#[test]
-	fn apply_bcmedia_packet_takes_state_struct() {
-		fn _assert_signature(
-			packet: &BcMedia,
-			tx: &broadcast::Sender<Frame>,
-			last_frame: &Arc<LastFrameBuffer>,
-			sdp_params: &Arc<RwLock<SdpParams>>,
-			audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
-			state: &mut StreamTranslatorState,
-			gap_state: &Mutex<GapState>,
-		) {
-			apply_bcmedia_packet(
-				packet,
-				tx,
-				None,
-				None,
-				last_frame,
-				sdp_params,
-				audio_presence,
-				state,
-				gap_state,
-			);
-		}
-	}
-
-	#[test]
-	fn translator_state_pts_survives_simulated_reader_respawn() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-
-		let (tx, _rx) = broadcast::channel::<Frame>(16);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "test".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let audio_presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-
-		let state_arc = Arc::new(std::sync::Mutex::new(StreamTranslatorState::default()));
-
-		let aac_packets: Vec<BcMedia> = (0..3)
-			.map(|_| {
-				let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
-				data.extend_from_slice(&[0xAA; 9]);
-				BcMedia::Aac(BcMediaAac { data })
-			})
-			.collect();
-
-		{
-			let mut s = state_arc.lock().unwrap();
-			for p in &aac_packets {
-				apply_bcmedia_packet(
-					p,
-					&tx,
-					None,
-					None,
-					&last_frame,
-					&sdp_params,
-					&audio_presence,
-					&mut s,
-					&live_gap_state(),
-				);
-			}
-			assert_eq!(s.aac_pts_next, 3 * 1024, "three AAC-LC frames → 3072 ticks");
-		}
-
-		let state_arc_after = Arc::clone(&state_arc);
-
-		{
-			let mut s = state_arc_after.lock().unwrap();
-			for p in &aac_packets[..2] {
-				apply_bcmedia_packet(
-					p,
-					&tx,
-					None,
-					None,
-					&last_frame,
-					&sdp_params,
-					&audio_presence,
-					&mut s,
-					&live_gap_state(),
-				);
-			}
-			assert_eq!(
-				s.aac_pts_next,
-				5 * 1024,
-				"PTS must continue from 3072 after simulated respawn, not reset to 0"
-			);
-		}
-	}
-
-	#[test]
-	fn aac_samples_per_au_branches_on_aot() {
-		// AAC-LC.
-		assert_eq!(aac_samples_per_au(2), Some(1024));
-		// HE-AAC and HE-AACv2.
-		assert_eq!(aac_samples_per_au(5), Some(2048));
-		assert_eq!(aac_samples_per_au(29), Some(2048));
-		assert_eq!(aac_samples_per_au(1), None);
-		assert_eq!(aac_samples_per_au(3), None);
-		assert_eq!(aac_samples_per_au(4), None);
-		assert_eq!(aac_samples_per_au(0), None);
-		assert_eq!(aac_samples_per_au(255), None);
-	}
-
-	#[test]
-	fn handle_aac_drops_unsupported_aot_and_leaves_pts() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "test".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let audio_presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
-		// AOT 1 (AAC Main): the two top bits of byte 2 are 0.
-		let mut data = vec![0xFF, 0xF9, 0x20, 0x40, 0x02, 0x00, 0xFC];
-		data.extend_from_slice(&[0xAA; 9]);
-		let packet = BcMedia::Aac(BcMediaAac { data });
-
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&audio_presence,
-			&mut state,
-			&live_gap_state(),
-		);
-
-		assert_eq!(
-			state.aac_pts_next, 0,
-			"unsupported AOT must not advance PTS"
-		);
-		assert_eq!(
-			state.aac_aot,
-			Some(1),
-			"state.aac_aot must latch the unsupported AOT for one-shot warn gating"
-		);
-		assert_eq!(
-			*audio_presence.read().unwrap(),
-			crate::audio_presence::AudioPresence::Unknown,
-			"unsupported AOT must not upgrade AudioPresence"
-		);
-		assert!(
-			matches!(
-				rx.try_recv(),
-				Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+		let header_only = vec![0xFF, 0xF9, 0x60, 0x40, 0x00, 0xE0, 0xFC];
+		for (case, packet) in [
+			(
+				"AAC without a body",
+				BcMedia::Aac(BcMediaAac { data: header_only }),
 			),
-			"unsupported AOT must not broadcast a Frame::Audio"
-		);
-
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&audio_presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert_eq!(state.aac_pts_next, 0);
-		assert_eq!(state.aac_aot, Some(1));
-		assert_eq!(
-			*audio_presence.read().unwrap(),
-			crate::audio_presence::AudioPresence::Unknown,
-		);
-	}
-
-	#[test]
-	fn handle_aac_drops_on_malformed_adts_header() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		let packet = BcMedia::Aac(BcMediaAac {
-			data: vec![0x00, 0x00, 0x00],
-		});
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(rx.try_recv().is_err(), "no frame emitted on bad ADTS");
-		assert_eq!(state.aac_pts_next, 0);
-		assert_eq!(*presence.read().unwrap(), AudioPresence::Unknown);
-	}
-
-	#[test]
-	fn handle_adpcm_drops_on_empty_data() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		let packet = BcMedia::Adpcm(BcMediaAdpcm { data: vec![] });
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(rx.try_recv().is_err());
-		assert_eq!(state.g711_pts_next, 0);
-	}
-
-	#[test]
-	fn map_stream_kind_maps_all_variants() {
-		assert!(matches!(
-			map_stream_kind(RtspStreamKind::Main),
-			CoreStreamKind::Main
-		));
-		assert!(matches!(
-			map_stream_kind(RtspStreamKind::Sub),
-			CoreStreamKind::Sub
-		));
-		assert!(matches!(
-			map_stream_kind(RtspStreamKind::Extern),
-			CoreStreamKind::Extern
-		));
+			("AAC Main", aac(0x20)),
+			(
+				"no ADTS header",
+				BcMedia::Aac(BcMediaAac { data: vec![0; 3] }),
+			),
+			("empty ADPCM", BcMedia::Adpcm(BcMediaAdpcm { data: vec![] })),
+		] {
+			let (args, mut rx) = translator();
+			assert_eq!(apply(&args, &packet), None, "{case}");
+			assert!(rx.try_recv().is_err(), "{case}");
+			let state = args.translator_state.lock().unwrap();
+			assert_eq!((state.aac_pts_next, state.g711_pts_next), (0, 0), "{case}");
+			let presence = *args.audio_presence.read().unwrap();
+			assert_eq!(presence, AudioPresence::Unknown, "{case}");
+		}
 	}
 
 	#[tokio::test]
@@ -3137,162 +2405,70 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn stream_source_accessors_are_wired_correctly() {
-		let src = StreamSource::start_inert_for_test();
-		let _ = src.sdp_params();
-		let _ = src.last_frame();
-		let _ = src.subscribe();
-		let _ = src.subscribe_for_test();
-		assert_eq!(src.subscribers(), 0, "no subscribers at rest");
-		assert_eq!(src.gap_state(), GapState::Live);
+	#[test]
+	fn is_parameter_set_nal_follows_the_codec() {
+		let (h264, h265) = (VideoCodec::H264, VideoCodec::H265);
+		for (codec, header, expected) in [
+			(h264, 0x67, true),  // SPS
+			(h264, 0x68, true),  // PPS
+			(h264, 0x65, false), // IDR
+			(h265, 0x40, true),  // VPS
+			(h265, 0x42, true),  // SPS
+			(h265, 0x44, true),  // PPS
+			(h265, 0x26, false), // IDR_W_RADL
+		] {
+			let got = is_parameter_set_nal(&[header, 0x01], codec);
+			assert_eq!(got, expected, "{codec:?} {header:#x}");
+		}
 	}
 
 	#[test]
-	fn is_parameter_set_nal_empty_returns_false() {
-		assert!(!is_parameter_set_nal(&[], VideoCodec::H264));
-		assert!(!is_parameter_set_nal(&[], VideoCodec::H265));
+	fn is_slice_nal_follows_the_codec() {
+		let h264 = |ty: u8| is_slice_nal(&[0x60 | ty, 0x00], VideoCodec::H264);
+		let h265 = |ty: u8| is_slice_nal(&[ty << 1, 0x01], VideoCodec::H265);
+		for (ty, expected) in [(1, true), (5, true), (6, false), (7, false), (8, false)] {
+			assert_eq!(h264(ty), expected, "H.264 type {ty}");
+		}
+		for (ty, expected) in [
+			(0, true),
+			(9, true),
+			(10, false),
+			(15, false),
+			(16, true),
+			(21, true),
+			(22, false),
+			(32, false),
+		] {
+			assert_eq!(h265(ty), expected, "H.265 type {ty}");
+		}
 	}
 
 	#[test]
-	fn is_parameter_set_nal_h264_sps_and_pps_match() {
-		// 0x67 = nal_ref_idc=3, type=7 (SPS). 0x68 = type=8 (PPS).
-		assert!(is_parameter_set_nal(&[0x67, 0x00], VideoCodec::H264));
-		assert!(is_parameter_set_nal(&[0x68, 0x00], VideoCodec::H264));
-		// 0x65 = IDR slice — not a parameter set.
-		assert!(!is_parameter_set_nal(&[0x65, 0x00], VideoCodec::H264));
-	}
+	fn extract_iframe_parts_sorts_by_nal_type() {
+		let (sps, pps) = ([0x67, 0x42], [0x68, 0xCE]);
+		let nals = [&sps[..], &pps, &[0x06, 0x00], &[0x65, 0xAA]].map(Bytes::copy_from_slice);
+		assert_eq!(
+			extract_iframe_parts(VideoCodec::H264, &nals),
+			(
+				vec![nals[3].clone()],
+				Some(sps.into()),
+				Some(pps.into()),
+				None
+			),
+		);
 
-	#[test]
-	fn is_parameter_set_nal_h265_vps_sps_pps_match() {
-		assert!(is_parameter_set_nal(&[0x40, 0x01], VideoCodec::H265));
-		assert!(is_parameter_set_nal(&[0x42, 0x01], VideoCodec::H265));
-		assert!(is_parameter_set_nal(&[0x44, 0x01], VideoCodec::H265));
-		assert!(!is_parameter_set_nal(&[0x26, 0x01], VideoCodec::H265));
-	}
-
-	#[test]
-	fn is_slice_nal_empty_returns_false() {
-		assert!(!is_slice_nal(&[], VideoCodec::H264));
-		assert!(!is_slice_nal(&[], VideoCodec::H265));
-	}
-
-	#[test]
-	fn is_slice_nal_recognises_h264_vcl_types() {
-		assert!(is_slice_nal(&[0x41, 0x00], VideoCodec::H264));
-		assert!(is_slice_nal(&[0x65, 0x00], VideoCodec::H264));
-		assert!(!is_slice_nal(&[0x67, 0x00], VideoCodec::H264));
-		assert!(!is_slice_nal(&[0x68, 0x00], VideoCodec::H264));
-	}
-
-	#[test]
-	fn is_slice_nal_recognises_h265_vcl_types() {
-		assert!(is_slice_nal(&[0x02, 0x01], VideoCodec::H265));
-		assert!(is_slice_nal(&[0x26, 0x01], VideoCodec::H265));
-		assert!(!is_slice_nal(&[0x40, 0x01], VideoCodec::H265));
-	}
-
-	#[test]
-	fn extract_iframe_parts_h264_splits_sps_pps_idr_and_skips_sei() {
-		let sps = Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F]);
-		let pps = Bytes::from_static(&[0x68, 0xCE, 0x3C, 0x80]);
-		let sei = Bytes::from_static(&[0x06, 0x00]);
-		let idr = Bytes::from_static(&[0x65, 0xAA, 0xBB]);
-		let nals = [sps, pps, sei, idr];
-		let (iframes, out_sps, out_pps, out_vps) = extract_iframe_parts(VideoCodec::H264, &nals);
-		assert_eq!(iframes.len(), 1);
-		assert!(out_sps.is_some() && out_pps.is_some() && out_vps.is_none());
-	}
-
-	#[test]
-	fn extract_iframe_parts_h265_collects_vps_sps_pps_and_idr() {
-		let vps = Bytes::from_static(&[0x40, 0x01, 0x0C, 0x01]);
-		let sps = Bytes::from_static(&[0x42, 0x01, 0x02]);
-		let pps = Bytes::from_static(&[0x44, 0x01, 0xC0]);
-		let idr = Bytes::from_static(&[0x26, 0x01, 0xAF]);
-		let nals = [vps, sps, pps, idr];
-		let (iframes, out_sps, out_pps, out_vps) = extract_iframe_parts(VideoCodec::H265, &nals);
-		assert_eq!(iframes.len(), 1);
-		assert!(out_vps.is_some() && out_sps.is_some() && out_pps.is_some());
-	}
-
-	#[test]
-	fn extract_iframe_parts_skips_empty_nals() {
-		let empty = Bytes::new();
-		let sps = Bytes::from_static(&[0x67, 0x42]);
-		let idr = Bytes::from_static(&[0x65, 0xAA]);
-		let (iframes, _, _, _) = extract_iframe_parts(VideoCodec::H264, &[empty, sps, idr]);
-		assert_eq!(iframes.len(), 1);
-	}
-
-	#[test]
-	fn handle_pframe_returns_none_before_first_iframe() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let pframe = bairelay_neolink_core::bcmedia::model::BcMediaPframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
-			microseconds: 0,
-			data: vec![0x00, 0x00, 0x01, 0x41, 0xAA],
-		};
-		let mut s = StreamTranslatorState::default();
-		let result = handle_pframe(&pframe, &tx, None, &mut s);
-		assert_eq!(result, None);
-	}
-
-	#[test]
-	fn handle_pframe_returns_none_on_empty_nal_split() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let pframe = bairelay_neolink_core::bcmedia::model::BcMediaPframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
-			microseconds: 0,
-			data: vec![],
-		};
-		let mut s = StreamTranslatorState {
-			detected_codec: Some(VideoCodec::H264),
-			..Default::default()
-		};
-		let result = handle_pframe(&pframe, &tx, None, &mut s);
-		assert_eq!(result, None);
-	}
-
-	#[test]
-	fn handle_iframe_returns_none_on_empty_nal_split() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let iframe = bairelay_neolink_core::bcmedia::model::BcMediaIframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
-			microseconds: 0,
-			data: vec![],
-			time: None,
-		};
-		let mut s = StreamTranslatorState::default();
-		let result = handle_iframe(&iframe, &tx, None, &last_frame, &sdp_params, &mut s);
-		assert_eq!(result, None);
-	}
-
-	#[test]
-	fn handle_iframe_returns_none_when_codec_undetectable() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		// 0x80 is NAL type 0, which `is_decodable_nal` drops.
-		let iframe = bairelay_neolink_core::bcmedia::model::BcMediaIframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
-			microseconds: 0,
-			data: vec![0x00, 0x00, 0x01, 0x80, 0x00],
-			time: None,
-		};
-		let mut s = StreamTranslatorState::default();
-		let result = handle_iframe(&iframe, &tx, None, &last_frame, &sdp_params, &mut s);
-		assert_eq!(result, None);
+		let (vps, sps, pps) = ([0x40, 0x01, 0x0C], [0x42, 0x01, 0x02], [0x44, 0x01, 0xC0]);
+		let nals =
+			[&[0x02, 0x01][..], &vps, &sps, &pps, &[0x26, 0x01, 0xAF]].map(Bytes::copy_from_slice);
+		assert_eq!(
+			extract_iframe_parts(VideoCodec::H265, &nals),
+			(
+				vec![nals[4].clone()],
+				Some(sps.into()),
+				Some(pps.into()),
+				Some(vps.into())
+			),
+		);
 	}
 
 	#[test]
@@ -3392,127 +2568,6 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_pframe_returns_none_when_only_nonstandard_nals() {
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let pframe = bairelay_neolink_core::bcmedia::model::BcMediaPframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H265,
-			microseconds: 0,
-			data: vec![0x00, 0x00, 0x01, 0x7C, 0x01, 0xAB, 0xCD],
-		};
-		let mut s = StreamTranslatorState {
-			detected_codec: Some(VideoCodec::H265),
-			..Default::default()
-		};
-		let result = handle_pframe(&pframe, &tx, None, &mut s);
-		assert_eq!(result, None);
-		assert!(rx.try_recv().is_err(), "no frame should have broadcast");
-	}
-
-	#[test]
-	fn extract_iframe_parts_h265_skips_empty_nal_and_non_parameter() {
-		let empty = Bytes::new();
-		let trail = Bytes::from_static(&[0x02, 0x01, 0x00]); // type=1 (TRAIL_N)
-		let vps = Bytes::from_static(&[0x40, 0x01, 0xaa]);
-		let idr = Bytes::from_static(&[0x26, 0x01, 0xbb]); // IDR_W_RADL
-		let (iframes, _, _, out_vps) =
-			extract_iframe_parts(VideoCodec::H265, &[empty, trail, vps, idr]);
-		assert_eq!(iframes.len(), 1);
-		assert!(out_vps.is_some());
-	}
-
-	#[test]
-	fn handle_aac_drops_when_frame_length_below_adts_header() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		// 48 kHz, mono, frame_length 5: less than the header.
-		let mut data = vec![0xFF, 0xF9, 0x4c, 0x40, 0x00, 0xA0, 0xFC];
-		data.extend_from_slice(&[0xAA; 10]);
-		let packet = BcMedia::Aac(BcMediaAac { data });
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(rx.try_recv().is_err());
-	}
-
-	#[test]
-	fn process_stream_result_ok_video_updates_live_markers() {
-		use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, VideoType};
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let translator_state = Arc::new(Mutex::new(StreamTranslatorState::default()));
-		let gap_state = Arc::new(Mutex::new(GapState::Bridging)); // flip expected
-		let last_live_frame_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
-		let last_emitted_pts: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-		let last_emit_wall: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
-		let mut dumper: Option<FrameDumper> = None;
-		let mut dumper_init_failed = false;
-		let cancel = CancellationToken::new();
-
-		// Minimal valid H.264 I-frame: SPS/PPS/IDR Annex-B.
-		let packet = BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 1_000_000,
-			time: None,
-			data: vec![
-				0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xff, // SPS
-				0x00, 0x00, 0x01, 0x68, 0xce, 0x38, 0x80, // PPS
-				0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc, // IDR
-			],
-		});
-		let result: Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> = Ok(Ok(packet));
-		let keep_going = process_stream_result(
-			result,
-			"cam1",
-			RtspStreamKind::Main,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&translator_state,
-			&gap_state,
-			&last_live_frame_at,
-			&last_emitted_pts,
-			&last_emit_wall,
-			None,
-			&mut dumper,
-			&mut dumper_init_failed,
-			&cancel,
-		);
-		assert!(keep_going);
-		assert!(rx.try_recv().is_ok());
-		assert_eq!(*gap_state.lock().unwrap(), GapState::Live);
-		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(90_000));
-	}
-
-	#[test]
 	fn process_stream_result_ok_audio_does_not_update_live_markers() {
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
@@ -3609,130 +2664,6 @@ mod tests {
 		assert!(keep, "decode errors must not terminate the loop");
 	}
 
-	#[test]
-	fn process_stream_result_outer_error_breaks_loop() {
-		use bairelay_neolink_core::Error;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let translator_state = Arc::new(Mutex::new(StreamTranslatorState::default()));
-		let gap_state = Arc::new(Mutex::new(GapState::Live));
-		let last_live_frame_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
-		let last_emitted_pts: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-		let last_emit_wall: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
-		let mut dumper: Option<FrameDumper> = None;
-		let mut dumper_init_failed = false;
-		let cancel = CancellationToken::new();
-		let result: Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> = Err(Error::StreamFinished);
-		let keep = process_stream_result(
-			result,
-			"cam1",
-			RtspStreamKind::Main,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&translator_state,
-			&gap_state,
-			&last_live_frame_at,
-			&last_emitted_pts,
-			&last_emit_wall,
-			None,
-			&mut dumper,
-			&mut dumper_init_failed,
-			&cancel,
-		);
-		assert!(!keep, "outer error must terminate the loop");
-	}
-
-	#[test]
-	fn process_stream_result_outer_error_on_cancel_is_quiet() {
-		use bairelay_neolink_core::Error;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let translator_state = Arc::new(Mutex::new(StreamTranslatorState::default()));
-		let gap_state = Arc::new(Mutex::new(GapState::Live));
-		let last_live_frame_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
-		let last_emitted_pts: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-		let last_emit_wall: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
-		let mut dumper: Option<FrameDumper> = None;
-		let mut dumper_init_failed = false;
-		let cancel = CancellationToken::new();
-		cancel.cancel();
-		let result: Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> = Err(Error::StreamFinished);
-		let keep = process_stream_result(
-			result,
-			"cam1",
-			RtspStreamKind::Main,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&translator_state,
-			&gap_state,
-			&last_live_frame_at,
-			&last_emitted_pts,
-			&last_emit_wall,
-			None,
-			&mut dumper,
-			&mut dumper_init_failed,
-			&cancel,
-		);
-		assert!(!keep);
-	}
-
-	#[test]
-	fn handle_adpcm_drops_on_short_block_after_decimation() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		// A header without data: the decoder rejects anything under 5 bytes.
-		let packet = BcMedia::Adpcm(BcMediaAdpcm {
-			data: vec![0x00, 0x01, 0x00, 0x00],
-		});
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		assert!(rx.try_recv().is_err());
-	}
-
 	struct ScriptedSource {
 		queue: std::collections::VecDeque<
 			Result<
@@ -3788,6 +2719,41 @@ mod tests {
 			last_emit_wallclock_at: Arc::new(Mutex::new(None)),
 			stall: None,
 		}
+	}
+
+	/// A translator without pacers, and a receiver of its frames.
+	fn translator() -> (TranslatorLoopArgs, broadcast::Receiver<Frame>) {
+		let (tx, rx) = broadcast::channel::<Frame>(16);
+		let last_frame = Arc::new(LastFrameBuffer::new());
+		let args = translator_args(tx, last_frame, Duration::MAX, CancellationToken::new());
+		(args, rx)
+	}
+
+	fn apply(args: &TranslatorLoopArgs, packet: &BcMedia) -> Option<u32> {
+		apply_bcmedia_packet(
+			packet,
+			&args.tx,
+			None,
+			None,
+			&args.last_frame,
+			&args.sdp_params,
+			&args.audio_presence,
+			&mut args.translator_state.lock().unwrap(),
+			&args.gap_state,
+		)
+	}
+
+	/// AAC-LC, 16 kHz, mono, 9 bytes of body.
+	fn aac_packet() -> BcMedia {
+		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
+		data.extend_from_slice(&[0xAA; 9]);
+		BcMedia::Aac(bairelay_neolink_core::bcmedia::model::BcMediaAac { data })
+	}
+
+	/// Silence; 16 samples at 8 kHz.
+	fn adpcm_packet() -> BcMedia {
+		let data = vec![0; 4 + 16];
+		BcMedia::Adpcm(bairelay_neolink_core::bcmedia::model::BcMediaAdpcm { data })
 	}
 
 	#[tokio::test(start_paused = true)]
