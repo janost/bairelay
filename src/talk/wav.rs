@@ -222,14 +222,22 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn rejects_non_pcm_and_wrong_depth() {
-		assert!(parse_wav(b"not a wav file at all").is_err());
-		let mut wav = make_wav(16000, 1, &[0; 4]);
-		wav[20] = 3; // IEEE float tag
-		assert!(format!("{:#}", parse_wav(&wav).unwrap_err()).contains("format tag"));
-		let mut wav = make_wav(16000, 1, &[0; 4]);
-		wav[34] = 8; // 8-bit
-		assert!(format!("{:#}", parse_wav(&wav).unwrap_err()).contains("8 bits"));
+	fn rejects_what_it_cannot_play() {
+		let patched = |at: usize, byte| {
+			let mut wav = make_wav(16_000, 1, &[0; 4]);
+			wav[at] = byte;
+			wav
+		};
+		for (wav, says) in [
+			(b"not a wav file at all".to_vec(), "not a RIFF/WAVE file"),
+			(patched(20, 3), "format tag 0x0003"),
+			(patched(34, 8), "8 bits"),
+			(make_wav(96_000, 1, &[0; 4]), "96000 Hz"),
+			(make_wav(16_000, 6, &[0; 6]), "6 channels"),
+		] {
+			let err = parse_wav(&wav).unwrap_err().to_string();
+			assert!(err.contains(says), "{says}: {err}");
+		}
 	}
 
 	#[test]
@@ -242,14 +250,6 @@ pub(crate) mod tests {
 		let up = resample_linear(&s, 8000, 16000);
 		assert_eq!(up[10], 5);
 		assert_eq!(up[11], 6); // 5.5 rounds half away from zero
-	}
-
-	#[test]
-	fn rejects_high_rate_and_many_channels() {
-		let wav = make_wav(96_000, 1, &[0; 4]);
-		assert!(format!("{:#}", parse_wav(&wav).unwrap_err()).contains("96000"));
-		let wav = make_wav(16_000, 6, &[0; 6]);
-		assert!(format!("{:#}", parse_wav(&wav).unwrap_err()).contains("6 channels"));
 	}
 
 	#[test]

@@ -65,99 +65,61 @@ fn classify_core(err: &CoreError) -> i32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bc_protocol::Error as CoreError;
 
-	#[test]
-	fn classify_usage_error() {
-		let e: anyhow::Error = UsageError::new("snapshot stdout + --json").into();
-		assert_eq!(classify(&e), EXIT_USAGE);
-	}
-
-	#[test]
-	fn classify_interrupted() {
-		let e: anyhow::Error = InterruptedError::new().into();
-		assert_eq!(classify(&e), EXIT_INTERRUPTED);
-	}
-
-	#[test]
-	fn classify_login_failure_is_connection() {
-		for e in [
-			CoreError::CameraLoginFail,
-			CoreError::CloudRefused("8200".into()),
-			CoreError::CloudRateLimited("429".into()),
-		] {
-			assert_eq!(classify(&e.into()), EXIT_CONNECTION);
-		}
-	}
-
-	#[test]
-	fn classify_no_connection_is_connection() {
-		for e in [
-			CoreError::DroppedConnection,
-			CoreError::CameraNotFound("192.0.2.1:9000: no answer in time".into()),
-		] {
-			assert_eq!(classify(&e.into()), EXIT_CONNECTION);
-		}
-	}
-
-	#[test]
-	fn classify_service_unavailable_is_protocol() {
-		let e: anyhow::Error = CoreError::CameraServiceUnavailable { id: 23, code: 500 }.into();
-		assert_eq!(classify(&e), EXIT_PROTOCOL);
-	}
-
-	#[test]
-	fn classify_unknown_is_unexpected() {
-		let e: anyhow::Error = anyhow::anyhow!("something weird");
-		assert_eq!(classify(&e), EXIT_UNEXPECTED);
-	}
-
-	#[test]
-	fn classify_wrapped_error_walks_chain() {
+	#[tokio::test(start_paused = true)]
+	async fn classify_maps_each_error_to_its_exit_code() {
 		let parse = crate::run_support::LoadError::Parse {
 			path: "config.toml".into(),
 			msg: "missing".into(),
 		};
-		let e = anyhow::Error::from(parse)
-			.context("while loading config")
-			.context("during bairelay startup");
-		assert_eq!(classify(&e), EXIT_CONFIG);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn classify_elapsed_deadline_is_connection() {
-		let elapsed = tokio::time::timeout(
-			std::time::Duration::from_secs(1),
-			std::future::pending::<()>(),
-		)
-		.await
-		.unwrap_err();
-		let e = anyhow::Error::new(elapsed).context("login timed out");
-		assert_eq!(classify(&e), EXIT_CONNECTION);
-	}
-
-	#[test]
-	fn classify_io_error_is_connection() {
-		use std::sync::Arc;
-		let io = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no route");
-		let e: anyhow::Error = CoreError::Io(Arc::new(io)).into();
-		assert_eq!(classify(&e), EXIT_CONNECTION);
-	}
-
-	#[test]
-	fn classify_auth_failure_is_connection() {
-		let e: anyhow::Error = CoreError::AuthFailed.into();
-		assert_eq!(classify(&e), EXIT_CONNECTION);
-	}
-
-	#[test]
-	fn classify_missing_ability_is_unsupported() {
-		let e: anyhow::Error = CoreError::MissingAbility {
+		let deadline = std::time::Duration::from_secs(1);
+		let elapsed = tokio::time::timeout(deadline, std::future::pending::<()>())
+			.await
+			.unwrap_err();
+		let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+		let no_ability = CoreError::MissingAbility {
 			name: "ledState".into(),
 			requested: "read",
 			actual: "none",
+		};
+		let rows: [(anyhow::Error, i32); 14] = [
+			(UsageError::new("no --output").into(), EXIT_USAGE),
+			(InterruptedError::new().into(), EXIT_INTERRUPTED),
+			(
+				anyhow::Error::from(parse)
+					.context("loading")
+					.context("start"),
+				EXIT_CONFIG,
+			),
+			(
+				anyhow::Error::from(elapsed).context("login timed out"),
+				EXIT_CONNECTION,
+			),
+			(CoreError::CameraLoginFail.into(), EXIT_CONNECTION),
+			(CoreError::AuthFailed.into(), EXIT_CONNECTION),
+			(
+				CoreError::CloudRefused("8200".into()).into(),
+				EXIT_CONNECTION,
+			),
+			(
+				CoreError::CloudRateLimited("429".into()).into(),
+				EXIT_CONNECTION,
+			),
+			(CoreError::DroppedConnection.into(), EXIT_CONNECTION),
+			(
+				CoreError::CameraNotFound("192.0.2.1:9000: no answer in time".into()).into(),
+				EXIT_CONNECTION,
+			),
+			(CoreError::Io(refused.into()).into(), EXIT_CONNECTION),
+			(
+				CoreError::CameraServiceUnavailable { id: 23, code: 500 }.into(),
+				EXIT_PROTOCOL,
+			),
+			(no_ability.into(), EXIT_UNSUPPORTED),
+			(anyhow::anyhow!("something weird"), EXIT_UNEXPECTED),
+		];
+		for (err, code) in rows {
+			assert_eq!(classify(&err), code, "{err:#}");
 		}
-		.into();
-		assert_eq!(classify(&e), EXIT_UNSUPPORTED);
 	}
 }

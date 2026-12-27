@@ -821,96 +821,67 @@ mod tests {
 		format!(r#"{{"uid":"UID0","cmd":33,"xml":"{xml}"}}"#)
 	}
 
-	fn webhook_block(addr: Option<&str>, advertise: Option<&str>) -> WebhookConfig {
-		WebhookConfig {
-			enable: true,
-			webhook_addr: addr.map(str::to_string),
-			webhook_port: 8780,
-			webhook_advertise: advertise.map(str::to_string),
-			..WebhookConfig::default()
-		}
-	}
-
-	fn target(addr: Option<&str>, advertise: Option<&str>, bind: &str) -> WebhookTarget {
-		WebhookTarget::from_config(&webhook_block(addr, advertise), bind).unwrap()
-	}
-
 	const CAM: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)));
 
-	fn url_ok(url: &str) -> Result<String, NoWebhookHost> {
-		Ok(url.to_string())
-	}
-
 	#[test]
-	fn target_url_prefers_the_advertise_override() {
-		let t = target(Some("192.0.2.5"), Some("example.com:9443"), "0.0.0.0");
-		for cam in [CAM, None] {
-			assert_eq!(
-				t.url(cam, "abc"),
-				url_ok("http://example.com:9443/hook/abc")
-			);
-		}
-		let v6 = target(None, Some("[2001:db8::5]:8780"), "0.0.0.0");
-		assert_eq!(
-			v6.url(None, "abc"),
-			url_ok("http://[2001:db8::5]:8780/hook/abc")
-		);
-	}
-
-	#[test]
-	fn target_url_uses_a_concrete_bind_address() {
-		let own = target(Some("192.0.2.5"), None, "0.0.0.0");
-		assert_eq!(
-			own.url(None, "abc"),
-			url_ok("http://192.0.2.5:8780/hook/abc")
-		);
-		let top = target(None, None, "192.0.2.6");
-		assert_eq!(
-			top.url(CAM, "abc"),
-			url_ok("http://192.0.2.6:8780/hook/abc")
-		);
-		let v6 = target(Some("2001:db8::5"), None, "0.0.0.0");
-		assert_eq!(
-			v6.url(None, "abc"),
-			url_ok("http://[2001:db8::5]:8780/hook/abc")
-		);
-	}
-
-	#[test]
-	fn target_url_on_a_wildcard_bind_uses_the_route_to_the_camera() {
-		let t = target(None, None, "0.0.0.0");
-		assert_eq!(t.url(None, "abc"), Err(NoWebhookHost::UnknownCamera));
-		assert_eq!(
-			t.url(Some(LOOPBACK), "abc"),
-			url_ok("http://127.0.0.1:8780/hook/abc")
-		);
-	}
-
-	#[test]
-	fn target_url_never_gives_loopback_to_an_off_host_camera() {
-		for bind in ["127.0.0.1", "::1"] {
-			let t = target(Some(bind), None, "0.0.0.0");
-			assert_eq!(
-				t.url(CAM, "abc"),
-				Err(NoWebhookHost::LoopbackOnly),
-				"{bind}"
-			);
-			assert_eq!(
-				t.url(None, "abc"),
-				Err(NoWebhookHost::LoopbackOnly),
-				"{bind}"
-			);
-		}
-		let t = target(Some("127.0.0.1"), None, "0.0.0.0");
-		assert_eq!(
-			t.url(Some(LOOPBACK), "abc"),
-			url_ok("http://127.0.0.1:8780/hook/abc")
-		);
+	fn target_url_names_a_host_that_the_camera_can_reach() {
+		use NoWebhookHost::{LoopbackOnly, UnknownCamera};
 		let mapped = Some(IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
-		assert_eq!(
-			t.url(mapped, "abc"),
-			url_ok("http://127.0.0.1:8780/hook/abc")
-		);
+		let own = Some(LOOPBACK);
+		let any = "0.0.0.0";
+		let v4 = Some("192.0.2.5");
+		let v6 = Some("2001:db8::5");
+		let lo = Some("127.0.0.1");
+		for (webhook_addr, advertise, bind, camera, want) in [
+			// `webhook_advertise` wins.
+			(
+				v4,
+				Some("example.com:9443"),
+				any,
+				CAM,
+				Ok("example.com:9443"),
+			),
+			(
+				v4,
+				Some("example.com:9443"),
+				any,
+				None,
+				Ok("example.com:9443"),
+			),
+			(
+				None,
+				Some("[2001:db8::5]:8780"),
+				any,
+				None,
+				Ok("[2001:db8::5]:8780"),
+			),
+			// Then a concrete bind address.
+			(v4, None, any, None, Ok("192.0.2.5:8780")),
+			(None, None, "192.0.2.6", CAM, Ok("192.0.2.6:8780")),
+			(v6, None, any, None, Ok("[2001:db8::5]:8780")),
+			// Then the address on the route to the camera.
+			(None, None, any, None, Err(UnknownCamera)),
+			(None, None, any, own, Ok("127.0.0.1:8780")),
+			// Loopback only for a camera on this host.
+			(lo, None, any, CAM, Err(LoopbackOnly)),
+			(lo, None, any, None, Err(LoopbackOnly)),
+			(Some("::1"), None, any, CAM, Err(LoopbackOnly)),
+			(lo, None, any, own, Ok("127.0.0.1:8780")),
+			(lo, None, any, mapped, Ok("127.0.0.1:8780")),
+		] {
+			let block = WebhookConfig {
+				enable: true,
+				webhook_addr: webhook_addr.map(str::to_string),
+				webhook_advertise: advertise.map(str::to_string),
+				..WebhookConfig::default()
+			};
+			let target = WebhookTarget::from_config(&block, bind).unwrap();
+			assert_eq!(
+				target.url(camera, "abc"),
+				want.map(|host: &str| format!("http://{host}/hook/abc")),
+				"{webhook_addr:?} {advertise:?} {bind} {camera:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -1322,22 +1293,16 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_peer_other_than_the_camera_gets_403() {
-		let mut cfg = webhook_camera();
-		cfg.address = Some("192.0.2.10:9000".into());
-		let local = Local::new(cfg);
-		assert_eq!(local.post(WAKE_DOORBELL).await, 403);
-		tokio::time::sleep(TEST_HOLD * 2).await;
-		assert!(local.mock.published().is_empty());
-		assert_eq!(local.holds(), 0);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn an_unknown_camera_address_gets_403() {
-		let mut cfg = webhook_camera();
-		cfg.address = Some("cam1.example.com:9000".into());
-		let local = Local::new(cfg);
-		assert_eq!(local.handle.camera_ip(), None);
-		assert_eq!(local.post(WAKE_DOORBELL).await, 403);
+		// The name stays unresolved: no session has recorded an address.
+		for address in ["192.0.2.10:9000", "cam1.example.com:9000"] {
+			let mut cfg = webhook_camera();
+			cfg.address = Some(address.into());
+			let local = Local::new(cfg);
+			assert_eq!(local.post(WAKE_DOORBELL).await, 403, "{address}");
+			tokio::time::sleep(SETTLE).await;
+			assert!(local.mock.published().is_empty(), "{address}");
+			assert_eq!(local.holds(), 0, "{address}");
+		}
 	}
 
 	#[tokio::test]
@@ -1540,7 +1505,7 @@ mod tests {
 	}
 
 	#[test]
-	fn admission_rejections_leave_the_peer_map_unchanged() {
+	fn admission_caps_all_and_each_peer_and_counts_only_who_is_in() {
 		let admission = Admission::new();
 		let peer = |n: u8| IpAddr::from([192, 0, 2, n]);
 		let held: Vec<_> = (0..MAX_CONNECTIONS as u8)
@@ -1555,61 +1520,30 @@ mod tests {
 		drop(held);
 		assert!(admission.counts().is_empty(), "drops remove zero entries");
 
-		let same: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
+		let mut same: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
 			.map(|_| admission.admit(peer(1)).unwrap())
 			.collect();
 		let before = admission.counts();
-		assert!(admission.admit(peer(1)).is_none());
+		let mapped = std::net::Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped();
+		for refused in [peer(1), IpAddr::V6(mapped)] {
+			assert!(admission.admit(refused).is_none(), "{refused}");
+		}
 		assert_eq!(admission.counts(), before);
+		assert!(admission.admit(peer(2)).is_some(), "another peer gets in");
 		assert_eq!(
 			admission.slots.available_permits(),
 			MAX_CONNECTIONS - MAX_CONNECTIONS_PER_PEER
 		);
 
-		let mut same = same;
 		drop(same.pop());
 		assert_eq!(
 			admission.counts(),
 			[(peer(1), MAX_CONNECTIONS_PER_PEER - 1)]
 		);
+		same.push(admission.admit(peer(1)).expect("a freed slot is reusable"));
 		drop(same);
 		assert!(admission.counts().is_empty());
 		assert_eq!(admission.slots.available_permits(), MAX_CONNECTIONS);
-	}
-
-	#[test]
-	fn admission_caps_connections_in_all_and_per_peer() {
-		let admission = Admission::new();
-		let peer = |n: u8| IpAddr::from([192, 0, 2, n]);
-		let mut held = Vec::new();
-		for n in 0..MAX_CONNECTIONS as u8 {
-			held.push(admission.admit(peer(n)).expect("a slot is free"));
-		}
-		assert!(admission.admit(peer(200)).is_none(), "every slot is held");
-		drop(held.pop());
-		assert!(
-			admission.admit(peer(200)).is_some(),
-			"a freed slot is reusable"
-		);
-
-		let admission = Admission::new();
-		let same: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
-			.map(|_| admission.admit(peer(1)).expect("under the per-peer cap"))
-			.collect();
-		assert!(admission.admit(peer(1)).is_none(), "per-peer cap");
-		assert!(admission.admit(peer(2)).is_some(), "other peers unaffected");
-		drop(same);
-		assert!(admission.admit(peer(1)).is_some(), "released on drop");
-	}
-
-	#[test]
-	fn admission_counts_an_ipv4_mapped_peer_as_its_ipv4_address() {
-		let admission = Admission::new();
-		let v4 = std::net::Ipv4Addr::new(192, 0, 2, 1);
-		let _held: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
-			.map(|_| admission.admit(IpAddr::V4(v4)).unwrap())
-			.collect();
-		assert!(admission.admit(IpAddr::V6(v4.to_ipv6_mapped())).is_none());
 	}
 
 	#[tokio::test]

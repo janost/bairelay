@@ -260,27 +260,18 @@ mod tests {
 	}
 
 	#[test]
-	fn finish_stream_capture_h264_writes_format() {
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let iframe = ifr(VideoType::H264);
-		let outcome =
-			finish_stream_capture(Ok(iframe), Some(tmp.path())).expect("stream finish ok");
-		let Outcome::Snapshot { format, bytes, .. } = outcome else {
-			panic!("wrong variant");
-		};
-		assert_eq!(format, "h264");
-		assert_eq!(bytes, 2);
-	}
-
-	#[test]
-	fn finish_stream_capture_h265_writes_format() {
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let outcome = finish_stream_capture(Ok(ifr(VideoType::H265)), Some(tmp.path()))
-			.expect("stream finish ok");
-		let Outcome::Snapshot { format, .. } = outcome else {
-			panic!("wrong variant");
-		};
-		assert_eq!(format, "h265");
+	fn finish_stream_capture_names_the_codec() {
+		for (codec, name) in [(VideoType::H264, "h264"), (VideoType::H265, "h265")] {
+			let tmp = tempfile::NamedTempFile::new().unwrap();
+			assert_eq!(
+				finish_stream_capture(Ok(ifr(codec)), Some(tmp.path())).unwrap(),
+				Outcome::Snapshot {
+					bytes: 2,
+					path: Some(tmp.path().display().to_string()),
+					format: name.into(),
+				}
+			);
+		}
 	}
 
 	#[tokio::test(start_paused = true)]

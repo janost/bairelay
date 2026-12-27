@@ -399,81 +399,314 @@ pub fn format_failure(mode: Mode, err: &anyhow::Error, kind: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use serde_json::json;
 
-	fn webhook_supported() -> Outcome {
+	fn webhook(enable: bool, url: &str, verify_cert: bool) -> Outcome {
 		Outcome::Webhook {
 			supported: true,
 			code: None,
-			enable: Some(true),
-			url: Some("http://192.0.2.10/h".into()),
-			verify_cert: Some(false),
+			enable: Some(enable),
+			url: Some(url.into()),
+			verify_cert: Some(verify_cert),
 		}
 	}
 
-	fn webhook_unsupported() -> Outcome {
+	fn webhook_unsupported(code: Option<u16>) -> Outcome {
 		Outcome::Webhook {
 			supported: false,
-			code: None,
+			code,
 			enable: None,
 			url: None,
 			verify_cert: None,
 		}
 	}
 
-	#[test]
-	fn human_webhook_supported_lists_fields() {
-		let (out, _) = format_success(Mode::Human, &webhook_supported());
-		assert!(out.contains("Webhook: supported"), "{out}");
-		assert!(out.contains("enable: on"), "{out}");
-		assert!(out.contains("url: http://192.0.2.10/h"), "{out}");
-		assert!(out.contains("verify_cert: off"), "{out}");
+	fn battery(temperature_c: Option<i32>, adapter_status: Option<&str>) -> Outcome {
+		Outcome::Battery {
+			percent: 87,
+			voltage_mv: 3940,
+			charge_status: "none".into(),
+			low_power: false,
+			temperature_c,
+			adapter_status: adapter_status.map(Into::into),
+		}
+	}
+
+	fn presets() -> Outcome {
+		Outcome::Presets {
+			presets: vec![
+				Preset {
+					id: 0,
+					name: Some("home".into()),
+				},
+				Preset { id: 1, name: None },
+			],
+		}
+	}
+
+	fn abilities() -> Outcome {
+		let entry = |module: &str, name: &str, kind: &str| AbilityEntry {
+			module: module.into(),
+			name: name.into(),
+			kind: kind.into(),
+		};
+		Outcome::Abilities {
+			username: "admin".into(),
+			xml: "<abilityInfo/>".into(),
+			entries: vec![
+				entry("system", "reboot", "rw"),
+				entry("ptz", "two_way_audio", "ro"),
+			],
+		}
 	}
 
 	#[test]
-	fn human_webhook_empty_url_is_shown_as_empty() {
-		let (out, _) = format_success(
-			Mode::Human,
-			&Outcome::Webhook {
-				supported: true,
-				code: None,
-				enable: Some(false),
-				url: Some(String::new()),
-				verify_cert: Some(true),
-			},
-		);
-		assert!(out.contains("enable: off"), "{out}");
-		assert!(out.contains("url: (empty)"), "{out}");
-		assert!(out.contains("verify_cert: on"), "{out}");
+	fn human_output_puts_answers_on_stdout() {
+		let service = |enabled| Outcome::Service {
+			service: "http".into(),
+			port: 80,
+			enabled,
+		};
+		let entry = |name: &str, port, enabled| ServiceEntry {
+			name: name.into(),
+			port,
+			enabled,
+		};
+		let user = |name: &str, level| UserInfo {
+			name: name.into(),
+			level,
+		};
+		for (outcome, text) in [
+			(
+				battery(Some(11), Some("solarPanel")),
+				"Battery: 87% (3.94 V, 11 °C, charge=none, adapter=solarPanel, low_power=false)\n",
+			),
+			(
+				battery(None, None),
+				"Battery: 87% (3.94 V, charge=none, low_power=false)\n",
+			),
+			(Outcome::Floodlight { state: true }, "Floodlight: on\n"),
+			(Outcome::Floodlight { state: false }, "Floodlight: off\n"),
+			(Outcome::StatusLight { state: true }, "Status light: on\n"),
+			(Outcome::StatusLight { state: false }, "Status light: off\n"),
+			(
+				Outcome::Pir {
+					enable: true,
+					sensitivity: Some(50),
+				},
+				"PIR: on (sensitivity 50)\n",
+			),
+			(
+				Outcome::Pir {
+					enable: false,
+					sensitivity: None,
+				},
+				"PIR: off\n",
+			),
+			(presets(), "id  name\n0   home\n1   (unnamed)\n"),
+			(
+				Outcome::Version {
+					model: "Argus 3 Pro".into(),
+					firmware: "v3.1.0.1234_23112233".into(),
+					hardware: "IPC_523SD8MP".into(),
+					build_day: "build 23112233".into(),
+				},
+				"model=Argus 3 Pro\nfirmware=v3.1.0.1234_23112233\nhardware=IPC_523SD8MP\nbuild=build 23112233\n",
+			),
+			(service(Some(true)), "http: port 80 (enabled)\n"),
+			(service(Some(false)), "http: port 80 (disabled)\n"),
+			(service(None), "http: port 80 ((unknown))\n"),
+			(
+				Outcome::ServiceList {
+					services: vec![
+						entry("http", 80, Some(true)),
+						entry("https", 443, Some(false)),
+						entry("rtsp", 554, None),
+					],
+				},
+				"service    port   state\n\
+				 http       80     enabled\n\
+				 https      443    disabled\n\
+				 rtsp       554    (unknown)\n",
+			),
+			(
+				Outcome::UsersList {
+					users: vec![user("admin", 1), user("viewer", 0), user("weird", 42)],
+				},
+				"name                 level\n\
+				 admin                admin\n\
+				 viewer               user\n\
+				 weird                ?\n",
+			),
+			(
+				abilities(),
+				"user: admin\nabilities (2):\n\
+				 module       name                      kind\n\
+				 system       reboot                    rw\n\
+				 ptz          two_way_audio             ro\n\
+				 \nxml:\n<abilityInfo/>\n",
+			),
+			(
+				webhook(true, "http://192.0.2.10/h", false),
+				"Webhook: supported\n  enable: on\n  url: http://192.0.2.10/h\n  verify_cert: off\n",
+			),
+			(
+				webhook(false, "", true),
+				"Webhook: supported\n  enable: off\n  url: (empty)\n  verify_cert: on\n",
+			),
+			(
+				webhook(true, "http://x/\u{1b}[31m", false),
+				"Webhook: supported\n  enable: on\n  url: http://x/\\u{1b}[31m\n  verify_cert: off\n",
+			),
+			(webhook_unsupported(None), "Webhook: unsupported\n"),
+			(
+				webhook_unsupported(Some(404)),
+				"Webhook: unsupported (camera replied 404)\n",
+			),
+		] {
+			let (stdout, stderr) = format_success(Mode::Human, &outcome);
+			assert_eq!(stdout, text, "{outcome:?}");
+			assert_eq!(stderr, "", "{outcome:?}");
+		}
 	}
 
 	#[test]
-	fn human_webhook_url_control_chars_are_escaped() {
-		let (out, _) = format_success(
-			Mode::Human,
-			&Outcome::Webhook {
-				supported: true,
-				code: None,
-				enable: Some(true),
-				url: Some("http://x/\u{1b}[31m".into()),
-				verify_cert: Some(false),
-			},
-		);
-		assert!(!out.contains('\u{1b}'), "{out:?}");
-		assert!(out.contains("http://x/\\u{1b}[31m"), "{out}");
+	fn human_output_puts_confirmations_on_stderr() {
+		let snapshot = |path: Option<&str>| Outcome::Snapshot {
+			bytes: 12345,
+			path: path.map(Into::into),
+			format: "jpeg".into(),
+		};
+		let control = |speed| Outcome::PtzControl {
+			direction: "up".into(),
+			amount: 3,
+			speed,
+		};
+		for (outcome, text) in [
+			(Outcome::Reboot, "ok (reboot sent)\n"),
+			(Outcome::Siren, "ok (siren triggered)\n"),
+			(snapshot(None), "ok (12345 bytes of jpeg)\n"),
+			(
+				snapshot(Some("/tmp/x.jpg")),
+				"ok (wrote 12345 bytes of jpeg to /tmp/x.jpg)\n",
+			),
+			(
+				Outcome::PtzMoveTo { preset_id: 4 },
+				"ok (moved to preset 4)\n",
+			),
+			(
+				Outcome::PtzAssign {
+					preset_id: 2,
+					name: "deck".into(),
+				},
+				"ok (saved preset 2 as 'deck')\n",
+			),
+			(control(Some(5)), "ok (up by 3 at speed 5)\n"),
+			(control(None), "ok (up by 3)\n"),
+			(Outcome::PtzZoom { amount: 2.5 }, "ok (zoomed to 2.50)\n"),
+			(
+				Outcome::UserChanged {
+					name: "bob".into(),
+					action: "added".into(),
+				},
+				"ok (added user 'bob')\n",
+			),
+		] {
+			let (stdout, stderr) = format_success(Mode::Human, &outcome);
+			assert_eq!(stderr, text, "{outcome:?}");
+			assert_eq!(stdout, "", "{outcome:?}");
+		}
+	}
+
+	#[test]
+	fn json_output_is_one_object_and_a_newline_on_stdout() {
+		for (outcome, want) in [
+			(Outcome::Reboot, json!({ "ok": true })),
+			(
+				battery(Some(-3), Some("none")),
+				json!({
+					"ok": true,
+					"percent": 87,
+					"voltage_mv": 3940,
+					"charge_status": "none",
+					"low_power": false,
+					"temperature_c": -3,
+					"adapter_status": "none",
+				}),
+			),
+			(
+				battery(None, None),
+				json!({
+					"ok": true,
+					"percent": 87,
+					"voltage_mv": 3940,
+					"charge_status": "none",
+					"low_power": false,
+				}),
+			),
+			(
+				presets(),
+				json!({
+					"ok": true,
+					"presets": [{ "id": 0, "name": "home" }, { "id": 1, "name": null }],
+				}),
+			),
+			(
+				abilities(),
+				json!({
+					"ok": true,
+					"username": "admin",
+					"xml": "<abilityInfo/>",
+					"entries": [
+						{ "module": "system", "name": "reboot", "kind": "rw" },
+						{ "module": "ptz", "name": "two_way_audio", "kind": "ro" },
+					],
+				}),
+			),
+			(
+				webhook(true, "http://192.0.2.10/h", false),
+				json!({
+					"ok": true,
+					"supported": true,
+					"enable": true,
+					"url": "http://192.0.2.10/h",
+					"verify_cert": false,
+				}),
+			),
+			(
+				webhook_unsupported(None),
+				json!({
+					"ok": true,
+					"supported": false,
+					"enable": null,
+					"url": null,
+					"verify_cert": null,
+				}),
+			),
+			(
+				webhook_unsupported(Some(404)),
+				json!({
+					"ok": true,
+					"supported": false,
+					"code": 404,
+					"enable": null,
+					"url": null,
+					"verify_cert": null,
+				}),
+			),
+		] {
+			let (stdout, stderr) = format_success(Mode::Json, &outcome);
+			let got: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+			assert_eq!(got, want);
+			assert!(stdout.ends_with("}\n"), "{stdout:?}");
+			assert_eq!(stderr, "", "{want}");
+		}
 	}
 
 	#[test]
 	fn human_webhook_long_url_is_truncated_with_ellipsis() {
-		let (out, _) = format_success(
-			Mode::Human,
-			&Outcome::Webhook {
-				supported: true,
-				code: None,
-				enable: Some(true),
-				url: Some("a".repeat(URL_DISPLAY_MAX + 10)),
-				verify_cert: Some(false),
-			},
-		);
+		let long = webhook(true, &"a".repeat(URL_DISPLAY_MAX + 10), false);
+		let (out, _) = format_success(Mode::Human, &long);
 		let line = out.lines().find(|l| l.contains("url:")).unwrap();
 		assert_eq!(
 			line.trim(),
@@ -487,476 +720,11 @@ mod tests {
 	}
 
 	#[test]
-	fn human_webhook_unsupported() {
-		let (out, _) = format_success(Mode::Human, &webhook_unsupported());
-		assert_eq!(out, "Webhook: unsupported\n");
-	}
-
-	fn webhook_error_reply() -> Outcome {
-		Outcome::Webhook {
-			supported: false,
-			code: Some(404),
-			enable: None,
-			url: None,
-			verify_cert: None,
-		}
-	}
-
-	#[test]
-	fn human_webhook_unsupported_names_the_reply_code() {
-		let (out, _) = format_success(Mode::Human, &webhook_error_reply());
-		assert_eq!(out, "Webhook: unsupported (camera replied 404)\n");
-	}
-
-	#[test]
-	fn json_webhook_supported_and_unsupported() {
-		let (out, _) = format_success(Mode::Json, &webhook_supported());
-		let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-		assert_eq!(v["ok"], true);
-		assert_eq!(v["supported"], true);
-		assert_eq!(v["enable"], true);
-		assert_eq!(v["url"], "http://192.0.2.10/h");
-		assert_eq!(v["verify_cert"], false);
-		assert!(v.get("code").is_none(), "{out}");
-		let (out, _) = format_success(Mode::Json, &webhook_unsupported());
-		let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-		assert_eq!(v["supported"], false);
-		assert!(v["url"].is_null());
-		assert!(v.get("code").is_none(), "{out}");
-		let (out, _) = format_success(Mode::Json, &webhook_error_reply());
-		let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-		assert_eq!(v["supported"], false);
-		assert_eq!(v["code"], 404);
-	}
-
-	#[test]
-	fn human_battery() {
-		let r = Outcome::Battery {
-			percent: 87,
-			voltage_mv: 3940,
-			charge_status: "none".into(),
-			low_power: false,
-			temperature_c: Some(11),
-			adapter_status: Some("solarPanel".into()),
-		};
-		let (stdout, stderr) = format_success(Mode::Human, &r);
-		assert_eq!(
-			stdout,
-			"Battery: 87% (3.94 V, 11 °C, charge=none, adapter=solarPanel, low_power=false)\n"
-		);
-		assert_eq!(stderr, "");
-	}
-
-	#[test]
-	fn battery_omits_fields_the_camera_did_not_send() {
-		let r = Outcome::Battery {
-			percent: 87,
-			voltage_mv: 3940,
-			charge_status: "none".into(),
-			low_power: false,
-			temperature_c: None,
-			adapter_status: None,
-		};
-		let (stdout, _) = format_success(Mode::Human, &r);
-		assert_eq!(
-			stdout,
-			"Battery: 87% (3.94 V, charge=none, low_power=false)\n"
-		);
-		let (stdout, _) = format_success(Mode::Json, &r);
-		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert!(parsed.get("temperature_c").is_none(), "{parsed}");
-		assert!(parsed.get("adapter_status").is_none(), "{parsed}");
-	}
-
-	#[test]
-	fn json_battery_is_single_object() {
-		let r = Outcome::Battery {
-			percent: 87,
-			voltage_mv: 3940,
-			charge_status: "none".into(),
-			low_power: false,
-			temperature_c: Some(-3),
-			adapter_status: Some("none".into()),
-		};
-		let (stdout, stderr) = format_success(Mode::Json, &r);
-		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert_eq!(parsed["ok"], true);
-		assert_eq!(parsed["percent"], 87);
-		assert_eq!(parsed["voltage_mv"], 3940);
-		assert!(
-			parsed.get("voltage_v").is_none(),
-			"legacy voltage_v field must not appear; got {parsed}"
-		);
-		assert_eq!(parsed["charge_status"], "none");
-		assert_eq!(parsed["low_power"], false);
-		assert_eq!(parsed["temperature_c"], -3);
-		assert_eq!(parsed["adapter_status"], "none");
-		assert!(parsed.get("kind").is_none());
-		assert_eq!(stderr, "");
-	}
-
-	#[test]
-	fn human_reboot_goes_to_stderr() {
-		let (stdout, stderr) = format_success(Mode::Human, &Outcome::Reboot);
-		assert_eq!(stdout, "");
-		assert!(stderr.contains("reboot"));
-	}
-
-	#[test]
-	fn human_snapshot_without_path_counts_bytes_on_stderr() {
-		let r = Outcome::Snapshot {
-			bytes: 12345,
-			path: None,
-			format: "jpeg".into(),
-		};
-		let (stdout, stderr) = format_success(Mode::Human, &r);
-		assert_eq!(stdout, "");
-		assert!(stderr.contains("12345"));
-		assert!(stderr.contains("jpeg"));
-	}
-
-	#[test]
-	fn human_snapshot_with_path_mentions_path() {
-		let r = Outcome::Snapshot {
-			bytes: 100,
-			path: Some("/tmp/x.jpg".into()),
-			format: "jpeg".into(),
-		};
-		let (_, stderr) = format_success(Mode::Human, &r);
-		assert!(stderr.contains("/tmp/x.jpg"));
-		assert!(stderr.contains("100"));
-	}
-
-	#[test]
-	fn human_presets_lists_rows() {
-		let r = Outcome::Presets {
-			presets: vec![
-				Preset {
-					id: 0,
-					name: Some("home".into()),
-				},
-				Preset { id: 1, name: None },
-			],
-		};
-		let (stdout, _) = format_success(Mode::Human, &r);
-		assert!(stdout.contains("home"));
-		assert!(stdout.contains("0"));
-		assert!(stdout.contains("1"));
-	}
-
-	#[test]
-	fn human_version_prints_model_firmware() {
-		let r = Outcome::Version {
-			model: "Argus 3 Pro".into(),
-			firmware: "v3.1.0.1234_23112233".into(),
-			hardware: "IPC_523SD8MP".into(),
-			build_day: "build 23112233".into(),
-		};
-		let (stdout, _) = format_success(Mode::Human, &r);
-		assert!(stdout.contains("Argus 3 Pro"));
-		assert!(stdout.contains("v3.1.0.1234_23112233"));
-		assert!(stdout.contains("IPC_523SD8MP"));
-	}
-
-	#[test]
-	fn human_floodlight_on_vs_off() {
-		let (stdout_on, _) = format_success(Mode::Human, &Outcome::Floodlight { state: true });
-		let (stdout_off, _) = format_success(Mode::Human, &Outcome::Floodlight { state: false });
-		assert!(stdout_on.contains("on"));
-		assert!(stdout_off.contains("off"));
-	}
-
-	#[test]
 	fn human_set_time_mentions_utc() {
 		let r = Outcome::SetTime {
 			utc: "2026-04-24T19:43:17Z".into(),
 		};
 		let (_, stderr) = format_success(Mode::Human, &r);
 		assert!(stderr.contains("2026-04-24T19:43:17Z"));
-	}
-
-	#[test]
-	fn human_siren_goes_to_stderr() {
-		let (stdout, stderr) = format_success(Mode::Human, &Outcome::Siren);
-		assert_eq!(stdout, "");
-		assert!(stderr.contains("siren"));
-	}
-
-	#[test]
-	fn json_reboot_has_ok_true() {
-		let (stdout, _) = format_success(Mode::Json, &Outcome::Reboot);
-		let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert_eq!(v["ok"], true);
-		assert!(v.get("kind").is_none());
-	}
-
-	#[test]
-	fn json_output_ends_with_newline() {
-		let (stdout, _) = format_success(Mode::Json, &Outcome::Reboot);
-		assert!(stdout.ends_with('\n'));
-	}
-
-	#[test]
-	fn json_presets_emits_array_of_objects() {
-		let r = Outcome::Presets {
-			presets: vec![
-				Preset {
-					id: 0,
-					name: Some("home".into()),
-				},
-				Preset { id: 1, name: None },
-			],
-		};
-		let (stdout, _) = format_success(Mode::Json, &r);
-		let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert_eq!(v["ok"], true);
-		assert!(v.get("kind").is_none());
-		let arr = v["presets"]
-			.as_array()
-			.expect("presets must be a JSON array");
-		assert_eq!(arr.len(), 2);
-		assert_eq!(arr[0]["id"], 0);
-		assert_eq!(arr[0]["name"], "home");
-		assert_eq!(arr[1]["id"], 1);
-		assert!(arr[1]["name"].is_null());
-	}
-
-	#[test]
-	fn human_pir_with_and_without_sensitivity() {
-		let (on_some, _) = format_success(
-			Mode::Human,
-			&Outcome::Pir {
-				enable: true,
-				sensitivity: Some(50),
-			},
-		);
-		assert!(on_some.contains("on"));
-		assert!(on_some.contains("50"));
-		let (off_none, _) = format_success(
-			Mode::Human,
-			&Outcome::Pir {
-				enable: false,
-				sensitivity: None,
-			},
-		);
-		assert!(off_none.contains("off"));
-		assert!(!off_none.contains("sensitivity"));
-	}
-
-	#[test]
-	fn human_status_light_on_and_off() {
-		let (on, _) = format_success(Mode::Human, &Outcome::StatusLight { state: true });
-		let (off, _) = format_success(Mode::Human, &Outcome::StatusLight { state: false });
-		assert!(on.contains("on"));
-		assert!(off.contains("off"));
-	}
-
-	#[test]
-	fn human_ptz_move_to_mentions_preset() {
-		let (_, stderr) = format_success(Mode::Human, &Outcome::PtzMoveTo { preset_id: 4 });
-		assert!(stderr.contains("preset"));
-		assert!(stderr.contains("4"));
-	}
-
-	#[test]
-	fn human_ptz_assign_mentions_name() {
-		let (_, stderr) = format_success(
-			Mode::Human,
-			&Outcome::PtzAssign {
-				preset_id: 2,
-				name: "deck".into(),
-			},
-		);
-		assert!(stderr.contains("2"));
-		assert!(stderr.contains("deck"));
-	}
-
-	#[test]
-	fn human_ptz_control_with_and_without_speed() {
-		let (_, with_speed) = format_success(
-			Mode::Human,
-			&Outcome::PtzControl {
-				direction: "up".into(),
-				amount: 3,
-				speed: Some(5),
-			},
-		);
-		assert!(with_speed.contains("up"));
-		assert!(with_speed.contains("speed 5"));
-		let (_, no_speed) = format_success(
-			Mode::Human,
-			&Outcome::PtzControl {
-				direction: "left".into(),
-				amount: 1,
-				speed: None,
-			},
-		);
-		assert!(no_speed.contains("left"));
-		assert!(!no_speed.contains("speed"));
-	}
-
-	#[test]
-	fn human_ptz_zoom_prints_amount() {
-		let (_, s) = format_success(Mode::Human, &Outcome::PtzZoom { amount: 2.5 });
-		assert!(s.contains("2.50"));
-	}
-
-	#[test]
-	fn human_service_all_enabled_states() {
-		let (enabled, _) = format_success(
-			Mode::Human,
-			&Outcome::Service {
-				service: "http".into(),
-				port: 80,
-				enabled: Some(true),
-			},
-		);
-		assert!(enabled.contains("enabled"));
-		assert!(enabled.contains("80"));
-		let (disabled, _) = format_success(
-			Mode::Human,
-			&Outcome::Service {
-				service: "http".into(),
-				port: 80,
-				enabled: Some(false),
-			},
-		);
-		assert!(disabled.contains("disabled"));
-		let (unknown, _) = format_success(
-			Mode::Human,
-			&Outcome::Service {
-				service: "rtsp".into(),
-				port: 554,
-				enabled: None,
-			},
-		);
-		assert!(unknown.contains("unknown"));
-	}
-
-	#[test]
-	fn human_service_list_renders_all_three_states() {
-		let (out, _) = format_success(
-			Mode::Human,
-			&Outcome::ServiceList {
-				services: vec![
-					ServiceEntry {
-						name: "a".into(),
-						port: 1,
-						enabled: Some(true),
-					},
-					ServiceEntry {
-						name: "b".into(),
-						port: 2,
-						enabled: Some(false),
-					},
-					ServiceEntry {
-						name: "c".into(),
-						port: 3,
-						enabled: None,
-					},
-				],
-			},
-		);
-		assert!(out.contains("service"));
-		assert!(out.contains("enabled"));
-		assert!(out.contains("disabled"));
-		assert!(out.contains("unknown"));
-	}
-
-	#[test]
-	fn human_users_list_maps_levels() {
-		let (out, _) = format_success(
-			Mode::Human,
-			&Outcome::UsersList {
-				users: vec![
-					UserInfo {
-						name: "admin".into(),
-						level: 1,
-					},
-					UserInfo {
-						name: "viewer".into(),
-						level: 0,
-					},
-					UserInfo {
-						name: "weird".into(),
-						level: 42,
-					},
-				],
-			},
-		);
-		assert!(out.contains("admin"));
-		assert!(out.contains("viewer"));
-		assert!(out.contains("user"));
-		assert!(out.contains("?"));
-	}
-
-	#[test]
-	fn human_user_changed_message() {
-		let (_, stderr) = format_success(
-			Mode::Human,
-			&Outcome::UserChanged {
-				name: "bob".into(),
-				action: "added".into(),
-			},
-		);
-		assert!(stderr.contains("added"));
-		assert!(stderr.contains("bob"));
-	}
-
-	#[test]
-	fn human_abilities_lists_entries_and_xml() {
-		let r = Outcome::Abilities {
-			username: "admin".into(),
-			xml: "<abilityInfo>...</abilityInfo>".into(),
-			entries: vec![
-				AbilityEntry {
-					module: "system".into(),
-					name: "reboot".into(),
-					kind: "rw".into(),
-				},
-				AbilityEntry {
-					module: "ptz".into(),
-					name: "two_way_audio".into(),
-					kind: "ro".into(),
-				},
-			],
-		};
-		let (stdout, stderr) = format_success(Mode::Human, &r);
-		assert_eq!(stderr, "");
-		assert!(stdout.contains("user: admin"));
-		assert!(stdout.contains("abilities (2):"));
-		assert!(stdout.contains("system"));
-		assert!(stdout.contains("reboot"));
-		assert!(stdout.contains("rw"));
-		assert!(stdout.contains("two_way_audio"));
-		assert!(stdout.contains("ro"));
-		assert!(stdout.contains("<abilityInfo>...</abilityInfo>"));
-	}
-
-	#[test]
-	fn json_abilities_emits_username_xml_and_entries_array() {
-		let r = Outcome::Abilities {
-			username: "admin".into(),
-			xml: "<abilityInfo/>".into(),
-			entries: vec![AbilityEntry {
-				module: "network".into(),
-				name: "ping".into(),
-				kind: "rw".into(),
-			}],
-		};
-		let (stdout, _) = format_success(Mode::Json, &r);
-		let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert_eq!(v["ok"], true);
-		assert!(v.get("kind").is_none());
-		assert_eq!(v["username"], "admin");
-		assert_eq!(v["xml"], "<abilityInfo/>");
-		let arr = v["entries"]
-			.as_array()
-			.expect("entries must be a JSON array");
-		assert_eq!(arr.len(), 1);
-		// Only the top-level `kind` is stripped.
-		assert_eq!(arr[0]["module"], "network");
-		assert_eq!(arr[0]["name"], "ping");
-		assert_eq!(arr[0]["kind"], "rw");
 	}
 }

@@ -74,7 +74,7 @@ fn direction_label(dir: Direction) -> &'static str {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bc::xml::{LinkType, Preset as XmlPreset, PresetList, PtzPreset};
+	use bairelay_neolink_core::bc::xml::LinkType;
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,31 +85,6 @@ mod tests {
 		let outcome = preset(&*fake, Some(3)).await.unwrap();
 		assert_eq!(outcome, Outcome::PtzMoveTo { preset_id: 3 });
 		assert_eq!(*fake.calls().moveto_ptz_preset.lock().unwrap(), vec![3]);
-	}
-
-	#[tokio::test]
-	async fn preset_list_returns_presets() {
-		let fake = FakeCameraBuilder::new()
-			.with_ptz_preset(|| {
-				Ok(PtzPreset {
-					preset_list: PresetList {
-						preset: vec![XmlPreset {
-							id: 5,
-							name: Some("deck".into()),
-							..Default::default()
-						}],
-					},
-					..Default::default()
-				})
-			})
-			.build();
-		let outcome = preset(&*fake, None).await.unwrap();
-		let Outcome::Presets { presets } = outcome else {
-			panic!("wrong variant");
-		};
-		assert_eq!(presets.len(), 1);
-		assert_eq!(presets[0].id, 5);
-		assert_eq!(presets[0].name.as_deref(), Some("deck"));
 	}
 
 	#[tokio::test]

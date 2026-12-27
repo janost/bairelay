@@ -140,42 +140,26 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_skips_entries_with_unknown_or_missing_kind_suffix() {
-		let fake = FakeCameraBuilder::new()
-			.with_abilityinfo(|| {
-				Ok(AbilityInfo {
-					username: "x".into(),
-					system: Some(token(&["ok_rw", "naked", "weird_xx", ""])),
-					..Default::default()
+		for (system, want) in [
+			(
+				Some(&["ok_rw", "naked", "weird_xx", ""]),
+				vec![("ok", "rw")],
+			),
+			(None, vec![]),
+		] {
+			let fake = FakeCameraBuilder::new()
+				.with_abilityinfo(move || {
+					Ok(AbilityInfo {
+						system: system.map(|values| token(values)),
+						..Default::default()
+					})
 				})
-			})
-			.build();
-		let out = run(&*fake).await.unwrap();
-		let Outcome::Abilities { entries, .. } = out else {
-			panic!("wrong variant");
-		};
-		assert_eq!(entries.len(), 1);
-		assert_eq!(entries[0].name, "ok");
-		assert_eq!(entries[0].kind, "rw");
-	}
-
-	#[tokio::test]
-	async fn run_handles_camera_with_no_modules_populated() {
-		let fake = FakeCameraBuilder::new()
-			.with_abilityinfo(|| {
-				Ok(AbilityInfo {
-					username: "minimal".into(),
-					..Default::default()
-				})
-			})
-			.build();
-		let out = run(&*fake).await.unwrap();
-		let Outcome::Abilities {
-			username, entries, ..
-		} = out
-		else {
-			panic!("wrong variant");
-		};
-		assert_eq!(username, "minimal");
-		assert!(entries.is_empty());
+				.build();
+			let Outcome::Abilities { entries, .. } = run(&*fake).await.unwrap() else {
+				panic!("wrong variant");
+			};
+			let got = entries.iter().map(|e| (e.name.as_str(), e.kind.as_str()));
+			assert!(got.eq(want), "{system:?}: {entries:?}");
+		}
 	}
 }

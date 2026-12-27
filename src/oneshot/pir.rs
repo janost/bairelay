@@ -31,50 +31,21 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn pir_read_only_reports_current_state() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| Ok(cfg_with(1, Some(50), None)))
-			.build();
-		let outcome = run(&*fake, None).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Pir {
-				enable: true,
-				sensitivity: Some(50),
-			}
-		);
-		assert!(fake.calls().pir_set.lock().unwrap().is_empty());
-	}
-
-	#[tokio::test]
-	async fn pir_set_true_then_reads_back() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| Ok(cfg_with(1, None, Some(80))))
-			.build();
-		let outcome = run(&*fake, Some(true)).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Pir {
-				enable: true,
-				sensitivity: Some(80),
-			}
-		);
-		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![true]);
-	}
-
-	#[tokio::test]
-	async fn pir_set_false_recorded() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| Ok(cfg_with(0, None, None)))
-			.build();
-		let outcome = run(&*fake, Some(false)).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Pir {
-				enable: false,
-				sensitivity: None,
-			}
-		);
-		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![false]);
+	async fn pir_sets_when_asked_and_reports_the_state_it_reads() {
+		for (set, reply, enable, sensitivity) in [
+			(None, cfg_with(1, Some(50), None), true, Some(50)),
+			(Some(true), cfg_with(1, None, Some(80)), true, Some(80)),
+			(Some(false), cfg_with(0, None, None), false, None),
+		] {
+			let fake = FakeCameraBuilder::new()
+				.with_pirstate(move || Ok(reply.clone()))
+				.build();
+			let want = Outcome::Pir {
+				enable,
+				sensitivity,
+			};
+			assert_eq!(run(&*fake, set).await.unwrap(), want, "{set:?}");
+			assert_eq!(*fake.calls().pir_set.lock().unwrap(), Vec::from_iter(set));
+		}
 	}
 }

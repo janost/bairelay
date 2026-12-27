@@ -211,19 +211,6 @@ mod tests {
 	}
 
 	#[test]
-	fn overlay_camera_without_username_parses() {
-		let src = r#"
-			[[cameras]]
-			name = "Cam1"
-			discovery = "local"
-		"#;
-		let cfg = parse_overlay(src).expect("parse ok");
-		assert_eq!(cfg.cameras.len(), 1);
-		assert_eq!(cfg.cameras[0].name, "Cam1");
-		assert_eq!(cfg.cameras[0].username, "");
-	}
-
-	#[test]
 	fn overlay_overrides_top_level_fields() {
 		let base = Config {
 			bind_addr: "0.0.0.0".into(),
@@ -250,48 +237,49 @@ mod tests {
 
 	#[test]
 	fn camera_overlay_merges_by_name_and_adds_new_entries() {
-		use crate::config::CameraConfig;
-		let base_cams = vec![CameraConfig {
+		let hallway = CameraConfig {
 			name: "Hallway".into(),
 			address: Some("ABC123".into()),
-			uid: None,
-			username: "admin".into(),
+			username: "operator".into(),
 			password: Some("secret".into()),
 			..CameraConfig::default()
-		}];
-		let overlay_cams = vec![
+		};
+		let overlay = parse_overlay(
+			r#"
+			[[cameras]]
+			name = "Hallway"
+			channel_id = 1
+			talk_config = {}
+			pause.gap_threshold_secs = 5.0
+
+			[[cameras]]
+			name = "Driveway"
+			address = "192.168.1.50"
+			username = "viewer"
+			password = "dr"
+		"#,
+		)
+		.unwrap();
+		let merged = merge_cameras(vec![hallway.clone()], overlay.cameras);
+		let want = [
 			CameraConfig {
-				name: "Hallway".into(),
 				channel_id: 1,
 				talk_config: Some(Default::default()),
-				..CameraConfig::default()
+				pause: crate::config::PauseConfig {
+					gap_threshold_secs: 5.0,
+					..Default::default()
+				},
+				..hallway
 			},
 			CameraConfig {
 				name: "Driveway".into(),
 				address: Some("192.168.1.50".into()),
-				username: "operator".into(),
+				username: "viewer".into(),
 				password: Some("dr".into()),
 				..CameraConfig::default()
 			},
 		];
-		let merged = merge_cameras(base_cams, overlay_cams);
-		assert_eq!(merged.len(), 2);
-		let hallway = merged.iter().find(|c| c.name == "Hallway").unwrap();
-		assert_eq!(
-			hallway.address.as_deref(),
-			Some("ABC123"),
-			"base address preserved"
-		);
-		assert_eq!(hallway.channel_id, 1, "overlay channel applied");
-		assert!(hallway.talk_config.is_some(), "overlay talk_config applied");
-		assert_eq!(
-			hallway.password.as_deref(),
-			Some("secret"),
-			"base password preserved"
-		);
-		let driveway = merged.iter().find(|c| c.name == "Driveway").unwrap();
-		assert_eq!(driveway.address.as_deref(), Some("192.168.1.50"));
-		assert_eq!(driveway.username, "operator");
+		assert_eq!(merged, want);
 	}
 
 	#[test]
@@ -322,30 +310,6 @@ mod tests {
 		assert_eq!(merged.webhook.as_ref().unwrap().webhook_port, 9090);
 		assert!(merged.cameras[0].webhook, "per-camera opt-in merges");
 		crate::config::validate_config(&merged).expect("merged config validates");
-	}
-
-	#[test]
-	fn camera_overlay_pause_block_overrides_base() {
-		use crate::config::{CameraConfig, PauseConfig};
-		let base_cams = vec![CameraConfig {
-			name: "Hallway".into(),
-			address: Some("ABC123".into()),
-			username: "admin".into(),
-			password: Some("secret".into()),
-			..CameraConfig::default()
-		}];
-		let custom_pause = PauseConfig {
-			gap_threshold_secs: 5.0,
-			..PauseConfig::default()
-		};
-		let overlay_cams = vec![CameraConfig {
-			name: "Hallway".into(),
-			pause: custom_pause.clone(),
-			..CameraConfig::default()
-		}];
-		let merged = merge_cameras(base_cams, overlay_cams);
-		assert_eq!(merged[0].pause.gap_threshold_secs, 5.0);
-		assert_eq!(merged[0].address.as_deref(), Some("ABC123"));
 	}
 
 	#[test]

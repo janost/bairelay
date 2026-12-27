@@ -102,12 +102,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn user_type_level_mapping() {
-		assert_eq!(UserType::User.level(), 0);
-		assert_eq!(UserType::Administrator.level(), 1);
-	}
-
-	#[tokio::test]
 	async fn users_list_maps_records() {
 		let fake = FakeCameraBuilder::new()
 			.with_users(|| {
@@ -130,28 +124,25 @@ mod tests {
 
 	#[tokio::test]
 	async fn users_add_records_call_and_returns_added_action() {
-		let fake = FakeCameraBuilder::new().build();
-		let outcome = run(
-			&*fake,
-			Action::Add {
+		for (user_type, level) in [(UserType::User, 0), (UserType::Administrator, 1)] {
+			let fake = FakeCameraBuilder::new().build();
+			let add = Action::Add {
 				name: "new".into(),
 				password: "pw".into(),
-				user_type: UserType::Administrator,
-			},
-		)
-		.await
-		.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::UserChanged {
-				name: "new".into(),
-				action: "added".into(),
-			}
-		);
-		assert_eq!(
-			*fake.calls().add_user.lock().unwrap(),
-			vec![("new".to_string(), "pw".to_string(), 1u8)]
-		);
+				user_type,
+			};
+			assert_eq!(
+				run(&*fake, add).await.unwrap(),
+				Outcome::UserChanged {
+					name: "new".into(),
+					action: "added".into(),
+				}
+			);
+			assert_eq!(
+				*fake.calls().add_user.lock().unwrap(),
+				[("new".to_string(), "pw".to_string(), level)]
+			);
+		}
 	}
 
 	#[tokio::test]

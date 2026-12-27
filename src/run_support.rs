@@ -462,32 +462,20 @@ discovery = "cloud"
 		assert!(tok.is_cancelled());
 	}
 
-	#[tokio::test]
-	async fn sleep_or_cancel_returns_true_on_natural_completion() {
-		let tok = CancellationToken::new();
-		let res = sleep_or_cancel(Duration::from_millis(0), &tok).await;
-		assert!(res, "zero-duration sleep must return true (sleep won)");
-	}
-
-	#[tokio::test]
-	async fn sleep_or_cancel_returns_false_when_token_already_cancelled() {
-		let tok = CancellationToken::new();
-		tok.cancel();
-		let res = sleep_or_cancel(Duration::from_secs(60), &tok).await;
-		assert!(!res, "pre-cancelled token must short-circuit the sleep");
-	}
-
 	#[tokio::test(start_paused = true)]
-	async fn sleep_or_cancel_returns_false_on_concurrent_cancel() {
-		let tok = CancellationToken::new();
-		let tok_for_canceller = tok.clone();
-		let canceller = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-			tok_for_canceller.cancel();
-		});
-		let res = sleep_or_cancel(Duration::from_secs(60), &tok).await;
-		assert!(!res, "cancel firing during sleep must return false");
-		let _ = canceller.await;
+	async fn sleep_or_cancel_says_whether_the_sleep_ended() {
+		let ms = Duration::from_millis;
+		for (cancel_at, slept, after) in [(90, true, 60), (10, false, 10), (0, false, 0)] {
+			let token = CancellationToken::new();
+			let start = tokio::time::Instant::now();
+			let sleep = async { (sleep_or_cancel(ms(60), &token).await, start.elapsed()) };
+			let cancel = async {
+				tokio::time::sleep(ms(cancel_at)).await;
+				token.cancel();
+			};
+			let (got, ()) = tokio::join!(sleep, cancel);
+			assert_eq!(got, (slept, ms(after)), "cancel at {cancel_at} ms");
+		}
 	}
 
 	#[test]
@@ -552,57 +540,6 @@ discovery = "local"
 		let cli = cli_from(&["bairelay", "users", "cam0", "password", "bob", "", "-c", &p]);
 		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
 		assert_eq!(code, classify::EXIT_USAGE);
-	}
-
-	#[tokio::test]
-	async fn run_oneshot_dispatch_path_returns_nonzero_on_tcp_failure() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
-[[cameras]]
-name = "cam0"
-address = "127.0.0.1:65500"
-username = "u"
-password = ""
-discovery = "local"
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let p = f.path().display().to_string();
-		let cli = cli_from(&["bairelay", "battery", "cam0", "-c", &p]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_ne!(code, classify::EXIT_OK);
-	}
-
-	#[tokio::test]
-	async fn run_oneshot_use_stream_raw_path_returns_nonzero_on_tcp_failure() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
-[[cameras]]
-name = "cam0"
-address = "127.0.0.1:65501"
-username = "u"
-password = ""
-discovery = "local"
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let p = f.path().display().to_string();
-		let outpath = tempfile::NamedTempFile::new().unwrap();
-		let outpath_s = outpath.path().display().to_string();
-		let cli = cli_from(&[
-			"bairelay",
-			"snapshot",
-			"cam0",
-			"--use-stream-raw",
-			"--output",
-			&outpath_s,
-			"-c",
-			&p,
-		]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_ne!(code, classify::EXIT_OK);
 	}
 
 	fn check_config_capture(cli: &Cli) -> (i32, Vec<u8>, Vec<u8>) {

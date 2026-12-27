@@ -61,21 +61,18 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn floodlight_read_on() {
-		let (tx, rx) = mpsc::channel(1);
-		tx.send(single_status(true)).await.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let outcome = run(&*fake, None).await.unwrap();
-		assert_eq!(outcome, Outcome::Floodlight { state: true });
-	}
-
-	#[tokio::test]
-	async fn floodlight_read_off() {
-		let (tx, rx) = mpsc::channel(1);
-		tx.send(single_status(false)).await.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let outcome = run(&*fake, None).await.unwrap();
-		assert_eq!(outcome, Outcome::Floodlight { state: false });
+	async fn floodlight_read_reports_the_pushed_state() {
+		for (push, state) in [
+			(single_status(true), true),
+			(single_status(false), false),
+			(FloodlightStatusList::default(), false),
+		] {
+			let (tx, rx) = mpsc::channel(1);
+			tx.send(push.clone()).await.unwrap();
+			let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
+			let outcome = run(&*fake, None).await.unwrap();
+			assert_eq!(outcome, Outcome::Floodlight { state }, "{push:?}");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -90,15 +87,6 @@ mod tests {
 				vec![(on, FLOODLIGHT_HOLD_SECS)]
 			);
 		}
-	}
-
-	#[tokio::test]
-	async fn floodlight_empty_list_returns_false() {
-		let (tx, rx) = mpsc::channel(1);
-		tx.send(FloodlightStatusList::default()).await.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let outcome = run(&*fake, None).await.unwrap();
-		assert_eq!(outcome, Outcome::Floodlight { state: false });
 	}
 
 	#[tokio::test]

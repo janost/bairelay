@@ -34,66 +34,45 @@ mod tests {
 	use bairelay_neolink_core::bc::xml::HaCfg;
 	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
-	fn cfg(enable: u8, url: &str, verify_cert: u8) -> HaCfg {
-		HaCfg {
-			version: "1.1".into(),
-			enable,
-			url: url.into(),
-			verify_cert,
+	#[tokio::test]
+	async fn webhook_reports_the_stored_values_or_that_it_is_unsupported() {
+		let unsupported = |code| Outcome::Webhook {
+			supported: false,
+			code,
+			enable: None,
+			url: None,
+			verify_cert: None,
+		};
+		type Reply = fn() -> Result<Option<HaCfg>, Error>;
+		let rows: [(Reply, Outcome); 3] = [
+			(
+				|| {
+					Ok(Some(HaCfg {
+						version: "1.1".into(),
+						enable: 1,
+						url: "http://192.0.2.10/h".into(),
+						verify_cert: 0,
+					}))
+				},
+				Outcome::Webhook {
+					supported: true,
+					code: None,
+					enable: Some(true),
+					url: Some("http://192.0.2.10/h".into()),
+					verify_cert: Some(false),
+				},
+			),
+			(|| Ok(None), unsupported(None)),
+			(
+				|| Err(Error::CameraServiceUnavailable { id: 806, code: 404 }),
+				unsupported(Some(404)),
+			),
+		];
+		for (reply, want) in rows {
+			let fake = FakeCameraBuilder::new().with_ha_cfg(reply).build();
+			assert_eq!(run(&*fake).await.unwrap(), want);
+			assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
 		}
-	}
-
-	#[tokio::test]
-	async fn webhook_supported_reports_stored_values() {
-		let fake = FakeCameraBuilder::new()
-			.with_ha_cfg(|| Ok(Some(cfg(1, "http://192.0.2.10/h", 0))))
-			.build();
-		let outcome = run(&*fake).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Webhook {
-				supported: true,
-				code: None,
-				enable: Some(true),
-				url: Some("http://192.0.2.10/h".into()),
-				verify_cert: Some(false),
-			}
-		);
-		assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
-	}
-
-	#[tokio::test]
-	async fn webhook_unsupported_reports_no_values() {
-		let fake = FakeCameraBuilder::new().with_ha_cfg(|| Ok(None)).build();
-		let outcome = run(&*fake).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Webhook {
-				supported: false,
-				code: None,
-				enable: None,
-				url: None,
-				verify_cert: None,
-			}
-		);
-	}
-
-	#[tokio::test]
-	async fn webhook_error_reply_reports_its_code() {
-		let fake = FakeCameraBuilder::new()
-			.with_ha_cfg(|| Err(Error::CameraServiceUnavailable { id: 806, code: 404 }))
-			.build();
-		let outcome = run(&*fake).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Webhook {
-				supported: false,
-				code: Some(404),
-				enable: None,
-				url: None,
-				verify_cert: None,
-			}
-		);
 	}
 
 	#[tokio::test]

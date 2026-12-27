@@ -497,18 +497,30 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn play_with_override_skips_ability_query() {
-		let fake = FakeCameraBuilder::new().with_talk_ability_pending().build();
+	async fn play_with_override_asks_for_no_ability() {
+		let fake = FakeCameraBuilder::new()
+			.with_abilities(&[])
+			.with_talk_ability_pending()
+			.build();
 		let mut cfg = crate::config::test_helpers::minimal_camera_config("door");
-		cfg.talk_config = Some(TalkConfigOverride::default());
+		cfg.talk_config = Some(TalkConfigOverride {
+			sample_rate: 8000,
+			..Default::default()
+		});
 		let clip = MonoPcm {
-			sample_rate: 16000,
+			sample_rate: 8000,
 			samples: vec![0; 1025],
 		};
 		let t0 = tokio::time::Instant::now();
-		play(&*fake, &cfg, &clip, 1.0).await.unwrap();
+		let s = play(&*fake, &cfg, &clip, 1.0).await.unwrap();
 		assert_eq!(t0.elapsed(), Duration::ZERO);
 		assert_eq!(*fake.calls().talk_ability.lock().unwrap(), 0);
+		assert_eq!(s.source, TalkConfigSource::ConfigOverride);
+		let mut want = defaults();
+		want.audio_config.sample_rate = 8000;
+		let calls = fake.calls().talk.lock().unwrap();
+		assert_eq!(calls.len(), 1);
+		assert_eq!(calls[0].1, want);
 	}
 
 	#[tokio::test]
@@ -560,25 +572,6 @@ mod tests {
 		for v in [f32::NAN, f32::INFINITY, -0.5] {
 			assert!(check_volume(v).is_err(), "{v}");
 		}
-	}
-
-	#[tokio::test]
-	async fn play_with_override_skips_missing_ability_check() {
-		let fake = FakeCameraBuilder::new().with_abilities(&[]).build();
-		let mut cfg = crate::config::test_helpers::minimal_camera_config("door");
-		cfg.talk_config = Some(TalkConfigOverride {
-			sample_rate: 8000,
-			..Default::default()
-		});
-		let clip = MonoPcm {
-			sample_rate: 8000,
-			samples: vec![0; 1025],
-		};
-		let s = play(&*fake, &cfg, &clip, 1.0).await.unwrap();
-		assert_eq!(s.source, TalkConfigSource::ConfigOverride);
-		let calls = fake.calls().talk.lock().unwrap();
-		assert_eq!(calls.len(), 1);
-		assert_eq!(calls[0].1.audio_config.sample_rate, 8000);
 	}
 
 	#[tokio::test]

@@ -449,47 +449,51 @@ mod tests {
 	use clap::Parser;
 
 	#[test]
-	fn parse_mqtt_only_mode() {
-		let cli = Cli::try_parse_from(["bairelay", "mqtt", "-c", "foo.toml"]).unwrap();
-		assert!(cli.wants_mqtt());
-		assert!(!cli.wants_rtsp());
-		assert_eq!(cli.config_path(), std::path::Path::new("foo.toml"));
-		assert_eq!(cli.dump_bcmedia_path(), None);
-	}
-
-	#[test]
-	fn parse_rtsp_only_mode_with_dump() {
-		let cli = Cli::try_parse_from([
-			"bairelay",
-			"rtsp",
-			"-c",
-			"bar.toml",
-			"--dump-bcmedia",
-			"/tmp/dump",
-		])
-		.unwrap();
-		assert!(!cli.wants_mqtt());
-		assert!(cli.wants_rtsp());
-		assert_eq!(cli.config_path(), std::path::Path::new("bar.toml"));
-		assert_eq!(
-			cli.dump_bcmedia_path(),
-			Some(std::path::Path::new("/tmp/dump"))
-		);
-	}
-
-	#[test]
-	fn parse_mqtt_rtsp_combined() {
-		let cli = Cli::try_parse_from(["bairelay", "mqtt-rtsp"]).unwrap();
-		assert!(cli.wants_mqtt());
-		assert!(cli.wants_rtsp());
-		assert_eq!(cli.config_path(), std::path::Path::new("config.toml"));
-		assert_eq!(cli.dump_bcmedia_path(), None);
-	}
-
-	#[test]
-	fn dump_bcmedia_path_is_none_for_mqtt_only() {
-		let cli = Cli::try_parse_from(["bairelay", "mqtt"]).unwrap();
-		assert!(cli.dump_bcmedia_path().is_none());
+	fn service_modes() {
+		for (args, mqtt, rtsp, oneshot, config, dump) in [
+			(
+				&["mqtt", "-c", "foo.toml"][..],
+				true,
+				false,
+				false,
+				"foo.toml",
+				None,
+			),
+			(
+				&["rtsp", "-c", "bar.toml", "--dump-bcmedia", "/tmp/dump"],
+				false,
+				true,
+				false,
+				"bar.toml",
+				Some("/tmp/dump"),
+			),
+			(
+				&["mqtt-rtsp", "--dump-bcmedia", "/tmp/dump"],
+				true,
+				true,
+				false,
+				"config.toml",
+				Some("/tmp/dump"),
+			),
+			(
+				&["reboot", "driveway"],
+				false,
+				false,
+				true,
+				"config.toml",
+				None,
+			),
+		] {
+			let cli = Cli::try_parse_from([&["bairelay"], args].concat()).unwrap();
+			assert_eq!(cli.wants_mqtt(), mqtt, "{args:?}");
+			assert_eq!(cli.wants_rtsp(), rtsp, "{args:?}");
+			assert_eq!(cli.is_oneshot(), oneshot, "{args:?}");
+			assert_eq!(cli.config_path(), std::path::Path::new(config), "{args:?}");
+			let dump = dump.map(std::path::Path::new);
+			assert_eq!(cli.dump_bcmedia_path(), dump, "{args:?}");
+		}
+		let refused = ["bairelay", "mqtt", "--dump-bcmedia", "/tmp/dump"];
+		assert!(Cli::try_parse_from(refused).is_err());
 	}
 
 	#[test]
@@ -511,129 +515,43 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_image_is_alias_for_snapshot() {
-		// neolink's name for `snapshot`.
-		let cli = Cli::try_parse_from(["bairelay", "image", "driveway", "--output", "/tmp/x.jpg"])
-			.unwrap();
-		let Command::Snapshot {
-			common,
-			output,
-			use_stream,
-			use_stream_raw,
-		} = &cli.command
-		else {
-			panic!("wrong variant — expected Snapshot")
-		};
-		assert_eq!(common.camera, "driveway");
-		assert_eq!(output.as_deref(), Some(std::path::Path::new("/tmp/x.jpg")));
-		assert!(!use_stream);
-		assert!(!use_stream_raw);
-	}
-
-	#[test]
-	fn parse_snapshot_with_output() {
-		// neolink accepts `-c` before the subcommand.
-		let cli = Cli::try_parse_from([
-			"bairelay",
-			"-c",
-			"c.toml",
-			"snapshot",
-			"driveway",
-			"--output",
-			"/tmp/s.jpg",
-		])
-		.unwrap();
-		let Command::Snapshot { common, output, .. } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert_eq!(common.camera, "driveway");
-		assert_eq!(output.as_deref(), Some(std::path::Path::new("/tmp/s.jpg")));
-		assert_eq!(cli.config_path(), std::path::Path::new("c.toml"));
-	}
-
-	#[test]
 	fn parse_snapshot_file_path_alias() {
-		// neolink's names for `--output`.
-		for arg in ["-f", "--file-path"] {
-			let cli = Cli::try_parse_from(["bairelay", "snapshot", "driveway", arg, "/tmp/x.jpg"])
-				.unwrap();
-			let Command::Snapshot { output, .. } = &cli.command else {
-				panic!("wrong variant")
+		// `image`, `-f` and `--file-path` are neolink's names.
+		for (command, flag) in [
+			("snapshot", "--output"),
+			("snapshot", "-f"),
+			("snapshot", "--file-path"),
+			("image", "--output"),
+		] {
+			let cli =
+				Cli::try_parse_from(["bairelay", command, "driveway", flag, "/tmp/x.jpg"]).unwrap();
+			let Command::Snapshot { common, output, .. } = cli.command else {
+				panic!("{command} {flag}: wrong variant")
 			};
-			assert_eq!(
-				output.as_deref(),
-				Some(std::path::Path::new("/tmp/x.jpg")),
-				"flag {} should parse as --output",
-				arg
-			);
+			assert_eq!(common.camera, "driveway", "{command} {flag}");
+			assert_eq!(output, Some("/tmp/x.jpg".into()), "{command} {flag}");
 		}
 	}
 
 	#[test]
-	fn parse_snapshot_use_stream_is_noop_flag() {
-		let cli = Cli::try_parse_from([
-			"bairelay",
-			"snapshot",
-			"driveway",
-			"--use-stream",
-			"-f",
-			"/tmp/x.jpg",
-		])
-		.unwrap();
-		let Command::Snapshot {
-			use_stream,
-			use_stream_raw,
-			..
-		} = &cli.command
-		else {
-			panic!("wrong variant")
-		};
-		assert!(use_stream);
-		assert!(!use_stream_raw);
-	}
-
-	#[test]
-	fn parse_snapshot_use_stream_raw_emits_nal_bytes() {
-		let cli = Cli::try_parse_from([
-			"bairelay",
-			"snapshot",
-			"driveway",
-			"--use-stream-raw",
-			"-f",
-			"/tmp/x.h265",
-		])
-		.unwrap();
-		let Command::Snapshot {
-			output,
-			use_stream,
-			use_stream_raw,
-			..
-		} = &cli.command
-		else {
-			panic!("wrong variant")
-		};
-		assert!(!use_stream);
-		assert!(use_stream_raw);
-		assert_eq!(output.as_deref(), Some(std::path::Path::new("/tmp/x.h265")));
-	}
-
-	#[test]
-	fn parse_snapshot_conflicting_stream_flags_errors() {
-		let err = Cli::try_parse_from([
-			"bairelay",
-			"snapshot",
-			"driveway",
-			"--use-stream",
-			"--use-stream-raw",
-			"-f",
-			"/tmp/x",
-		])
-		.unwrap_err();
-		assert!(
-			err.to_string().contains("use-stream"),
-			"expected conflict hint, got: {}",
-			err
-		);
+	fn parse_snapshot_stream_flags() {
+		for (flags, want) in [
+			(&[][..], Some((false, false))),
+			(&["--use-stream"], Some((true, false))),
+			(&["--use-stream-raw"], Some((false, true))),
+			(&["--use-stream", "--use-stream-raw"], None),
+		] {
+			let args = [&["bairelay", "snapshot", "driveway"], flags].concat();
+			let got = Cli::try_parse_from(args).ok().map(|cli| match cli.command {
+				Command::Snapshot {
+					use_stream,
+					use_stream_raw,
+					..
+				} => (use_stream, use_stream_raw),
+				other => panic!("wrong variant: {other:?}"),
+			});
+			assert_eq!(got, want, "{flags:?}");
+		}
 	}
 
 	#[test]
@@ -649,55 +567,27 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_floodlight_read_and_set() {
-		let cli = Cli::try_parse_from(["bairelay", "floodlight", "driveway"]).unwrap();
-		let Command::Floodlight { common, state } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert_eq!(common.camera, "driveway");
-		assert!(state.is_none());
-
-		let cli = Cli::try_parse_from(["bairelay", "floodlight", "driveway", "on"]).unwrap();
-		let Command::Floodlight { state, .. } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert!(matches!(state, Some(FloodlightState::On)));
-	}
-
-	#[test]
-	fn is_oneshot_true_for_new_variants_only() {
-		let cli = Cli::try_parse_from(["bairelay", "reboot", "driveway"]).unwrap();
-		assert!(cli.is_oneshot());
-		let cli = Cli::try_parse_from(["bairelay", "mqtt-rtsp"]).unwrap();
-		assert!(!cli.is_oneshot());
-	}
-
-	#[test]
-	fn parse_pir_read_and_set() {
-		let cli = Cli::try_parse_from(["bairelay", "pir", "driveway"]).unwrap();
-		let Command::Pir { common, state } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert_eq!(common.camera, "driveway");
-		assert!(state.is_none());
-
-		let cli = Cli::try_parse_from(["bairelay", "pir", "driveway", "on"]).unwrap();
-		let Command::Pir { state, .. } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert!(matches!(state, Some(OnOff::On)));
-	}
-
-	#[test]
-	fn parse_status_light_read_and_set() {
-		let cli = Cli::try_parse_from(["bairelay", "status-light", "driveway"]).unwrap();
-		assert!(matches!(cli.command, Command::StatusLight { .. }));
-
-		let cli = Cli::try_parse_from(["bairelay", "status-light", "driveway", "off"]).unwrap();
-		let Command::StatusLight { state, .. } = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert!(matches!(state, Some(OnOff::Off)));
+	fn parse_a_switch_read_and_set() {
+		for command in ["floodlight", "pir", "status-light"] {
+			for (state, want) in [
+				(&[][..], None),
+				(&["on"], Some(true)),
+				(&["off"], Some(false)),
+			] {
+				let args = [&["bairelay", command, "driveway"], state].concat();
+				let (common, on) = match Cli::try_parse_from(args).unwrap().command {
+					Command::Floodlight { common, state } => {
+						(common, state.map(|s| s == FloodlightState::On))
+					}
+					Command::Pir { common, state } | Command::StatusLight { common, state } => {
+						(common, state.map(|s| s == OnOff::On))
+					}
+					other => panic!("{command}: {other:?}"),
+				};
+				assert_eq!(common.camera, "driveway", "{command}");
+				assert_eq!(on, want, "{command} {state:?}");
+			}
+		}
 	}
 
 	#[test]

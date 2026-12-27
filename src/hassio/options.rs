@@ -165,56 +165,28 @@ mod tests {
 	}
 
 	#[test]
-	fn uid_camera_routes_to_uid_field_not_address() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![HassioCamera {
-				name: "Garage".into(),
-				address: None,
-				uid: Some("9527000ABCDEF123".into()),
-				username: "admin".into(),
-				password: "p".into(),
-				idle_disconnect: Some(true),
-			}],
-		};
-		let cfg = build_base_config(&opts, &MqttServiceFlags::default());
-		assert!(cfg.cameras[0].address.is_none());
-		assert_eq!(cfg.cameras[0].uid.as_deref(), Some("9527000ABCDEF123"));
-		crate::config::validate_config(&cfg).expect("uid-only camera validates");
-	}
-
-	#[test]
-	fn empty_address_and_uid_collapse_to_none() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![HassioCamera {
-				name: "Cam".into(),
-				address: Some("".into()),
-				uid: Some("ABC".into()),
-				username: "admin".into(),
-				password: "p".into(),
-				idle_disconnect: Some(true),
-			}],
-		};
-		let cfg = build_base_config(&opts, &MqttServiceFlags::default());
-		assert!(cfg.cameras[0].address.is_none());
-		assert_eq!(cfg.cameras[0].uid.as_deref(), Some("ABC"));
-	}
-
-	#[test]
-	fn no_mqtt_injection_leaves_mqtt_unset() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		};
-		let cfg = build_base_config(&opts, &MqttServiceFlags::default());
-		assert!(
-			cfg.mqtt.is_none(),
-			"mqtt must stay None for overlay to fill in"
-		);
+	fn an_empty_address_or_uid_counts_as_unset() {
+		for (address, uid, want) in [
+			(None, Some("ABC"), (None, Some("ABC"))),
+			(Some(""), Some("ABC"), (None, Some("ABC"))),
+			(Some("192.168.1.50"), Some(""), (Some("192.168.1.50"), None)),
+		] {
+			let opts = HassioOptions {
+				cameras: vec![HassioCamera {
+					name: "Cam".into(),
+					address: address.map(Into::into),
+					uid: uid.map(Into::into),
+					username: "admin".into(),
+					password: "p".into(),
+					idle_disconnect: None,
+				}],
+				..no_cameras()
+			};
+			let cfg = build_base_config(&opts, &MqttServiceFlags::default());
+			let cam = &cfg.cameras[0];
+			let got = (cam.address.as_deref(), cam.uid.as_deref());
+			assert_eq!(got, want, "{address:?} {uid:?}");
+		}
 	}
 
 	#[test]
@@ -238,55 +210,38 @@ mod tests {
 		assert!(m.ca.is_none(), "TLS deferred to overlay");
 	}
 
-	#[test]
-	fn half_set_mqtt_credentials_yields_none() {
-		let opts = HassioOptions {
+	fn no_cameras() -> HassioOptions {
+		HassioOptions {
 			topic_prefix: "bairelay".into(),
 			log_level: "info".into(),
 			cameras: vec![],
-		};
-		let user_only = MqttServiceFlags {
-			host: Some("b.example".into()),
-			port: Some(1883),
-			username: Some("u".into()),
-			password: None,
-			ssl: false,
-		};
-		let cfg = build_base_config(&opts, &user_only);
-		assert!(
-			cfg.mqtt.as_ref().unwrap().credentials.is_none(),
-			"user-only injection collapses to None"
-		);
-
-		let pass_only = MqttServiceFlags {
-			host: Some("b.example".into()),
-			port: Some(1883),
-			username: None,
-			password: Some("p".into()),
-			ssl: false,
-		};
-		let cfg = build_base_config(&opts, &pass_only);
-		assert!(
-			cfg.mqtt.as_ref().unwrap().credentials.is_none(),
-			"password-only injection collapses to None"
-		);
+		}
 	}
 
 	#[test]
-	fn mqtt_port_unset_defaults_to_1883() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		};
-		let mqtt = MqttServiceFlags {
-			host: Some("b.example".into()),
-			port: None,
-			username: None,
-			password: None,
-			ssl: false,
-		};
-		let cfg = build_base_config(&opts, &mqtt);
-		assert_eq!(cfg.mqtt.as_ref().unwrap().port, 1883);
+	fn mqtt_service_gives_port_and_credentials() {
+		for (host, port, username, password, want) in [
+			(None, Some(1883), Some("u"), Some("p"), None),
+			(Some("b"), None, None, None, Some((1883, None))),
+			(Some("b"), Some(8883), Some("u"), None, Some((8883, None))),
+			(Some("b"), Some(8883), None, Some("p"), Some((8883, None))),
+			(
+				Some("b"),
+				Some(8883),
+				Some("u"),
+				Some("p"),
+				Some((8883, Some(("u".to_string(), "p".to_string())))),
+			),
+		] {
+			let flags = MqttServiceFlags {
+				host: host.map(Into::into),
+				port,
+				username: username.map(Into::into),
+				password: password.map(Into::into),
+				ssl: false,
+			};
+			let mqtt = build_base_config(&no_cameras(), &flags).mqtt;
+			assert_eq!(mqtt.map(|m| (m.port, m.credentials)), want, "{flags:?}");
+		}
 	}
 }

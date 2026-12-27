@@ -817,30 +817,52 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_reboot_invokes_driver_and_replies_ok() {
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-reboot", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
-		dispatch_control(
-			ControlCommand::Reboot {
-				camera: "cam-reboot".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		assert_eq!(
-			*fake.calls().reboot.lock().unwrap(),
-			1,
-			"reboot should be invoked exactly once"
-		);
-		assert_eq!(
-			mock.on("bairelay/cam-reboot/control/reboot"),
-			[(b"OK".to_vec(), false)]
-		);
+	async fn dispatch_makes_the_one_camera_call_and_replies_ok() {
+		use bairelay_neolink_core::bc_protocol::FakeCalls;
+		fn sent<T: std::fmt::Debug>(calls: &std::sync::Mutex<T>) -> String {
+			format!("{:?}", calls.lock().unwrap())
+		}
+		type Sent = fn(&FakeCalls) -> String;
+		let camera = "cam".to_string();
+		let rows: [(ControlCommand, Sent, &str); 4] = [
+			(
+				ControlCommand::Reboot {
+					camera: camera.clone(),
+				},
+				|c| sent(&c.reboot),
+				"1",
+			),
+			(
+				ControlCommand::PtzAssign {
+					camera: camera.clone(),
+					preset_id: 1,
+					name: "Home".to_string(),
+				},
+				|c| sent(&c.set_ptz_preset),
+				r#"[(1, "Home")]"#,
+			),
+			(
+				ControlCommand::FloodlightTasks {
+					camera: camera.clone(),
+					state: true,
+				},
+				|c| sent(&c.floodlight_tasks_enable),
+				"[true]",
+			),
+			(
+				ControlCommand::Zoom { camera, level: 0.5 },
+				|c| sent(&c.zoom_to),
+				"[500]",
+			),
+		];
+		for (command, calls, want) in rows {
+			let topic = command.control_topic("bairelay");
+			let (cameras, fake) = test_cameras_with_fake("cam", FakeCameraBuilder::new().build());
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			assert_eq!(calls(fake.calls()), want, "{topic}");
+			assert_eq!(mock.published(), [(topic, b"OK".to_vec(), false)]);
+		}
 	}
 
 	#[tokio::test]
@@ -974,30 +996,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_ptz_assign_invokes_driver_with_id_and_name() {
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-pt", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
-		dispatch_control(
-			ControlCommand::PtzAssign {
-				camera: "cam-pt".to_string(),
-				preset_id: 1,
-				name: "Home".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		assert_eq!(
-			*fake.calls().set_ptz_preset.lock().unwrap(),
-			vec![(1u8, "Home".to_string())]
-		);
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn dispatch_ptz_moves_in_each_direction_then_stops() {
 		for (direction, moved) in [
@@ -1109,49 +1107,44 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_led_and_ir_with_unknown_presence_publish_no_state() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(led_state("close", "open")))
-			.build();
-		let (cameras, fake) = test_cameras_with_fake("cam-unk", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let led = ControlCommand::Led {
-			camera: "cam-unk".to_string(),
+	async fn dispatch_led_and_ir_without_that_light_publish_no_state() {
+		use Presence::{Absent, Present, Unknown};
+		let camera = || "cam".to_string();
+		let led = || ControlCommand::Led {
+			camera: camera(),
 			state: true,
 		};
-		let ir = ControlCommand::Ir {
-			camera: "cam-unk".to_string(),
-			mode: IrMode::Auto,
+		let ir = || ControlCommand::Ir {
+			camera: camera(),
+			mode: IrMode::Off,
 		};
-		dispatch_control(led, &cameras, &mqtt, "bairelay").await;
-		dispatch_control(ir, &cameras, &mqtt, "bairelay").await;
-		assert_eq!(fake.calls().led_light_set.lock().unwrap().len(), 1);
-		assert_eq!(fake.calls().irled_light_set.lock().unwrap().len(), 1);
-		assert!(mock.on("bairelay/cam-unk/status/led").is_empty());
-		assert!(mock.on("bairelay/cam-unk/status/ir").is_empty());
-		let cache = cameras["cam-unk"].status_cache();
-		assert_eq!((cache.led(), cache.ir()), (None, None));
-	}
-
-	#[tokio::test]
-	async fn dispatch_led_on_camera_without_status_led_publishes_no_state() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(led_state("auto", "open")))
-			.build();
-		let (cameras, fake) = test_cameras_with_fake("cam-noled", fake);
-		cameras["cam-noled"].set_capabilities_for_test(crate::capabilities::CameraCapabilities {
-			status_led: Presence::Absent,
-			ir_leds: Presence::Present,
-			..Default::default()
-		});
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::Led {
-			camera: "cam-noled".to_string(),
-			state: false,
-		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-		assert_eq!(fake.calls().led_light_set.lock().unwrap().len(), 1);
-		assert!(mock.on("bairelay/cam-noled/status/led").is_empty());
+		for (command, status_led, ir_leds) in [
+			(led(), Unknown, Unknown),
+			(ir(), Unknown, Unknown),
+			(led(), Absent, Present),
+			(ir(), Present, Absent),
+		] {
+			let row = format!("{command:?} {status_led:?} {ir_leds:?}");
+			let topic = command.control_topic("bairelay");
+			let fake = FakeCameraBuilder::new()
+				.with_ledstate(|| Ok(led_state("close", "open")))
+				.build();
+			let (cameras, fake) = test_cameras_with_fake("cam", fake);
+			cameras["cam"].set_capabilities_for_test(crate::capabilities::CameraCapabilities {
+				status_led,
+				ir_leds,
+				..Default::default()
+			});
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			let calls = fake.calls();
+			let writes = calls.led_light_set.lock().unwrap().len()
+				+ calls.irled_light_set.lock().unwrap().len();
+			assert_eq!(writes, 1, "{row}");
+			assert_eq!(mock.published(), [(topic, b"OK".to_vec(), false)], "{row}");
+			let cache = cameras["cam"].status_cache();
+			assert_eq!((cache.led(), cache.ir()), (None, None), "{row}");
+		}
 	}
 
 	#[tokio::test]
@@ -1196,28 +1189,6 @@ mod tests {
 			[(b"off".to_vec(), true)]
 		);
 		assert_eq!(cameras["cam-led"].status_cache().led(), Some(false));
-	}
-
-	#[tokio::test]
-	async fn dispatch_ir_on_camera_without_ir_leds_publishes_no_state() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(led_state("close", "close")))
-			.build();
-		let (cameras, fake) = test_cameras_with_fake("cam-noir", fake);
-		cameras["cam-noir"].set_capabilities_for_test(crate::capabilities::CameraCapabilities {
-			status_led: Presence::Present,
-			ir_leds: Presence::Absent,
-			..Default::default()
-		});
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::Ir {
-			camera: "cam-noir".to_string(),
-			mode: IrMode::Off,
-		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-		assert_eq!(fake.calls().irled_light_set.lock().unwrap().len(), 1);
-		assert!(mock.on("bairelay/cam-noir/status/ir").is_empty());
-		assert_eq!(cameras["cam-noir"].status_cache().ir(), None);
 	}
 
 	#[tokio::test]
@@ -1267,71 +1238,45 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_floodlight_tasks_invokes_driver() {
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-ft", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::FloodlightTasks {
-				camera: "cam-ft".to_string(),
-				state: true,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert_eq!(
-			*fake.calls().floodlight_tasks_enable.lock().unwrap(),
-			vec![true]
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_zoom_scales_level_to_zoom_to() {
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-zoom", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::Zoom {
-				camera: "cam-zoom".to_string(),
-				level: 0.5,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert_eq!(*fake.calls().zoom_to.lock().unwrap(), vec![500u32]);
-	}
-
-	#[tokio::test]
-	async fn dispatch_query_battery_publishes_xml() {
-		use bairelay_neolink_core::bc::xml::BatteryInfo;
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(|| {
-				Ok(BatteryInfo {
-					battery_percent: 42,
-					..Default::default()
+	async fn dispatch_query_battery_and_pir_publish_xml() {
+		use bairelay_neolink_core::bc::xml::{BatteryInfo, RfAlarmCfg};
+		let camera = || "cam".to_string();
+		for (query, command, says) in [
+			(
+				"battery",
+				ControlCommand::QueryBattery { camera: camera() },
+				"<batteryPercent>42</batteryPercent>",
+			),
+			(
+				"pir",
+				ControlCommand::QueryPir { camera: camera() },
+				"<enable>1</enable>",
+			),
+		] {
+			let fake = FakeCameraBuilder::new()
+				.with_battery_info(|| {
+					Ok(BatteryInfo {
+						battery_percent: 42,
+						..Default::default()
+					})
 				})
-			})
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-qb", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryBattery {
-				camera: "cam-qb".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		let status = mock.on("bairelay/cam-qb/status/battery");
-		let [(xml, false)] = status.as_slice() else {
-			panic!("one publish, not retained: {status:?}");
-		};
-		assert!(str::from_utf8(xml).unwrap().contains("42"));
+				.with_pirstate(|| {
+					Ok(RfAlarmCfg {
+						enable: 1,
+						..Default::default()
+					})
+				})
+				.build();
+			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			let status = mock.on(&format!("bairelay/cam/status/{query}"));
+			let [(xml, false)] = status.as_slice() else {
+				panic!("one publish, not retained: {status:?}");
+			};
+			let xml = str::from_utf8(xml).unwrap();
+			assert!(xml.contains(says), "{xml}");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1434,31 +1379,6 @@ mod tests {
 				"{overlay} {state:?}"
 			);
 		}
-	}
-
-	#[tokio::test]
-	async fn dispatch_query_pir_publishes_xml() {
-		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| {
-				Ok(RfAlarmCfg {
-					enable: 1,
-					..Default::default()
-				})
-			})
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-qpir", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryPir {
-				camera: "cam-qpir".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert_eq!(mock.on("bairelay/cam-qpir/status/pir").len(), 1);
 	}
 
 	#[tokio::test]

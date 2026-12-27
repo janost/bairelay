@@ -90,14 +90,14 @@ mod tests {
 
 	#[test]
 	fn finalize_strips_trailing_crlf_and_returns_value() {
-		assert_eq!(finalize_read_password("hunter2\n").unwrap(), "hunter2");
-		assert_eq!(finalize_read_password("hunter2\r\n").unwrap(), "hunter2");
-		assert_eq!(finalize_read_password("hunter2").unwrap(), "hunter2");
-	}
-
-	#[test]
-	fn finalize_keeps_internal_whitespace() {
-		assert_eq!(finalize_read_password("hun ter2\n").unwrap(), "hun ter2");
+		for (raw, want) in [
+			("hunter2\n", "hunter2"),
+			("hunter2\r\n", "hunter2"),
+			("hunter2", "hunter2"),
+			(" hun ter2 \n", " hun ter2 "),
+		] {
+			assert_eq!(finalize_read_password(raw).unwrap(), want, "{raw:?}");
+		}
 	}
 
 	#[test]

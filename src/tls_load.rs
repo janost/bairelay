@@ -309,35 +309,71 @@ mod mqtt_tls_tests {
 	}
 
 	#[test]
-	fn client_auth_without_ca_is_rejected() {
+	fn mqtt_tls_rejects() {
 		let pki = Pki::generate();
-		let auth = Some((pki.client_cert_pem.as_str(), pki.client_key_pem.as_str()));
-		let err = load_mqtt_tls(None, None, auth)
-			.expect_err("must fail")
-			.to_string();
-		assert!(err.contains("client_auth needs TLS"), "got: {err}");
-	}
-
-	#[test]
-	fn ca_without_certificates_is_rejected() {
-		let pki = Pki::generate();
+		let other_key = Pki::generate().client_key_pem;
 		let dir = tempfile::tempdir().unwrap();
-		let ca = file(&dir, "ca.pem", &pki.client_key_pem); // a key, no cert
-		let err = load_mqtt_tls(None, Some(&ca), None)
-			.expect_err("must fail")
-			.to_string();
-		assert!(err.contains("ca has no certificates"), "got: {err}");
-		assert!(err.contains(&ca), "error names the path: {err}");
-	}
-
-	#[test]
-	fn swapped_client_cert_and_key_are_rejected() {
-		let pki = Pki::generate();
-		let auth = Some((pki.client_key_pem.as_str(), pki.client_cert_pem.as_str()));
-		let err = load_mqtt_tls(None, Some(&pki.ca_pem), auth)
-			.expect_err("must fail")
-			.to_string();
-		assert!(err.contains("has no certificate"), "got: {err}");
+		let key_file = file(&dir, "ca.pem", &pki.client_key_pem);
+		let (ca, cert, key) = (
+			pki.ca_pem.as_str(),
+			pki.client_cert_pem.as_str(),
+			pki.client_key_pem.as_str(),
+		);
+		for (case, tls, ca, client_auth, says) in [
+			(
+				"TLS off",
+				None,
+				None,
+				Some((cert, key)),
+				["client_auth", "needs TLS"],
+			),
+			(
+				"TLS off, with a ca",
+				Some(false),
+				Some(ca),
+				None,
+				["tls = false", "contradicts ca"],
+			),
+			(
+				"a ca file without a certificate",
+				None,
+				Some(&key_file),
+				None,
+				["ca has no certificates", &key_file],
+			),
+			(
+				"a missing ca file",
+				None,
+				Some("/nonexistent/ca.pem"),
+				None,
+				["[mqtt] ca", "/nonexistent/ca.pem"],
+			),
+			(
+				"certificate and key swapped",
+				None,
+				Some(ca),
+				Some((key, cert)),
+				["client_auth certificate", "has no certificate"],
+			),
+			(
+				"a certificate as the key",
+				None,
+				Some(ca),
+				Some((cert, cert)),
+				["client_auth key", "has no private key"],
+			),
+			(
+				"the key of another certificate",
+				None,
+				Some(ca),
+				Some((cert, &other_key)),
+				["client_auth", "don't form a usable pair"],
+			),
+		] {
+			let err = load_mqtt_tls(tls, ca, client_auth).expect_err(case);
+			let err = err.to_string();
+			assert!(says.iter().all(|s| err.contains(s)), "{case}: {err}");
+		}
 	}
 
 	#[test]
@@ -351,31 +387,11 @@ mod mqtt_tls_tests {
 	}
 
 	#[test]
-	fn tls_without_ca_uses_system_trust_store() {
-		let pki = Pki::generate();
-		let store = pki.ca_pem.clone();
-		let tls = load_mqtt_tls_with(Some(true), None, None, || Ok(store))
-			.unwrap()
-			.expect("TLS on");
-		assert_eq!(tls.ca_pem, pki.ca_pem);
-		assert_eq!(tls.client_auth, None);
-	}
-
-	#[test]
 	fn empty_system_trust_store_is_rejected() {
 		let err = load_mqtt_tls_with(Some(true), None, None, || Ok(String::new()))
 			.expect_err("must fail")
 			.to_string();
 		assert!(err.contains("no usable CA certificates"), "got: {err}");
-	}
-
-	#[test]
-	fn tls_false_with_ca_is_rejected() {
-		let pki = Pki::generate();
-		let err = load_mqtt_tls(Some(false), Some(&pki.ca_pem), None)
-			.expect_err("must fail")
-			.to_string();
-		assert!(err.contains("tls = false contradicts ca"), "got: {err}");
 	}
 
 	#[test]
@@ -395,18 +411,11 @@ mod mqtt_tls_tests {
 		let tls = load_mqtt_tls_with(Some(true), None, auth, || Ok(store))
 			.unwrap()
 			.unwrap();
-		assert!(tls.client_auth.is_some());
-	}
-
-	#[test]
-	fn mismatched_client_cert_and_key_are_rejected() {
-		let a = Pki::generate();
-		let b = Pki::generate();
-		let auth = Some((a.client_cert_pem.as_str(), b.client_key_pem.as_str()));
-		let err = load_mqtt_tls(None, Some(&a.ca_pem), auth)
-			.expect_err("must fail")
-			.to_string();
-		assert!(err.contains("don't form a usable pair"), "got: {err}");
+		assert_eq!(tls.ca_pem, pki.ca_pem);
+		assert_eq!(
+			tls.client_auth,
+			Some((pki.client_cert_pem, pki.client_key_pem))
+		);
 	}
 
 	#[test]
@@ -423,17 +432,6 @@ mod mqtt_tls_tests {
 			.to_string();
 		assert!(err.contains("without a -----BEGIN line"), "got: {err}");
 		assert!(!err.contains(&body[..20]), "key text leaked: {err}");
-	}
-
-	#[test]
-	fn missing_file_names_field_and_path() {
-		let err = read_pem_source("[mqtt] ca", "/nonexistent/ca.pem")
-			.expect_err("must fail")
-			.to_string();
-		assert!(
-			err.contains("[mqtt] ca") && err.contains("/nonexistent/ca.pem"),
-			"got: {err}"
-		);
 	}
 }
 
@@ -469,87 +467,45 @@ mod tests {
 	}
 
 	#[test]
-	fn load_server_tls_happy_path_no_client_auth() {
-		let (bundle, _ca) = ca_and_server_bundle();
-		let bundle_file = write_temp_pem(bundle.as_bytes());
-		let res = load_server_tls(
-			bundle_file.path().to_str().unwrap(),
-			TlsClientAuth::None,
-			None,
-		);
-		assert!(res.is_ok(), "load failed: {res:?}");
-	}
-
-	#[test]
-	fn load_server_tls_happy_path_require_client_auth() {
+	fn load_server_tls_accepts_a_bundle_with_and_without_client_auth() {
 		let (bundle, ca) = ca_and_server_bundle();
-		let bundle_file = write_temp_pem(bundle.as_bytes());
-		let ca_file = write_temp_pem(ca.as_bytes());
-		let res = load_server_tls(
-			bundle_file.path().to_str().unwrap(),
-			TlsClientAuth::Require,
-			Some(ca_file.path().to_str().unwrap()),
-		);
-		assert!(res.is_ok(), "load failed: {res:?}");
+		let bundle = write_temp_pem(bundle.as_bytes());
+		let ca = write_temp_pem(ca.as_bytes());
+		for (mode, ca) in [
+			(TlsClientAuth::None, None),
+			(TlsClientAuth::Require, ca.path().to_str()),
+		] {
+			load_server_tls(bundle.path().to_str().unwrap(), mode, ca)
+				.unwrap_or_else(|e| panic!("{mode:?}: {e:#}"));
+		}
 	}
 
 	#[test]
-	fn load_server_tls_missing_cert_file() {
-		let res = load_server_tls("/nonexistent/path.pem", TlsClientAuth::None, None);
-		let err = res.expect_err("must fail").to_string();
-		assert!(err.contains("failed to read TLS cert PEM"), "got: {err}");
-	}
-
-	#[test]
-	fn load_server_tls_pem_without_certificate() {
-		let server_kp = KeyPair::generate().unwrap();
-		let key_only = server_kp.serialize_pem();
-		let f = write_temp_pem(key_only.as_bytes());
-		let res = load_server_tls(f.path().to_str().unwrap(), TlsClientAuth::None, None);
-		let err = res.expect_err("must fail").to_string();
-		assert!(err.contains("no certificate"), "got: {err}");
-	}
-
-	#[test]
-	fn load_server_tls_pem_without_private_key() {
-		let ca_kp = KeyPair::generate().unwrap();
-		let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-		ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-		let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_kp).unwrap();
-		let server_kp = KeyPair::generate().unwrap();
-		let server_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
-		let server = server_params.signed_by(&server_kp, &ca).unwrap();
-
-		let cert_only = server.pem();
-		let f = write_temp_pem(cert_only.as_bytes());
-		let res = load_server_tls(f.path().to_str().unwrap(), TlsClientAuth::None, None);
-		let err = res.expect_err("must fail").to_string();
-		assert!(err.contains("no private key"), "got: {err}");
-	}
-
-	#[test]
-	fn load_server_tls_rejects_multiple_keys_in_bundle() {
-		let (mut bundle, _ca) = ca_and_server_bundle();
-		let stray_kp = KeyPair::generate().unwrap();
-		bundle.push_str(&stray_kp.serialize_pem());
-		let f = write_temp_pem(bundle.as_bytes());
-		let res = load_server_tls(f.path().to_str().unwrap(), TlsClientAuth::None, None);
-		let err = res.expect_err("must fail").to_string();
-		assert!(err.contains("more than one private key"), "got: {err}");
-	}
-
-	#[test]
-	fn load_server_tls_client_ca_empty() {
+	fn server_tls_rejects() {
 		let (bundle, _ca) = ca_and_server_bundle();
-		let bundle_file = write_temp_pem(bundle.as_bytes());
-		let empty = write_temp_pem(b"# nothing here\n");
-		let res = load_server_tls(
-			bundle_file.path().to_str().unwrap(),
-			TlsClientAuth::Request,
-			Some(empty.path().to_str().unwrap()),
-		);
-		let err = res.expect_err("must fail").to_string();
-		assert!(err.contains("no certificates"), "got: {err}");
+		let (cert, key) = bundle.split_at(bundle.find("-----BEGIN PRIVATE KEY").unwrap());
+		let two_keys = format!("{bundle}{}", KeyPair::generate().unwrap().serialize_pem());
+		for (pem, says) in [
+			(key, "no certificate"),
+			(cert, "no private key"),
+			(&two_keys, "more than one private key"),
+		] {
+			let file = write_temp_pem(pem.as_bytes());
+			let path = file.path().to_str().unwrap();
+			let err = load_server_tls(path, TlsClientAuth::None, None).unwrap_err();
+			let err = err.to_string();
+			assert!(err.contains(says) && err.contains(path), "{says}: {err}");
+		}
+		let missing = load_server_tls("/nonexistent/path.pem", TlsClientAuth::None, None);
+		let err = missing.unwrap_err().to_string();
+		assert!(err.contains("/nonexistent/path.pem"), "{err}");
+
+		let file = write_temp_pem(bundle.as_bytes());
+		let ca = write_temp_pem(b"# nothing here\n");
+		let ca = ca.path().to_str().unwrap();
+		let path = file.path().to_str().unwrap();
+		let err = load_server_tls(path, TlsClientAuth::Request, Some(ca)).unwrap_err();
+		let err = err.to_string();
+		assert!(err.contains("no certificates") && err.contains(ca), "{err}");
 	}
 }

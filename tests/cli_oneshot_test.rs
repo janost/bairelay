@@ -48,6 +48,33 @@ fn snapshot_json_without_output_exits_2() {
 }
 
 #[test]
+fn a_refused_connect_exits_4() {
+	// Bound without listening: it refuses, and nobody else gets the port.
+	let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+	refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+	let dir = tempfile::tempdir().unwrap();
+	let config = dir.path().join("config.toml");
+	let camera = format!(
+		"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{}'",
+		refusing.local_addr().unwrap()
+	);
+	std::fs::write(&config, camera).unwrap();
+	for command in [
+		&["battery", "cam0"][..],
+		&["snapshot", "cam0", "--use-stream-raw"],
+	] {
+		Command::cargo_bin("bairelay")
+			.unwrap()
+			.arg("-c")
+			.arg(&config)
+			.args(command)
+			.assert()
+			.code(4)
+			.stderr(predicate::str::contains("connect failed"));
+	}
+}
+
+#[test]
 fn help_lists_all_oneshot_subcommands() {
 	Command::cargo_bin("bairelay")
 		.unwrap()

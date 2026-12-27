@@ -81,37 +81,17 @@ mod tests {
 				})
 			})
 			.build();
-		let outcome = run(&*fake).await.unwrap();
-		let Outcome::Battery {
-			percent, low_power, ..
-		} = outcome
-		else {
-			panic!("wrong variant");
-		};
-		assert_eq!(percent, 100);
-		assert!(low_power);
-	}
-
-	#[tokio::test]
-	async fn battery_missing_temperature_and_adapter_are_none() {
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(|| {
-				Ok(BatteryInfo {
-					battery_percent: 50,
-					..Default::default()
-				})
-			})
-			.build();
-		let Outcome::Battery {
-			temperature_c,
-			adapter_status,
-			..
-		} = run(&*fake).await.unwrap()
-		else {
-			panic!("wrong variant");
-		};
-		assert_eq!(temperature_c, None);
-		assert_eq!(adapter_status, None);
+		assert_eq!(
+			run(&*fake).await.unwrap(),
+			Outcome::Battery {
+				percent: 100,
+				voltage_mv: 4200,
+				charge_status: "none".into(),
+				low_power: true,
+				temperature_c: None,
+				adapter_status: None,
+			}
+		);
 	}
 
 	#[tokio::test(start_paused = true)]

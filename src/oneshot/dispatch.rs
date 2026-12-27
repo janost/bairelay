@@ -133,14 +133,14 @@ pub async fn dispatch_oneshot(
 mod tests {
 
 	use super::*;
-	use crate::cli::{
-		OneShotArgs, PtzCommand, PtzDirection, ServiceAction, ServiceName, UserAction,
-	};
+	use crate::cli::OneShotArgs;
 	use bairelay_neolink_core::bc::xml::{
-		BatteryInfo, HttpPort, HttpsPort, LedState, OnvifPort, PtzPreset, RfAlarmCfg, RtmpPort,
-		RtspPort, ServerPort, UserList, VersionInfo,
+		AbilityInfo, BatteryInfo, FloodlightStatus, FloodlightStatusList, HttpPort, HttpsPort,
+		LedState, OnvifPort, Preset, PresetList, PtzPreset, RfAlarmCfg, RtmpPort, RtspPort,
+		ServerPort, User, UserList, VersionInfo,
 	};
-	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use bairelay_neolink_core::bc_protocol::{FakeCalls, FakeCamera, FakeCameraBuilder};
+	use std::sync::Arc;
 
 	fn args() -> OneShotArgs {
 		OneShotArgs {
@@ -148,78 +148,184 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_reboot_runs_reboot_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let out = dispatch_oneshot(&*fake, &Command::Reboot(args()), false)
-			.await
-			.unwrap();
-		assert_eq!(out, Outcome::Reboot);
-		assert_eq!(*fake.calls().reboot.lock().unwrap(), 1);
-	}
-
-	#[tokio::test]
-	async fn dispatch_battery_runs_battery_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(|| {
-				Ok(BatteryInfo {
-					battery_percent: 50,
-					voltage: 3800,
-					charge_status: "none".into(),
-					low_power: 0,
+	async fn fake_with_every_reply() -> Arc<FakeCamera> {
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		tx.send(FloodlightStatusList {
+			floodlight_status_list: vec![FloodlightStatus {
+				channel_id: 0,
+				status: 1,
+			}],
+			..Default::default()
+		})
+		.await
+		.unwrap();
+		FakeCameraBuilder::new()
+			.with_abilityinfo(|| {
+				Ok(AbilityInfo {
+					username: "admin".into(),
 					..Default::default()
 				})
 			})
-			.build();
-		let out = dispatch_oneshot(&*fake, &Command::Battery(args()), false)
-			.await
-			.unwrap();
-		match out {
-			Outcome::Battery { percent, .. } => assert_eq!(percent, 50),
-			other => panic!("unexpected: {other:?}"),
+			.with_battery_info(|| {
+				Ok(BatteryInfo {
+					battery_percent: 50,
+					..Default::default()
+				})
+			})
+			.with_floodlight_stream(rx)
+			.with_ha_cfg(|| Ok(None))
+			.with_ledstate(|| {
+				Ok(LedState {
+					light_state: "open".into(),
+					..Default::default()
+				})
+			})
+			.with_pirstate(|| {
+				Ok(RfAlarmCfg {
+					enable: 1,
+					..Default::default()
+				})
+			})
+			.with_ptz_preset(|| {
+				let deck = Preset {
+					id: 5,
+					name: Some("deck".into()),
+					..Default::default()
+				};
+				Ok(PtzPreset {
+					preset_list: PresetList { preset: vec![deck] },
+					..Default::default()
+				})
+			})
+			.with_serverport(|| Ok(ServerPort::default()))
+			.with_http(|| {
+				Ok(HttpPort {
+					port: 80,
+					..Default::default()
+				})
+			})
+			.with_https(|| Ok(HttpsPort::default()))
+			.with_rtmp(|| Ok(RtmpPort::default()))
+			.with_rtsp(|| Ok(RtspPort::default()))
+			.with_onvif(|| Ok(OnvifPort::default()))
+			.with_users(|| {
+				let alice = User {
+					user_name: "alice".into(),
+					..Default::default()
+				};
+				Ok(UserList {
+					user_list: Some(vec![alice]),
+					..Default::default()
+				})
+			})
+			.with_version(|| {
+				Ok(VersionInfo {
+					model: Some("Argus".into()),
+					..Default::default()
+				})
+			})
+			.build()
+	}
+
+	async fn run_line(cam: &FakeCamera, line: &str) -> Outcome {
+		use clap::Parser;
+		let args = std::iter::once("bairelay").chain(line.split(' '));
+		let cli = crate::cli::Cli::try_parse_from(args).unwrap();
+		dispatch_oneshot(cam, &cli.command, false).await.unwrap()
+	}
+
+	#[tokio::test]
+	async fn dispatch_answers_each_command() {
+		let deck = r#"Presets { presets: [Preset { id: 5, name: Some("deck")"#;
+		for (line, outcome) in [
+			("reboot cam1", "Reboot"),
+			("siren cam1", "Siren"),
+			("set-time cam1", "SetTime {"),
+			("battery cam1", "Battery { percent: 50"),
+			("version cam1", r#"Version { model: "Argus""#),
+			("abilities cam1", r#"Abilities { username: "admin""#),
+			("webhook cam1", "Webhook { supported: false"),
+			("floodlight cam1", "Floodlight { state: true"),
+			("pir cam1", "Pir { enable: true"),
+			("status-light cam1", "StatusLight { state: true"),
+			("presets cam1", deck),
+			("ptz cam1", deck),
+			("ptz cam1 preset", deck),
+			("services cam1", "ServiceList {"),
+			(
+				"services cam1 http",
+				r#"Service { service: "http", port: 80"#,
+			),
+			(
+				"users cam1",
+				r#"UsersList { users: [UserInfo { name: "alice""#,
+			),
+		] {
+			let fake = fake_with_every_reply().await;
+			let got = format!("{:?}", run_line(&fake, line).await);
+			assert!(got.starts_with(outcome), "{line}: {got}");
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_version_runs_version_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_version(|| Ok(VersionInfo::default()))
-			.build();
-		let out = dispatch_oneshot(&*fake, &Command::Version(args()), false)
-			.await
-			.unwrap();
-		assert!(matches!(out, Outcome::Version { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_siren_runs_siren_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let out = dispatch_oneshot(&*fake, &Command::Siren(args()), false)
-			.await
-			.unwrap();
-		assert_eq!(out, Outcome::Siren);
-		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
-	}
-
-	#[tokio::test]
-	async fn dispatch_presets_runs_presets_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_ptz_preset(|| Ok(PtzPreset::default()))
-			.build();
-		let out = dispatch_oneshot(&*fake, &Command::Presets(args()), false)
-			.await
-			.unwrap();
-		assert!(matches!(out, Outcome::Presets { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_set_time_runs_set_time_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let out = dispatch_oneshot(&*fake, &Command::SetTime(args()), false)
-			.await
-			.unwrap();
-		assert!(matches!(out, Outcome::SetTime { .. }));
-		assert_eq!(fake.calls().set_time.lock().unwrap().len(), 1);
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_sends_each_change_to_the_camera() {
+		fn sent<T: std::fmt::Debug>(calls: &std::sync::Mutex<T>) -> String {
+			format!("{:?}", calls.lock().unwrap())
+		}
+		type Sent = fn(&FakeCalls) -> String;
+		let rows: [(&str, Sent, &str); 14] = [
+			("reboot cam1", |c| sent(&c.reboot), "1"),
+			("siren cam1", |c| sent(&c.siren), "1"),
+			(
+				"set-time cam1",
+				|c| c.set_time.lock().unwrap().len().to_string(),
+				"1",
+			),
+			(
+				"floodlight cam1 on",
+				|c| sent(&c.set_floodlight_manual),
+				"[(true, 30)]",
+			),
+			(
+				"floodlight cam1 off",
+				|c| sent(&c.set_floodlight_manual),
+				"[(false, 30)]",
+			),
+			("pir cam1 on", |c| sent(&c.pir_set), "[true]"),
+			("pir cam1 off", |c| sent(&c.pir_set), "[false]"),
+			(
+				"status-light cam1 off",
+				|c| sent(&c.led_light_set),
+				"[false]",
+			),
+			("ptz cam1 preset 3", |c| sent(&c.moveto_ptz_preset), "[3]"),
+			(
+				"ptz cam1 assign 1 spot",
+				|c| sent(&c.set_ptz_preset),
+				r#"[(1, "spot")]"#,
+			),
+			(
+				"ptz cam1 control 1 up 5",
+				|c| sent(&c.send_ptz),
+				"[(Up, 5.0), (Stop, 5.0)]",
+			),
+			("ptz cam1 zoom 1.5", |c| sent(&c.zoom_to), "[1500]"),
+			(
+				"services cam1 http on",
+				|c| sent(&c.set_http),
+				"[(Some(true), None)]",
+			),
+			(
+				"users cam1 delete alice",
+				|c| sent(&c.delete_user),
+				r#"["alice"]"#,
+			),
+		];
+		for (line, calls, want) in rows {
+			let fake = fake_with_every_reply().await;
+			run_line(&fake, line).await;
+			assert_eq!(calls(fake.calls()), want, "{line}");
+		}
 	}
 
 	#[tokio::test]
@@ -258,284 +364,6 @@ mod tests {
 		assert!(format!("{err:#}").contains("use-stream-raw requires a concrete BcCamera"));
 	}
 
-	#[tokio::test]
-	async fn dispatch_floodlight_read_runs_read_branch() {
-		use bairelay_neolink_core::bc::xml::{FloodlightStatus, FloodlightStatusList};
-		let (tx, rx) = tokio::sync::mpsc::channel(1);
-		tx.send(FloodlightStatusList {
-			floodlight_status_list: vec![FloodlightStatus {
-				channel_id: 0,
-				status: 1,
-			}],
-			..Default::default()
-		})
-		.await
-		.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let cmd = Command::Floodlight {
-			common: args(),
-			state: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::Floodlight { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_floodlight_on_runs_set_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let cmd = Command::Floodlight {
-			common: args(),
-			state: Some(FloodlightState::On),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().set_floodlight_manual.lock().unwrap().len(), 1);
-	}
-
-	#[tokio::test]
-	async fn dispatch_pir_read_runs_read_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| {
-				Ok(RfAlarmCfg {
-					enable: 1,
-					..Default::default()
-				})
-			})
-			.build();
-		let cmd = Command::Pir {
-			common: args(),
-			state: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::Pir { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_pir_set_runs_set_branch() {
-		// `pir::run` reads the state back after the write.
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| {
-				Ok(RfAlarmCfg {
-					enable: 1,
-					..Default::default()
-				})
-			})
-			.build();
-		let cmd = Command::Pir {
-			common: args(),
-			state: Some(OnOff::On),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![true]);
-	}
-
-	#[tokio::test]
-	async fn dispatch_webhook_runs_read_branch() {
-		let fake = FakeCameraBuilder::new().with_ha_cfg(|| Ok(None)).build();
-		let out = dispatch_oneshot(&*fake, &Command::Webhook(args()), false)
-			.await
-			.unwrap();
-		assert!(matches!(
-			out,
-			Outcome::Webhook {
-				supported: false,
-				..
-			}
-		));
-	}
-
-	#[tokio::test]
-	async fn dispatch_status_light_read_runs_read_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(LedState::default()))
-			.build();
-		let cmd = Command::StatusLight {
-			common: args(),
-			state: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::StatusLight { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_status_light_set_runs_set_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(LedState::default()))
-			.build();
-		let cmd = Command::StatusLight {
-			common: args(),
-			state: Some(OnOff::Off),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(!fake.calls().led_light_set.lock().unwrap().is_empty());
-	}
-
-	#[tokio::test]
-	async fn dispatch_ptz_preset_runs_preset_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_ptz_preset(|| Ok(PtzPreset::default()))
-			.build();
-		let cmd = Command::Ptz {
-			common: args(),
-			cmd: Some(PtzCommand::Preset { preset_id: None }),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn dispatch_ptz_assign_runs_assign_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let cmd = Command::Ptz {
-			common: args(),
-			cmd: Some(PtzCommand::Assign {
-				preset_id: 1,
-				name: "spot".into(),
-			}),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().set_ptz_preset.lock().unwrap().len(), 1);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn dispatch_ptz_control_runs_send_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let cmd = Command::Ptz {
-			common: args(),
-			cmd: Some(PtzCommand::Control {
-				amount: 1,
-				direction: PtzDirection::Up,
-				speed: Some(32),
-			}),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().send_ptz.lock().unwrap().len(), 2);
-	}
-
-	#[tokio::test]
-	async fn dispatch_ptz_zoom_runs_zoom_branch() {
-		let fake = FakeCameraBuilder::new().build();
-		let cmd = Command::Ptz {
-			common: args(),
-			cmd: Some(PtzCommand::Zoom { amount: 1500.0 }),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().zoom_to.lock().unwrap().len(), 1);
-	}
-
-	#[tokio::test]
-	async fn dispatch_services_none_runs_run_all_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_serverport(|| Ok(ServerPort::default()))
-			.with_http(|| Ok(HttpPort::default()))
-			.with_https(|| Ok(HttpsPort::default()))
-			.with_rtsp(|| Ok(RtspPort::default()))
-			.with_rtmp(|| Ok(RtmpPort::default()))
-			.with_onvif(|| Ok(OnvifPort::default()))
-			.build();
-		let cmd = Command::Services {
-			common: args(),
-			service: None,
-			action: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::ServiceList { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_services_some_runs_single_service_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_http(|| Ok(HttpPort::default()))
-			.build();
-		let cmd = Command::Services {
-			common: args(),
-			service: Some(ServiceName::Http),
-			action: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::Service { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_services_with_action_runs_set_path() {
-		let fake = FakeCameraBuilder::new()
-			.with_http(|| Ok(HttpPort::default()))
-			.build();
-		let cmd = Command::Services {
-			common: args(),
-			service: Some(ServiceName::Http),
-			action: Some(ServiceAction::On),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().set_http.lock().unwrap().len(), 1);
-	}
-
-	#[tokio::test]
-	async fn dispatch_abilities_runs_abilities_branch() {
-		use bairelay_neolink_core::bc::xml::{AbilityInfo, AbilityInfoSubModule, AbilityInfoToken};
-		let fake = FakeCameraBuilder::new()
-			.with_abilityinfo(|| {
-				Ok(AbilityInfo {
-					username: "admin".into(),
-					system: Some(AbilityInfoToken {
-						sub_module: vec![AbilityInfoSubModule {
-							channel_id: Some(0),
-							ability_value: "reboot_rw".into(),
-						}],
-					}),
-					..Default::default()
-				})
-			})
-			.build();
-		let out = dispatch_oneshot(&*fake, &Command::Abilities(args()), false)
-			.await
-			.unwrap();
-		match out {
-			Outcome::Abilities {
-				username, entries, ..
-			} => {
-				assert_eq!(username, "admin");
-				assert_eq!(entries.len(), 1);
-			}
-			other => panic!("unexpected: {other:?}"),
-		}
-	}
-
-	#[tokio::test]
-	async fn dispatch_users_list_runs_users_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_users(|| Ok(UserList::default()))
-			.build();
-		let cmd = Command::Users {
-			common: args(),
-			action: None,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::UsersList { .. }));
-	}
-
-	#[tokio::test]
-	async fn dispatch_users_delete_runs_delete_branch() {
-		let fake = FakeCameraBuilder::new()
-			.with_users(|| {
-				Ok(UserList {
-					version: "1.1".into(),
-					user_list: Some(vec![bairelay_neolink_core::bc::xml::User {
-						user_name: "alice".into(),
-						user_level: 1,
-						..Default::default()
-					}]),
-				})
-			})
-			.build();
-		let cmd = Command::Users {
-			common: args(),
-			action: Some(UserAction::Delete {
-				name: "alice".into(),
-			}),
-		};
-		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert_eq!(fake.calls().delete_user.lock().unwrap().len(), 1);
-	}
-
 	#[test]
 	fn snapshot_json_preflight_allows_snapshot_with_output() {
 		let cmd = Command::Snapshot {
@@ -559,20 +387,11 @@ mod tests {
 	}
 
 	#[test]
-	fn find_camera_config_returns_clone_when_present() {
-		use crate::config::test_helpers::minimal_camera_config;
-		let mut cfg = crate::config::Config::default();
-		cfg.cameras.push(minimal_camera_config("cam-a"));
-		cfg.cameras.push(minimal_camera_config("cam-b"));
-		let got = find_camera_config(&cfg, "cam-b").unwrap();
-		assert_eq!(got.name, "cam-b");
-	}
-
-	#[test]
-	fn find_camera_config_errors_when_name_missing() {
-		let cfg = crate::config::Config::default();
-		let err = find_camera_config(&cfg, "nope").unwrap_err();
-		assert!(format!("{err:#}").contains("not found in config"));
+	fn find_camera_config_goes_by_name() {
+		let cfg = crate::config::test_helpers::two_camera_config();
+		assert_eq!(find_camera_config(&cfg, "cam2").unwrap().name, "cam2");
+		let err = find_camera_config(&cfg, "cam3").unwrap_err();
+		assert!(err.is::<UsageError>(), "{err:#}");
 	}
 
 	#[tokio::test]

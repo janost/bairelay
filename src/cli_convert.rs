@@ -141,14 +141,6 @@ mod tests {
 	}
 
 	#[test]
-	fn ptz_cmd_or_list_defaults_to_preset_list() {
-		match ptz_cmd_or_list(&None) {
-			cli::PtzCommand::Preset { preset_id: None } => {}
-			other => panic!("expected Preset{{None}}, got {other:?}"),
-		}
-	}
-
-	#[test]
 	fn ptz_direction_to_core_maps_every_variant() {
 		use bairelay_neolink_core::bc_protocol::Direction;
 		assert!(matches!(
@@ -203,19 +195,12 @@ mod tests {
 	}
 
 	#[test]
-	fn clone_service_action_defaults_to_get_when_absent() {
-		use oneshot::services::Action;
-		assert!(matches!(clone_service_action(&None), Action::Get));
-	}
-
-	#[test]
 	fn clone_service_action_maps_each_variant() {
 		use cli::{OnOff, ServiceAction};
 		use oneshot::services::Action;
-		assert!(matches!(
-			clone_service_action(&Some(ServiceAction::Get)),
-			Action::Get
-		));
+		for get in [None, Some(ServiceAction::Get)] {
+			assert!(matches!(clone_service_action(&get), Action::Get), "{get:?}");
+		}
 		assert!(matches!(
 			clone_service_action(&Some(ServiceAction::On)),
 			Action::On
@@ -253,22 +238,13 @@ mod tests {
 	}
 
 	#[test]
-	fn clone_user_action_defaults_to_list_when_absent() {
-		use oneshot::users::Action;
-		assert!(matches!(
-			clone_user_action(&None).expect("ok"),
-			Action::List
-		));
-	}
-
-	#[test]
 	fn clone_user_action_maps_each_variant() {
 		use cli::{UserAction, UserTypeArg};
 		use oneshot::users::{Action, UserType};
-		assert!(matches!(
-			clone_user_action(&Some(UserAction::List)).expect("ok"),
-			Action::List
-		));
+		for list in [None, Some(UserAction::List)] {
+			let action = clone_user_action(&list).unwrap();
+			assert!(matches!(action, Action::List), "{list:?}");
+		}
 		let add = clone_user_action(&Some(UserAction::Add {
 			name: "bob".into(),
 			password: Some("pw".into()),

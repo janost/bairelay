@@ -219,88 +219,79 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn run_get_http_returns_current_state() {
-		let fake = all_enabled_fake();
-		let outcome = run(&*fake, Service::Http, Action::Get).await.unwrap();
-		assert_eq!(
-			outcome,
-			Outcome::Service {
-				service: "http".into(),
-				port: 80,
-				enabled: Some(true),
+	async fn set_actions_reach_their_service() {
+		use bairelay_neolink_core::bc_protocol::FakeCalls;
+		type SetCalls = fn(&FakeCalls) -> &std::sync::Mutex<Vec<(Option<bool>, Option<u32>)>>;
+		let logs: [(&str, SetCalls); 6] = [
+			("baichuan", |c| &c.set_serverport),
+			("http", |c| &c.set_http),
+			("https", |c| &c.set_https),
+			("rtmp", |c| &c.set_rtmp),
+			("rtsp", |c| &c.set_rtsp),
+			("onvif", |c| &c.set_onvif),
+		];
+		let set = |port, enabled| Action::Set { port, enabled };
+		for (service, action, sent, port, enabled) in [
+			(Service::Http, Action::Get, None, 80, true),
+			(
+				Service::Baichuan,
+				Action::On,
+				Some((Some(true), None)),
+				9000,
+				true,
+			),
+			(
+				Service::Http,
+				Action::On,
+				Some((Some(true), None)),
+				80,
+				true,
+			),
+			(
+				Service::Https,
+				Action::Off,
+				Some((Some(false), None)),
+				443,
+				false,
+			),
+			(
+				Service::Rtmp,
+				set(1936, false),
+				Some((Some(false), Some(1936))),
+				1935,
+				true,
+			),
+			(
+				Service::Rtsp,
+				Action::Port(8554),
+				Some((None, Some(8554))),
+				554,
+				true,
+			),
+			(
+				Service::Onvif,
+				set(8001, true),
+				Some((Some(true), Some(8001))),
+				8000,
+				true,
+			),
+		] {
+			let fake = all_enabled_fake();
+			// The fake keeps its state, so the outcome shows what was read back.
+			assert_eq!(
+				run(&*fake, service, action).await.unwrap(),
+				Outcome::Service {
+					service: service.label().into(),
+					port,
+					enabled: Some(enabled),
+				}
+			);
+			for (name, log) in logs {
+				let want = sent.filter(|_| name == service.label());
+				let got = log(fake.calls()).lock().unwrap();
+				assert_eq!(*got, Vec::from_iter(want), "{service:?}: set {name}");
 			}
-		);
-	}
-
-	#[tokio::test]
-	async fn run_on_baichuan_records_set_call() {
-		let fake = all_enabled_fake();
-		let _ = run(&*fake, Service::Baichuan, Action::On).await.unwrap();
-		assert_eq!(
-			*fake.calls().set_serverport.lock().unwrap(),
-			vec![(Some(true), None)]
-		);
-	}
-
-	#[tokio::test]
-	async fn run_off_https_records_set_call() {
-		let fake = all_enabled_fake();
-		let _ = run(&*fake, Service::Https, Action::Off).await.unwrap();
-		assert_eq!(
-			*fake.calls().set_https.lock().unwrap(),
-			vec![(Some(false), None)]
-		);
-	}
-
-	#[tokio::test]
-	async fn run_port_rtsp_records_set_call() {
-		let fake = all_enabled_fake();
-		let _ = run(&*fake, Service::Rtsp, Action::Port(8554))
-			.await
-			.unwrap();
-		assert_eq!(
-			*fake.calls().set_rtsp.lock().unwrap(),
-			vec![(None, Some(8554))]
-		);
-	}
-
-	#[tokio::test]
-	async fn run_set_rtmp_records_both_args() {
-		let fake = all_enabled_fake();
-		let _ = run(
-			&*fake,
-			Service::Rtmp,
-			Action::Set {
-				port: 1935,
-				enabled: false,
-			},
-		)
-		.await
-		.unwrap();
-		assert_eq!(
-			*fake.calls().set_rtmp.lock().unwrap(),
-			vec![(Some(false), Some(1935))]
-		);
-	}
-
-	#[tokio::test]
-	async fn run_onvif_set_records_call() {
-		let fake = all_enabled_fake();
-		let _ = run(&*fake, Service::Onvif, Action::On).await.unwrap();
-		assert_eq!(
-			*fake.calls().set_onvif.lock().unwrap(),
-			vec![(Some(true), None)]
-		);
-	}
-
-	#[tokio::test]
-	async fn run_http_set_records_call() {
-		let fake = all_enabled_fake();
-		let _ = run(&*fake, Service::Http, Action::On).await.unwrap();
-		assert_eq!(
-			*fake.calls().set_http.lock().unwrap(),
-			vec![(Some(true), None)]
-		);
+		}
 	}
 
 	#[tokio::test]
@@ -357,28 +348,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_port_zero_is_usage_error() {
-		let fake = all_enabled_fake();
-		let err = run(&*fake, Service::Http, Action::Port(0))
-			.await
-			.expect_err("port 0 must be rejected");
-		assert!(format!("{err:#}").contains("port 0 is not valid"));
-		assert!(fake.calls().set_http.lock().unwrap().is_empty());
-	}
-
-	#[tokio::test]
-	async fn run_set_with_port_zero_is_usage_error() {
-		let fake = all_enabled_fake();
-		let err = run(
-			&*fake,
-			Service::Rtsp,
-			Action::Set {
-				port: 0,
-				enabled: true,
-			},
-		)
-		.await
-		.expect_err("port 0 must be rejected");
-		assert!(format!("{err:#}").contains("port 0 is not valid"));
-		assert!(fake.calls().set_rtsp.lock().unwrap().is_empty());
+		let set = Action::Set {
+			port: 0,
+			enabled: true,
+		};
+		for action in [Action::Port(0), set] {
+			let fake = all_enabled_fake();
+			let err = run(&*fake, Service::Http, action).await.unwrap_err();
+			assert!(err.is::<UsageError>(), "{err:#}");
+			assert!(fake.calls().set_http.lock().unwrap().is_empty());
+		}
 	}
 }

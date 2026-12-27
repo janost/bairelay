@@ -2193,23 +2193,9 @@ preview_overlay = false
 			.unwrap_or(0)
 	}
 
-	fn auth_fixture(
-		tag: &str,
-		account: &str,
-		auth_json: &str,
-	) -> (std::path::PathBuf, std::path::PathBuf) {
-		let dir =
-			std::env::temp_dir().join(format!("bairelay-cfgauth-{}-{tag}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		std::fs::write(dir.join(CLOUD_AUTH_FILE), auth_json).unwrap();
-		let cfg_path = dir.join("config.toml");
-		let _ = &account;
-		(cfg_path, dir)
-	}
-
-	fn cloud_config(account: &str) -> Config {
+	fn cloud_config() -> Config {
 		let mut config = Config {
-			cloud_account: Some(account.into()),
+			cloud_account: Some("owner@example.com".into()),
 			..Config::default()
 		};
 		let cloud = CameraConfig {
@@ -2305,55 +2291,40 @@ preview_overlay = false
 	}
 
 	#[test]
-	fn apply_cloud_auth_attaches_valid_token_to_cloud_cameras_only() {
-		let json = format!(
-			r#"{{"account":"owner@example.com","mfa_trust_token":"TT","expiry_unix_s":{}}}"#,
-			now_s() + 30 * 86_400
-		);
-		let (cfg_path, dir) = auth_fixture("valid", "owner@example.com", &json);
-		let mut config = cloud_config("owner@example.com");
-		apply_cloud_auth(&mut config, &cfg_path);
-		assert_eq!(
-			config.cameras[0].cloud_mfa_trust_token.as_deref(),
-			Some("TT")
-		);
-		assert_eq!(config.cameras[1].cloud_mfa_trust_token, None);
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	fn apply_cloud_auth_ignores_expired_token() {
-		let json = format!(
-			r#"{{"account":"owner@example.com","mfa_trust_token":"TT","expiry_unix_s":{}}}"#,
-			now_s() - 10
-		);
-		let (cfg_path, dir) = auth_fixture("expired", "owner@example.com", &json);
-		let mut config = cloud_config("owner@example.com");
-		apply_cloud_auth(&mut config, &cfg_path);
-		assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	fn apply_cloud_auth_ignores_account_mismatch() {
-		let json = format!(
-			r#"{{"account":"someone-else@example.com","mfa_trust_token":"TT","expiry_unix_s":{}}}"#,
-			now_s() + 30 * 86_400
-		);
-		let (cfg_path, dir) = auth_fixture("mismatch", "owner@example.com", &json);
-		let mut config = cloud_config("owner@example.com");
-		apply_cloud_auth(&mut config, &cfg_path);
-		assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	fn apply_cloud_auth_ignores_malformed_json() {
-		let (cfg_path, dir) = auth_fixture("malformed", "owner@example.com", "{not valid json");
-		let mut config = cloud_config("owner@example.com");
-		apply_cloud_auth(&mut config, &cfg_path);
-		assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
-		let _ = std::fs::remove_dir_all(&dir);
+	fn apply_cloud_auth_attaches_a_valid_token_to_cloud_cameras_only() {
+		let auth = |account: &str, expires_in: i64| {
+			let expiry_unix_s = now_s() + expires_in;
+			serde_json::json!({
+				"account": account,
+				"mfa_trust_token": "TT",
+				"refresh_token": "RT",
+				"expiry_unix_s": expiry_unix_s,
+			})
+			.to_string()
+		};
+		for (case, file, attached) in [
+			("valid", auth("owner@example.com", 86_400), true),
+			("expired", auth("owner@example.com", -10), false),
+			("other account", auth("other@example.com", 86_400), false),
+			("not JSON", "{".into(), false),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join(CLOUD_AUTH_FILE), file).unwrap();
+			let mut config = cloud_config();
+			apply_cloud_auth(&mut config, &dir.path().join("config.toml"));
+			let tokens = config.cameras.iter().map(|c| {
+				(
+					c.cloud_mfa_trust_token.as_deref(),
+					c.cloud_refresh_token.as_deref(),
+				)
+			});
+			let cloud = if attached {
+				(Some("TT"), Some("RT"))
+			} else {
+				(None, None)
+			};
+			assert!(tokens.eq([cloud, (None, None)]), "{case}");
+		}
 	}
 
 	#[test]
@@ -2365,7 +2336,7 @@ preview_overlay = false
 				// A read error on every system, also for root.
 				std::fs::create_dir(&auth_path).unwrap();
 			}
-			let mut config = cloud_config("owner@example.com");
+			let mut config = cloud_config();
 			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 			apply_cloud_auth(&mut config, &dir.path().join("config.toml"));
 			let out = logs.text();
