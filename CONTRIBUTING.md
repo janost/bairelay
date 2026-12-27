@@ -11,7 +11,7 @@ cargo build
 cargo test
 ```
 
-That's it for the read-only contributor experience. No GStreamer, no OpenSSL, no system MQTT library — `cargo build` produces a single static binary.
+That's it for the read-only contributor experience. No GStreamer, no OpenSSL, no system MQTT library.
 
 ## Prerequisites
 

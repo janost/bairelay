@@ -43,7 +43,7 @@ Bairelay's primary design target is **Reolink battery cameras** — the Argus 3 
 
 Bairelay is best thought of as a **continuation of Neolink** rather than a fork. Neolink's use case and bairelay's overlap, but bairelay's tighter scope (battery cameras first) lets it commit to a few decisions Neolink can't:
 
-- **Pure Rust, no GStreamer.** Neolink shells out to GStreamer for RTSP serving and codec handling. Bairelay implements the RTSP server, the H.264 / H.265 / AAC / G.711 RTP packetisers, the SDP generator, and the ADPCM → G.711 transcoder in-process. There is no native dependency to install — `cargo build` produces a single static binary.
+- **Pure Rust, no GStreamer.** Neolink shells out to GStreamer for RTSP serving and codec handling. Bairelay implements the RTSP server, the H.264 / H.265 / AAC / G.711 RTP packetisers, the SDP generator, and the ADPCM → G.711 transcoder in-process. There is no native dependency to install, and the release archives for Linux are static musl binaries.
 - **Stable, jitter-free streaming.** The camera delivers video in bursty GOPs (a ~900 ms burst, then ~1.1 s of silence). Bairelay's video pacer holds a 1.5 s pre-buffer for battery cameras (per-camera `stream_latency_ms`; 200 ms for mains) and emits at the codec's natural cadence, so receivers never see underruns. The audio pacer does the same for AAC / G.711, eliminating the periodic A-V hitches you'd otherwise see every few seconds.
 - **First-class Home Assistant integration.** Retained MQTT discovery payloads for camera, motion, floodlight, LED, IR, PTZ, battery, and siren entities; preview JPEGs with state overlays (`SLEEPING`, `CONNECTING`); the HA-specific quirks (HEVC parameter-set stripping for go2rtc compatibility, ffmpeg DTS handling) are baked in.
 - **Fully local operation.** Bairelay ships its own UDP wake server and its own TCP push listener that — with a small DNS redirect on the operator's LAN — completely replace Reolink's `p2p*.reolink.com` and `pushx.reolink.com` cloud surfaces. Cameras can be firewalled off the public internet and still work end-to-end.
@@ -134,6 +134,16 @@ bairelay -c config.toml mqtt           # MQTT bridge only
 
 Logs go to stderr; redirect or capture via your service manager. `RUST_LOG=bairelay=debug` or `-v / -vv / -vvv` raises verbosity.
 
+### Stream addresses
+
+`<camera>` is the `name` from the config, with the same upper and lower case:
+
+- `rtsp://<host>:8554/<camera>` is the main stream.
+- `rtsp://<host>:8554/<camera>/sub` is the low-resolution stream.
+- `rtsp://<host>:8554/<camera>/extern` is the one between the two, on cameras that have it.
+
+With `[[users]]` in the config, put the login into the address: `rtsp://user:password@<host>:8554/<camera>`. With a `certificate`, the same paths are at `rtsps://<host>:8555/<camera>`.
+
 ### Platform support
 
 Bairelay's primary targets are Linux and macOS — both are exercised by CI. Windows is a secondary target: the workspace builds and the architecture is platform-agnostic, but no CI runner tests it, so use at your own risk. The wake-server and push-listener features bind privileged-ish ports (UDP 9999, UDP 58200, TCP 443 for push) — on Linux you'll either run as root, grant `CAP_NET_BIND_SERVICE`, or rebind the push listener to a non-privileged port and have your firewall NAT 443 to it.
@@ -171,9 +181,9 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
    idle_disconnect_timeout_secs = 45        # grace before sleep (default 45 s)
    ```
 
-   `pause.timeout` is still honoured as a soft alias for `idle_disconnect_timeout_secs` if you'd rather not edit. Be aware: bairelay enforces `idle_disconnect_timeout_secs > stream_prune_grace_secs` (default 30 s) so a cached RTSP source can't outlive its Baichuan session.
+   `pause.timeout` is still honoured as a soft alias for `idle_disconnect_timeout_secs` if you'd rather not edit. A value below `stream_prune_grace_secs` (default 30 s) is raised to that grace plus 15 s, with a warning, so a cached RTSP source can't outlive its Baichuan session.
 
-4. **`update_time`, `debug`, `print_format` are gone.** `update_time` is replaced by the explicit `bairelay set-time <camera>` one-shot command. `debug` and `print_format` are replaced by `RUST_LOG`.
+4. **`update_time` and `print_format` are gone.** Use `bairelay set-time <camera>` and `--dump-bcmedia <dir>` instead. `debug = true` still works per camera: it dumps decrypted protocol payloads at trace level, including credential hashes.
 
 5. **Strict config parsing.** Bairelay's config structs use `#[serde(deny_unknown_fields)]` — typos in keys will cause startup to fail loudly with a pointer to the bad key. This is intentional; silent drops are how stale configs survive.
 
@@ -252,7 +262,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 - **`idle_disconnect_timeout_secs = 45`** — grace period after the last RTSP client disconnects before the camera is allowed to sleep. Lower means faster sleep but more wake-up latency on the next connect; higher is the opposite. 30–60 s is the practical band.
 - **`stream_latency_ms`** — how long the pacers buffer before a stream starts playing, and so the latency bairelay adds. Battery cams send video in bursts with ~1.1 s gaps and need 1500; mains cams stream steadily and default to 200. `0` turns pacing off; at most 5000. Audio uses the same value capped at 500 ms.
 - **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains: instead, a stream with no video for 30 s is ended so clients reconnect to a fresh one, at most 3 times a minute per camera.
-- **`gap_threshold_secs = 1.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.
+- **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.
 - **MQTT discovery `features`** — the listed features cover every entity HA understands (the `ai` and `doorbell` entries add the AI object sensors and the doorbell press event). Drop `pt` for non-PTZ cameras, drop `floodlight` / `siren` for models without that hardware. Bairelay omits the entities for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive; the list is an opt-in cap.
 
 ### Camera names and how they appear in MQTT / Home Assistant
@@ -280,11 +290,13 @@ HA fixes an entity's ID the first time it sees the entity, so existing installs 
 
 Set `certificate = "/path/to/fullchain-and-key.pem"` at the top level to enable parallel RTSPS on `tls_bind_port` (default 8555). Plain RTSP keeps running on `bind_port`; set `bind_port = 0` for TLS-only. `tls_client_auth = "none" | "request" | "require"` gates client-cert mTLS, with `tls_client_ca` pointing at the CA bundle. RTSPS carries the media only inside the TLS connection: a player that asks for UDP is refused and has to use TCP.
 
+Bairelay reads the certificate at startup: after a renewal, write the combined PEM again and restart bairelay.
+
 `tests/scripts/gen-test-certs.sh` produces a self-signed CA + leaf for local testing.
 
 ### TLS to the MQTT broker
 
-Set `tls = true` in `[mqtt]` to connect over TLS (port is usually 8883). By default the broker's certificate is verified against the operating system's CA store, which suits a broker with a publicly-signed certificate. For a private CA, set `ca` to its certificate instead (`ca` on its own also turns TLS on; `tls = false` next to `ca` is rejected). For mutual TLS add `client_auth = ["client.pem", "client.key"]`. `ca` and `client_auth` each take a file path (as in Neolink) or the PEM text itself inline. All of it is loaded and checked at startup and by `bairelay check-config`, so a wrong path, a bad certificate or a certificate/key mismatch fails immediately rather than at every broker connect.
+Set `tls = true` in `[mqtt]` to connect over TLS (port is usually 8883). By default the broker's certificate is verified against the operating system's CA store, which suits a broker with a publicly-signed certificate. For a private CA, set `ca` to its certificate instead (`ca` on its own also turns TLS on; `tls = false` next to `ca` is rejected). For mutual TLS add `client_auth = ["client.pem", "client.key"]`. `ca` and `client_auth` each take a file path (as in Neolink) or the PEM text itself inline. All of it is loaded and checked at startup and by `bairelay check-config`, so a wrong path, a bad certificate or a certificate/key mismatch fails immediately rather than at every broker connect. After you renew one of these files, restart bairelay.
 
 ### Security defaults you should know about
 
@@ -339,44 +351,7 @@ Arming replaces any other webhook URL on the doorbell, such as Home Assistant's 
 
 ## Command-line usage
 
-Bairelay has three **service modes** (long-running), several **camera commands** (one-shot), and one **utility command** (`check-config`):
-
-```bash
-bairelay --help
-```
-
-```text
-bairelay 0.9.X — RTSP Relay for Reolink Baichuan cameras
-
-Usage: bairelay [OPTIONS] <COMMAND>
-
-Service modes:
-  mqtt           Run the MQTT bridge only
-  rtsp           Run the RTSP server only
-  mqtt-rtsp      Run both the MQTT bridge and RTSP server
-
-Camera commands:
-  reboot         Reboot one camera
-  snapshot       Capture a JPEG (or H.264/265 with --use-stream-raw) (alias: image)
-  battery        Print battery status
-  floodlight     Query or toggle the floodlight (held 30 s on set)
-  pir            Query or set the PIR sensor
-  status-light   Query or toggle the blue status LED
-  ptz            Pan / tilt / zoom / preset control
-  presets        List PTZ presets (shorthand for `ptz preset`)
-  services       Query or configure camera network services (bare form: list all)
-  users          List or manage camera user accounts
-  set-time       Set the camera clock to the host's current local time
-  version        Print firmware + model info
-  siren          Trigger the siren once
-  abilities      Dump the camera's abilityInfo XML + parsed permissions
-  webhook        Read the camera's HTTP webhook configuration
-
-Other:
-  check-config    Validate the config file and exit (no camera connection)
-  cloud-authorise Perform cloud login authorisation (MFA) for this host
-  help            Print help for the given subcommand
-```
+Bairelay has three **service modes** (long-running), several **camera commands** (one-shot), and two **utility commands** (`check-config` and `cloud-authorise`). `bairelay --help` lists them all, `bairelay <command> --help` shows the arguments of one.
 
 Every camera command takes a camera name (matched against `[[cameras]]` in the config) and exits with a coarse exit code: 0 success, 1 generic, 2 usage, 3 config, 4 connection / auth, 5 protocol, 6 unsupported (`MissingAbility`), 130 interrupted (Ctrl+C / SIGTERM) — so shell scripts can branch without parsing stdout.
 
@@ -496,7 +471,7 @@ The "real" `motion=off` arrives once bairelay reconnects in-session and the came
 Local-time timestamps, ANSI colours when stderr is a TTY (disabled when piped or `NO_COLOR` is set):
 
 ```text
-2026-04-28 20:31:32  INFO bairelay: bairelay starting version=0.9.0
+2026-04-28 20:31:32  INFO bairelay: bairelay starting
 2026-04-28 20:31:32  INFO bairelay: Loaded configuration cameras=2 config=config.toml
 ```
 

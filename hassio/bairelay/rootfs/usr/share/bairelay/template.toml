@@ -12,6 +12,8 @@ bind = "0.0.0.0"
 
 # TLS server. Plain RTSP keeps running on bind_port; TLS adds a second
 # listener on tls_bind_port. Set bind_port = 0 to disable plain.
+# The certificate is read at startup: after a renewal, write the combined
+# PEM again and restart bairelay.
 # certificate = "/path/to/cert-and-key.pem"   # PEM with cert chain + key
 # tls_bind_port = 8555
 # tls_client_auth = "none"   # none | request | require
