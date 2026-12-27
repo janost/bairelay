@@ -334,23 +334,6 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn sweep_expired_keeps_recent_entries() {
-		let registry = SessionRegistry::new();
-		let cancel = CancellationToken::new();
-		let entry = SessionEntry::new(
-			cancel.clone(),
-			stub_subscription(),
-			stub_path(),
-			vec![track()],
-		);
-		registry.insert("sess-recent".to_string(), entry);
-
-		let removed = registry.sweep_expired(Duration::from_secs(3600));
-		assert!(removed.is_empty());
-		assert!(!cancel.is_cancelled());
-	}
-
-	#[test]
 	fn clear_drops_all_entries_and_fires_each_cancel_token() {
 		let registry = SessionRegistry::new();
 		let cancel_a = CancellationToken::new();

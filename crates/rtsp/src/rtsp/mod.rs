@@ -16,19 +16,16 @@ mod tests {
 	use super::strip_prefix_ignore_case;
 
 	#[test]
-	fn strip_prefix_ignore_case_matches_any_case() {
-		assert_eq!(strip_prefix_ignore_case("bAsIc abc", "Basic "), Some("abc"));
-		assert_eq!(strip_prefix_ignore_case("Bas", "Basic "), None);
-	}
-
-	#[test]
-	fn strip_prefix_ignore_case_multibyte_boundary_is_none() {
-		// 'é' is 2 bytes; byte 6 / byte 12 fall inside it.
-		assert_eq!(strip_prefix_ignore_case("Basicé", "Basic "), None);
-		assert_eq!(
-			strip_prefix_ignore_case("interleavedé0-1", "interleaved="),
-			None
-		);
+	fn strip_prefix_ignore_case_table() {
+		for (s, prefix, rest) in [
+			("bAsIc abc", "Basic ", Some("abc")),
+			("Bas", "Basic ", None),
+			// 'é' is 2 bytes; byte 6 / byte 12 fall inside it.
+			("Basicé", "Basic ", None),
+			("interleavedé0-1", "interleaved=", None),
+		] {
+			assert_eq!(strip_prefix_ignore_case(s, prefix), rest, "{s:?}");
+		}
 	}
 
 	#[test]

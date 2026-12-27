@@ -98,17 +98,23 @@ mod tests {
 
 	#[test]
 	fn dispatch_h264_single_nal_produces_one_packet() {
-		let mut counters = RtpCounters { ssrc: 1, seq: 0 };
-		let frame = Frame::Video {
-			codec: VideoCodec::H264,
-			nals: vec![Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F])],
-			pts_90khz: 9000,
-			keyframe: true,
-			access_unit_end: true,
-		};
-		let packets = dispatch(&frame, &mut counters);
-		assert_eq!(packets.len(), 1);
-		assert_eq!(packets[0][1] & 0x80, 0x80);
+		for (access_unit_end, marker) in [(true, 0x80), (false, 0)] {
+			let mut counters = RtpCounters { ssrc: 1, seq: 0 };
+			let frame = Frame::Video {
+				codec: VideoCodec::H264,
+				nals: vec![Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F])],
+				pts_90khz: 9000,
+				keyframe: true,
+				access_unit_end,
+			};
+			let packets = dispatch(&frame, &mut counters);
+			assert_eq!(packets.len(), 1, "access unit end: {access_unit_end}");
+			assert_eq!(
+				packets[0][1] & 0x80,
+				marker,
+				"access unit end: {access_unit_end}"
+			);
+		}
 	}
 
 	#[test]
@@ -159,21 +165,6 @@ mod tests {
 		assert_eq!(packets.len(), 1);
 		// AU-headers-length: 16 bits.
 		assert_eq!(packets[0][12..14], [0x00, 0x10]);
-	}
-
-	#[test]
-	fn dispatch_video_without_access_unit_end_omits_marker() {
-		let mut counters = RtpCounters { ssrc: 1, seq: 0 };
-		let frame = Frame::Video {
-			codec: VideoCodec::H264,
-			nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB])],
-			pts_90khz: 9000,
-			keyframe: false,
-			access_unit_end: false,
-		};
-		let packets = dispatch(&frame, &mut counters);
-		assert_eq!(packets.len(), 1);
-		assert_eq!(packets[0][1] & 0x80, 0, "marker must be clear");
 	}
 
 	#[test]

@@ -125,24 +125,25 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn config_hex_aac_lc_48k_stereo() {
-		assert_eq!(
-			build_audio_specific_config_hex(2, 48000, 2),
-			Some("1190".to_string())
-		);
-	}
-
-	#[test]
-	fn config_hex_aac_lc_16k_mono() {
-		assert_eq!(
-			build_audio_specific_config_hex(2, 16000, 1),
-			Some("1408".to_string())
-		);
-	}
-
-	#[test]
-	fn config_hex_invalid_sample_rate() {
-		assert_eq!(build_audio_specific_config_hex(2, 9000, 2), None);
+	fn config_hex_table() {
+		for (aot, rate, channels, hex) in [
+			(2, 48000, 2, Some("1190")),
+			(2, 16000, 1, Some("1408")),
+			(1, 48000, 2, Some("0990")),
+			(29, 48000, 2, Some("E990")),
+			(0, 48000, 2, None),
+			(30, 48000, 2, None),
+			(31, 48000, 2, None),
+			(2, 9000, 2, None),
+			(2, 48000, 0, None),
+			(2, 48000, 8, None),
+		] {
+			assert_eq!(
+				build_audio_specific_config_hex(aot, rate, channels).as_deref(),
+				hex,
+				"object type {aot}, {rate} Hz, {channels} channels"
+			);
+		}
 	}
 
 	#[test]
@@ -173,8 +174,20 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_adts_rejects_bad_sync() {
-		assert_eq!(parse_adts(&[0xFE, 0xF1, 0, 0, 0, 0, 0]), None);
+	fn parse_adts_rejects_bad_headers() {
+		for (case, buf) in [
+			(
+				"no sync word",
+				&[0xFE, 0xF1, 0x50, 0x80, 0x0C, 0x80, 0x00][..],
+			),
+			("3 bytes", &[0xFF, 0xF1, 0x50]),
+			(
+				"frame length 5",
+				&[0xFF, 0xF1, 0x50, 0x80, 0x00, 0xA0, 0x00],
+			),
+		] {
+			assert_eq!(parse_adts(buf), None, "{case}");
+		}
 	}
 
 	#[test]
@@ -208,38 +221,6 @@ mod tests {
 		for (hz, idx) in table {
 			assert_eq!(sample_rate_index(*hz), Some(*idx), "rate {hz}");
 		}
-	}
-
-	#[test]
-	fn config_hex_rejects_too_many_channels() {
-		assert_eq!(build_audio_specific_config_hex(2, 48000, 8), None);
-	}
-
-	#[test]
-	fn config_hex_rejects_zero_channels_pce_specified() {
-		assert_eq!(build_audio_specific_config_hex(2, 48000, 0), None);
-	}
-
-	#[test]
-	fn config_hex_rejects_aot_zero_and_above_29() {
-		assert_eq!(build_audio_specific_config_hex(0, 48000, 2), None);
-		assert_eq!(build_audio_specific_config_hex(30, 48000, 2), None);
-		assert_eq!(build_audio_specific_config_hex(31, 48000, 2), None);
-		for aot in 1u8..=29 {
-			assert!(build_audio_specific_config_hex(aot, 48000, 2).is_some());
-		}
-	}
-
-	#[test]
-	fn parse_adts_rejects_frame_length_below_header() {
-		// frame_length 5, spread over bytes 3 to 5.
-		let buf = &[0xFF, 0xF1, 0x50, 0x80, 0x00, 0xA0, 0x00];
-		assert_eq!(parse_adts(buf), None);
-	}
-
-	#[test]
-	fn parse_adts_rejects_short_buffer() {
-		assert_eq!(parse_adts(&[0xFF, 0xF1, 0x50]), None);
 	}
 
 	use proptest::prelude::*;

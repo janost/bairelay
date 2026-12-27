@@ -33,20 +33,10 @@ pub struct MockProvider {
 	pub last_frame: Arc<LastFrameBuffer>,
 	pub sdp_params: SdpParams,
 	known_cameras: HashSet<String>,
-	/// Subscribing to these fails with `Unavailable`.
-	unavailable: HashSet<(String, StreamKind)>,
 }
 
 impl MockProvider {
 	pub fn new(cameras: &[&str]) -> Arc<Self> {
-		Self::build(cameras, &[])
-	}
-
-	pub fn with_unavailable(cameras: &[&str], unavailable: &[(&str, StreamKind)]) -> Arc<Self> {
-		Self::build(cameras, unavailable)
-	}
-
-	fn build(cameras: &[&str], unavailable: &[(&str, StreamKind)]) -> Arc<Self> {
 		let (tx, _rx) = broadcast::channel(64);
 		Arc::new(Self {
 			frames_tx: tx,
@@ -54,10 +44,6 @@ impl MockProvider {
 			last_frame: Arc::new(LastFrameBuffer::new()),
 			sdp_params: sample_sdp_params(),
 			known_cameras: cameras.iter().map(|s| (*s).to_string()).collect(),
-			unavailable: unavailable
-				.iter()
-				.map(|(c, k)| ((*c).to_string(), *k))
-				.collect(),
 		})
 	}
 }
@@ -67,14 +53,11 @@ impl StreamProvider for MockProvider {
 	async fn subscribe(
 		&self,
 		camera: &str,
-		kind: StreamKind,
+		_kind: StreamKind,
 		_authenticated_user: Option<&str>,
 	) -> Result<SubscriptionHandle, StreamError> {
 		if !self.known_cameras.contains(camera) {
 			return Err(StreamError::UnknownCamera);
-		}
-		if self.unavailable.contains(&(camera.to_string(), kind)) {
-			return Err(StreamError::Unavailable("not supported".to_string()));
 		}
 		let guard = Box::new(Guard {
 			counter: Arc::clone(&self.guard_drops),
@@ -613,43 +596,5 @@ async fn multi_client_fanout() {
 	assert_eq!(guard_drops.load(Ordering::SeqCst), 1);
 
 	drop(s2);
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn extern_fallback_to_sub() {
-	let provider = MockProvider::with_unavailable(&["cam1"], &[("cam1", StreamKind::Extern)]);
-	let (addr, cancel) = spawn_server_with(provider, vec![]).await;
-
-	let mut stream = TcpStream::connect(addr).await.unwrap();
-
-	let req = format!(
-		"DESCRIBE rtsp://{addr}/cam1/extern RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n",
-	);
-	write_request(&mut stream, req.as_bytes()).await;
-	let resp = read_rtsp_response(&mut stream).await;
-	assert_eq!(
-		resp.status, 200,
-		"DESCRIBE /cam1/extern should fall back to Sub and return 200"
-	);
-	let body = std::str::from_utf8(&resp.body).expect("SDP body should be UTF-8");
-	assert!(
-		body.starts_with("v=0"),
-		"fallback SDP should still be valid"
-	);
-
-	let req = format!(
-		"SETUP rtsp://{addr}/cam1/extern/trackID=0 RTSP/1.0\r\n\
-		 CSeq: 2\r\n\
-		 Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
-	);
-	write_request(&mut stream, req.as_bytes()).await;
-	let resp = read_rtsp_response(&mut stream).await;
-	assert_eq!(
-		resp.status, 200,
-		"SETUP /cam1/extern should fall back to Sub and return 200"
-	);
-
-	drop(stream);
 	cancel.cancel();
 }

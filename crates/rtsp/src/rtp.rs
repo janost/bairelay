@@ -65,6 +65,10 @@ mod tests {
 			0xdeadbeef
 		);
 		assert_eq!(&pkt[12..], &[0xaa, 0xbb, 0xcc]);
+
+		let empty = build_packet(96, 1234, 90000, 0xdeadbeef, false, &[]);
+		assert_eq!(empty.len(), 12);
+		assert_eq!(empty[1], 96, "no marker");
 	}
 
 	#[test]
@@ -77,12 +81,5 @@ mod tests {
 		assert_eq!(c.next_seq(), 65535);
 		assert_eq!(c.next_seq(), 0);
 		assert_eq!(c.next_seq(), 1);
-	}
-
-	#[test]
-	fn build_packet_without_marker_and_empty_payload() {
-		let pkt = build_packet(0, 0, 0, 0, false, &[]);
-		assert_eq!(pkt.len(), 12);
-		assert_eq!(pkt[1], 0);
 	}
 }

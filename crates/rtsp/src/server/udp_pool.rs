@@ -82,12 +82,16 @@ mod tests {
 	use std::sync::Arc;
 
 	#[test]
-	fn acquires_even_odd_pairs() {
+	fn acquires_even_odd_pairs_from_the_start() {
 		let pool = Arc::new(UdpPortPool::new());
-		let a = pool.acquire().unwrap();
-		let b = pool.acquire().unwrap();
-		assert!(a.rtp_port.is_multiple_of(2) && a.rtcp_port == a.rtp_port + 1);
-		assert_ne!(a.rtp_port, b.rtp_port);
+		let leases = [pool.acquire().unwrap(), pool.acquire().unwrap()];
+		assert_eq!(
+			leases.each_ref().map(|l| (l.rtp_port, l.rtcp_port)),
+			[
+				(POOL_START, POOL_START + 1),
+				(POOL_START + 2, POOL_START + 3)
+			]
+		);
 	}
 
 	#[test]
@@ -108,13 +112,5 @@ mod tests {
 			leases.push(l);
 		}
 		assert_eq!(leases.len(), 500);
-	}
-
-	#[test]
-	fn first_acquire_starts_at_pool_start() {
-		let pool = Arc::new(UdpPortPool::new());
-		let l = pool.acquire().unwrap();
-		assert_eq!(l.rtp_port, POOL_START);
-		assert_eq!(l.rtcp_port, POOL_START + 1);
 	}
 }

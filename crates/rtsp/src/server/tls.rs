@@ -117,20 +117,23 @@ mod tests {
 	}
 
 	#[test]
-	fn build_rejects_empty_request_roots() {
-		let (chain, key) = self_signed();
+	fn build_rejects_empty_client_auth_roots() {
 		let roots = Arc::new(RootCertStore::empty());
-		let err = TlsConfig::build(chain, key, ClientAuthMode::Request { roots })
-			.expect_err("empty roots must reject");
-		assert!(matches!(err, TlsConfigError::EmptyClientAuthRoots));
-	}
-
-	#[test]
-	fn build_rejects_empty_require_roots() {
-		let (chain, key) = self_signed();
-		let roots = Arc::new(RootCertStore::empty());
-		let err = TlsConfig::build(chain, key, ClientAuthMode::Require { roots })
-			.expect_err("empty roots must reject");
-		assert!(matches!(err, TlsConfigError::EmptyClientAuthRoots));
+		for (mode, client_auth) in [
+			(
+				"request",
+				ClientAuthMode::Request {
+					roots: Arc::clone(&roots),
+				},
+			),
+			("require", ClientAuthMode::Require { roots }),
+		] {
+			let (chain, key) = self_signed();
+			let err = TlsConfig::build(chain, key, client_auth).expect_err(mode);
+			assert!(
+				matches!(err, TlsConfigError::EmptyClientAuthRoots),
+				"{mode}: {err}"
+			);
+		}
 	}
 }

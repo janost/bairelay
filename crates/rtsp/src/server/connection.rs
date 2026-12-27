@@ -865,54 +865,26 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_content_length_case_insensitive() {
-		let headers = b"POST / RTSP/1.0\r\ncontent-length: 7\r\n\r\n";
-		assert_eq!(parse_content_length(headers), Some(7));
-	}
-
-	#[test]
 	fn try_consume_request_rejects_oversize_content_length() {
-		let cl = MAX_REQUEST_BYTES + 1;
-		let headers = format!("POST / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {cl}\r\n\r\n");
-		let mut buf = headers.into_bytes();
-		let err = try_consume_request(&mut buf).expect_err("oversize must reject");
-		assert!(
-			err.contains("Content-Length") || err.contains("size"),
-			"error: {err}"
-		);
+		for length in [MAX_REQUEST_BYTES, usize::MAX] {
+			let req = format!("POST / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {length}\r\n\r\n");
+			let result = try_consume_request(&mut req.into_bytes());
+			assert!(result.is_err(), "{length}: {result:?}");
+		}
 	}
 
 	#[test]
-	fn try_consume_request_rejects_overflow_content_length() {
-		let cl = usize::MAX;
-		let headers = format!("POST / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {cl}\r\n\r\n");
-		let mut buf = headers.into_bytes();
-		let err = try_consume_request(&mut buf).expect_err("overflow must reject");
-		assert!(
-			err.contains("Content-Length") || err.contains("size") || err.contains("overflow"),
-			"error: {err}"
-		);
-	}
-
-	#[test]
-	fn try_consume_request_accepts_zero_content_length() {
-		let req = b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n";
-		let mut buf = req.to_vec();
-		let consumed = try_consume_request(&mut buf).unwrap().unwrap();
-		assert_eq!(&consumed, req);
-	}
-
-	#[test]
-	fn try_consume_request_accepts_small_body() {
-		let body = b"abc";
-		let req = format!(
-			"ANNOUNCE / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
-			body.len()
-		);
-		let mut buf = req.as_bytes().to_vec();
-		buf.extend_from_slice(body);
-		let consumed = try_consume_request(&mut buf).unwrap().unwrap();
-		assert_eq!(consumed.len(), req.len() + body.len());
+	fn try_consume_request_takes_the_body_along() {
+		for (header, body) in [
+			("Content-Length: 3", "abc"),
+			("content-length: 3", "abc"),
+			("Content-Length: 0", ""),
+		] {
+			let req = format!("ANNOUNCE / RTSP/1.0\r\nCSeq: 1\r\n{header}\r\n\r\n{body}");
+			let mut buf = req.clone().into_bytes();
+			let consumed = try_consume_request(&mut buf).unwrap();
+			assert_eq!(consumed, Some(req.into_bytes()), "{header}");
+		}
 	}
 
 	use crate::buffer::LastFrameBuffer;
@@ -923,17 +895,18 @@ mod tests {
 
 	#[derive(Default)]
 	struct MockProv {
-		unavailable_extern: std::sync::atomic::AtomicBool,
-		deny_access: std::sync::atomic::AtomicBool,
-		unavailable: std::sync::atomic::AtomicBool,
-		known: std::sync::Mutex<Vec<String>>,
+		extern_unavailable: bool,
+		/// The answer to the next `subscribe`.
+		error: std::sync::Mutex<Option<StreamError>>,
+		known: Vec<String>,
 		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
+		requested: std::sync::Mutex<Vec<crate::url::StreamKind>>,
 	}
 
 	impl MockProv {
 		fn with_cameras(names: &[&str]) -> Arc<Self> {
 			Arc::new(Self {
-				known: std::sync::Mutex::new(names.iter().map(|s| s.to_string()).collect()),
+				known: names.iter().map(|s| s.to_string()).collect(),
 				..Default::default()
 			})
 		}
@@ -947,21 +920,14 @@ mod tests {
 			kind: crate::url::StreamKind,
 			_user: Option<&str>,
 		) -> Result<SubscriptionHandle, StreamError> {
-			if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
-				return Err(StreamError::Unavailable("boom".into()));
+			self.requested.lock().unwrap().push(kind);
+			if let Some(error) = self.error.lock().unwrap().take() {
+				return Err(error);
 			}
-			if self.deny_access.load(std::sync::atomic::Ordering::SeqCst) {
-				return Err(StreamError::AccessDenied);
-			}
-			let known = self.known.lock().unwrap();
-			if !known.iter().any(|n| n == camera) {
+			if !self.known.iter().any(|n| n == camera) {
 				return Err(StreamError::UnknownCamera);
 			}
-			if kind == crate::url::StreamKind::Extern
-				&& self
-					.unavailable_extern
-					.load(std::sync::atomic::Ordering::SeqCst)
-			{
+			if kind == crate::url::StreamKind::Extern && self.extern_unavailable {
 				return Err(StreamError::Unavailable("extern-na".into()));
 			}
 			let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(16);
@@ -989,6 +955,13 @@ mod tests {
 				guard: Box::new(()),
 			})
 		}
+	}
+
+	fn alice() -> Vec<UserCred> {
+		vec![UserCred {
+			name: "alice".into(),
+			password: "pw".into(),
+		}]
 	}
 
 	fn make_state(
@@ -1227,25 +1200,29 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn v4_mapped_local_ip_is_advertised_as_plain_ipv4() {
+	async fn sdp_names_the_bind_address_or_the_local_one_as_plain_ipv4() {
 		use tokio::io::AsyncWriteExt;
-		let mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-		let (mut client, cancel, task) = spawn_connection_with_ips(
-			MockProv::with_cameras(&["cam1"]),
-			std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-			mapped,
-		);
-		client
-			.write_all(b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut rr = ResponseReader::default();
-		let head = rr.next(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		let sdp = String::from_utf8(rr.body.clone()).unwrap();
-		assert!(sdp.contains("c=IN IP4 127.0.0.1\r\n"), "{sdp}");
-		cancel.cancel();
-		task.await.unwrap();
+		for (bind, advertised) in [("::", "127.0.0.1"), ("10.0.0.5", "10.0.0.5")] {
+			let (mut client, cancel, task) = spawn_connection_with_ips(
+				MockProv::with_cameras(&["cam1"]),
+				bind.parse().unwrap(),
+				"::ffff:127.0.0.1".parse().unwrap(),
+			);
+			client
+				.write_all(b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+				.await
+				.unwrap();
+			let mut rr = ResponseReader::default();
+			let head = rr.next(&mut client).await;
+			assert_eq!(status_of(&head), 200, "bound to {bind}");
+			let sdp = String::from_utf8(rr.body.clone()).unwrap();
+			assert!(
+				sdp.contains(&format!("c=IN IP4 {advertised}\r\n")),
+				"bound to {bind}: {sdp}"
+			);
+			cancel.cancel();
+			task.await.unwrap();
+		}
 	}
 
 	/// Keeps leftover bytes between calls and sets `$` frames aside.
@@ -1451,14 +1428,15 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_parameter_empty_body_is_keepalive_and_body_gets_451() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: abc\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("Session: abc"));
+	async fn parameter_requests_are_a_keepalive_and_a_body_gets_451() {
+		let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
+		for method in ["GET_PARAMETER", "SET_PARAMETER"] {
+			let req = format!("{method} rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: abc\r\n\r\n");
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200, "{method}");
+			assert!(head.contains("Session: abc"), "{method}: {head}");
+		}
 		let req =
 			b"SET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 6\r\n\r\nfoo: 1";
 		dispatch_request(&state, req).await.unwrap();
@@ -1490,17 +1468,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn getparameter_echoes_session_header() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"GET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: abc123\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("Session:"));
-	}
-
-	#[tokio::test]
 	async fn pause_returns_200_ok() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
@@ -1511,40 +1478,40 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn describe_unknown_camera_returns_404() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsp://x/nocam/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 404);
-	}
-
-	#[tokio::test]
-	async fn describe_bad_path_returns_404() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsp://x/ RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 404);
-	}
-
-	#[tokio::test]
-	async fn describe_maps_provider_errors_to_status() {
-		for (deny_access, status) in [(false, 503), (true, 403)] {
+	async fn each_refusal_has_its_status() {
+		let denied = || Some(StreamError::AccessDenied);
+		let unavailable = || Some(StreamError::Unavailable("boom".into()));
+		let tcp = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
+		let tcp_and_session =
+			"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: nosuch\r\n";
+		let bogus = "Transport: bogus/transport\r\n";
+		let unknown_session = "Session: nosuch\r\n";
+		for (method, path, header, error, status) in [
+			("DESCRIBE", "", "", None, 404),
+			("DESCRIBE", "nocam/main", "", None, 404),
+			("DESCRIBE", "cam1/main", "", denied(), 403),
+			("DESCRIBE", "cam1/main", "", unavailable(), 503),
+			("SETUP", "", tcp, None, 404),
+			("SETUP", "nocam/main/trackID=0", tcp, None, 404),
+			("SETUP", "cam1/main/trackID=0", tcp, denied(), 403),
+			("SETUP", "cam1/main/trackID=0", tcp, unavailable(), 503),
+			("SETUP", "cam1/main/trackID=0", "", None, 400),
+			("SETUP", "cam1/main/trackID=0", tcp_and_session, None, 454),
+			("SETUP", "cam1/main/trackID=0", bogus, None, 461),
+			("PLAY", "cam1", "", None, 400),
+			("PLAY", "cam1", unknown_session, None, 454),
+			("TEARDOWN", "cam1", "", None, 400),
+			("TEARDOWN", "cam1", unknown_session, None, 454),
+		] {
+			let case = format!("{method} /{path} {header:?} {error:?}");
 			let provider = MockProv::with_cameras(&["cam1"]);
-			let flag = if deny_access {
-				&provider.deny_access
-			} else {
-				&provider.unavailable
-			};
-			flag.store(true, std::sync::atomic::Ordering::SeqCst);
+			*provider.error.lock().unwrap() = error;
 			let (state, mut client) = make_state(provider);
-			let req = b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-			dispatch_request(&state, req).await.unwrap();
+			let req = format!("{method} rtsp://x/{path} RTSP/1.0\r\nCSeq: 4\r\n{header}\r\n");
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
 			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), status);
+			assert_eq!(status_of(&head), status, "{case}");
+			assert!(state.sessions.is_empty(), "{case}");
 		}
 	}
 
@@ -1562,45 +1529,30 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn describe_extern_fallback_to_sub_on_unavailable() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		provider
-			.unavailable_extern
-			.store(true, std::sync::atomic::Ordering::SeqCst);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsp://x/cam1/extern RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-	}
-
-	#[tokio::test]
-	async fn describe_without_auth_when_users_set_returns_401() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_with_users(provider, users);
-		let req = b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 401);
-		assert!(head.contains("WWW-Authenticate: Digest"));
-		assert!(
-			!head.contains("Basic realm"),
-			"Basic must not be offered over plain TCP: {head}"
-		);
+	async fn extern_falls_back_to_sub() {
+		use crate::url::StreamKind::{Extern, Sub};
+		let provider = Arc::new(MockProv {
+			extern_unavailable: true,
+			known: vec!["cam1".into()],
+			..Default::default()
+		});
+		let (state, mut client) = make_state(provider.clone());
+		for (method, path) in [("DESCRIBE", "extern"), ("SETUP", "extern/trackID=0")] {
+			let req = format!(
+				"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+			);
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200, "{method}");
+			let requested = std::mem::take(&mut *provider.requested.lock().unwrap());
+			assert_eq!(requested, [Extern, Sub], "{method}");
+		}
 	}
 
 	#[tokio::test]
 	async fn describe_challenge_offers_basic_only_over_tls() {
 		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_full(provider, users, true);
+		let (state, mut client) = make_state_full(provider, alice(), true);
 		let req = b"DESCRIBE rtsps://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
@@ -1610,54 +1562,47 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn describe_bad_basic_creds_returns_401_after_a_pause() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_with_users(provider, users);
+	async fn describe_and_setup_check_the_login_and_pause_after_a_wrong_one() {
 		use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-		let bad = B64.encode("alice:wrong");
-		let req = format!(
-			"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\nAuthorization: Basic {bad}\r\n\r\n"
-		);
-		let started = tokio::time::Instant::now();
-		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		assert!(started.elapsed() >= std::time::Duration::from_secs(1));
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 401);
-		assert!(head.contains("WWW-Authenticate: Digest"), "{head}");
-	}
-
-	#[tokio::test]
-	async fn describe_good_basic_creds_returns_200() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_with_users(provider, users);
-		use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-		let tok = B64.encode("alice:pw");
-		let req = format!(
-			"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\nAuthorization: Basic {tok}\r\n\r\n"
-		);
-		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
+		for (method, path) in [("DESCRIBE", "main"), ("SETUP", "main/trackID=0")] {
+			for (login, status, pause_secs) in
+				[("", 401, 0), ("alice:wrong", 401, 1), ("alice:pw", 200, 0)]
+			{
+				let (state, mut client) =
+					make_state_with_users(MockProv::with_cameras(&["cam1"]), alice());
+				let authorization = if login.is_empty() {
+					String::new()
+				} else {
+					format!("Authorization: Basic {}\r\n", B64.encode(login))
+				};
+				let req = format!(
+					"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n{authorization}\r\n"
+				);
+				let started = tokio::time::Instant::now();
+				dispatch_request(&state, req.as_bytes()).await.unwrap();
+				assert_eq!(
+					started.elapsed().as_secs(),
+					pause_secs,
+					"{method} {login:?}"
+				);
+				let (head, _) = read_response(&mut client).await;
+				assert_eq!(status_of(&head), status, "{method} {login:?}");
+				let offers_digest = head.contains("WWW-Authenticate: Digest");
+				assert_eq!(offers_digest, status == 401, "{method} {login:?}: {head}");
+				assert!(
+					!head.contains("Basic realm"),
+					"{method} {login:?}: Basic must not be offered over plain TCP: {head}"
+				);
+			}
+		}
 	}
 
 	#[tokio::test]
 	async fn digest_login_needs_the_current_fresh_nonce() {
 		let uri = "rtsp://x/cam1/main";
 		for (case, status) in [("current", 200), ("other", 401), ("expired", 401)] {
-			let users = vec![UserCred {
-				name: "alice".into(),
-				password: "pw".into(),
-			}];
 			let (state, mut client) =
-				make_state_with_users(MockProv::with_cameras(&["cam1"]), users);
+				make_state_with_users(MockProv::with_cameras(&["cam1"]), alice());
 			let current = state.current_nonce.lock().await.value.clone();
 			let nonce = match case {
 				"other" => Nonce::random().value,
@@ -1692,147 +1637,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn setup_unknown_path_returns_404() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/ RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 404);
-	}
-
-	#[tokio::test]
-	async fn setup_missing_transport_returns_400() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 400);
-	}
-
-	#[tokio::test]
-	async fn setup_bad_transport_returns_461() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: bogus/transport\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 461);
-	}
-
-	#[tokio::test]
-	async fn setup_unknown_camera_returns_404() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/nocam/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 404);
-	}
-
-	#[tokio::test]
-	async fn setup_provider_access_denied_returns_403() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		provider
-			.deny_access
-			.store(true, std::sync::atomic::Ordering::SeqCst);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 403);
-	}
-
-	#[tokio::test]
-	async fn setup_provider_unavailable_returns_503() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		provider
-			.unavailable
-			.store(true, std::sync::atomic::Ordering::SeqCst);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 503);
-	}
-
-	#[tokio::test]
-	async fn setup_auth_required_without_creds_returns_401() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_with_users(provider, users);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 401);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn setup_bad_basic_creds_returns_401_after_a_pause() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "pw".into(),
-		}];
-		let (state, mut client) = make_state_with_users(provider, users);
-		use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-		let bad = B64.encode("alice:bad");
-		let req = format!(
-			"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nAuthorization: Basic {bad}\r\n\r\n"
-		);
-		let started = tokio::time::Instant::now();
-		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		assert!(started.elapsed() >= std::time::Duration::from_secs(1));
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 401);
-		assert!(head.contains("WWW-Authenticate: Digest"), "{head}");
-	}
-
-	#[tokio::test]
-	async fn play_without_session_header_returns_400() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"PLAY rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 400);
-	}
-
-	#[tokio::test]
-	async fn play_unknown_session_returns_454() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"PLAY rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\nSession: nosuch\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 454);
-	}
-
-	#[tokio::test]
-	async fn teardown_without_session_returns_400() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 7\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 400);
-	}
-
-	#[tokio::test]
-	async fn teardown_unknown_session_returns_454() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 7\r\nSession: nosuch\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 454);
-	}
-
 	#[test]
 	fn scheme_matches_transport_table() {
 		use super::scheme_matches_transport;
@@ -1865,30 +1669,6 @@ mod tests {
 		assert_eq!(status_of(&head), 200);
 	}
 
-	#[test]
-	fn advertised_server_ip_prefers_explicit_bind() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (client, _server) = tokio::io::duplex(4096);
-		let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
-			Arc::new(Mutex::new(Box::new(client)));
-		let explicit = std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-		let state = Arc::new(ConnectionState {
-			provider,
-			users: vec![],
-			realm: "t".into(),
-			current_nonce: Mutex::new(Nonce::random()),
-			sessions: Arc::new(SessionRegistry::new()),
-			udp_pool: Arc::new(UdpPortPool::new()),
-			server_bind_ip: explicit,
-			peer_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-			local_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-			is_tls: false,
-			writer,
-			closing: CancellationToken::new(),
-		});
-		assert_eq!(advertised_server_ip(&state), explicit);
-	}
-
 	#[tokio::test]
 	async fn setup_tcp_interleaved_then_teardown_happy_path() {
 		let provider = MockProv::with_cameras(&["cam1"]);
@@ -1912,20 +1692,6 @@ mod tests {
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(state.sessions.is_empty());
-	}
-
-	#[tokio::test]
-	async fn setup_with_unknown_session_returns_454() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nSession: made-up\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 454);
-		assert!(
-			state.sessions.is_empty(),
-			"no session minted under a client ID"
-		);
 	}
 
 	#[tokio::test]

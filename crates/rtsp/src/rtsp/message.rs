@@ -145,15 +145,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn parses_options_request() {
-		let raw = b"OPTIONS rtsp://host/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-		let p = parse_request(raw).unwrap();
-		assert_eq!(p.method, RtspMethod::Options);
-		assert_eq!(p.cseq, 1);
-		assert_eq!(p.uri, "rtsp://host/cam1");
-	}
-
-	#[test]
 	fn parses_setup_with_transport() {
 		let raw = b"SETUP rtsp://host/cam1/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		let p = parse_request(raw).unwrap();
@@ -184,75 +175,44 @@ mod tests {
 	}
 
 	#[test]
-	fn response_with_body_includes_content_length() {
+	fn response_carries_extra_headers_and_content_length() {
 		let bytes = build_response(
 			StatusCode::Ok,
 			1,
-			&[("Content-Type", "application/sdp".to_string())],
+			&[
+				("Content-Type", "application/sdp".to_string()),
+				("Content-Base", "rtsp://host/cam1/".to_string()),
+			],
 			Some(b"v=0\r\n"),
 		);
 		let s = String::from_utf8(bytes).unwrap();
-		assert!(s.contains("Content-Length: 5"));
+		for header in [
+			"Content-Type: application/sdp\r\n",
+			"Content-Base: rtsp://host/cam1/\r\n",
+			"Content-Length: 5\r\n",
+		] {
+			assert!(s.contains(header), "{header:?} in {s}");
+		}
 	}
 
 	#[test]
-	fn method_as_str_matches_wire_form() {
-		assert_eq!(RtspMethod::Options.as_str(), "OPTIONS");
-		assert_eq!(RtspMethod::Describe.as_str(), "DESCRIBE");
-		assert_eq!(RtspMethod::Setup.as_str(), "SETUP");
-		assert_eq!(RtspMethod::Play.as_str(), "PLAY");
-		assert_eq!(RtspMethod::Teardown.as_str(), "TEARDOWN");
-		assert_eq!(RtspMethod::Pause.as_str(), "PAUSE");
-		assert_eq!(RtspMethod::GetParameter.as_str(), "GET_PARAMETER");
-		assert_eq!(RtspMethod::SetParameter.as_str(), "SET_PARAMETER");
-	}
-
-	#[test]
-	fn from_rtsp_types_covers_every_supported_method() {
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Options),
-			Some(RtspMethod::Options)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Describe),
-			Some(RtspMethod::Describe)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Setup),
-			Some(RtspMethod::Setup)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Play),
-			Some(RtspMethod::Play)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Teardown),
-			Some(RtspMethod::Teardown)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::Pause),
-			Some(RtspMethod::Pause)
-		);
-		assert_eq!(
-			RtspMethod::from_rtsp_types(&Method::GetParameter),
-			Some(RtspMethod::GetParameter)
-		);
-	}
-
-	#[test]
-	fn parses_pause_request() {
-		let raw = b"PAUSE rtsp://host/cam1 RTSP/1.0\r\nCSeq: 4\r\nSession: abc\r\n\r\n";
-		let p = parse_request(raw).unwrap();
-		assert_eq!(p.method, RtspMethod::Pause);
-		assert_eq!(p.session.as_deref(), Some("abc"));
-	}
-
-	#[test]
-	fn parses_get_parameter_request() {
-		let raw = b"GET_PARAMETER rtsp://host/cam1 RTSP/1.0\r\nCSeq: 9\r\n\r\n";
-		let p = parse_request(raw).unwrap();
-		assert_eq!(p.method, RtspMethod::GetParameter);
-		assert_eq!(p.cseq, 9);
+	fn parses_every_supported_method() {
+		for word in [
+			"OPTIONS",
+			"DESCRIBE",
+			"SETUP",
+			"PLAY",
+			"TEARDOWN",
+			"PAUSE",
+			"GET_PARAMETER",
+			"SET_PARAMETER",
+		] {
+			let raw = format!("{word} rtsp://host/cam1 RTSP/1.0\r\nCSeq: 4\r\n\r\n");
+			let p = parse_request(raw.as_bytes()).unwrap();
+			// The digest is computed over this name.
+			assert_eq!(p.method.as_str(), word);
+			assert_eq!((p.uri.as_str(), p.cseq), ("rtsp://host/cam1", 4), "{word}");
+		}
 	}
 
 	#[test]
@@ -287,21 +247,5 @@ mod tests {
 		assert!(!p.has_body);
 		let raw = b"SET_PARAMETER rtsp://host/cam1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 6\r\n\r\nfoo: 1";
 		assert!(parse_request(raw).unwrap().has_body);
-	}
-
-	#[test]
-	fn build_response_appends_multiple_extra_headers() {
-		let bytes = build_response(
-			StatusCode::Ok,
-			7,
-			&[
-				("Public", "OPTIONS, DESCRIBE".to_string()),
-				("Cache-Control", "no-cache".to_string()),
-			],
-			None,
-		);
-		let s = String::from_utf8(bytes).unwrap();
-		assert!(s.contains("Public: OPTIONS, DESCRIBE"));
-		assert!(s.contains("Cache-Control: no-cache"));
 	}
 }

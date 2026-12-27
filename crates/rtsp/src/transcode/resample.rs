@@ -16,39 +16,18 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn output_length_is_half_of_input() {
-		let input = vec![100i16; 320];
-		let output = decimate_16_to_8(&input);
-		assert_eq!(output.len(), 160);
-	}
-
-	#[test]
-	fn constant_signal_preserved() {
-		let input = vec![1000i16; 100];
-		let output = decimate_16_to_8(&input);
-		for &s in &output {
-			assert_eq!(s, 1000);
+	fn averages_sample_pairs() {
+		for (case, input, output) in [
+			(
+				"average",
+				&[1000i16, 3000, -1000, 5000][..],
+				&[2000i16, 2000][..],
+			),
+			("odd length", &[1000, 3000, 500], &[2000]),
+			("half rounds up", &[1, 2, -1, -2], &[2, -1]),
+			("sum beyond i16", &[i16::MAX, i16::MAX], &[i16::MAX]),
+		] {
+			assert_eq!(decimate_16_to_8(input), output, "{case}");
 		}
-	}
-
-	#[test]
-	fn averages_adjacent_samples() {
-		let input = &[1000i16, 3000, -1000, 5000];
-		let output = decimate_16_to_8(input);
-		assert_eq!(output, vec![2000, 2000]);
-	}
-
-	#[test]
-	fn odd_length_drops_trailing_sample() {
-		let input = &[1000i16, 3000, 500];
-		let output = decimate_16_to_8(input);
-		assert_eq!(output, vec![2000]);
-	}
-
-	#[test]
-	fn rounds_half_up_symmetrically_around_zero() {
-		let input = &[1i16, 2, -1, -2];
-		let output = decimate_16_to_8(input);
-		assert_eq!(output, vec![2, -1]);
 	}
 }

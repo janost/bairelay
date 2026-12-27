@@ -176,19 +176,18 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn rejects_short_block() {
-		let mut d = AdpcmDecoder::new();
-		assert_eq!(d.decode_block(&[0, 0, 0]), Err(AdpcmError::TooShort));
-		assert_eq!(d.decode_block(&[0, 0, 0, 0]), Err(AdpcmError::TooShort));
-	}
-
-	#[test]
-	fn rejects_invalid_step_index() {
-		let mut d = AdpcmDecoder::new();
-		assert_eq!(
-			d.decode_block(&[0, 0, 90, 0, 0]),
-			Err(AdpcmError::InvalidStepIndex(90))
-		);
+	fn rejects_bad_block_headers() {
+		for (block, error) in [
+			(&[0, 0, 0][..], AdpcmError::TooShort),
+			(&[0, 0, 0, 0], AdpcmError::TooShort),
+			(&[0, 0, 89, 0, 0], AdpcmError::InvalidStepIndex(89)),
+		] {
+			assert_eq!(
+				AdpcmDecoder::new().decode_block(block),
+				Err(error),
+				"{block:?}"
+			);
+		}
 	}
 
 	#[test]

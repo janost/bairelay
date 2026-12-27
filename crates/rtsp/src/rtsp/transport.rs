@@ -129,67 +129,43 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn parses_tcp_interleaved() {
-		let t = parse("RTP/AVP/TCP;unicast;interleaved=0-1").unwrap();
-		assert_eq!(
-			t,
-			TransportSpec::TcpInterleaved {
-				channel_rtp: 0,
-				channel_rtcp: 1
-			}
-		);
+	fn parses_supported_transports() {
+		let tcp = |channel_rtp, channel_rtcp| TransportSpec::TcpInterleaved {
+			channel_rtp,
+			channel_rtcp,
+		};
+		let udp = TransportSpec::UdpUnicast {
+			client_rtp_port: 5000,
+			client_rtcp_port: 5001,
+		};
+		for (header, spec) in [
+			("RTP/AVP/TCP;unicast;interleaved=0-1", tcp(0, 1)),
+			("RTP/AVP/TCP;unicast;interleaved=2-3;ssrc=ABCDEF", tcp(2, 3)),
+			("RTP/AVP;unicast;client_port=5000-5001", udp.clone()),
+			("RTP/AVP/UDP;unicast;client_port=5000-5001", udp),
+		] {
+			assert_eq!(parse(header).unwrap(), spec, "{header}");
+		}
 	}
 
 	#[test]
-	fn parses_udp_unicast() {
-		let t = parse("RTP/AVP;unicast;client_port=5000-5001").unwrap();
-		assert_eq!(
-			t,
-			TransportSpec::UdpUnicast {
-				client_rtp_port: 5000,
-				client_rtcp_port: 5001
-			}
-		);
+	fn rejects_unsupported_transports() {
+		for header in [
+			"SRTP/AVP;unicast;client_port=5000-5001",
+			"RTP/AVP;multicast;client_port=5000-5001",
+			"RTP/AVP/TCP;unicast",
+			"RTP/AVP;unicast",
+		] {
+			assert!(parse(header).is_err(), "{header}");
+		}
 	}
 
 	#[test]
-	fn rejects_multicast() {
-		assert!(matches!(
-			parse("RTP/AVP;multicast"),
-			Err(TransportError::Unsupported(_))
-		));
-	}
-
-	#[test]
-	fn rejects_unknown_profile() {
-		assert!(matches!(
-			parse("SRTP/AVP"),
-			Err(TransportError::Unsupported(_))
-		));
-	}
-
-	#[test]
-	fn tolerates_extra_fields() {
-		let t = parse("RTP/AVP/TCP;unicast;interleaved=2-3;ssrc=ABCDEF").unwrap();
-		assert_eq!(
-			t,
-			TransportSpec::TcpInterleaved {
-				channel_rtp: 2,
-				channel_rtcp: 3
-			}
-		);
-	}
-
-	#[test]
-	fn builds_tcp_response_format() {
+	fn builds_response_formats() {
 		assert_eq!(
 			build_tcp_response(0, 1, 0xDEADBEEF),
 			"RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=DEADBEEF"
 		);
-	}
-
-	#[test]
-	fn builds_udp_response_format() {
 		assert_eq!(
 			build_udp_response(5000, 5001, 40000, 40001, 0x01020304),
 			"RTP/AVP;unicast;client_port=5000-5001;\

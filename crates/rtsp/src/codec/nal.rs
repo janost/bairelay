@@ -169,65 +169,22 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn split_single_nal_three_byte_start() {
-		let stream = &[0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f];
-		let nals = split_annex_b(stream).unwrap();
-		assert_eq!(nals.len(), 1);
-		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
-	}
-
-	#[test]
-	fn split_single_nal_four_byte_start() {
-		let stream = &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f];
-		let nals = split_annex_b(stream).unwrap();
-		assert_eq!(nals.len(), 1);
-		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
-	}
-
-	#[test]
-	fn split_two_nals_mixed_start_codes() {
-		let stream = &[
-			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
-			0x80,
-		];
-		let nals = split_annex_b(stream).unwrap();
-		assert_eq!(nals.len(), 2);
-		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
-		assert_eq!(nals[1], &[0x68, 0xce, 0x38, 0x80]);
-	}
-
-	#[test]
-	fn split_empty() {
-		assert!(split_annex_b(&[]).unwrap().is_empty());
-	}
-
-	#[test]
-	fn detect_h264_from_sps() {
-		assert_eq!(
-			detect_codec(&[0x67, 0x42, 0x00, 0x1f]),
-			Some(VideoCodec::H264)
-		);
-	}
-
-	#[test]
-	fn detect_h265_from_vps() {
-		assert_eq!(
-			detect_codec(&[0x40, 0x01, 0x0c, 0x01]),
-			Some(VideoCodec::H265)
-		);
-	}
-
-	#[test]
-	fn detect_h265_from_idr_with_layer_byte() {
-		assert_eq!(detect_codec(&[0x26, 0x01]), Some(VideoCodec::H265));
-	}
-
-	#[test]
-	fn split_skips_empty_nal_for_back_to_back_start_codes() {
-		let stream = &[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x67, 0x42];
-		let nals = split_annex_b(stream).unwrap();
-		assert_eq!(nals.len(), 1);
-		assert_eq!(nals[0], &[0x67, 0x42]);
+	fn split_table() {
+		let sps = &[0x67, 0x42, 0x00, 0x1f][..];
+		let pps = &[0x68, 0xce, 0x38, 0x80][..];
+		let (short, long) = (&[0, 0, 1][..], &[0, 0, 0, 1][..]);
+		for (case, stream, nals) in [
+			("empty", vec![], vec![]),
+			("no start code", vec![sps], vec![]),
+			("start code only", vec![short], vec![]),
+			("3-byte start code", vec![short, sps], vec![sps]),
+			("4-byte start code", vec![long, sps], vec![sps]),
+			("mixed", vec![long, sps, short, pps], vec![sps, pps]),
+			("two of 4 bytes", vec![long, sps, long, pps], vec![sps, pps]),
+			("empty NAL", vec![short, short, sps], vec![sps]),
+		] {
+			assert_eq!(split_annex_b(&stream.concat()).unwrap(), nals, "{case}");
+		}
 	}
 
 	#[test]
@@ -241,171 +198,49 @@ mod tests {
 	}
 
 	#[test]
-	fn split_no_start_code_returns_empty() {
-		let stream = &[0xAA, 0xBB, 0xCC];
-		assert!(split_annex_b(stream).unwrap().is_empty());
+	fn detect_codec_table() {
+		use VideoCodec::{H264, H265};
+		for (case, nal, codec) in [
+			("empty", &[][..], None),
+			("forbidden_zero_bit", &[0x80, 0x00], None),
+			("forbidden_zero_bit, 1 byte", &[0xFF], None),
+			("H.264 SPS", &[0x67, 0x42, 0x00, 0x1f], Some(H264)),
+			("H.264 SPS, low nal_ref_idc", &[0x07, 0x00], Some(H264)),
+			("H.264 PPS, low nal_ref_idc", &[0x08, 0x00], Some(H264)),
+			("H.264 IDR", &[0x65, 0x00], Some(H264)),
+			// Reads as type 32 (VPS) in H.265; only the second byte tells them apart.
+			("H.264 slice", &[0x41, 0x98, 0x00, 0x00], Some(H264)),
+			("H.265 VPS without its second byte", &[0x40], Some(H264)),
+			("ambiguous", &[0x01, 0x00], Some(H264)),
+			("H.265 VPS", &[0x40, 0x01, 0x0c, 0x01], Some(H265)),
+			("H.265 IDR", &[0x26, 0x01], Some(H265)),
+			// An SEI in H.264.
+			("H.265 AUD", &[0x46, 0x01], Some(H265)),
+			("H.265 prefix SEI", &[0x4E, 0x01], Some(H265)),
+		] {
+			assert_eq!(detect_codec(nal), codec, "{case}");
+		}
 	}
 
 	#[test]
-	fn split_tail_only_start_code_returns_empty() {
-		let stream = &[0x00, 0x00, 0x01];
-		assert!(split_annex_b(stream).unwrap().is_empty());
-	}
-
-	#[test]
-	fn detect_does_not_misclassify_h264_slice_as_h265() {
-		// 0x41 reads as type 32 (VPS) in H.265; only the second byte tells them apart.
-		assert_eq!(
-			detect_codec(&[0x41, 0x98, 0x00, 0x00]),
-			Some(VideoCodec::H264)
-		);
-	}
-
-	#[test]
-	fn detect_codec_rejects_empty_slice() {
-		assert_eq!(detect_codec(&[]), None);
-	}
-
-	#[test]
-	fn detect_codec_rejects_forbidden_zero_bit() {
-		assert_eq!(detect_codec(&[0x80, 0x00]), None);
-		assert_eq!(detect_codec(&[0xFF]), None);
-	}
-
-	#[test]
-	fn detect_codec_h264_idr_slice() {
-		assert_eq!(detect_codec(&[0x65, 0x00]), Some(VideoCodec::H264));
-	}
-
-	#[test]
-	fn detect_codec_falls_through_to_h264_on_ambiguous() {
-		assert_eq!(detect_codec(&[0x01, 0x00]), Some(VideoCodec::H264));
-	}
-
-	#[test]
-	fn detect_codec_h264_sps_with_low_nal_ref_idc() {
-		assert_eq!(detect_codec(&[0x07, 0x00]), Some(VideoCodec::H264));
-	}
-
-	#[test]
-	fn detect_codec_h265_aud_led_access_unit() {
-		// 0x46 is an AUD in H.265 and an SEI in H.264.
-		assert_eq!(detect_codec(&[0x46, 0x01]), Some(VideoCodec::H265));
-	}
-
-	#[test]
-	fn detect_codec_h265_sei_prefix_led_access_unit() {
-		assert_eq!(detect_codec(&[0x4E, 0x01]), Some(VideoCodec::H265));
-	}
-
-	#[test]
-	fn detect_codec_h264_pps_with_low_nal_ref_idc() {
-		assert_eq!(detect_codec(&[0x08, 0x00]), Some(VideoCodec::H264));
-	}
-
-	#[test]
-	fn is_decodable_nal_drops_empty() {
-		assert!(!is_decodable_nal(&[], VideoCodec::H264));
-		assert!(!is_decodable_nal(&[], VideoCodec::H265));
-	}
-
-	#[test]
-	fn is_decodable_nal_h264_accepts_standard_types() {
-		// Non-IDR slice (1), IDR slice (5), SEI (6), SPS (7), PPS (8), AUD (9).
-		assert!(is_decodable_nal(&[0x41, 0x00], VideoCodec::H264));
-		assert!(is_decodable_nal(&[0x65, 0x00], VideoCodec::H264));
-		assert!(is_decodable_nal(&[0x06, 0x00], VideoCodec::H264));
-		assert!(is_decodable_nal(&[0x67, 0x00], VideoCodec::H264));
-		assert!(is_decodable_nal(&[0x68, 0x00], VideoCodec::H264));
-		assert!(is_decodable_nal(&[0x09, 0x00], VideoCodec::H264));
-	}
-
-	#[test]
-	fn is_decodable_nal_h264_drops_undefined_and_extension_types() {
-		// Type 0 (undefined).
-		assert!(!is_decodable_nal(&[0x00, 0x00], VideoCodec::H264));
-		// Type 14 (prefix NAL, MVC/SVC extension) — drop.
-		assert!(!is_decodable_nal(&[0x0E, 0x00], VideoCodec::H264));
-		// Type 24 (STAP-A — RTP packetization, never in Annex-B) — drop.
-		assert!(!is_decodable_nal(&[0x18, 0x00], VideoCodec::H264));
-		// Type 31 — drop.
-		assert!(!is_decodable_nal(&[0x1F, 0x00], VideoCodec::H264));
-	}
-
-	#[test]
-	fn is_decodable_nal_h265_accepts_vcl_irap_and_non_vcl() {
-		// TRAIL_N (0), TRAIL_R (1), all standard VCL up to 9 (RASL_R).
-		assert!(is_decodable_nal(&[0x00, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x02, 0x01], VideoCodec::H265));
-		// IDR_W_RADL (19), IDR_N_LP (20), CRA (21), BLA_W_LP (16).
-		assert!(is_decodable_nal(&[0x26, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x28, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x2A, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x20, 0x01], VideoCodec::H265));
-		// VPS (32), SPS (33), PPS (34), AUD (35), SEI prefix (39),
-		// SEI suffix (40).
-		assert!(is_decodable_nal(&[0x40, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x42, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x44, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x46, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x4E, 0x01], VideoCodec::H265));
-		assert!(is_decodable_nal(&[0x50, 0x01], VideoCodec::H265));
-	}
-
-	#[test]
-	fn is_decodable_nal_h265_drops_unspec62_argus_payload() {
-		// Type 62, the proprietary metadata of Argus cameras.
-		assert!(!is_decodable_nal(&[0x7C, 0x01], VideoCodec::H265));
-		// Same type with layer_id_msb=1 (byte0 = 0x7D) — also dropped.
-		assert!(!is_decodable_nal(&[0x7D, 0x09], VideoCodec::H265));
-	}
-
-	#[test]
-	fn is_decodable_nal_h265_drops_reserved_ranges() {
-		assert!(!is_decodable_nal(&[0x14, 0x01], VideoCodec::H265)); // type 10
-		assert!(!is_decodable_nal(&[0x1E, 0x01], VideoCodec::H265)); // type 15
-		assert!(!is_decodable_nal(&[0x2C, 0x01], VideoCodec::H265)); // type 22
-		assert!(!is_decodable_nal(&[0x3E, 0x01], VideoCodec::H265)); // type 31
-		assert!(!is_decodable_nal(&[0x52, 0x01], VideoCodec::H265)); // type 41
-		assert!(!is_decodable_nal(&[0x5E, 0x01], VideoCodec::H265)); // type 47
-		// Unspecified 48..=63 (48=AP, 49=FU in RTP, but in Annex-B
-		// they're proprietary application data — drop them all).
-		assert!(!is_decodable_nal(&[0x60, 0x01], VideoCodec::H265)); // type 48
-		assert!(!is_decodable_nal(&[0x7E, 0x01], VideoCodec::H265)); // type 63
-	}
-
-	#[test]
-	fn is_decodable_nal_h265_drops_every_unspec_type_48_through_63() {
-		for ty in 48u8..=63 {
-			let byte0 = ty << 1; // forbidden_zero=0, layer_msb=0
-			let byte1 = 0x01; // layer_lsb=0, tid+1=1
-			assert!(
-				!is_decodable_nal(&[byte0, byte1], VideoCodec::H265),
-				"H.265 UNSPEC type {ty} must be rejected"
+	fn is_decodable_nal_h264_accepts_types_1_to_13() {
+		for ty in 0u8..=31 {
+			assert_eq!(
+				is_decodable_nal(&[0x60 | ty, 0x00], VideoCodec::H264),
+				(1..=13).contains(&ty),
+				"type {ty}"
 			);
 		}
 	}
 
 	#[test]
-	fn is_decodable_nal_h265_drops_every_reserved_vcl_22_through_31() {
-		for ty in 22u8..=31 {
-			let byte0 = ty << 1;
-			let byte1 = 0x01;
-			assert!(
-				!is_decodable_nal(&[byte0, byte1], VideoCodec::H265),
-				"H.265 reserved VCL type {ty} must be rejected"
-			);
-		}
-	}
-
-	#[test]
-	fn is_decodable_nal_h265_drops_every_reserved_non_vcl_41_through_47() {
-		for ty in 41u8..=47 {
-			let byte0 = ty << 1;
-			let byte1 = 0x01;
-			assert!(
-				!is_decodable_nal(&[byte0, byte1], VideoCodec::H265),
-				"H.265 reserved non-VCL type {ty} must be rejected"
+	fn is_decodable_nal_h265_drops_reserved_and_unspecified_types() {
+		// Argus cameras send their own metadata as type 62.
+		for ty in 0u8..=63 {
+			assert_eq!(
+				is_decodable_nal(&[ty << 1, 0x01], VideoCodec::H265),
+				matches!(ty, 0..=9 | 16..=21 | 32..=40),
+				"type {ty}"
 			);
 		}
 	}
@@ -419,19 +254,10 @@ mod tests {
 	}
 
 	#[test]
-	fn is_decodable_nal_h265_requires_two_byte_header() {
+	fn is_decodable_nal_drops_short_nals() {
+		assert!(!is_decodable_nal(&[], VideoCodec::H264));
+		assert!(!is_decodable_nal(&[], VideoCodec::H265));
 		assert!(!is_decodable_nal(&[0x40], VideoCodec::H265));
-	}
-
-	#[test]
-	fn split_two_nals_with_four_byte_start_codes() {
-		let stream = &[
-			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce,
-		];
-		let nals = split_annex_b(stream).unwrap();
-		assert_eq!(nals.len(), 2);
-		assert_eq!(nals[0], &[0x67, 0x42]);
-		assert_eq!(nals[1], &[0x68, 0xce]);
 	}
 
 	use proptest::prelude::*;

@@ -75,17 +75,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn full_scale_positive_roundtrip() {
-		let encoded = encode_sample(32000);
-		let decoded = decode_sample(encoded);
-		assert!((decoded - 32000).abs() < 800, "decoded={decoded}");
-	}
-
-	#[test]
-	fn full_scale_negative_roundtrip() {
-		let encoded = encode_sample(-32000);
-		let decoded = decode_sample(encoded);
-		assert!((decoded + 32000).abs() < 800, "decoded={decoded}");
+	fn full_scale_round_trips() {
+		for pcm in [32000, -32000] {
+			let decoded = decode_sample(encode_sample(pcm));
+			assert!((decoded - pcm).abs() < 800, "{pcm} became {decoded}");
+		}
 	}
 
 	#[test]
