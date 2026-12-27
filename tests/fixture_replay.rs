@@ -1752,47 +1752,23 @@ impl StreamProvider for RealStreamSourceProvider {
 async fn fixture_replay_bridges_injected_gap() {
 	use bairelay::stream_source::StreamSource;
 
-	let gap_threshold = Duration::from_millis(300);
-	let (source, injector) =
-		StreamSource::start_inert_for_test_with_gap_and_injector(gap_threshold);
-	let last_frame = source.last_frame();
-
-	// One IDR through the production translator fills the SDP and the burst that bridging repeats.
-	let sdp_seed: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
-		session_name: "cam1/main".to_string(),
-		video: None,
-		audio: None,
-	}));
-	let (seed_tx, _seed_rx) = broadcast::channel::<Frame>(4);
-	let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-	let mut seed_state = StreamTranslatorState::default();
-	let seed_gap = std::sync::Mutex::new(GapState::Live);
-	apply_bcmedia_packet(
-		&BcMedia::Iframe(BcMediaIframe {
+	let (source, camera) = StreamSource::start_fed_for_test(Duration::from_millis(300));
+	let mut microseconds = 0;
+	let mut send_iframe = || {
+		let iframe = BcMediaIframe {
 			video_type: VideoType::H265,
-			microseconds: 0,
-			time: Some(1_700_000_000),
+			microseconds,
+			time: None,
 			data: synthetic_h265_iframe_bytes(),
-		}),
-		&seed_tx,
-		None,
-		None,
-		&last_frame,
-		&sdp_seed,
-		&presence,
-		&mut seed_state,
-		&seed_gap,
-	);
-	let seeded_params = sdp_seed.read().expect("sdp lock poisoned").clone();
-	assert!(
-		seeded_params.video.is_some(),
-		"seed IDR must populate SdpParams.video — otherwise DESCRIBE has no m=video section"
-	);
-	assert!(
-		last_frame.has_video(),
-		"seed IDR must populate the VideoBurst — otherwise emit_replay_frame_if_bridging has nothing to replay"
-	);
-	source.set_sdp_params_for_test(seeded_params);
+		};
+		camera.send(BcMedia::Iframe(iframe)).unwrap();
+		microseconds += 33_000;
+	};
+	send_iframe();
+	source
+		.await_sdp_ready(Duration::from_secs(2))
+		.await
+		.expect("the keyframe fills the SDP");
 
 	let provider: Arc<dyn StreamProvider> = Arc::new(RealStreamSourceProvider {
 		source: Arc::clone(&source),
@@ -1840,32 +1816,16 @@ async fn fixture_replay_bridges_injected_gap() {
 		collector_deadline,
 	));
 
-	let burst = last_frame
-		.video_snapshot()
-		.expect("seed IDR populated the burst in step 2");
-	let mut pts_90khz: u32 = burst.captured_pts_90khz.max(1);
-	for _ in 0..30u32 {
-		pts_90khz = pts_90khz.wrapping_add(3000); // ~33 ms @ 90 kHz
-		injector.broadcast_live_video_frame(Frame::Video {
-			codec: burst.codec,
-			nals: burst.iframe_nals.clone(),
-			pts_90khz,
-			keyframe: true,
-		});
+	for _ in 0..30 {
+		send_iframe();
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}
 
 	// Nothing is fed: what arrives now comes from the gap ticker.
 	tokio::time::sleep(Duration::from_secs(3)).await;
 
-	for _ in 0..15u32 {
-		pts_90khz = pts_90khz.wrapping_add(3000);
-		injector.broadcast_live_video_frame(Frame::Video {
-			codec: burst.codec,
-			nals: burst.iframe_nals.clone(),
-			pts_90khz,
-			keyframe: true,
-		});
+	for _ in 0..15 {
+		send_iframe();
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}
 

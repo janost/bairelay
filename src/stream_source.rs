@@ -315,7 +315,7 @@ impl StreamSource {
 		parts.into_source(task)
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-util"))]
 	#[allow(private_bounds)]
 	pub(crate) fn start_with_packet_source<S>(
 		camera_name: String,
@@ -460,84 +460,52 @@ impl StreamSource {
 	}
 
 	pub(crate) fn start_inert_for_test_with_gap(gap_threshold: Duration) -> Arc<Self> {
-		Self::start_inert_for_test_with_gap_and_injector(gap_threshold).0
+		Self::start_fed_for_test(gap_threshold).0
 	}
 
 	pub(crate) fn subscribe_for_test(&self) -> broadcast::Receiver<Frame> {
 		self.subscribe()
+	}
+
+	pub(crate) fn set_sdp_params_for_test(&self, params: SdpParams) {
+		*wlock_recover(&self.sdp_params) = params;
 	}
 }
 
 /// Public behind `test-util` because `tests/fixture_replay.rs` uses it.
 #[cfg(any(test, feature = "test-util"))]
 impl StreamSource {
-	/// A source whose task only runs the gap ticker: no camera and no packets.
-	pub fn start_inert_for_test_with_gap_and_injector(
+	/// A source that gets its packets from the returned sender. It stays silent when that is dropped.
+	pub fn start_fed_for_test(
 		gap_threshold: Duration,
-	) -> (Arc<Self>, FakeFrameInjector) {
-		let parts = StreamSourceParts::new("test", RtspStreamKind::Main);
-
-		let gap_state_task = Arc::clone(&parts.gap_state);
-		let last_live_frame_at_task = Arc::clone(&parts.last_live_frame_at);
-		let last_emitted_pts_task = Arc::clone(&parts.last_emitted_pts_90khz);
-		let last_emit_wallclock_task = Arc::clone(&parts.last_emit_wallclock_at);
-		let last_frame_task = Arc::clone(&parts.last_frame);
-		let tx_task = parts.tx.clone();
-		let cancel_task = parts.cancel.clone();
-		let injector = FakeFrameInjector {
-			gap_state: Arc::clone(&parts.gap_state),
-			last_live_frame_at: Arc::clone(&parts.last_live_frame_at),
-			tx: parts.tx.clone(),
-		};
-		let task = tokio::spawn(async move {
-			let mut ticker = tokio::time::interval(GAP_DETECTION_TICK);
-			ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-			loop {
-				tokio::select! {
-					_ = cancel_task.cancelled() => break,
-					_ = ticker.tick() => {
-						check_gap_and_update_state(
-							&last_live_frame_at_task,
-							&gap_state_task,
-							gap_threshold,
-						);
-						emit_replay_frame_if_bridging(
-							&tx_task,
-							&last_frame_task,
-							&gap_state_task,
-							&last_emitted_pts_task,
-							&last_emit_wallclock_task,
-						);
-					}
-				}
-			}
-		});
-		(parts.into_source(task), injector)
-	}
-
-	pub fn set_sdp_params_for_test(&self, params: SdpParams) {
-		*wlock_recover(&self.sdp_params) = params;
+	) -> (Arc<Self>, mpsc::UnboundedSender<BcMedia>) {
+		let (packets, rx) = mpsc::unbounded_channel();
+		let source = Self::start_with_packet_source(
+			"test".to_string(),
+			RtspStreamKind::Main,
+			gap_threshold,
+			PacketChannel(rx),
+		);
+		(source, packets)
 	}
 }
 
 #[cfg(any(test, feature = "test-util"))]
-pub struct FakeFrameInjector {
-	gap_state: Arc<Mutex<GapState>>,
-	last_live_frame_at: Arc<Mutex<tokio::time::Instant>>,
-	tx: broadcast::Sender<Frame>,
-}
+struct PacketChannel(mpsc::UnboundedReceiver<BcMedia>);
 
 #[cfg(any(test, feature = "test-util"))]
-impl FakeFrameInjector {
-	/// Unlike the real reader it does not touch the PTS and the time of the last emit.
-	pub fn inject_fake_video_frame(&self) {
-		*lock_recover(&self.last_live_frame_at) = tokio::time::Instant::now();
-		*lock_recover(&self.gap_state) = GapState::Live;
-	}
-
-	pub fn broadcast_live_video_frame(&self, frame: Frame) {
-		let _ = self.tx.send(frame);
-		self.inject_fake_video_frame();
+#[async_trait::async_trait]
+impl PacketSource for PacketChannel {
+	async fn get_data(
+		&mut self,
+	) -> Result<
+		std::result::Result<BcMedia, bairelay_neolink_core::Error>,
+		bairelay_neolink_core::Error,
+	> {
+		match self.0.recv().await {
+			Some(packet) => Ok(Ok(packet)),
+			None => std::future::pending().await,
+		}
 	}
 }
 
@@ -1081,12 +1049,8 @@ fn process_stream_result(
 			}
 			true
 		}
-		Ok(Err(e)) => {
-			tracing::warn!(camera = %camera_name, error = %e,
-				"decode error, skipping packet");
-			true
-		}
-		Err(e) => {
+		// The inner error is a lost connection too: unparsable data is skipped further down.
+		Ok(Err(e)) | Err(e) => {
 			// A normal shutdown ends the stream this way too.
 			if cancel.is_cancelled() {
 				tracing::debug!(camera = %camera_name, error = %e,
@@ -1836,55 +1800,66 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn audio_pacer_exits_on_cancel() {
-		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(4);
-		let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(4);
-		let cancel = CancellationToken::new();
-		let pacer = tokio::spawn(audio_pacer_task(
-			pace_rx,
-			broadcast_tx,
-			cancel.clone(),
-			PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY),
-		));
-		cancel.cancel();
-		drop(pace_tx);
-		tokio::time::timeout(Duration::from_secs(1), pacer)
-			.await
-			.expect("pacer must exit on cancel")
-			.expect("pacer task panicked");
+	async fn a_cancelled_pacer_exits_and_sends_nothing() {
+		for waiting_frames in [0, 1] {
+			let (tx, mut rx) = broadcast::channel::<Frame>(4);
+			let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(4);
+			let cancel = CancellationToken::new();
+			let timing = PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY);
+			let pacer = tokio::spawn(audio_pacer_task(pace_rx, tx, cancel.clone(), timing));
+			for _ in 0..waiting_frames {
+				pace_tx.try_send(paced_audio()).unwrap();
+			}
+			tokio::time::sleep(AUDIO_PACER_INITIAL_LATENCY / 2).await;
+			cancel.cancel();
+			tokio::time::timeout(Duration::from_secs(1), pacer)
+				.await
+				.unwrap_or_else(|_| panic!("{waiting_frames} frames wait"))
+				.unwrap();
+			assert!(rx.try_recv().is_err(), "{waiting_frames} frames wait");
+		}
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn reader_task_marks_bridging_after_gap_threshold() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
-		assert_eq!(src.gap_state(), GapState::Live);
-		// Past the threshold plus one tick.
-		tokio::time::advance(Duration::from_millis(500)).await;
-		tokio::task::yield_now().await;
-		assert_eq!(src.gap_state(), GapState::Bridging);
+	/// After a pause audio goes on at its own pace, and video sends at once what is due.
+	#[tokio::test(start_paused = true)]
+	async fn the_pacers_differ_after_a_pause() {
+		for (audio, at_once) in [(true, 1), (false, 3)] {
+			let (tx, mut rx) = broadcast::channel::<Frame>(16);
+			let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(16);
+			let cancel = CancellationToken::new();
+			let timing = PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY);
+			if audio {
+				tokio::spawn(audio_pacer_task(pace_rx, tx, cancel.clone(), timing));
+			} else {
+				tokio::spawn(video_pacer_task(pace_rx, tx, cancel.clone(), timing));
+			}
+			pace_tx.try_send(paced_audio()).unwrap();
+			tokio::time::sleep(Duration::from_secs(3)).await;
+			assert!(rx.try_recv().is_ok());
+			for _ in 0..3 {
+				pace_tx.try_send(paced_audio()).unwrap();
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+			let sent = std::iter::from_fn(|| rx.try_recv().ok()).count();
+			assert_eq!(sent, at_once, "audio pacer: {audio}");
+		}
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn reader_task_returns_to_live_on_new_frame() {
-		let (src, inject) =
-			StreamSource::start_inert_for_test_with_gap_and_injector(Duration::from_millis(200));
-		tokio::time::advance(Duration::from_millis(500)).await;
-		tokio::task::yield_now().await;
-		assert_eq!(src.gap_state(), GapState::Bridging);
-
-		inject.inject_fake_video_frame();
-		// Less than the threshold, so that it does not bridge again.
-		tokio::time::advance(Duration::from_millis(50)).await;
-		tokio::task::yield_now().await;
-		assert_eq!(src.gap_state(), GapState::Live);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn reader_task_never_bridges_when_gap_threshold_is_max() {
-		let src = StreamSource::start_inert_for_test_with_gap(Duration::MAX);
-		tokio::time::advance(Duration::from_secs(3600)).await;
-		tokio::task::yield_now().await;
-		assert_eq!(src.gap_state(), GapState::Live);
+	#[tokio::test(start_paused = true)]
+	async fn the_reader_fills_a_gap_unless_that_is_off() {
+		for (threshold, state) in [
+			(Duration::from_secs(1), GapState::Bridging),
+			(Duration::MAX, GapState::Live),
+		] {
+			let (src, packets) = StreamSource::start_fed_for_test(threshold);
+			let mut rx = src.subscribe();
+			packets.send(h264_iframe(1_000_000)).unwrap();
+			assert_eq!(must_recv_video(&mut rx).await, 90_000);
+			tokio::time::sleep(Duration::from_secs(3)).await;
+			assert_eq!(src.gap_state(), state);
+			let replay = rx.try_recv();
+			assert_eq!(replay.is_ok(), state == GapState::Bridging, "{replay:?}");
+		}
 	}
 
 	fn fake_burst_with_pts_90khz(pts: u32) -> VideoBurst {
@@ -2150,87 +2125,46 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_translates_iframe_then_pframe() {
-		let (tx, mut rx) = broadcast::channel::<Frame>(16);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-
+		let (args, mut rx) = translator();
 		let iframe = BcMedia::Iframe(BcMediaIframe {
 			video_type: VideoType::H265,
 			microseconds: 0,
 			time: Some(1_700_000_000),
 			data: synthetic_h265_iframe_bytes(),
 		});
+		let mut slice_then_sei = synthetic_h265_pframe_bytes();
+		slice_then_sei.extend_from_slice(&[0x00, 0x00, 0x01, 0x4e, 0x01, 0x05]);
 		let pframe = BcMedia::Pframe(BcMediaPframe {
 			video_type: VideoType::H265,
 			microseconds: 33_333,
-			data: synthetic_h265_pframe_bytes(),
+			data: slice_then_sei,
 		});
+		assert_eq!(apply(&args, &iframe), Some(0));
+		assert!(apply(&args, &pframe).is_some());
 
-		apply_bcmedia_packet(
-			&iframe,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-		apply_bcmedia_packet(
-			&pframe,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
+		let detected = args.translator_state.lock().unwrap().detected_codec;
+		assert_eq!(detected, Some(VideoCodec::H265));
+		assert!(args.last_frame.has_video());
+		let sdp = args.sdp_params.read().unwrap().video.clone().unwrap();
+		assert_eq!(sdp.codec, VideoCodec::H265);
+		assert!(sdp.vps.is_some(), "VPS must be captured for H.265");
+		assert!(!sdp.sps.is_empty(), "SPS must be captured");
+		assert!(!sdp.pps.is_empty(), "PPS must be captured");
 
-		assert_eq!(state.detected_codec, Some(VideoCodec::H265));
-
-		let v = sdp_params
-			.read()
-			.expect("sdp lock poisoned")
-			.video
-			.clone()
-			.expect("video params must be populated after the I-frame");
-		assert_eq!(v.codec, VideoCodec::H265);
-		assert!(v.vps.is_some(), "VPS must be captured for H.265");
-		assert!(!v.sps.is_empty(), "SPS must be captured");
-		assert!(!v.pps.is_empty(), "PPS must be captured");
-
-		let f1 = rx.try_recv().expect("I-frame broadcast");
-		match f1 {
-			Frame::Video {
-				codec,
-				keyframe,
-				pts_90khz,
-				..
-			} => {
-				assert_eq!(codec, VideoCodec::H265);
-				assert!(keyframe, "first frame must be a keyframe");
-				assert_eq!(pts_90khz, 0);
+		for (keyframe, headers) in [(true, &[0x26][..]), (false, &[0x4e, 0x02])] {
+			match rx.try_recv() {
+				Ok(Frame::Video {
+					codec,
+					keyframe: sent_as_keyframe,
+					nals,
+					..
+				}) => {
+					assert_eq!(codec, VideoCodec::H265);
+					assert_eq!(sent_as_keyframe, keyframe);
+					assert_eq!(nals.iter().map(|n| n[0]).collect::<Vec<_>>(), headers);
+				}
+				other => panic!("expected Frame::Video, got {other:?}"),
 			}
-			_ => panic!("expected Frame::Video for the I-frame"),
-		}
-		let f2 = rx.try_recv().expect("P-frame broadcast");
-		match f2 {
-			Frame::Video {
-				codec, keyframe, ..
-			} => {
-				assert_eq!(codec, VideoCodec::H265);
-				assert!(!keyframe, "second frame must be a non-keyframe");
-			}
-			_ => panic!("expected Frame::Video for the P-frame"),
 		}
 	}
 
@@ -2349,8 +2283,8 @@ mod tests {
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::{BcMediaAac, BcMediaAdpcm};
 
-		let aac = |byte_2| {
-			let mut data = vec![0xFF, 0xF9, byte_2, 0x40, 0x02, 0x00, 0xFC];
+		let aac = |byte_2, byte_3| {
+			let mut data = vec![0xFF, 0xF9, byte_2, byte_3, 0x02, 0x00, 0xFC];
 			data.extend_from_slice(&[0xAA; 9]);
 			BcMedia::Aac(BcMediaAac { data })
 		};
@@ -2360,7 +2294,8 @@ mod tests {
 				"AAC without a body",
 				BcMedia::Aac(BcMediaAac { data: header_only }),
 			),
-			("AAC Main", aac(0x20)),
+			("AAC Main", aac(0x20, 0x40)),
+			("AAC without a channel config", aac(0x60, 0x00)),
 			(
 				"no ADTS header",
 				BcMedia::Aac(BcMediaAac { data: vec![0; 3] }),
@@ -2567,101 +2502,18 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn process_stream_result_ok_audio_does_not_update_live_markers() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let translator_state = Arc::new(Mutex::new(StreamTranslatorState::default()));
-		let gap_state = Arc::new(Mutex::new(GapState::Bridging));
-		let last_live_frame_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
-		let last_emitted_pts: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(Some(12345)));
-		let last_emit_wall: Arc<Mutex<Option<tokio::time::Instant>>> =
-			Arc::new(Mutex::new(Some(tokio::time::Instant::now())));
-		let mut dumper: Option<FrameDumper> = None;
-		let mut dumper_init_failed = false;
-		let cancel = CancellationToken::new();
-		let packet = BcMedia::Adpcm(BcMediaAdpcm { data: vec![] });
-		let result: Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> = Ok(Ok(packet));
-		let keep = process_stream_result(
-			result,
-			"cam1",
-			RtspStreamKind::Main,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&translator_state,
-			&gap_state,
-			&last_live_frame_at,
-			&last_emitted_pts,
-			&last_emit_wall,
-			None,
-			&mut dumper,
-			&mut dumper_init_failed,
-			&cancel,
-		);
-		assert!(keep);
-		assert_eq!(*gap_state.lock().unwrap(), GapState::Bridging);
-		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(12345));
-	}
-
-	#[test]
-	fn process_stream_result_decode_error_continues() {
-		use bairelay_neolink_core::Error;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
-		let translator_state = Arc::new(Mutex::new(StreamTranslatorState::default()));
-		let gap_state = Arc::new(Mutex::new(GapState::Live));
-		let last_live_frame_at = Arc::new(Mutex::new(tokio::time::Instant::now()));
-		let last_emitted_pts: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-		let last_emit_wall: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
-		let mut dumper: Option<FrameDumper> = None;
-		let mut dumper_init_failed = false;
-		let cancel = CancellationToken::new();
-		let result: Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> = Ok(Err(Error::Other("decode fail")));
-		let keep = process_stream_result(
-			result,
-			"cam1",
-			RtspStreamKind::Main,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&translator_state,
-			&gap_state,
-			&last_live_frame_at,
-			&last_emitted_pts,
-			&last_emit_wall,
-			None,
-			&mut dumper,
-			&mut dumper_init_failed,
-			&cancel,
-		);
-		assert!(keep, "decode errors must not terminate the loop");
+	#[tokio::test(start_paused = true)]
+	async fn audio_does_not_count_as_live_video() {
+		let (args, _rx) = translator();
+		let live_at = Arc::clone(&args.last_live_frame_at);
+		let before = *live_at.lock().unwrap();
+		tokio::time::advance(Duration::from_secs(1)).await;
+		let end = Err(bairelay_neolink_core::Error::StreamFinished);
+		let mut source = ScriptedSource {
+			queue: [Ok(Ok(adpcm_packet())), end].into(),
+		};
+		drive_translator_loop(args, &mut source).await;
+		assert_eq!(*live_at.lock().unwrap(), before);
 	}
 
 	struct ScriptedSource {
@@ -2743,6 +2595,19 @@ mod tests {
 		)
 	}
 
+	/// SPS, PPS, IDR and SEI, in this order.
+	fn h264_iframe(microseconds: u32) -> BcMedia {
+		BcMedia::Iframe(BcMediaIframe {
+			video_type: VideoType::H264,
+			microseconds,
+			time: None,
+			data: vec![
+				0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xff, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
+				0x80, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0x00, 0x00, 0x01, 0x06, 0x05,
+			],
+		})
+	}
+
 	/// AAC-LC, 16 kHz, mono, 9 bytes of body.
 	fn aac_packet() -> BcMedia {
 		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
@@ -2818,53 +2683,6 @@ mod tests {
 		.expect("cancel must exit loop");
 	}
 
-	#[tokio::test]
-	async fn drive_translator_loop_exits_on_outer_error() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let cancel = CancellationToken::new();
-		let args = translator_args(
-			tx,
-			Arc::new(LastFrameBuffer::new()),
-			Duration::from_secs(5),
-			cancel,
-		);
-		let mut queue = std::collections::VecDeque::new();
-		queue.push_back(Err(bairelay_neolink_core::Error::StreamFinished));
-		let mut source = ScriptedSource { queue };
-		tokio::time::timeout(
-			Duration::from_millis(500),
-			drive_translator_loop(args, &mut source),
-		)
-		.await
-		.expect("outer error must exit loop");
-	}
-
-	#[tokio::test]
-	async fn drive_translator_loop_continues_on_inner_error_then_cancel() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let cancel = CancellationToken::new();
-		let args = translator_args(
-			tx,
-			Arc::new(LastFrameBuffer::new()),
-			Duration::from_secs(5),
-			cancel.clone(),
-		);
-		let mut queue = std::collections::VecDeque::new();
-		queue.push_back(Ok(Err(bairelay_neolink_core::Error::Other("decode"))));
-		let mut source = ScriptedSource { queue };
-		let cancel_cp = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			cancel_cp.cancel();
-		});
-		tokio::time::timeout(
-			Duration::from_millis(500),
-			drive_translator_loop(args, &mut source),
-		)
-		.await
-		.expect("cancel must exit loop after inner error");
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn main_and_sub_each_keep_their_own_keyframe() {
 		let h264 = vec![
@@ -2933,48 +2751,35 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn drive_translator_loop_forwards_video_frame_and_updates_markers() {
-		use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, VideoType};
-		let (tx, mut rx) = broadcast::channel::<Frame>(4);
-		let cancel = CancellationToken::new();
-		let args = translator_args(
-			tx.clone(),
-			Arc::new(LastFrameBuffer::new()),
-			Duration::from_secs(5),
-			cancel.clone(),
-		);
+	async fn drive_translator_loop_forwards_a_keyframe_and_ends_with_the_connection() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let (args, mut rx) = translator();
 		let gap_state = Arc::clone(&args.gap_state);
 		let last_emitted_pts = Arc::clone(&args.last_emitted_pts_90khz);
 		*gap_state.lock().unwrap() = GapState::Bridging;
-
-		let packet = BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 1_000_000,
-			time: None,
-			data: vec![
-				0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xff, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
-				0x80, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc,
-			],
-		});
-		let mut queue = std::collections::VecDeque::new();
-		queue.push_back(Ok(Ok(packet)));
-		let mut source = ScriptedSource { queue };
-
-		let cancel_cp = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			cancel_cp.cancel();
-		});
+		let lost = Ok(Err(bairelay_neolink_core::Error::Other("link lost")));
+		let mut source = ScriptedSource {
+			queue: [Ok(Ok(h264_iframe(1_000_000))), lost].into(),
+		};
 		tokio::time::timeout(
 			Duration::from_millis(500),
 			drive_translator_loop(args, &mut source),
 		)
 		.await
-		.expect("loop must exit on cancel after frame");
+		.expect("the loop ends with the connection");
 
-		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
+		match rx.try_recv() {
+			Ok(Frame::Video { nals, .. }) => {
+				let headers = nals.iter().map(|n| n[0]).collect::<Vec<_>>();
+				assert_eq!(headers, [0x06, 0x65], "the slice goes last");
+			}
+			other => panic!("expected Frame::Video, got {other:?}"),
+		}
 		assert_eq!(*gap_state.lock().unwrap(), GapState::Live);
 		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(90_000));
+		let logs = logs.text();
+		assert!(logs.contains("stream finished unexpectedly"), "{logs}");
+		assert!(logs.contains("link lost"), "{logs}");
 	}
 
 	fn dummy_video_frame() -> Frame {
@@ -2983,6 +2788,14 @@ mod tests {
 			nals: vec![],
 			pts_90khz: 0,
 			keyframe: false,
+		}
+	}
+
+	fn paced_audio() -> PacedFrame {
+		PacedFrame {
+			frame: dummy_audio_frame(),
+			duration: Duration::from_millis(64),
+			_budget: None,
 		}
 	}
 

@@ -490,6 +490,7 @@ The mock doesn't connect to a broker; `EventLoop::poll` is leaked at test constr
 | `CameraHandle::set_driver_for_test(driver)`            | Install fake driver + flip state to Connected.   |
 | `CameraHandle::run_connected_session_for_test`         | Drive `run()`'s Connected arm directly.          |
 | `StreamSource::start_with_packet_source`               | Drive translator loop with scripted `BcMedia`.   |
+| `StreamSource::start_fed_for_test`                     | The same, with `BcMedia` from a channel.         |
 | `ReconnectPolicy`                                      | Pure reconnect-loop timing, used by `run()`.     |
 | `ScriptedDiscoverer` (`test_support` in discovery.rs)  | Script local/remote/map/relay outcomes.          |
 | `MockVideoStream`                                      | Drive `drain_first_iframe` with scripted frames. |

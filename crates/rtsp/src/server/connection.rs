@@ -86,9 +86,9 @@ pub(crate) async fn handle_connection<S>(
 		let deadline = last_activity + INITIAL_REQUEST_TIMEOUT;
 		tokio::select! {
 			_ = tokio::time::sleep_until(deadline), if pre_session => {
-				tracing::warn!(
-					timeout_secs = INITIAL_REQUEST_TIMEOUT.as_secs(),
-					"slow-loris: closing connection idle past pre-session deadline"
+				tracing::debug!(
+					"closing a connection with no session after {} s without a request",
+					INITIAL_REQUEST_TIMEOUT.as_secs()
 				);
 				break;
 			}

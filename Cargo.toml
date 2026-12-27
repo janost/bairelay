@@ -136,7 +136,7 @@ bairelay-neolink-core = { workspace = true, features = ["test-util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 # Self-reference so integration tests in tests/ see the `test-util`
-# helpers (`StreamSource` inert constructors, `FakeFrameInjector`);
+# helpers (`StreamSource::start_fed_for_test`);
 # release builds never enable the feature.
 bairelay = { path = ".", features = ["test-util"] }
 

@@ -93,8 +93,8 @@ mod tests {
 	use super::*;
 
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, VideoType};
 	use bairelay_rtsp::codec::{AudioCodec, VideoCodec};
-	use bairelay_rtsp::provider::Frame;
 	use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
 	use std::time::Duration;
 	use tokio::sync::broadcast::error::TryRecvError;
@@ -171,8 +171,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_waiting_subscribe_keeps_the_source_and_gets_a_fresh_receiver() {
 		let (provider, handle) = provider_for(minimal_camera_config("cam"));
-		let (source, camera) =
-			StreamSource::start_inert_for_test_with_gap_and_injector(Duration::from_secs(60));
+		let (source, camera) = StreamSource::start_fed_for_test(Duration::from_secs(60));
 		handle.insert_stream_source_for_test(StreamKind::Main, Arc::clone(&source));
 		handle.set_driver_for_test(FakeCameraBuilder::new().build());
 		let keyframe_after_1_s = async {
@@ -183,12 +182,13 @@ mod tests {
 				"the prune sweep must not see it unused"
 			);
 			for _ in 0..100 {
-				camera.broadcast_live_video_frame(Frame::Video {
-					codec: VideoCodec::H264,
-					nals: vec![],
-					pts_90khz: 0,
-					keyframe: false,
-				});
+				let iframe = BcMediaIframe {
+					video_type: VideoType::H264,
+					microseconds: 0,
+					time: None,
+					data: vec![0, 0, 1, 0x67, 0, 0, 1, 0x68, 0, 0, 1, 0x65],
+				};
+				camera.send(BcMedia::Iframe(iframe)).unwrap();
 			}
 			source.set_sdp_params_for_test(sdp(true, true));
 		};
