@@ -63,6 +63,11 @@ pub(crate) mod test_logs {
 
 	/// Sees only this thread: use a current-thread runtime.
 	pub(crate) fn capture_at(level: tracing::Level) -> Captured {
+		// Without a global subscriber, a log call that another thread reaches first stays off.
+		static GLOBAL: std::sync::Once = std::sync::Once::new();
+		GLOBAL.call_once(|| {
+			tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+		});
 		let buf = Arc::new(Mutex::new(Vec::new()));
 		let sink = Arc::clone(&buf);
 		let subscriber = tracing_subscriber::fmt()
@@ -75,5 +80,16 @@ pub(crate) mod test_logs {
 			buf,
 			_guard: tracing::subscriber::set_default(subscriber),
 		}
+	}
+
+	#[test]
+	fn captures_a_line_that_another_thread_logged_first() {
+		fn line() {
+			tracing::warn!("one callsite");
+		}
+		let logs = capture_at(tracing::Level::WARN);
+		std::thread::spawn(line).join().unwrap();
+		line();
+		assert!(logs.text().contains("one callsite"));
 	}
 }
