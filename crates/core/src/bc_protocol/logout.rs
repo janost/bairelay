@@ -58,8 +58,8 @@ impl BcCamera {
 mod tests {
 	use super::*;
 	use crate::Error;
-	use crate::bc_protocol::SessionPath;
-	use crate::bc_protocol::connection::{BcConnection, UdpSource};
+	use crate::bc_protocol::connection::{BcConnection, DiscoveryResult, udp_source};
+	use crate::bc_protocol::{Credentials, SessionPath};
 	use futures::{SinkExt, StreamExt};
 	use std::sync::Arc;
 	use tokio::net::UdpSocket;
@@ -110,22 +110,27 @@ mod tests {
 			];
 			let (ours, theirs) = (ours.await.unwrap(), theirs.await.unwrap());
 			let (our_addr, their_addr) = (ours.local_addr().unwrap(), theirs.local_addr().unwrap());
-			let session = |socket, to, own_id, peer_id| {
-				let path = SessionPath::Local;
-				let password = None::<String>;
-				let socket = Arc::new(socket);
-				UdpSource::new_from_socket(
-					socket, to, own_id, peer_id, 0, path, "admin", password, false,
-				)
+			let session = |socket, addr, client_id, camera_id| {
+				let found = DiscoveryResult {
+					socket: Arc::new(socket),
+					addr,
+					client_id,
+					camera_id,
+					tid: 0,
+					nc: None,
+					pl: None,
+				};
+				let credentials = Credentials::new("admin", None::<String>);
+				udp_source(found, SessionPath::Local, credentials, false).unwrap()
 			};
-			let mut camera = session(theirs, our_addr, 2, 1).await.unwrap();
+			let mut camera = session(theirs, our_addr, 2, 1);
 			let camera = tokio::spawn(async move {
 				let request = camera.next().await.unwrap().unwrap();
 				camera.send(reply_200_empty(&request)).await.unwrap();
 				(request.meta.msg_id, camera)
 			});
 
-			let (sink, source) = session(ours, their_addr, 1, 2).await.unwrap().split();
+			let (sink, source) = session(ours, their_addr, 1, 2).split();
 			let mut client =
 				BcCamera::from_mock_connection(MockConnection::new().build().await).await;
 			let connection = BcConnection::new(Box::new(sink), Box::new(source)).await;

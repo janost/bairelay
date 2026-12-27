@@ -20,7 +20,6 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 sha2 = "0.11"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 crc32fast = "1"
-delegate = "0.13"
 futures = "0.3"
 if-addrs = "0.16"
 log = "0.4"

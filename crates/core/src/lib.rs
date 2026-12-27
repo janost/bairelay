@@ -202,7 +202,7 @@ pub mod pcap_decode_api {
 		pub fn new(creds: Credentials) -> Self {
 			Self {
 				// Trace prints of the raw XML are the only view of fields that `BcXml` drops on parse.
-				codex: BcCodex::new_with_debug(creds),
+				codex: BcCodex::new(creds, true),
 				c2d: DirState::new(),
 				d2c: DirState::new(),
 			}

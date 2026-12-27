@@ -448,9 +448,6 @@ impl BcCamera {
 	/// Finds the camera and connects to it. The login is a separate step,
 	/// [`BcCamera::login_with_maxenc`].
 	pub async fn new(options: &BcCameraOpt) -> Result<Self> {
-		let username: String = options.credentials.username.clone();
-		let passwd: Option<String> = options.credentials.password.clone();
-
 		// Discovery wakes the camera, so first get what comes from Reolink alone.
 		let cloud = match options.discovery {
 			DiscoveryMethods::Cloud => {
@@ -467,30 +464,21 @@ impl BcCamera {
 		let location = BcCamera::find_camera(options).await?;
 		let camera_ip = location.camera_ip();
 		let path = Some(location.path());
-		let (sink, source): (BcConnSink, BcConnSource) = {
-			match location {
-				CameraLocation::Tcp(addr) => {
-					let (x, r) = TcpSource::new(addr, &username, passwd.as_ref(), options.debug)
-						.await?
-						.split();
-					(Box::new(x), Box::new(r))
-				}
-				CameraLocation::Udp {
-					result: mut discovery,
-					path,
-				} => {
-					sigv3_handshake = discovery.take_sigv3_handshake();
-					let (x, r) = UdpSource::new_from_discovery(
-						discovery,
-						path,
-						&username,
-						passwd.as_ref(),
-						options.debug,
-					)
-					.await?
-					.split();
-					(Box::new(x), Box::new(r))
-				}
+		let credentials = options.credentials.clone();
+		let (sink, source): (BcConnSink, BcConnSource) = match location {
+			CameraLocation::Tcp(addr) => {
+				let framed = tcp_source(addr, credentials.clone(), options.debug).await?;
+				let (x, r) = framed.split();
+				(Box::new(x), Box::new(r))
+			}
+			CameraLocation::Udp {
+				result: mut discovery,
+				path,
+			} => {
+				sigv3_handshake = discovery.take_sigv3_handshake();
+				let framed = udp_source(discovery, path, credentials.clone(), options.debug)?;
+				let (x, r) = framed.split();
+				(Box::new(x), Box::new(r))
 			}
 		};
 
@@ -503,7 +491,7 @@ impl BcCamera {
 			message_num: AtomicU16::new(rand::random::<u16>()),
 			channel_id: options.channel_id,
 			logged_in: AtomicBool::new(false),
-			credentials: Credentials::new(username, passwd),
+			credentials,
 			abilities: Default::default(),
 			snapshot_lock: Default::default(),
 			cloud,

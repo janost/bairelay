@@ -44,7 +44,6 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::NoDev
 		| CoreError::RegisterError
 		| CoreError::DroppedConnection
-		| CoreError::ConnectionShutdown
 		| CoreError::ConnectionUnavailable
 		| CoreError::CameraNotFound(_)
 		| CoreError::RelayTerminate

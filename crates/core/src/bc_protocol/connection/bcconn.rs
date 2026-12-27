@@ -9,7 +9,6 @@ use std::sync::{Arc, Once};
 use tokio::sync::mpsc::{Sender, channel, error::TrySendError};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::CancellationToken;
 
 use tokio::{sync::RwLock, task::JoinSet};
 use tracing::Instrument;
@@ -31,7 +30,6 @@ pub struct BcConnection {
 	sink: Sender<Result<Bc>>,
 	poll_commander: Sender<PollCommand>,
 	rx_thread: RwLock<JoinSet<Result<()>>>,
-	cancel: CancellationToken,
 	/// Done once the end of the connection is logged, or needs no log line.
 	lost: Arc<Once>,
 }
@@ -39,7 +37,6 @@ pub struct BcConnection {
 impl BcConnection {
 	pub async fn new(mut sink: BcConnSink, mut source: BcConnSource) -> Result<BcConnection> {
 		let (sinker, sinker_rx) = channel::<Result<Bc>>(100);
-		let cancel = CancellationToken::new();
 
 		let (poll_commander, poll_commanded) = channel(200);
 		let mut poller = Poller {
@@ -49,59 +46,41 @@ impl BcConnection {
 		};
 
 		let mut rx_thread = JoinSet::<Result<()>>::new();
-		let thread_poll_commander = poll_commander.clone();
-		let thread_cancel = cancel.clone();
+		let sender = poll_commander.clone();
 		let read = async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => {
-					Result::Ok(())
-				},
-				v = async {
-					let sender = thread_poll_commander;
-					while let Some(bc) = source.next().await {
-						sender.send(PollCommand::Bc(Box::new(bc))).await?;
-					}
-					// Subscribers must fail on a clean EOF too, instead of waiting on a dead socket.
-					sender
-						.send(PollCommand::Bc(Box::new(Err(Error::DroppedConnection))))
-						.await?;
-					Result::Ok(())
-				} => v
+			while let Some(bc) = source.next().await {
+				sender.send(PollCommand::Bc(Box::new(bc))).await?;
 			}
+			// Subscribers must fail on a clean EOF too, instead of waiting on a dead socket.
+			sender
+				.send(PollCommand::Bc(Box::new(Err(Error::DroppedConnection))))
+				.await?;
+			Ok(())
 		};
 		rx_thread.spawn(read.in_current_span());
 
 		let lost = Arc::new(Once::new());
 		let write_lost = Arc::clone(&lost);
-		let thread_cancel = cancel.clone();
 		let write = async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					let mut stream = ReceiverStream::new(sinker_rx);
-					while let Some(packet) = stream.next().await {
-						sink.send(packet?).await?;
-					}
-					Ok(())
-				} => {
-					log_lost(&write_lost, &thread_cancel, &v);
-					v
+			let ended = async {
+				let mut stream = ReceiverStream::new(sinker_rx);
+				while let Some(packet) = stream.next().await {
+					sink.send(packet?).await?;
 				}
+				Ok(())
 			}
+			.await;
+			log_lost(&write_lost, &ended);
+			ended
 		};
 		rx_thread.spawn(write.in_current_span());
 
 		let route_lost = Arc::clone(&lost);
-		let thread_cancel = cancel.clone();
 		let route = async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = poller.run() => {
-					trace!("Polling has ended");
-					log_lost(&route_lost, &thread_cancel, &v);
-					v
-				}
-			}
+			let ended = poller.run().await;
+			trace!("Polling has ended");
+			log_lost(&route_lost, &ended);
+			ended
 		};
 		rx_thread.spawn(route.in_current_span());
 
@@ -109,7 +88,6 @@ impl BcConnection {
 			sink: sinker,
 			poll_commander,
 			rx_thread: RwLock::new(rx_thread),
-			cancel,
 			lost,
 		})
 	}
@@ -156,12 +134,7 @@ impl BcConnection {
 	}
 
 	pub async fn shutdown(&self) -> Result<()> {
-		// Cancel first: awaiting a send into a full command channel would
-		// stall shutdown behind the very backlog it is meant to clear.
-		self.cancel.cancel();
-		let _ = self.poll_commander.try_send(PollCommand::Disconnect);
-		let mut locked_threads = self.rx_thread.write().await;
-		while locked_threads.join_next().await.is_some() {}
+		self.rx_thread.write().await.shutdown().await;
 		Ok(())
 	}
 
@@ -171,33 +144,9 @@ impl BcConnection {
 	}
 }
 
-impl Drop for BcConnection {
-	fn drop(&mut self) {
-		log::trace!("Drop BcConnection");
-		self.cancel.cancel();
-
-		let poll_commander = self.poll_commander.clone();
-		// `Handle::current` would panic in a Drop outside a runtime, and abort during an unwind.
-		let Ok(handle) = tokio::runtime::Handle::try_current() else {
-			log::trace!("Drop BcConnection: no runtime; skipping cleanup spawn");
-			return;
-		};
-		let _gt = handle.enter();
-		let mut threads = std::mem::take(&mut self.rx_thread);
-		tokio::task::spawn(async move {
-			let _ = poll_commander.try_send(PollCommand::Disconnect);
-			let locked_threads = threads.get_mut();
-			while locked_threads.join_next().await.is_some() {}
-			log::trace!("Dropped BcConnection");
-		});
-	}
-}
-
 /// Logs why the connection ended: only the first reason, and none after we closed it ourselves.
-fn log_lost(logged: &Once, cancel: &CancellationToken, ended: &Result<()>) {
-	if let Err(e) = ended
-		&& !cancel.is_cancelled()
-	{
+fn log_lost(logged: &Once, ended: &Result<()>) {
+	if let Err(e) = ended {
 		logged.call_once(|| warn!("Connection to the camera lost: {e}"));
 	}
 }
@@ -206,7 +155,6 @@ enum PollCommand {
 	Bc(Box<Result<Bc>>),
 	AddHandler(u32, Box<MsgHandler>, oneshot::Sender<Result<()>>),
 	AddSubscriber(u32, Option<u16>, Sender<Result<Bc>>),
-	Disconnect,
 }
 
 impl std::fmt::Debug for PollCommand {
@@ -215,7 +163,6 @@ impl std::fmt::Debug for PollCommand {
 			PollCommand::Bc(_) => f.write_str("PollCommand::Bc"),
 			PollCommand::AddHandler(..) => f.write_str("PollCommand::AddHandler"),
 			PollCommand::AddSubscriber(_, _, _) => f.write_str("PollCommand::AddSubscriber"),
-			PollCommand::Disconnect => f.write_str("PollCommand::Disconnect"),
 		}
 	}
 }
@@ -370,9 +317,6 @@ impl Poller {
 						}
 					};
 				}
-				PollCommand::Disconnect => {
-					return Err(Error::ConnectionShutdown);
-				}
 			}
 		}
 		Ok(())
@@ -425,7 +369,6 @@ mod tests {
 			let late = lost.subscribe(6, 1).await.err();
 			assert!(matches!(late, Some(Error::TokioBcSendError)), "{late:?}");
 
-			// `select!` picks at random between our cancel and the end of the poller.
 			for _ in 0..20 {
 				let (closed, _tx) = conn().await;
 				closed.shutdown().await.unwrap();

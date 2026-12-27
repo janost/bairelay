@@ -1,25 +1,20 @@
 use super::{DiscoveryResult, is_port_unreachable, send};
 use crate::bc::codex::BcCodex;
-use crate::bc::model::*;
 use crate::bc_protocol::SessionPath;
 use crate::bc_protocol::errors::BcUdpDropReceiverKind;
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::{model::*, xml::*};
 use crate::{Credentials, Error, Result};
-use delegate::delegate;
 use futures::{
 	sink::{Sink, SinkExt},
 	stream::{IntoAsyncRead, Stream, StreamExt, TryStreamExt},
 };
 use std::collections::BTreeMap;
 use std::io::{Error as IoError, Result as IoResult};
-use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::{
-	net::UdpSocket,
 	sync::{
 		mpsc::{channel, error::TrySendError},
 		watch::{Sender as WatchSender, channel as watch},
@@ -29,142 +24,26 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
-use tokio_util::sync::{CancellationToken, PollSender};
-use tokio_util::{
-	codec::{Decoder, Encoder, Framed},
-	udp::UdpFramed,
-};
+use tokio_util::sync::PollSender;
+use tokio_util::{codec::Framed, udp::UdpFramed};
 use tracing::Instrument;
 
 const MTU: usize = 1350;
 const UDPDATA_HEADER_SIZE: usize = 20;
 
 pub(crate) type InnerFramed = Framed<Compat<IntoAsyncRead<UdpPayloadSource>>, BcCodex>;
-pub(crate) struct UdpSource {
-	inner: Pin<Box<InnerFramed>>,
-}
 
-impl UdpSource {
-	pub(crate) async fn new_from_discovery<T: Into<String>, U: Into<String>>(
-		discovery: DiscoveryResult,
-		path: SessionPath,
-		username: T,
-		password: Option<U>,
-		debug: bool,
-	) -> Result<Self> {
-		// Discovery is over; only it sends broadcasts.
-		discovery.socket.set_broadcast(false)?;
-		Self::new_from_socket(
-			discovery.socket,
-			discovery.addr,
-			discovery.client_id,
-			discovery.camera_id,
-			discovery.tid,
-			path,
-			username,
-			password,
-			debug,
-		)
-		.await
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn new_from_socket<T: Into<String>, U: Into<String>>(
-		stream: Arc<UdpSocket>,
-		addr: SocketAddr,
-		client_id: i32,
-		camera_id: i32,
-		tid: u32,
-		path: SessionPath,
-		username: T,
-		password: Option<U>,
-		debug: bool,
-	) -> Result<Self> {
-		let bcudp_source = BcUdpSource::new_from_socket(stream, addr).await?;
-		let payload_source = bcudp_source
-			.into_payload_source(client_id, camera_id, tid, path)
-			.await;
-		let async_read = payload_source.into_async_read().compat();
-		let codex = if debug {
-			BcCodex::new_with_debug(Credentials::new(username, password))
-		} else {
-			BcCodex::new(Credentials::new(username, password))
-		};
-		let framed = Framed::new(async_read, codex);
-
-		Ok(Self {
-			inner: Box::pin(framed),
-		})
-	}
-}
-
-impl Stream for UdpSource {
-	type Item = std::result::Result<<BcCodex as Decoder>::Item, <BcCodex as Decoder>::Error>;
-
-	delegate! {
-		to self.inner.as_mut() {
-			fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
-		}
-	}
-
-	delegate! {
-		to self.inner.as_ref().get_ref() {
-			fn size_hint(&self) -> (usize, Option<usize>);
-		}
-	}
-}
-
-impl Sink<Bc> for UdpSource {
-	type Error = <BcCodex as Encoder<Bc>>::Error;
-
-	delegate! {
-		to self.inner.as_mut() {
-			fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
-			fn start_send(mut self: Pin<&mut Self>, item: Bc) -> std::result::Result<(), Self::Error>;
-			fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
-			fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
-		}
-	}
-}
-
-pub(crate) struct BcUdpSource {
-	inner: Pin<Box<UdpFramed<BcUdpCodex, Arc<UdpSocket>>>>,
-	addr: SocketAddr,
-}
-
-impl BcUdpSource {
-	pub(crate) async fn new_from_socket(stream: Arc<UdpSocket>, addr: SocketAddr) -> Result<Self> {
-		Ok(Self {
-			inner: Box::pin(UdpFramed::new(stream, BcUdpCodex::new())),
-			addr,
-		})
-	}
-
-	pub(crate) async fn into_payload_source(
-		self,
-		client_id: i32,
-		camera_id: i32,
-		tid: u32,
-		path: SessionPath,
-	) -> UdpPayloadSource {
-		UdpPayloadSource::new(self, client_id, camera_id, tid, path).await
-	}
-}
-
-impl Stream for BcUdpSource {
-	type Item = Result<(BcUdp, SocketAddr)>;
-
-	delegate! {
-		to self.inner.as_mut() {
-			fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
-		}
-	}
-
-	delegate! {
-		to self.inner.as_ref().get_ref() {
-			fn size_hint(&self) -> (usize, Option<usize>);
-		}
-	}
+pub(crate) fn udp_source(
+	found: DiscoveryResult,
+	path: SessionPath,
+	credentials: Credentials,
+	debug: bool,
+) -> Result<InnerFramed> {
+	// Discovery is over; only it sends broadcasts.
+	found.socket.set_broadcast(false)?;
+	let payloads = UdpPayloadSource::new(found, path);
+	let codex = BcCodex::new(credentials, debug);
+	Ok(Framed::new(payloads.into_async_read().compat(), codex))
 }
 
 /// Feeds [`UdpAck::recv_bytes_per_sec`]. The camera takes it as its bandwidth estimate, so an
@@ -197,27 +76,9 @@ impl RecvRate {
 }
 
 pub(crate) struct UdpPayloadSource {
-	inner_stream: Pin<Box<ReceiverStream<IoResult<Vec<u8>>>>>,
+	inner_stream: ReceiverStream<IoResult<Vec<u8>>>,
 	inner_sink: PollSender<Vec<u8>>,
-	set: JoinSet<Result<()>>,
-	cancel_token: CancellationToken,
-}
-
-impl Drop for UdpPayloadSource {
-	fn drop(&mut self) {
-		log::trace!("Drop UdpPayloadSource");
-		self.cancel_token.cancel();
-		// `Handle::current` would panic in a Drop outside a runtime, and abort during an unwind.
-		let Ok(handle) = tokio::runtime::Handle::try_current() else {
-			return;
-		};
-		let _gt = handle.enter();
-		let mut set = std::mem::take(&mut self.set);
-		tokio::task::spawn(async move {
-			while set.join_next().await.is_some() {}
-			log::trace!("Dropped UdpPayloadSource");
-		});
-	}
+	_task: JoinSet<Result<()>>,
 }
 
 /// Reorder window in packets past `packets_want`. It also bounds `received`, which a hostile
@@ -403,126 +264,103 @@ struct UdpPayloadInner {
 	/// acks do not extend it: they do not prove that the stream moves.
 	recv_deadline: Pin<Box<Sleep>>,
 	last_c2d_a: Option<Instant>,
-	cancel: CancellationToken,
-	set: JoinSet<Result<()>>,
+	_tasks: JoinSet<Result<()>>,
 }
+
 impl UdpPayloadInner {
 	fn new(
-		mut inner: BcUdpSource,
+		found: DiscoveryResult,
+		path: SessionPath,
 		thread_stream: PollSender<IoResult<Vec<u8>>>,
 		thread_sink: ReceiverStream<Vec<u8>>,
-		client_id: i32,
-		camera_id: i32,
-		tid: u32,
-		path: SessionPath,
 	) -> Self {
-		let mut set = JoinSet::new();
-		let camera_addr = inner.addr;
-		let cancel = CancellationToken::new();
+		let DiscoveryResult {
+			socket,
+			addr: camera_addr,
+			client_id,
+			camera_id,
+			tid,
+			..
+		} = found;
+		let mut tasks = JoinSet::new();
 		// Acks and the socket have their own tasks: the camera drops a client whose acks are late.
 
 		let (socket_in_tx, socket_in_rx) = channel::<BcUdp>(500);
 		let (socket_out_tx, socket_out_rx) = channel::<BcUdp>(500);
 
-		let send_cancel = cancel.clone();
 		let mut socket_in_rx = ReceiverStream::new(socket_in_rx);
-		let socket = inner.inner.get_ref().clone();
+		let mut incoming = UdpFramed::new(socket.clone(), BcUdpCodex::new());
 		let datagrams = async move {
 			let mut last_send_error: Option<Instant> = None;
-			let result = tokio::select! {
-				_ = send_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					loop {
-						tokio::select! {
-							packet = inner.next() => {
-								log::trace!("Cam->App");
-								let (packet, from) = match packet {
-									Some(Err(e)) if is_port_unreachable(&e) => {
-										log::debug!("The camera's port is closed: {e}");
-										continue;
-									}
-									Some(packet) => packet?,
-									None => return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived)),
-								};
-								// Other hosts must not take places in the queue.
-								if from != camera_addr {
-									continue;
-								}
-								match socket_out_tx.try_send(packet) {
-									Ok(()) => {}
-									// A flood must not end the session.
-									Err(TrySendError::Full(_)) => log::debug!("BcUdp recv queue full; dropping datagram"),
-									Err(e @ TrySendError::Closed(_)) => {
-										return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))));
-									}
-								}
-							},
-							packet = socket_in_rx.next() => {
-								let packet = packet.ok_or(Error::BcUdpDropSender)?;
-								// Not through the framed socket: it keeps a datagram that failed and sends nothing before it.
-								let sent = timeout(SEND_TIMEOUT, send(&socket, &packet, camera_addr)).await;
-								if let Err(e) = sent.map_err(Error::from).flatten() {
-									// Lost like any other packet: data is sent again every 500 ms, acks every 10 ms.
-									if last_send_error.is_none_or(|t| t.elapsed() > RECV_TIMEOUT) {
-										log::warn!("Cannot send to the camera at {camera_addr}: {e}");
-									}
-									last_send_error = Some(Instant::now());
-								}
-								log::trace!("Send Packet");
+			loop {
+				tokio::select! {
+					packet = incoming.next() => {
+						log::trace!("Cam->App");
+						let (packet, from) = match packet {
+							Some(Err(e)) if is_port_unreachable(&e) => {
+								log::debug!("The camera's port is closed: {e}");
+								continue;
+							}
+							Some(packet) => packet?,
+							None => return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived)),
+						};
+						// Other hosts must not take places in the queue.
+						if from != camera_addr {
+							continue;
+						}
+						match socket_out_tx.try_send(packet) {
+							Ok(()) => {}
+							// A flood must not end the session.
+							Err(TrySendError::Full(_)) => log::debug!("BcUdp recv queue full; dropping datagram"),
+							Err(e @ TrySendError::Closed(_)) => {
+								return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))));
 							}
 						}
+					},
+					packet = socket_in_rx.next() => {
+						let packet = packet.ok_or(Error::BcUdpDropSender)?;
+						// Not through the framed socket: it keeps a datagram that failed and sends nothing before it.
+						let sent = timeout(SEND_TIMEOUT, send(&socket, &packet, camera_addr)).await;
+						if let Err(e) = sent.map_err(Error::from).flatten() {
+							// Lost like any other packet: data is sent again every 500 ms, acks every 10 ms.
+							if last_send_error.is_none_or(|t| t.elapsed() > RECV_TIMEOUT) {
+								log::warn!("Cannot send to the camera at {camera_addr}: {e}");
+							}
+							last_send_error = Some(Instant::now());
+						}
+						log::trace!("Send Packet");
 					}
-				} => v,
-			};
-			send_cancel.cancel();
-			result
+				}
+			}
 		};
-		set.spawn(datagrams.in_current_span());
+		tasks.spawn(datagrams.in_current_span());
 
-		let ack_cancel = cancel.clone();
 		let mut ack_interval = interval(Duration::from_millis(10)); // Offical Client does ack every 10ms
 		ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		let (ack_tx, ack_rx) = watch(UdpAck::empty(camera_id));
 		let ack_socket_in_tx = socket_in_tx.clone();
-		set.spawn(async move {
-			tokio::select! {
-				_ = ack_cancel.cancelled() => {
-					Result::Ok(())
-				},
-				v = async {
-					loop {
-						ack_interval.tick().await;
-						log::trace!("send ack");
-						let ack_packet = BcUdp::Ack(ack_rx.borrow().clone());
-						ack_socket_in_tx.send(ack_packet).await?;
-					}
-				} => v,
+		tasks.spawn(async move {
+			loop {
+				ack_interval.tick().await;
+				log::trace!("send ack");
+				let ack_packet = BcUdp::Ack(ack_rx.borrow().clone());
+				ack_socket_in_tx.send(ack_packet).await?;
 			}
 		});
 
-		let thread_client_id = client_id;
-		let thread_camera_id = camera_id;
 		let thread_sender = socket_in_tx.clone();
 		let mut thread_interval = interval(Duration::from_secs(1));
-		let thread_cancel = cancel.clone();
-		set.spawn(async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					loop {
-						thread_interval.tick().await;
-						let msg = BcUdp::Discovery(UdpDiscovery {
-							tid,
-							payload: UdpXml::C2dHb(C2dHb {
-									cid: thread_client_id,
-									did: thread_camera_id,
-								}),
-						});
-						if thread_sender.send(msg).await.is_err() {
-							break Result::Ok(());
-						}
-					}
-				} => v,
+		tasks.spawn(async move {
+			loop {
+				thread_interval.tick().await;
+				let msg = BcUdp::Discovery(UdpDiscovery {
+					tid,
+					payload: UdpXml::C2dHb(C2dHb {
+						cid: client_id,
+						did: camera_id,
+					}),
+				});
+				thread_sender.send(msg).await?;
 			}
 		});
 
@@ -537,8 +375,7 @@ impl UdpPayloadInner {
 			resend_interval: interval(Duration::from_millis(500)), // Offical Client does resend every 500ms
 			recv_deadline: Box::pin(sleep(RECV_TIMEOUT)),
 			last_c2d_a: None,
-			cancel,
-			set,
+			_tasks: tasks,
 		}
 	}
 	async fn run(&mut self) -> Result<()> {
@@ -642,81 +479,47 @@ impl UdpPayloadInner {
 	}
 }
 
-impl Drop for UdpPayloadInner {
-	fn drop(&mut self) {
-		log::trace!("Drop UdpPayloadInner");
-		self.cancel.cancel();
-		// `Handle::current` would panic in a Drop outside a runtime.
-		let Ok(handle) = tokio::runtime::Handle::try_current() else {
-			return;
-		};
-		let _gt = handle.enter();
-		let mut set = std::mem::take(&mut self.set);
-		tokio::task::spawn(async move {
-			while set.join_next().await.is_some() {}
-			log::trace!("Dropped UdpPayloadInner");
-		});
-	}
-}
 impl UdpPayloadSource {
-	async fn new(
-		inner: BcUdpSource,
-		client_id: i32,
-		camera_id: i32,
-		tid: u32,
-		path: SessionPath,
-	) -> Self {
+	fn new(found: DiscoveryResult, path: SessionPath) -> Self {
 		let (inner_sink, thread_sink) = channel(100);
 		let (thread_stream, inner_stream) = channel(100);
 
 		let mut payload_inner = UdpPayloadInner::new(
-			inner,
+			found,
+			path,
 			PollSender::new(thread_stream),
 			ReceiverStream::new(thread_sink),
-			client_id,
-			camera_id,
-			tid,
-			path,
 		);
-		let cancel_token = tokio_util::sync::CancellationToken::new();
-
-		let thread_cancel_token = cancel_token.clone();
-		let mut set = JoinSet::new();
+		let mut task = JoinSet::new();
 		let session = async move {
-			tokio::select! {
-				v = async {
-					loop {
-						if payload_inner.thread_stream.is_closed() {
-							log::trace!("payload_inner.thread_stream.is_closed");
-							payload_inner.thread_sink.close();
-							return Err(Error::BcUdpPayloadDroppedInner);
-						}
-						log::trace!("Calling inner");
-						let res = payload_inner.run().await;
-						log::trace!("Called inner: {:?}", res);
-						match res {
-							Ok(()) => {}
-							Err(e) => {
-								log::trace!("UDP Error. Connection will Drop: {:?}", e);
-								let _ = payload_inner
-									.thread_stream
-									.send(Err(IoError::other(e.clone())))
-									.await;
-								return Result::<()>::Err(e);
-							}
-						}
+			loop {
+				if payload_inner.thread_stream.is_closed() {
+					log::trace!("payload_inner.thread_stream.is_closed");
+					payload_inner.thread_sink.close();
+					return Err(Error::BcUdpPayloadDroppedInner);
+				}
+				log::trace!("Calling inner");
+				let res = payload_inner.run().await;
+				log::trace!("Called inner: {:?}", res);
+				match res {
+					Ok(()) => {}
+					Err(e) => {
+						log::trace!("UDP Error. Connection will Drop: {:?}", e);
+						let _ = payload_inner
+							.thread_stream
+							.send(Err(IoError::other(e.clone())))
+							.await;
+						return Err(e);
 					}
-				} => v,
-				_ = thread_cancel_token.cancelled() => Ok(()),
+				}
 			}
 		};
-		set.spawn(session.in_current_span());
+		task.spawn(session.in_current_span());
 
 		UdpPayloadSource {
-			inner_stream: Box::pin(ReceiverStream::new(inner_stream)),
+			inner_stream: ReceiverStream::new(inner_stream),
 			inner_sink: PollSender::new(inner_sink),
-			set,
-			cancel_token,
+			_task: task,
 		}
 	}
 }
@@ -724,16 +527,8 @@ impl UdpPayloadSource {
 impl Stream for UdpPayloadSource {
 	type Item = IoResult<Vec<u8>>;
 
-	delegate! {
-		to self.inner_stream.as_mut() {
-			fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
-		}
-	}
-
-	delegate! {
-		to self.inner_stream.as_ref().get_ref() {
-			fn size_hint(&self) -> (usize, Option<usize>);
-		}
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		self.inner_stream.poll_next_unpin(cx)
 	}
 }
 
@@ -800,14 +595,33 @@ impl futures::AsyncWrite for UdpPayloadSource {
 mod tests {
 	use super::*;
 	use crate::bc::crypto::EncryptionProtocol;
+	use crate::bc::model::*;
 	use crate::bc::xml::{BcPayloads, Extension};
-	use crate::bcudp::xml::{C2dHb, UdpXml};
+	use crate::bc_protocol::connection::discovery::test_support::hears_nothing_more;
 	use bytes::BytesMut;
-	use futures::StreamExt;
-	use std::time::Duration;
-	use tokio_util::codec::Decoder;
+	use std::net::SocketAddr;
+	use std::sync::Arc;
+	use tokio::net::UdpSocket;
+	use tokio_util::codec::{Decoder, Encoder};
 
 	const T: Duration = Duration::from_millis(500);
+
+	fn found(
+		socket: Arc<UdpSocket>,
+		addr: SocketAddr,
+		client_id: i32,
+		camera_id: i32,
+	) -> DiscoveryResult {
+		DiscoveryResult {
+			socket,
+			addr,
+			client_id,
+			camera_id,
+			tid: 0,
+			nc: None,
+			pl: None,
+		}
+	}
 
 	fn data_packet(conn: i32, pid: u32, bytes: Vec<u8>) -> BcUdp {
 		BcUdp::Data(UdpData {
@@ -818,36 +632,13 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn udp_source_new_from_discovery_disables_broadcast_and_connects() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		sock.set_broadcast(true).unwrap();
-
-		let dr = DiscoveryResult {
-			socket: sock.clone(),
-			addr: server_addr,
-			client_id: 11,
-			camera_id: 22,
-			tid: 0,
-			nc: None,
-			pl: None,
-		};
-		let _src = tokio::time::timeout(
-			T,
-			UdpSource::new_from_discovery::<&str, &str>(
-				dr,
-				SessionPath::Local,
-				"admin",
-				None,
-				false,
-			),
-		)
-		.await
-		.unwrap()
-		.unwrap();
-
-		assert!(!sock.broadcast().unwrap());
+	async fn udp_source_disables_broadcast() {
+		let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		socket.set_broadcast(true).unwrap();
+		let found = found(socket.clone(), "127.0.0.1:9".parse().unwrap(), 11, 22);
+		let credentials = Credentials::new("admin", None::<String>);
+		let _source = udp_source(found, SessionPath::Local, credentials, false).unwrap();
+		assert!(!socket.broadcast().unwrap());
 	}
 
 	/// The first packet for which `pick` returns something, as the camera reads it. The blocking read
@@ -881,9 +672,8 @@ mod tests {
 			.unwrap();
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let client_addr = client.local_addr().unwrap();
-		let source = BcUdpSource::new_from_socket(client, camera.local_addr().unwrap());
-		let mut psource =
-			UdpPayloadSource::new(source.await.unwrap(), 77, 88, 0, SessionPath::Local).await;
+		let found = found(client, camera.local_addr().unwrap(), 77, 88);
+		let mut psource = UdpPayloadSource::new(found, SessionPath::Local);
 
 		let ids = camera_gets(&camera, |packet| match packet {
 			BcUdp::Discovery(UdpDiscovery {
@@ -922,6 +712,9 @@ mod tests {
 
 		tokio::time::sleep(2 * T).await;
 		assert_eq!(camera_gets(&camera, sent_data).await, want, "resend");
+
+		drop(psource);
+		hears_nothing_more(&camera).await;
 	}
 
 	/// Without SO_BROADCAST Linux refuses the broadcast address of the loopback interface, which
@@ -934,9 +727,8 @@ mod tests {
 			.set_read_timeout(Some(Duration::from_secs(10)))
 			.unwrap();
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let source = BcUdpSource::new_from_socket(client.clone(), camera.local_addr().unwrap());
-		let source = source.await.unwrap();
-		let mut psource = UdpPayloadSource::new(source, 1, 2, 0, SessionPath::Local).await;
+		let found = found(client.clone(), camera.local_addr().unwrap(), 1, 2);
+		let mut psource = UdpPayloadSource::new(found, SessionPath::Local);
 
 		psource.send(b"to the camera".to_vec()).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(100)).await;
@@ -961,8 +753,8 @@ mod tests {
 			let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 			let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 			let client_addr = client_sock.local_addr().unwrap();
-			let source = BcUdpSource::new_from_socket(client_sock, server.local_addr().unwrap());
-			let mut psource = UdpPayloadSource::new(source.await.unwrap(), 1, 2, 0, path).await;
+			let found = found(client_sock, server.local_addr().unwrap(), 1, 2);
+			let mut psource = UdpPayloadSource::new(found, path);
 			let send = async |from: &UdpSocket, packet: BcUdp| {
 				let mut out = BytesMut::new();
 				BcUdpCodex::new().encode(packet, &mut out).unwrap();
@@ -1001,16 +793,8 @@ mod tests {
 		let server_addr = server.local_addr().unwrap();
 		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let client_addr = client_sock.local_addr().unwrap();
-		let _psource = UdpPayloadSource::new(
-			BcUdpSource::new_from_socket(client_sock, server_addr)
-				.await
-				.unwrap(),
-			1,
-			2,
-			0,
-			SessionPath::Local,
-		)
-		.await;
+		let found = found(client_sock, server_addr, 1, 2);
+		let _psource = UdpPayloadSource::new(found, SessionPath::Local);
 		let mut codec = BcUdpCodex::new();
 		for (tid, did) in [(5, 99), (6, 2), (7, 2)] {
 			let mut out = BytesMut::new();
@@ -1086,16 +870,8 @@ mod tests {
 			}
 		});
 
-		let mut psource = UdpPayloadSource::new(
-			BcUdpSource::new_from_socket(client_sock, server_addr)
-				.await
-				.unwrap(),
-			1,
-			2,
-			0,
-			SessionPath::Local,
-		)
-		.await;
+		let found = found(client_sock, server_addr, 1, 2);
+		let mut psource = UdpPayloadSource::new(found, SessionPath::Local);
 		let err = tokio::time::timeout(RECV_TIMEOUT + Duration::from_secs(2), psource.next())
 			.await
 			.expect("session outlived RECV_TIMEOUT")
@@ -1112,19 +888,9 @@ mod tests {
 		let camera_addr = camera.local_addr().unwrap();
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let client_addr = client.local_addr().unwrap();
-		let mut source = UdpSource::new_from_socket(
-			client,
-			camera_addr,
-			1,
-			2,
-			0,
-			SessionPath::Local,
-			"admin",
-			Some("pw"),
-			false,
-		)
-		.await
-		.unwrap();
+		let found = found(client, camera_addr, 1, 2);
+		let credentials = Credentials::new("admin", Some("pw"));
+		let mut source = udp_source(found, SessionPath::Local, credentials, false).unwrap();
 
 		let message = |msg_num: u16, len: usize| {
 			let meta = BcMeta {

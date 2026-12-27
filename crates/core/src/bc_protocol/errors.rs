@@ -54,10 +54,6 @@ pub enum Error {
 	#[error("End of Stream")]
 	StreamFinished,
 
-	/// Raised when a connection requests shutdown
-	#[error("Connection shutting down")]
-	ConnectionShutdown,
-
 	/// Raised when a discovery attempt fails to get a reply
 	#[error("No reply to discovery packet")]
 	DiscoveryIgnored,

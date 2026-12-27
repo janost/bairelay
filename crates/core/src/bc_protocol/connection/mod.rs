@@ -19,8 +19,8 @@ pub mod udpsource;
 
 pub(crate) use self::{
 	bcconn::BcConnection, bcconn::*, bcsub::BcSubscription, discovery::CameraDiscoverer,
-	discovery::Discovery, discovery::RegisterResult, discovery::TCP_WAIT, tcpsource::TcpSource,
-	udpsource::UdpSource,
+	discovery::Discovery, discovery::RegisterResult, discovery::TCP_WAIT, tcpsource::tcp_source,
+	udpsource::udp_source,
 };
 
 async fn send(socket: &UdpSocket, msg: &BcUdp, dest: SocketAddr) -> Result<()> {
@@ -48,16 +48,16 @@ fn is_port_unreachable(e: &Error) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct DiscoveryResult {
-	socket: Arc<UdpSocket>,
-	addr: SocketAddr,
-	client_id: i32,
-	camera_id: i32,
+	pub(super) socket: Arc<UdpSocket>,
+	pub(super) addr: SocketAddr,
+	pub(super) client_id: i32,
+	pub(super) camera_id: i32,
 	/// The heartbeats reuse this discovery tid, as the official client does.
-	tid: u32,
+	pub(super) tid: u32,
 	/// sigV3 login nonce from the `D2C_C_R` handshake (account cameras only).
-	nc: Option<i64>,
+	pub(super) nc: Option<i64>,
 	/// sigV3 ECDHE offer (`pl` line) from the handshake (account cameras only).
-	pl: Option<String>,
+	pub(super) pl: Option<String>,
 }
 
 impl DiscoveryResult {

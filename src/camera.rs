@@ -63,11 +63,7 @@ pub(crate) fn classify_keepalive_tick<T>(
 	match outcome {
 		Ok(Ok(_)) => KeepaliveTickOutcome::Ok,
 		Ok(Err(
-			E::DroppedConnection
-			| E::ConnectionShutdown
-			| E::TokioBcSendError
-			| E::CameraTerminate
-			| E::RelayTerminate,
+			E::DroppedConnection | E::TokioBcSendError | E::CameraTerminate | E::RelayTerminate,
 		)) => KeepaliveTickOutcome::Dead,
 		Ok(Err(_)) | Err(_) => KeepaliveTickOutcome::Failed,
 	}
@@ -1736,7 +1732,6 @@ mod tests {
 			(Err(E::Other("reset")), 3, (4, false)),
 			(Err(E::Other("reset")), 4, (5, true)),
 			(Err(E::DroppedConnection), 0, (1, true)),
-			(Err(E::ConnectionShutdown), 0, (1, true)),
 			(Err(E::TokioBcSendError), 0, (1, true)),
 			(Err(E::CameraTerminate), 0, (1, true)),
 			(Err(E::RelayTerminate), 0, (1, true)),

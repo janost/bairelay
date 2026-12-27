@@ -16,19 +16,14 @@ pub(crate) struct BcCodex {
 }
 
 impl BcCodex {
-	pub(crate) fn new_with_debug(credentials: Credentials) -> Self {
+	/// `debug` writes the decrypted messages to the trace log.
+	pub(crate) fn new(credentials: Credentials, debug: bool) -> Self {
 		let mut context = BcContext::new(credentials);
-
-		context.debug_on();
+		if debug {
+			context.debug_on();
+		}
 		Self {
 			context,
-			pending_session_aes: None,
-			password_keyed: false,
-		}
-	}
-	pub(crate) fn new(credentials: Credentials) -> Self {
-		Self {
-			context: BcContext::new(credentials),
 			pending_session_aes: None,
 			password_keyed: false,
 		}
@@ -258,7 +253,7 @@ mod tests {
 				0xdd03 => BytesMut::from(&include_bytes!("samples/battery_enc.bin")[..]),
 				_ => encryption_reply(code),
 			};
-			let mut codex = BcCodex::new(credentials.clone());
+			let mut codex = BcCodex::new(credentials.clone(), false);
 			codex
 				.context
 				.set_encrypted(EncryptionProtocol::aes([7u8; 16]));
@@ -271,13 +266,13 @@ mod tests {
 			assert_eq!(got, std::mem::discriminant(&session), "{code:#x}");
 		}
 		// Without 0xdd the code offers no cipher.
-		let mut codex = BcCodex::new(credentials.clone());
+		let mut codex = BcCodex::new(credentials.clone(), false);
 		codex.context.set_encrypted(EncryptionProtocol::BCEncrypt);
 		codex.decode(&mut encryption_reply(200)).expect("code 200");
 		let got = codex.context.get_encrypted();
 		assert!(matches!(got, EncryptionProtocol::BCEncrypt), "{got:?}");
 
-		let got = BcCodex::new(credentials).decode(&mut encryption_reply(0xdd0a));
+		let got = BcCodex::new(credentials, false).decode(&mut encryption_reply(0xdd0a));
 		assert!(
 			matches!(got, Err(Error::UnknownEncryption(0x0a))),
 			"{got:?}"
@@ -291,7 +286,7 @@ mod tests {
 			.unwrap();
 		for (len, want) in [(0, None), (3, None), (wire.len(), Some(push(None)))] {
 			let mut buf = BytesMut::from(&wire[..len]);
-			let got = BcCodex::new(empty_creds()).decode_eof(&mut buf);
+			let got = BcCodex::new(empty_creds(), false).decode_eof(&mut buf);
 			assert_eq!(got.expect("decode_eof ok"), want, "{len} bytes");
 		}
 	}
@@ -316,7 +311,7 @@ mod tests {
 			EncryptionProtocol::aes([7u8; 16]),
 			EncryptionProtocol::full_aes([7u8; 16]),
 		] {
-			let mut codex = BcCodex::new(empty_creds());
+			let mut codex = BcCodex::new(empty_creds(), false);
 			codex.context.set_encrypted(session.clone());
 			let mut wire = BytesMut::new();
 			codex.encode(login(), &mut wire).expect("encode ok");
@@ -329,7 +324,7 @@ mod tests {
 
 	#[test]
 	fn binary_mode_follows_the_camera_and_ends_with_a_new_request() {
-		let mut codex = BcCodex::new(empty_creds());
+		let mut codex = BcCodex::new(empty_creds(), false);
 		// Whether the push comes out as binary; `binaryData` is what its extension says.
 		let is_binary = |codex: &mut BcCodex, binary_data: Option<u32>| {
 			let extension = binary_data.map(|_| Extension {
@@ -472,7 +467,7 @@ mod tests {
 			(&[0xdd03], "secret"),
 			(&[0xdd12], "secret"),
 		] {
-			let mut codex = BcCodex::new(Credentials::new("admin", Some("secret")));
+			let mut codex = BcCodex::new(Credentials::new("admin", Some("secret")), false);
 			for code in replies {
 				codex.decode(&mut encryption_reply(*code)).expect("decode");
 			}
@@ -482,7 +477,7 @@ mod tests {
 
 	#[test]
 	fn sigv3_encode_arms_pending_with_msg_num() {
-		let mut codex = BcCodex::new(empty_creds());
+		let mut codex = BcCodex::new(empty_creds(), false);
 		let (key, iv) = ([1u8; 16], [2u8; 16]);
 		let mut dst = BytesMut::new();
 		codex.decode(&mut encryption_reply(0xdd02)).expect("decode");
@@ -494,7 +489,7 @@ mod tests {
 
 	#[test]
 	fn sigv3_matching_200_reply_switches_to_full_aes() {
-		let mut codex = BcCodex::new(empty_creds());
+		let mut codex = BcCodex::new(empty_creds(), false);
 		let (key, iv) = ([3u8; 16], [4u8; 16]);
 		let mut dst = BytesMut::new();
 		codex.encode(signed_login(42, key, iv), &mut dst).unwrap();
@@ -513,7 +508,7 @@ mod tests {
 
 	#[test]
 	fn sigv3_non_200_reply_disarms_without_switching() {
-		let mut codex = BcCodex::new(empty_creds());
+		let mut codex = BcCodex::new(empty_creds(), false);
 		let mut dst = BytesMut::new();
 		codex
 			.encode(signed_login(7, [1u8; 16], [2u8; 16]), &mut dst)
@@ -528,7 +523,7 @@ mod tests {
 
 	#[test]
 	fn sigv3_switch_ignores_mismatched_msg_num() {
-		let mut codex = BcCodex::new(empty_creds());
+		let mut codex = BcCodex::new(empty_creds(), false);
 		let (key, iv) = ([1u8; 16], [2u8; 16]);
 		let mut dst = BytesMut::new();
 		codex.encode(signed_login(7, key, iv), &mut dst).unwrap();

@@ -224,7 +224,7 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 
 `CameraDriver::keepalive_probe` asks `get_linktype()`, as neolink does. Some cameras answer with an `UnintelligibleReply`: that counts as success, because the camera is alive and only does not support the query.
 
-Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `ConnectionShutdown`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
+Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
 
 Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `KEEPALIVE_MAX_FAILURES = 5` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
 

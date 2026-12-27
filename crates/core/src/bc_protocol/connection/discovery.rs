@@ -1,11 +1,11 @@
 //! Finds the address of a camera from its UID.
 use super::{DiscoveryResult, is_port_unreachable, local_ip_towards, send};
 use crate::bc::model::*;
-use crate::bc_protocol::{Md5Trunc, TcpSource, first_found, md5_string};
+use crate::bc_protocol::{Md5Trunc, first_found, md5_string, tcp_source};
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::model::*;
 use crate::bcudp::xml::*;
-use crate::{Error, Result};
+use crate::{Credentials, Error, Result};
 use futures::{
 	future::FutureExt,
 	sink::SinkExt,
@@ -29,7 +29,6 @@ use tokio::{
 	time::{Duration, Instant, interval, sleep, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::CancellationToken;
 use tokio_util::udp::UdpFramed;
 use tracing::Instrument;
 
@@ -107,11 +106,11 @@ pub(crate) struct Discoverer {
 	/// Held while a camera that dialled us is accepted: it dials in two ways at once.
 	accepting: tokio::sync::Mutex<()>,
 	socket: Arc<UdpSocket>,
-	handle: JoinSet<Result<()>>,
+	/// The reader of the socket and the heartbeats to the cameras that answered
+	tasks: Mutex<JoinSet<()>>,
 	subsribers: Subscriber,
 	handlers: Handlers,
 	local_addr: SocketAddr,
-	cancel: CancellationToken,
 	/// Account ("cloud") camera: connect with `lver=3`, so that the camera issues the sigV3 nonce.
 	sigv3: bool,
 }
@@ -133,97 +132,84 @@ impl Discoverer {
 		let socket = Arc::new(connect().await?);
 		let local_addr = socket.local_addr()?;
 		let inner: ArcFramedSocket = UdpFramed::new(socket.clone(), BcUdpCodex::new());
-		let cancel = CancellationToken::new();
 
 		// Sends bypass the framed socket: with a single writer, one stalled `send_to` (macOS holds
 		// back broadcasts of background processes) would block all the others.
 		let (_writer, mut reader) = inner.split();
-		let mut set = JoinSet::new();
+		let mut tasks = JoinSet::new();
 		let subsribers: Subscriber = Default::default();
 		let handlers: Handlers = Default::default();
 
 		let thread_subscriber = subsribers.clone();
 		let thread_handlers = handlers.clone();
-		let thread_cancel = cancel.clone();
 		let receive = async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					loop {
-						tokio::task::yield_now().await;
-						match reader.next().await {
-							Some(Ok((BcUdp::Discovery(bcudp), addr))) => {
-								log::trace!("Got discovery {:?} for {}", bcudp, addr);
-								let tid = bcudp.tid;
-								let mut needs_removal = false;
-								// Never await here: a peer that floods one tid would block every other discovery flow.
-								// Discovery retries, so a dropped datagram does no harm.
-								if let (Some(sender), true) =
-									(thread_subscriber.read().await.get(&tid), tid > 0)
-								{
-									match sender.try_send(Ok((bcudp, addr))) {
-										Ok(()) => {}
-										Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-											log::debug!(
-												"Discoverer subscriber tid={tid} channel full; dropping"
-											);
-										}
-										Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-											needs_removal = true;
-										}
-									}
-								} else {
-									// Send without the lock, or a slow handler would stall every subscribe.
-									let snapshot: Vec<_> =
-										thread_handlers.read().await.clone();
-									for sender in snapshot {
-										if let Err(e) =
-											sender.try_send(Ok((bcudp.clone(), addr)))
-										{
-											log::debug!(
-												"Discoverer broadcast handler send failed: {e:?}"
-											);
-										}
-									}
+			loop {
+				tokio::task::yield_now().await;
+				match reader.next().await {
+					Some(Ok((BcUdp::Discovery(bcudp), addr))) => {
+						log::trace!("Got discovery {:?} for {}", bcudp, addr);
+						let tid = bcudp.tid;
+						let mut needs_removal = false;
+						// Never await here: a peer that floods one tid would block every other discovery flow.
+						// Discovery retries, so a dropped datagram does no harm.
+						if let (Some(sender), true) =
+							(thread_subscriber.read().await.get(&tid), tid > 0)
+						{
+							match sender.try_send(Ok((bcudp, addr))) {
+								Ok(()) => {}
+								Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+									log::debug!(
+										"Discoverer subscriber tid={tid} channel full; dropping"
+									);
 								}
-								if needs_removal {
-									thread_subscriber.write().await.remove(&tid);
+								Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+									needs_removal = true;
 								}
 							}
-							Some(Ok(bcudp)) => {
-								log::debug!("Got non Discovery during discovery: {:?}", bcudp);
-							}
-							Some(Err(e)) if is_port_unreachable(&e) => {
-								log::debug!("Discovery reached a closed port: {e}");
-							}
-							Some(Err(e)) => {
-								log::error!("Error on discovery socket: {:?}", e);
-								let mut locked_sub = thread_subscriber.write().await;
-								for sub in locked_sub.values() {
-									let _ = sub.send(Err(e.clone())).await;
+						} else {
+							// Send without the lock, or a slow handler would stall every subscribe.
+							let snapshot: Vec<_> = thread_handlers.read().await.clone();
+							for sender in snapshot {
+								if let Err(e) = sender.try_send(Ok((bcudp.clone(), addr))) {
+									log::debug!("Discoverer broadcast handler send failed: {e:?}");
 								}
-								locked_sub.clear();
-								for handler in thread_handlers.write().await.drain(..) {
-									let _ = handler.send(Err(e.clone())).await;
-								}
-								break Result::Ok(());
 							}
-							None => break Result::Ok(()),
+						}
+						if needs_removal {
+							thread_subscriber.write().await.remove(&tid);
 						}
 					}
-				}=> v,
+					Some(Ok(bcudp)) => {
+						log::debug!("Got non Discovery during discovery: {:?}", bcudp);
+					}
+					Some(Err(e)) if is_port_unreachable(&e) => {
+						log::debug!("Discovery reached a closed port: {e}");
+					}
+					Some(Err(e)) => {
+						log::error!("Error on discovery socket: {:?}", e);
+						let mut locked_sub = thread_subscriber.write().await;
+						for sub in locked_sub.values() {
+							let _ = sub.send(Err(e.clone())).await;
+						}
+						locked_sub.clear();
+						for handler in thread_handlers.write().await.drain(..) {
+							let _ = handler.send(Err(e.clone())).await;
+						}
+						break;
+					}
+					None => break,
+				}
 			}
 		};
-		set.spawn(receive.in_current_span());
+		tasks.spawn(receive.in_current_span());
 
 		Ok(Discoverer {
 			accepting: Default::default(),
 			socket,
-			handle: set,
+			tasks: Mutex::new(tasks),
 			subsribers,
 			handlers,
 			local_addr,
-			cancel,
 			sigv3,
 		})
 	}
@@ -443,7 +429,7 @@ impl Discoverer {
 				let _ = send(&socket, &heartbeat, camera_address).await;
 			}
 		};
-		tokio::spawn(self.cancel.clone().run_until_cancelled_owned(beats));
+		self.tasks.lock().unwrap().spawn(beats);
 
 		log::debug!("Returning direct connect: {:?}", result);
 		Ok(result)
@@ -775,21 +761,6 @@ impl Discoverer {
 	}
 }
 
-impl Drop for Discoverer {
-	fn drop(&mut self) {
-		log::trace!("Drop Discoverer");
-		self.cancel.cancel();
-		// `Handle::current` would panic in a Drop outside a runtime.
-		let Ok(handle) = tokio::runtime::Handle::try_current() else {
-			return;
-		};
-		let _gt = handle.enter();
-		let mut joinset = std::mem::take(&mut self.handle);
-		tokio::task::spawn(async move { while joinset.join_next().await.is_some() {} });
-		log::trace!("Dropped Discoverer");
-	}
-}
-
 /// What failed, why, and for which host.
 type RelayFailure = (&'static str, String, &'static str);
 
@@ -916,18 +887,15 @@ impl CameraDiscoverer for Discovery {
 	) -> Result<()> {
 		let username = "admin";
 		let password = Some("123456");
-		let mut tcp_source = timeout(
-			connect_limit,
-			TcpSource::new(addr, username, password, false),
-		)
-		.await??;
+		let credentials = Credentials::new(username, password);
+		let mut camera = timeout(connect_limit, tcp_source(addr, credentials, false)).await??;
 
 		let md5_username = md5_string(username, Md5Trunc::ZeroLast);
 		let md5_password = password
 			.map(|p| md5_string(p, Md5Trunc::ZeroLast))
 			.unwrap_or_else(|| EMPTY_LEGACY_PASSWORD.to_owned());
 
-		tcp_source
+		camera
 			.send(Bc {
 				meta: BcMeta {
 					msg_id: MSG_ID_LOGIN,
@@ -944,7 +912,7 @@ impl CameraDiscoverer for Discovery {
 			})
 			.await?;
 
-		let _bc: Bc = timeout(TCP_WAIT, tcp_source.next())
+		let _bc: Bc = timeout(TCP_WAIT, camera.next())
 			.await?
 			.ok_or(Error::DroppedConnection)??; // Successful recv should mean a Bc packet if not then deser will fail
 		Ok(())
@@ -1116,6 +1084,19 @@ pub(crate) mod test_support {
 		Arc::new(UdpSocket::from_std(std_sock).expect("from_std"))
 	}
 
+	/// Panics if `camera` still gets packets. They would keep a battery camera awake. Needs a paused
+	/// clock.
+	pub(crate) async fn hears_nothing_more(camera: &std::net::UdpSocket) {
+		camera.set_nonblocking(false).unwrap();
+		camera
+			.set_read_timeout(Some(Duration::from_millis(50)))
+			.unwrap();
+		let mut buf = [0u8; 2048];
+		while camera.recv(&mut buf).is_ok() {}
+		sleep(Duration::from_secs(5)).await;
+		assert!(camera.recv(&mut buf).is_err(), "a task sends on");
+	}
+
 	pub fn ok_discovery(addr: SocketAddr) -> DiscoveryResult {
 		DiscoveryResult {
 			socket: dummy_socket(),
@@ -1230,7 +1211,6 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod internal_tests {
 	use super::*;
-	use crate::Credentials;
 	use crate::bc::codex::BcCodex;
 	use bytes::BytesMut;
 	use tokio::time::timeout as t_timeout;
@@ -1416,6 +1396,7 @@ mod internal_tests {
 					beats += 1;
 				}
 			}
+			peer
 		});
 
 		let res = t_timeout(T, d.client_initiated_direct(uid, client_id, peer_addr))
@@ -1427,7 +1408,10 @@ mod internal_tests {
 		assert_eq!(res.addr, peer_addr);
 		assert_eq!((res.nc, res.pl.as_deref()), (Some(5), Some("P2=v3")));
 
-		camera.await.unwrap();
+		let camera = camera.await.unwrap().into_std().unwrap();
+		tokio::time::pause();
+		drop(d);
+		test_support::hears_nothing_more(&camera).await;
 	}
 
 	#[tokio::test]
@@ -2063,7 +2047,7 @@ mod internal_tests {
 			let camera = async {
 				let (stream, _) = listener.accept().await.unwrap();
 				if answers {
-					let codec = BcCodex::new(Credentials::new("admin", None::<String>));
+					let codec = BcCodex::new(Credentials::new("admin", None::<String>), false);
 					let mut camera = Framed::new(stream, codec);
 					let mut meta = camera.next().await.unwrap().unwrap().meta;
 					assert_eq!(meta.msg_id, MSG_ID_LOGIN);
