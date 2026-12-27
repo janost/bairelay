@@ -795,6 +795,7 @@ impl CameraHandle {
 	/// More than the reader's own `STOP_VIDEO_TIMEOUT` of 5 s.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 	const SETUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+	const SUPPORT_RETRY: Duration = Duration::from_secs(30);
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
 
 	/// `concrete` is `None` in tests: no streams and no logout. `device_type` comes from the login
@@ -809,6 +810,14 @@ impl CameraHandle {
 		let session = self.begin_session();
 		// First: the power source decides the defaults of the streams that start once `Connected`.
 		let support = self.fetch_support(&*driver, &session).await;
+		if let Some(Err(e)) = &support {
+			tracing::warn!(
+				camera = %self.config.name,
+				error = %e,
+				"Support request failed, asking again every {} s; power = \"battery\" or power = \"mains\" avoids the wait for the power source",
+				Self::SUPPORT_RETRY.as_secs(),
+			);
+		}
 		let evidence = match &support {
 			Some(support) => Some(
 				crate::power::detect(&*driver, support.as_ref().ok(), self.config.channel_id).await,
@@ -841,12 +850,19 @@ impl CameraHandle {
 			}
 		}
 
-		if let Some(Ok(support)) = support {
-			self.probe_capabilities(&*driver, &support, device_type, &session)
+		if let Some(Ok(support)) = &support {
+			self.probe_capabilities(&*driver, support, device_type, &session)
 				.await;
 		}
 
-		let tasks = self.spawn_session_tasks(&driver, &session).await;
+		let mut tasks = self.spawn_session_tasks(&driver, &session).await;
+		if let Some(Err(_)) = support {
+			tasks.spawn(Arc::clone(self).repeat_support(
+				Arc::clone(&driver),
+				device_type.map(str::to_string),
+				session.clone(),
+			));
+		}
 
 		let end = self.keepalive_loop(&*driver, &session).await;
 
@@ -895,31 +911,49 @@ impl CameraHandle {
 		);
 	}
 
-	/// `None`: the session ended first. `Some(Err(()))`: failed or timed out, and logged here.
+	/// `None`: the session ended first.
 	async fn fetch_support(
 		&self,
 		driver: &dyn CameraDriver,
 		session: &CancellationToken,
-	) -> Option<Result<bairelay_neolink_core::bc::xml::Support, ()>> {
-		match camera_tasks::cancellable(session, Self::SETUP_REQUEST_TIMEOUT, driver.get_support())
-			.await?
-		{
-			Ok(Ok(support)) => Some(Ok(support)),
-			Ok(Err(e)) => {
-				tracing::warn!(
-					camera = %self.config.name,
-					error = %e,
-					"Failed to query camera capabilities via get_support(); leaving cache empty for re-probe on next reconnect"
-				);
-				Some(Err(()))
+	) -> Option<anyhow::Result<bairelay_neolink_core::bc::xml::Support>> {
+		let reply =
+			camera_tasks::cancellable(session, Self::SETUP_REQUEST_TIMEOUT, driver.get_support())
+				.await?;
+		Some(match reply {
+			Ok(support) => support.map_err(Into::into),
+			Err(_) => Err(anyhow::anyhow!("no answer in time")),
+		})
+	}
+
+	/// For a session that started without a `<Support>` reply: catches up on what depends on it.
+	async fn repeat_support(
+		self: Arc<Self>,
+		driver: Arc<dyn CameraDriver>,
+		device_type: Option<String>,
+		session: CancellationToken,
+	) {
+		let support = loop {
+			if !crate::run_support::sleep_or_cancel(Self::SUPPORT_RETRY, &session).await {
+				return;
 			}
-			Err(_) => {
-				tracing::warn!(
-					camera = %self.config.name,
-					"get_support() timed out; leaving cache empty for re-probe on next reconnect"
-				);
-				Some(Err(()))
+			match self.fetch_support(&*driver, &session).await {
+				None => return,
+				Some(Ok(support)) => break support,
+				Some(Err(e)) => {
+					tracing::debug!(camera = %self.config.name, error = %e, "Support request failed again");
+				}
 			}
+		};
+		let watched = self.idle_disconnect();
+		self.record_power(
+			crate::power::detect(&*driver, Some(&support), self.config.channel_id).await,
+		);
+		self.probe_capabilities(&*driver, &support, device_type.as_deref(), &session)
+			.await;
+		Arc::clone(&self).publish_led_state(driver).await;
+		if !watched && self.idle_disconnect() {
+			self.watch_grace_period(session).await;
 		}
 	}
 
@@ -1078,32 +1112,40 @@ impl CameraHandle {
 					session_cancel.clone(),
 				));
 			}
-			// Confirmed hardware only: otherwise the reply can hold placeholder values. Spawned, so
-			// that a silent camera does not hold up the grace-period task.
-			if caps.status_led.is_present() || caps.ir_leds.is_present() {
-				tasks.spawn(camera_tasks::publish_led_state(
-					self.config.name.clone(),
-					Arc::clone(driver),
-					mqtt.clone(),
-					self.topic_prefix.clone(),
-					self.status_cache(),
-					caps,
-				));
-			}
+			// Spawned, so that a silent camera does not hold up the grace-period task.
+			tasks.spawn(Arc::clone(self).publish_led_state(Arc::clone(driver)));
 		}
 
 		if self.idle_disconnect() {
-			let grace =
-				crate::config::resolve_idle_disconnect_timeout(&self.config, self.prune_grace);
-			let gp = GracePeriod::new(self.wake_lock.clone(), grace);
-			tasks.spawn(grace_period_watch(
-				gp,
-				session_cancel.clone(),
-				self.config.name.clone(),
-			));
+			tasks.spawn(Arc::clone(self).watch_grace_period(session_cancel.clone()));
 		}
 
 		tasks
+	}
+
+	async fn publish_led_state(self: Arc<Self>, driver: Arc<dyn CameraDriver>) {
+		let Some(ref mqtt) = self.mqtt_client else {
+			return;
+		};
+		let caps = self.capabilities().unwrap_or_default();
+		// Confirmed hardware only: otherwise the reply can hold placeholder values.
+		if caps.status_led.is_present() || caps.ir_leds.is_present() {
+			camera_tasks::publish_led_state(
+				self.config.name.clone(),
+				driver,
+				mqtt.clone(),
+				self.topic_prefix.clone(),
+				self.status_cache(),
+				caps,
+			)
+			.await;
+		}
+	}
+
+	async fn watch_grace_period(self: Arc<Self>, session: CancellationToken) {
+		let grace = crate::config::resolve_idle_disconnect_timeout(&self.config, self.prune_grace);
+		let gp = GracePeriod::new(self.wake_lock.clone(), grace);
+		grace_period_watch(gp, session, self.config.name.clone()).await;
 	}
 
 	async fn arm_webhook(
@@ -2679,41 +2721,128 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn run_connected_session_tolerates_get_support_error() {
+	async fn a_failed_support_request_is_repeated_during_the_session() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_neolink_core::bc::xml::{LedState, LinkType, Support, SupportItem};
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+		use std::sync::atomic::AtomicUsize;
 
-		let config = minimal_camera_config("cam-no-caps");
+		struct Row {
+			name: &'static str,
+			known: Power,
+			failures: usize,
+			battery: u32,
+			link_drops: bool,
+			/// After ten minutes. `asked` counts the Support requests.
+			ended: bool,
+			power: Power,
+			asked: usize,
+		}
+		let base = Row {
+			name: "waking battery camera",
+			known: Power::Unknown,
+			failures: 1,
+			battery: 3,
+			link_drops: false,
+			ended: true,
+			power: Power::Battery,
+			asked: 2,
+		};
+		let rows = [
+			Row {
+				name: "battery camera that slept before",
+				known: Power::Battery,
+				..base
+			},
+			Row {
+				name: "mains camera",
+				battery: 0,
+				ended: false,
+				power: Power::Mains,
+				..base
+			},
+			Row {
+				name: "mains camera with a dropped link",
+				battery: 0,
+				link_drops: true,
+				power: Power::Unknown,
+				asked: 1,
+				..base
+			},
+			Row {
+				name: "power never known",
+				failures: usize::MAX,
+				ended: false,
+				power: Power::Unknown,
+				asked: 20,
+				..base
+			},
+			base,
+		];
+		for row in rows {
+			let name = row.name;
+			let mut config = minimal_camera_config("cam");
+			config.mqtt.enable_motion = false;
+			config.mqtt.enable_battery = false;
+			config.mqtt.enable_floodlight = false;
+			config.mqtt.enable_pir = false;
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let handle = Arc::new(CameraHandle::new(
+				config,
+				CancellationToken::new(),
+				Some(mqtt),
+			));
+			*handle.detected_power.lock_recover() = row.known;
 
-		let fake = FakeCameraBuilder::new()
-			.with_support(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"support probe refused",
-				))
-			})
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"link fail",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
+			let asked = Arc::new(AtomicUsize::new(0));
+			let count = Arc::clone(&asked);
+			let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+				.with_support(move || {
+					if count.fetch_add(1, Ordering::Relaxed) < row.failures {
+						return Err(Error::CameraServiceUnavailable { id: 199, code: 400 });
+					}
+					Ok(Support {
+						items: vec![SupportItem {
+							battery: Some(row.battery),
+							led_ctrl: Some(1),
+							..Default::default()
+						}],
+						..Default::default()
+					})
+				})
+				.with_ledstate(|| {
+					Ok(LedState {
+						light_state: "open".into(),
+						..Default::default()
+					})
+				})
+				.with_linktype(move || {
+					if row.link_drops {
+						return Err(Error::Other("link fail"));
+					}
+					Ok(LinkType::default())
+				})
+				.build();
+			let session = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move { handle.run_connected_session_for_test(driver, None).await }
+			});
+			tokio::time::sleep(Duration::from_secs(595)).await;
 
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel, None));
-
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("session must exit");
-
-		assert!(
-			handle.capabilities().is_none(),
-			"get_support Err must leave caps cache empty",
-		);
-		assert_eq!(handle.state(), CameraState::Disconnected);
+			assert_eq!(session.is_finished(), row.ended, "{name}: session ended");
+			assert_eq!(handle.power(), row.power, "{name}");
+			assert_eq!(asked.load(Ordering::Relaxed), row.asked, "{name}: requests");
+			let answered = row.power != Power::Unknown;
+			assert_eq!(handle.capabilities().is_some(), answered, "{name}");
+			assert_eq!(
+				mock.published_topics()
+					.iter()
+					.any(|t| t == "bairelay/cam/status/led"),
+				answered,
+				"{name}: status/led"
+			);
+			session.abort();
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]

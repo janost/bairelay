@@ -10,6 +10,7 @@ Two-way audio (talk), ported from the neolink talk client:
 
 ### Changes
 
+- camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
 - camera: detect the power source from the Support XML before `Connected`; power-based defaults for `idle_disconnect`, `stream_latency_ms`, `bridge_gaps` and stream timeouts
 - stream: media-stall restart for sources without gap bridging
 - mqtt: battery entity gated on power source; retracted for mains
