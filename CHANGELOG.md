@@ -51,8 +51,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: a shutdown during a `control/ptz` move stops the camera, which could keep turning
 - mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to; right after a start it asks the camera for its presets first, where a name got `FAIL` before
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
-- mqtt: after `control/pir` the state that the camera reports is published, not the one that was asked for; `control/pir`, `control/led` and `control/ir` get `FAIL` when the camera reports another value
-- mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
+- mqtt: after `control/pir` the state that the camera reports is published, not the one that was asked for; `control/pir`, `control/led`, `control/ir` and, with `enable_floodlight`, `control/floodlight_tasks` get `FAIL` when the camera reports another value
+- mqtt: `control/floodlight` and `control/floodlight_tasks` publish the new state at once; Home Assistant could show the light as off while it burned, and the schedule in its old state when a battery camera with a long `floodlight_update` fell asleep before the next poll
 - mqtt: a floodlight that is on when the camera goes to sleep or its link drops is set to off, since nothing reports its end; Home Assistant showed it as on until the camera reported again
 - mqtt: motion that ends while the broker connection comes back no longer stays on in Home Assistant until the next motion
 - mqtt: two floodlight states that the camera sends together are published in their order; the second one was mostly handled first, so Home Assistant kept the old state

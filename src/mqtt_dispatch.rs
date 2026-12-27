@@ -219,7 +219,20 @@ async fn run_command(
 			result
 		}
 		ControlCommand::FloodlightTasks { state } => {
-			timeout_to_result(timeout(CMD_TIMEOUT, bc.floodlight_tasks_enable(state)).await)
+			let set = bc.floodlight_tasks_enable(state);
+			let result = timeout_to_result(timeout(CMD_TIMEOUT, set).await);
+			// A battery camera can be asleep before its next poll.
+			if result.is_ok() && cam.config().mqtt.enable_floodlight {
+				let reread = bc.is_floodlight_tasks_enabled().await;
+				let reported = reread.unwrap_or(state);
+				cam.status_cache().set_floodlight_tasks(reported);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
+				let _ = publisher.publish_floodlight_tasks_enabled(reported).await;
+				if reported != state {
+					return Err(NOT_CHANGED);
+				}
+			}
+			result
 		}
 		ControlCommand::Led { state } => {
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.led_light_set(state)).await);
@@ -915,6 +928,37 @@ mod tests {
 			let want: Vec<_> = published.map(|p| (p.to_vec(), true)).into_iter().collect();
 			assert_eq!(mock.on("bairelay/cam-fl/status/floodlight"), want);
 			assert_eq!(cam.status_cache().floodlight(), enabled.then_some(state));
+		}
+	}
+
+	#[tokio::test]
+	async fn dispatch_floodlight_tasks_publishes_what_the_camera_reports() {
+		type Answer = fn() -> Result<bool, CoreError>;
+		let refused: Answer = || Err(CoreError::Other("refused"));
+		let rows: [(&str, bool, Answer, Option<&str>, &str); 4] = [
+			("switched off", true, || Ok(false), Some("off"), "OK"),
+			("ignored", true, || Ok(true), Some("on"), "FAIL"),
+			("read refused", true, refused, Some("off"), "OK"),
+			("not enabled", false, || panic!("no read"), None, "OK"),
+		];
+		for (row, enabled, answer, published, reply) in rows {
+			let mut cfg = minimal_camera_config("cam");
+			cfg.mqtt.enable_floodlight = enabled;
+			let cam = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
+			let fake = FakeCameraBuilder::new().with_is_floodlight_tasks_enabled(answer);
+			cam.set_driver_for_test(fake.build());
+			let cameras = HashMap::from([("cam".to_string(), Arc::clone(&cam))]);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let topic = "bairelay/cam/control/floodlight_tasks";
+			send(topic, "off", &cameras, &mqtt).await;
+
+			let got = mock.on("bairelay/cam/status/floodlight_tasks");
+			let want = published.map(|state| (state.as_bytes().to_vec(), true));
+			assert_eq!(got, Vec::from_iter(want), "{row}");
+			let cached = cam.status_cache().floodlight_tasks();
+			assert_eq!(cached, published.map(|state| state == "on"), "{row}");
+			let got = mock.on(topic);
+			assert_eq!(got, [(reply.as_bytes().to_vec(), false)], "{row}");
 		}
 	}
 

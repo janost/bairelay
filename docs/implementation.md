@@ -250,8 +250,8 @@ The PIR state, the LED state and the PTZ presets are asked at connect and, after
 
 Floodlight has two aspects on separate topics:
 
-- `status/floodlight` — actual on/off state, published via `listen_on_floodlight()` event stream.
-- `status/floodlight_tasks` — schedule enabled/disabled, published via periodic `is_floodlight_tasks_enabled()` polling.
+- `status/floodlight` — actual on/off state, published via `listen_on_floodlight()` event stream and after `control/floodlight`.
+- `status/floodlight_tasks` — schedule enabled/disabled, published via periodic `is_floodlight_tasks_enabled()` polling and after `control/floodlight_tasks`.
 
 These are distinct topics. Don't conflate them.
 

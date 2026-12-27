@@ -204,7 +204,7 @@ bairelay takes these commands:
 | `query/ptz/preset` | any | reads the list of presets again and updates the Home Assistant select |
 
 - `true` and `1` count as `on`, `false` and `0` as `off`.
-- Every command gets the reply `OK` or `FAIL` on its own topic, not retained. `FAIL` stands for a payload that the command does not take, for an error of the camera, and for a camera that does not connect in time. `control/led`, `control/ir` and `control/pir` read the value back, up to 10 s, and also get `FAIL` when the camera reports another one.
+- Every command gets the reply `OK` or `FAIL` on its own topic, not retained. `FAIL` stands for a payload that the command does not take, for an error of the camera, and for a camera that does not connect in time. `control/led`, `control/ir`, `control/pir` and, with `enable_floodlight`, `control/floodlight_tasks` read the value back, up to 10 s, and also get `FAIL` when the camera reports another one.
 - A command wakes a sleeping camera and waits up to 30 s for it, 15 s on mains, `control/wakeup` 2 minutes.
 - Retained commands are ignored with a warning, because the broker sends them again at each connect.
 
