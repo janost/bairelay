@@ -84,6 +84,8 @@ An XML parse failure does not end the connection. `bc::de` consumes the frame, l
 
 Inbound deserialisation tolerates absent fields; outbound serialisation still writes the field with its current value, so there's no wire-level regression for messages we send.
 
+A SET replaces a whole settings block on the camera. So the blocks that a command reads, changes and writes back (`FloodlightTask`, `LedState`, `rfAlarmCfg`, `SystemGeneral` and the service ports) are not rebuilt from a struct. `BcXml` holds them as `Settings` (`crates/core/src/bc/settings.rs`), a tree of the elements that the camera sent. The command changes single elements in it and sends the others back in the same order, known to bairelay or not. Its `Debug` prints element names only.
+
 ### Error variants of note
 
 - `MissingAbility` — camera doesn't expose the feature. Maps to CLI exit code 6 ("unsupported"), distinct from a real protocol bug. Display: `camera does not support 'X': requested Y permission, has Z`. Raised only after the login-time `abilityInfo` report arrived. Without one (account cameras get 421) gated calls go to the camera, which answers for itself.
@@ -110,7 +112,7 @@ Behaviour per state:
 | `status/led` / `status/ir` published | yes | no (value may be a placeholder) | no |
 | Retained config + status cleared on discovery publish | no | no | yes (`absent_hardware_retractions`) |
 
-`Unknown` never hides or retracts anything, so a failed or missing probe can't delete an entity. `get_ledstate` / `set_ledstate` carry no ability gate (the old `ledState` gate blocked the status LED on Argus). `camera_tasks::publish_led_state` reads once on connect, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
+`Unknown` never hides or retracts anything, so a failed or missing probe can't delete an entity. `get_ledstate`, `led_light_set` and `irled_light_set` carry no ability gate (the old `ledState` gate blocked the status LED on Argus). `camera_tasks::publish_led_state` reads once on connect, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
 
 ### Alarm push classification (cmd 33)
 
@@ -145,7 +147,7 @@ Reolink cameras autonomously track DST in a Bc message *separate* from `<SystemG
 - `msg_id = 105` (`SetGeneral`) accepts the same `<SystemGeneral>` shape. Because the camera double-applies DST otherwise, a SET that wants to land at the host's current local time must compute `<timeZone>` as the host's **base** offset (subtract DST if the host is currently in DST) and `<hour>`/etc. as **UTC**. Sending host-local-effective-offset + host-local-wallclock causes a `+dst_offset` drift.
 - `msg_id = 107` (presumed `SetDst`) is not currently observed on the wire — the Reolink Mac client only reads DST. Don't write DST unless the operator explicitly asks.
 
-`<SystemGeneral>` also surfaces `<deviceId>`, `<loginLock>`, `<lockTime>`, `<allowedTimes>` on current Argus firmware; `crates/core/src/bc/xml.rs::SystemGeneral` models them as strings so the read-modify-write in `set_time` returns them unchanged. A tag it does not model is lost on every SET.
+`<SystemGeneral>` also holds settings that have nothing to do with the clock, on current Argus firmware for example `<deviceId>`, `<loginLock>`, `<lockTime>` and `<allowedTimes>`. `set_time` changes the time fields, always writes `version="1.1"` and sends the rest back unchanged.
 
 ---
 

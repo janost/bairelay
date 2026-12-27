@@ -5,7 +5,7 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset, Week
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
+	MockConnection, reply_200_block, reply_200_empty, reply_200_xml, reply_err_code, sent_block,
 };
 
 impl BcCamera {
@@ -65,7 +65,7 @@ impl BcCamera {
 		Ok(dst)
 	}
 
-	async fn get_system_general(&self) -> Result<SystemGeneral> {
+	async fn get_system_general(&self) -> Result<Settings> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get_general = connection.subscribe(MSG_ID_GET_GENERAL, msg_num).await?;
@@ -121,33 +121,23 @@ impl BcCamera {
 			Err(_) => 0,
 		};
 
-		// Write the camera's own block back: what a SET leaves out is lost on the camera.
 		let mut general = self.get_system_general().await?;
 
-		general.version = xml_ver();
-
-		if dst_seconds != 0 {
-			let utc = timestamp.to_offset(UtcOffset::UTC);
-			general.time_zone = Some(camera_time_zone(
-				timestamp.offset().whole_seconds(),
-				dst_seconds,
-			));
-			general.year = Some(utc.year());
-			general.month = Some(utc.month().into());
-			general.day = Some(utc.day());
-			general.hour = Some(utc.hour());
-			general.minute = Some(utc.minute());
-			general.second = Some(utc.second());
+		general.set("@version", xml_ver());
+		let (clock, time_zone) = if dst_seconds != 0 {
+			let base = camera_time_zone(timestamp.offset().whole_seconds(), dst_seconds);
+			(timestamp.to_offset(UtcOffset::UTC), base)
 		} else {
 			// `<timeZone>` is positive for a negative UTC offset.
-			general.time_zone = Some(-timestamp.offset().whole_seconds());
-			general.year = Some(timestamp.year());
-			general.month = Some(timestamp.month().into());
-			general.day = Some(timestamp.day());
-			general.hour = Some(timestamp.hour());
-			general.minute = Some(timestamp.minute());
-			general.second = Some(timestamp.second());
-		}
+			(timestamp, -timestamp.offset().whole_seconds())
+		};
+		general.set("timeZone", time_zone);
+		general.set("year", clock.year());
+		general.set("month", u8::from(clock.month()));
+		general.set("day", clock.day());
+		general.set("hour", clock.hour());
+		general.set("minute", clock.minute());
+		general.set("second", clock.second());
 
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -311,6 +301,24 @@ mod tests {
 	use super::*;
 	use time::macros::datetime;
 
+	/// The elements of an Argus, and `summerTime`, which no camera sent.
+	const GENERAL: &str = "<SystemGeneral version=\"1.1\"><timeZone>0</timeZone><year>2024</year>\
+		<month>1</month><day>2</day><hour>3</hour><minute>4</minute><second>5</second>\
+		<osdFormat>DMY</osdFormat><timeFormat>1</timeFormat><language>English</language>\
+		<deviceName>Front gate</deviceName><loginLock>1</loginLock><lockTime>300</lockTime>\
+		<allowedTimes>5</allowedTimes><deviceId>0</deviceId><summerTime>0</summerTime></SystemGeneral>";
+
+	/// [`GENERAL`] with another time zone and another year, month, day, hour, minute and second
+	fn general(time_zone: i32, clock: [i32; 6]) -> String {
+		let names = ["year", "month", "day", "hour", "minute", "second"];
+		let old = [2024, 1, 2, 3, 4, 5];
+		let mut xml = GENERAL.replace(">0</timeZone>", &format!(">{time_zone}</timeZone>"));
+		for ((name, old), new) in names.iter().zip(old).zip(clock) {
+			xml = xml.replace(&format!(">{old}</{name}>"), &format!(">{new}</{name}>"));
+		}
+		xml
+	}
+
 	#[tokio::test]
 	async fn set_time_happy_path() {
 		let dt = PrimitiveDateTime::new(
@@ -331,51 +339,10 @@ mod tests {
 				)
 			})
 			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						system_general: Some(SystemGeneral {
-							version: "1.1".to_string(),
-							time_zone: Some(0),
-							year: Some(2024),
-							month: Some(1),
-							day: Some(1),
-							hour: Some(0),
-							minute: Some(0),
-							second: Some(0),
-							osd_format: Some("DMY".to_string()),
-							time_format: Some(1),
-							language: Some("English".to_string()),
-							device_name: Some("Front gate".to_string()),
-							login_lock: Some("1".to_string()),
-							lock_time: Some("300".to_string()),
-							allowed_times: Some("5".to_string()),
-							device_id: Some("0".to_string()),
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_200_block(req, GENERAL))
 			.expect_msg(MSG_ID_SET_GENERAL)
-			.reply_with_xml(|req, xml| {
-				let g = xml.system_general.as_ref().expect("system_general on SET");
-				assert_eq!(g.year, Some(2026));
-				assert_eq!(g.month, Some(4));
-				assert_eq!(g.day, Some(23));
-				assert_eq!(g.hour, Some(12));
-				assert_eq!(g.minute, Some(30));
-				assert_eq!(g.second, Some(45));
-				assert_eq!(g.time_zone, Some(-7200));
-				// Fields that a SET must not lose.
-				assert_eq!(g.osd_format.as_deref(), Some("DMY"));
-				assert_eq!(g.time_format, Some(1));
-				assert_eq!(g.language.as_deref(), Some("English"));
-				assert_eq!(g.device_name.as_deref(), Some("Front gate"));
-				assert_eq!(g.login_lock.as_deref(), Some("1"));
-				assert_eq!(g.lock_time.as_deref(), Some("300"));
-				assert_eq!(g.allowed_times.as_deref(), Some("5"));
-				assert_eq!(g.device_id.as_deref(), Some("0"));
+			.reply_with(|req| {
+				assert_eq!(sent_block(req), general(-7200, [2026, 4, 23, 12, 30, 45]));
 				reply_200_empty(req)
 			})
 			.build()
@@ -422,35 +389,10 @@ mod tests {
 				)
 			})
 			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						system_general: Some(SystemGeneral {
-							version: "1.1".to_string(),
-							time_zone: Some(0),
-							year: Some(2024),
-							month: Some(1),
-							day: Some(1),
-							hour: Some(0),
-							minute: Some(0),
-							second: Some(0),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_200_block(req, GENERAL))
 			.expect_msg(MSG_ID_SET_GENERAL)
-			.reply_with_xml(|req, xml| {
-				let g = xml.system_general.as_ref().expect("system_general on SET");
-				assert_eq!(g.year, Some(2026));
-				assert_eq!(g.month, Some(5));
-				assert_eq!(g.day, Some(3));
-				assert_eq!(g.hour, Some(15));
-				assert_eq!(g.minute, Some(30));
-				assert_eq!(g.second, Some(45));
-				assert_eq!(g.time_zone, Some(-3600));
+			.reply_with(|req| {
+				assert_eq!(sent_block(req), general(-3600, [2026, 5, 3, 15, 30, 45]));
 				reply_200_empty(req)
 			})
 			.build()
@@ -536,30 +478,10 @@ mod tests {
 			.expect_msg(MSG_ID_GET_DST)
 			.reply_with(|req| reply_err_code(req, 500))
 			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						system_general: Some(SystemGeneral {
-							version: "1.1".to_string(),
-							time_zone: Some(0),
-							year: Some(2024),
-							month: Some(1),
-							day: Some(1),
-							hour: Some(0),
-							minute: Some(0),
-							second: Some(0),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_200_block(req, GENERAL))
 			.expect_msg(MSG_ID_SET_GENERAL)
-			.reply_with_xml(|req, xml| {
-				let g = xml.system_general.as_ref().expect("system_general on SET");
-				assert_eq!(g.hour, Some(12));
-				assert_eq!(g.time_zone, Some(-7200));
+			.reply_with(|req| {
+				assert_eq!(sent_block(req), general(-7200, [2026, 4, 23, 12, 30, 45]));
 				reply_200_empty(req)
 			})
 			.build()

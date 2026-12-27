@@ -125,7 +125,6 @@ pub(crate) mod test_values {
 		LedState {
 			state: ir.into(),
 			light_state: light.into(),
-			..Default::default()
 		}
 	}
 }

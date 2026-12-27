@@ -6,6 +6,7 @@ pub mod model;
 
 mod de;
 mod ser;
+mod settings;
 /// Contains the structs for the know xmls of payloads and extension
 pub mod xml;
 

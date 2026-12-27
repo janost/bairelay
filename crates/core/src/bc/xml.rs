@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+pub use super::settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -57,7 +58,7 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	/// SystemGeneral xml is sent or received as part of the clock get/setting
-	pub system_general: Option<SystemGeneral>,
+	pub system_general: Option<Settings>,
 	/// Received as part of the Genral system info request
 	#[serde(default, rename = "Norm", skip_serializing_if = "Option::is_none")]
 	pub norm: Option<Norm>,
@@ -66,7 +67,7 @@ pub struct BcXml {
 	pub dst: Option<Dst>,
 	/// Received as part of the LEDState info request
 	#[serde(default, rename = "LedState", skip_serializing_if = "Option::is_none")]
-	pub led_state: Option<LedState>,
+	pub led_state: Option<Settings>,
 	/// The camera's HTTP webhook (`MSG_ID_GET_HA_CFG`, `MSG_ID_SET_HA_CFG`)
 	#[serde(default, rename = "HaCfg", skip_serializing_if = "Option::is_none")]
 	pub ha_cfg: Option<HaCfg>,
@@ -83,7 +84,7 @@ pub struct BcXml {
 		rename = "rfAlarmCfg",
 		skip_serializing_if = "Option::is_none"
 	)]
-	pub rf_alarm_cfg: Option<RfAlarmCfg>,
+	pub rf_alarm_cfg: Option<Settings>,
 	/// Revieced as part of the TalkAbility request
 	#[serde(
 		default,
@@ -167,7 +168,7 @@ pub struct BcXml {
 		rename = "FloodlightTask",
 		skip_serializing_if = "Option::is_none"
 	)]
-	pub floodlight_task: Option<FloodlightTask>,
+	pub floodlight_task: Option<Settings>,
 	/// For geting the zoom anf focus of the camera
 	#[serde(
 		default,
@@ -198,22 +199,22 @@ pub struct BcXml {
 		rename = "ServerPort",
 		skip_serializing_if = "Option::is_none"
 	)]
-	pub server_port: Option<ServerPort>,
+	pub server_port: Option<Settings>,
 	/// For changing http server port
 	#[serde(default, rename = "HttpPort", skip_serializing_if = "Option::is_none")]
-	pub http_port: Option<HttpPort>,
+	pub http_port: Option<Settings>,
 	/// For changing https server port
 	#[serde(default, rename = "HttpsPort", skip_serializing_if = "Option::is_none")]
-	pub https_port: Option<HttpsPort>,
+	pub https_port: Option<Settings>,
 	/// For changing rtsp server port
 	#[serde(default, rename = "RtspPort", skip_serializing_if = "Option::is_none")]
-	pub rtsp_port: Option<RtspPort>,
+	pub rtsp_port: Option<Settings>,
 	/// For changing rtmp server port
 	#[serde(default, rename = "RtmpPort", skip_serializing_if = "Option::is_none")]
-	pub rtmp_port: Option<RtmpPort>,
+	pub rtmp_port: Option<Settings>,
 	/// For changing onvif server port
 	#[serde(default, rename = "OnvifPort", skip_serializing_if = "Option::is_none")]
-	pub onvif_port: Option<OnvifPort>,
+	pub onvif_port: Option<Settings>,
 	/// Email for setting the email notifications
 	#[serde(default, rename = "Email", skip_serializing_if = "Option::is_none")]
 	pub email: Option<Email>,
@@ -579,77 +580,6 @@ impl Default for Extension {
 	}
 }
 
-/// SystemGeneral xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct SystemGeneral {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-
-	/// Time zone is negative seconds offset from UTC. So +7:00 is -25200
-	#[serde(default, rename = "timeZone", skip_serializing_if = "Option::is_none")]
-	pub time_zone: Option<i32>,
-	/// Current year
-	#[serde(default, rename = "year", skip_serializing_if = "Option::is_none")]
-	pub year: Option<i32>,
-	/// Current month
-	#[serde(default, rename = "month", skip_serializing_if = "Option::is_none")]
-	pub month: Option<u8>,
-	/// Current day
-	#[serde(default, rename = "day", skip_serializing_if = "Option::is_none")]
-	pub day: Option<u8>,
-	/// Current hour
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub hour: Option<u8>,
-	/// Current minute
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub minute: Option<u8>,
-	/// Current second
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub second: Option<u8>,
-
-	/// Format to use for On Screen Display usually `"DMY"`
-	#[serde(default, rename = "osdFormat", skip_serializing_if = "Option::is_none")]
-	pub osd_format: Option<String>,
-	/// Unknown usually `0`
-	#[serde(
-		default,
-		rename = "timeFormat",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub time_format: Option<u8>,
-
-	/// Language e.g. `English` will set the language on the reolink app
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub language: Option<String>,
-	/// Name assigned to the camera
-	#[serde(
-		default,
-		rename = "deviceName",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub device_name: Option<String>,
-
-	// `set_time` writes this whole block back. These four are strings so
-	// that it returns them exactly as the camera sent them.
-	/// Whether repeated failed logins lock the camera
-	#[serde(default, rename = "loginLock", skip_serializing_if = "Option::is_none")]
-	pub login_lock: Option<String>,
-	/// How long a login lock lasts
-	#[serde(default, rename = "lockTime", skip_serializing_if = "Option::is_none")]
-	pub lock_time: Option<String>,
-	/// Failed logins allowed before the lock
-	#[serde(
-		default,
-		rename = "allowedTimes",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub allowed_times: Option<String>,
-	/// Device id
-	#[serde(default, rename = "deviceId", skip_serializing_if = "Option::is_none")]
-	pub device_id: Option<String>,
-}
-
 /// Norm xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Norm {
@@ -740,22 +670,9 @@ pub struct Dst {
 	pub end_second: Option<u8>,
 }
 
-/// LedState xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+/// What we read of the LedState xml
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct LedState {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// Channel ID of camera to get/set its LED state
-	#[serde(default, rename = "channelId")]
-	pub channel_id: u8,
-	/// LED Version, observed value is "2". Should be None when setting the LedState
-	#[serde(
-		default,
-		rename = "ledVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub led_version: Option<u32>,
 	/// State of the IR LEDs values are "auto", "open", "close"
 	#[serde(default)]
 	pub state: String,
@@ -820,8 +737,8 @@ pub struct FloodlightManual {
 	pub duration: u16,
 }
 
-/// The fields depend on the firmware. We write back what we read, so a field that the camera did
-/// not send must stay absent (`skip_serializing_if`).
+/// The fields depend on the firmware. `query/pir` publishes them, so one that the camera did not
+/// send must stay absent (`skip_serializing_if`).
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct RfAlarmCfg {
 	/// XML Version
@@ -1319,152 +1236,6 @@ pub struct Uid {
 	/// This the UID of the camera
 	#[serde(default)]
 	pub uid: String,
-}
-
-/// FloodlightTask xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct FloodlightTask {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// Channel of the camera
-	#[serde(default)]
-	pub channel: u8,
-	/// Alarm Mode: Observed values 1
-	#[serde(default, rename = "alarmMode")]
-	pub alarm_mode: u32,
-	/// Enable/Disable floor light on motion
-	#[serde(default)]
-	pub enable: u32,
-	/// Last Alarm Mode: Observed values 2
-	#[serde(default, rename = "lastAlarmMode")]
-	pub last_alarm_mode: u32,
-	/// Preview Auto: Observed values 0
-	#[serde(default)]
-	pub preview_auto: u32,
-	/// Duration of auto floodlight: Observed values 300 (assume seconds for 5mins)
-	#[serde(default)]
-	pub duration: u32,
-	/// Current brightness of floodlight (in %)
-	#[serde(default)]
-	pub brightness_cur: u32,
-	/// Max brightness (in %)
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub brightness_max: Option<u32>,
-	/// Min brightness (in %)
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub brightness_min: Option<u32>,
-	/// Schedule fot auto floodlight
-	#[serde(default)]
-	pub schedule: ScheduleFloodLight,
-	/// Threshold settings for light sensor to consider nightime
-	#[serde(default, rename = "lightSensThreshold")]
-	pub light_sens_threshold: LightSensThreshold,
-	/// Light of schedled auto floodlights
-	#[serde(default, rename = "FloodlightScheduleList")]
-	pub floodlight_schedule_list: FloodlightScheduleList,
-	/// Some sort of multi brightness
-	#[serde(default, rename = "nightLongViewMultiBrightness")]
-	pub night_long_view_multi_brightness: NightLongViewMultiBrightness,
-	/// Detection Type: Observed values none
-	#[serde(default, rename = "detectType")]
-	pub detect_type: String,
-}
-
-/// Schedule for Floodlight Task
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct ScheduleFloodLight {
-	/// startHour
-	#[serde(default, rename = "startHour")]
-	pub start_hour: u32,
-	/// startMin: Observed values 0
-	#[serde(default, rename = "startMin", skip_serializing_if = "Option::is_none")]
-	pub start_min: Option<u32>,
-	/// endHour
-	#[serde(default, rename = "endHour")]
-	pub end_hour: u32,
-	/// endMin: Observed values 0
-	#[serde(default, rename = "endMin", skip_serializing_if = "Option::is_none")]
-	pub end_min: Option<u32>,
-}
-
-/// Light Sensor Threshold for FloodLightTask
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct LightSensThreshold {
-	/// Min: Observed values 1000
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub min: Option<u32>,
-	/// Max: OBserved values 2300
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub max: Option<u32>,
-	/// Light Current Value: Observed Value 1000
-	#[serde(default, rename = "lightCur")]
-	pub light_cur: u32,
-	/// Dark Current Value: Observed Value 1900
-	#[serde(default, rename = "darkCur")]
-	pub dark_cur: u32,
-	/// Light Default: Observed Value 1000
-	#[serde(default, rename = "lightDef", skip_serializing_if = "Option::is_none")]
-	pub light_def: Option<u32>,
-	/// Dark Default: Observed Value 1900
-	#[serde(default, rename = "darkDef", skip_serializing_if = "Option::is_none")]
-	pub dark_def: Option<u32>,
-}
-
-/// Floodlight schdule list for FloodlightTask
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct FloodlightScheduleList {
-	/// Max Num observed values 32
-	#[serde(default, rename = "maxNum")]
-	pub max_num: u32,
-}
-
-/// NightView Brightness for FloodLightTask
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct NightLongViewMultiBrightness {
-	/// Enabled: Observed values 0, 1
-	#[serde(default)]
-	pub enable: u8,
-	/// alarmBrightness settings
-	#[serde(default, rename = "alarmBrightness")]
-	pub alarm_brightness: AlarmBrightness,
-	/// alarmDelay settings
-	#[serde(default, rename = "alarmDelay")]
-	pub alarm_delay: AlarmDelay,
-}
-
-/// Alarm brightness for NightLongViewMultiBrightness
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct AlarmBrightness {
-	/// Min: Observed values 1
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub min: Option<u32>,
-	/// Max: Observed values 100
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub max: Option<u32>,
-	/// Current: Observed values 100
-	#[serde(default)]
-	pub cur: u32,
-	/// Default: Observed values 100
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub def: Option<u32>,
-}
-
-/// Alarm delay for NightLongViewMultiBrightness
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct AlarmDelay {
-	/// Min: Observed values 5
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub min: Option<u32>,
-	/// Max: Observed values 600
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub max: Option<u32>,
-	/// Current: Observed values 10
-	#[serde(default)]
-	pub cur: u32,
-	/// Default: Observed values 10
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub def: Option<u32>,
 }
 
 /// PtzZoomFocus xml
@@ -1976,86 +1747,62 @@ pub struct AudioPlayInfo {
 }
 
 /// Server port for baichaun defaults 9000
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct ServerPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "serverPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
 /// Server port for http defaults to 80
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct HttpPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "httpPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
 /// Server port for https defaults to 443
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct HttpsPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "httpsPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
 /// Server port for Rtsp defaults to 554
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct RtspPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "rtspPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
 /// Server port for Rtmp defaults to 1935
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct RtmpPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "rtmpPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`, can be `None` on cameras that can't change it
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
 /// Server port for Onvif defaults to 8000
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
 pub struct OnvifPort {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// The port number
 	#[serde(default, rename = "onvifPort")]
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
-	#[serde(skip_serializing_if = "Option::is_none")]
 	pub enable: Option<u32>,
 }
 
@@ -2410,76 +2157,6 @@ fn test_enc3_extension() {
 		let xml = format!(r#"<Extension version="1.1">{elements}</Extension>"#);
 		assert_eq!(Extension::try_parse(xml.as_bytes()).unwrap(), want);
 	}
-}
-
-#[test]
-fn test_rf_alarm_cfg_v11_without_rfid() {
-	// From a battery camera with v1.1 firmware.
-	let sample = indoc!(
-		r#"<?xml version="1.0" encoding="UTF-8" ?>
-        <body>
-        <rfAlarmCfg version="1.1">
-        <enable>1</enable>
-        <sensiValue>11</sensiValue>
-        <reduceFalseAlarm>0</reduceFalseAlarm>
-        <interval>0</interval>
-        <maxAlarmTime>6320216</maxAlarmTime>
-        <intervalUseRange>1</intervalUseRange>
-        <intervalSecMin>5</intervalSecMin>
-        <intervalSecMax>120</intervalSecMax>
-        </rfAlarmCfg>
-        </body>"#
-	);
-	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
-	let cfg = b.rf_alarm_cfg.as_ref().unwrap();
-
-	assert_eq!(cfg.version, "1.1");
-	assert_eq!(cfg.enable, 1);
-	assert_eq!(cfg.rf_id, None);
-	assert_eq!(cfg.sensitivity, None);
-	assert_eq!(cfg.sensiValue, Some(11));
-	assert_eq!(cfg.reduceFalseAlarm, Some(0));
-	assert_eq!(cfg.interval, Some(0));
-	assert_eq!(cfg.maxAlarmTime, Some(6320216));
-	assert_eq!(cfg.intervalUseRange, Some(1));
-	assert_eq!(cfg.intervalSecMin, Some(5));
-	assert_eq!(cfg.intervalSecMax, Some(120));
-	assert!(cfg.time_block_list.is_none());
-	assert!(cfg.alarm_handle.is_none());
-}
-
-#[test]
-fn test_rf_alarm_cfg_v11_round_trip() {
-	// `pir_set` reads, changes and writes back the whole block.
-	let sample = indoc!(
-		r#"<?xml version="1.0" encoding="UTF-8" ?>
-        <body>
-        <rfAlarmCfg version="1.1">
-        <enable>1</enable>
-        <sensiValue>11</sensiValue>
-        <reduceFalseAlarm>0</reduceFalseAlarm>
-        <interval>0</interval>
-        <maxAlarmTime>6320216</maxAlarmTime>
-        <intervalUseRange>1</intervalUseRange>
-        <intervalSecMin>5</intervalSecMin>
-        <intervalSecMax>120</intervalSecMax>
-        </rfAlarmCfg>
-        </body>"#
-	);
-	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
-	let cfg = b.rf_alarm_cfg.as_ref().unwrap();
-
-	let mut modified = cfg.clone();
-	modified.enable = 0;
-
-	let xml_str = quick_xml::se::to_string(&modified).unwrap();
-
-	assert!(xml_str.contains("<enable>0</enable>"));
-	assert!(xml_str.contains("<sensiValue>11</sensiValue>"));
-	assert!(xml_str.contains("<maxAlarmTime>6320216</maxAlarmTime>"));
-	assert!(!xml_str.contains("rfID"));
-	assert!(!xml_str.contains("timeBlockList"));
-	assert!(!xml_str.contains("alarmHandle"));
 }
 
 #[test]

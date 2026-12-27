@@ -3,7 +3,7 @@ use crate::bc::{model::*, xml::*};
 use tokio::time::{Duration, interval};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_err_code};
 
 impl BcCamera {
 	async fn set_services(&self, bcxml: BcXml) -> Result<()> {
@@ -105,7 +105,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -123,10 +123,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("serverPort", port);
 			}
 			self.set_services(BcXml {
 				server_port: Some(xml),
@@ -149,7 +149,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -167,10 +167,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("httpPort", port);
 			}
 			self.set_services(BcXml {
 				http_port: Some(xml),
@@ -193,7 +193,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -211,10 +211,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("httpsPort", port);
 			}
 			self.set_services(BcXml {
 				https_port: Some(xml),
@@ -237,7 +237,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -255,10 +255,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("rtspPort", port);
 			}
 			self.set_services(BcXml {
 				rtsp_port: Some(xml),
@@ -281,7 +281,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -299,10 +299,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("rtmpPort", port);
 			}
 			self.set_services(BcXml {
 				rtmp_port: Some(xml),
@@ -325,7 +325,7 @@ impl BcCamera {
 			..
 		} = bcxml
 		{
-			Ok(xml)
+			xml.read()
 		} else {
 			Err(Error::UnintelligibleXml {
 				reply: std::sync::Arc::new(bcxml),
@@ -343,10 +343,10 @@ impl BcCamera {
 		} = bcxml
 		{
 			if let Some(enabled) = set_on {
-				xml.enable = Some(enabled.into());
+				xml.set("enable", u8::from(enabled));
 			}
 			if let Some(port) = set_port {
-				xml.port = port;
+				xml.set("onvifPort", port);
 			}
 			self.set_services(BcXml {
 				onvif_port: Some(xml),
@@ -366,43 +366,23 @@ impl BcCamera {
 mod tests {
 	use super::*;
 	use crate::bc_protocol::CameraDriver;
-	use crate::bc_protocol::connection::mock::reply_200_empty;
+	use crate::bc_protocol::connection::mock::{reply_200_block, reply_200_empty, sent_block};
 
-	/// What the camera answers: all six services, each with its own port
-	fn services() -> BcXml {
-		BcXml {
-			server_port: Some(ServerPort {
-				version: xml_ver(),
-				port: 9000,
-				enable: Some(0),
-			}),
-			http_port: Some(HttpPort {
-				version: xml_ver(),
-				port: 80,
-				enable: Some(1),
-			}),
-			https_port: Some(HttpsPort {
-				version: xml_ver(),
-				port: 443,
-				enable: Some(1),
-			}),
-			rtsp_port: Some(RtspPort {
-				version: xml_ver(),
-				port: 554,
-				enable: Some(0),
-			}),
-			rtmp_port: Some(RtmpPort {
-				version: xml_ver(),
-				port: 1935,
-				enable: Some(0),
-			}),
-			onvif_port: Some(OnvifPort {
-				version: xml_ver(),
-				port: 8000,
-				enable: Some(1),
-			}),
-			..Default::default()
-		}
+	const SERVER: &str = "<ServerPort version=\"1.1\"><serverPort>9000</serverPort></ServerPort>";
+	const HTTP: &str =
+		"<HttpPort version=\"1.1\"><httpPort>80</httpPort><enable>1</enable></HttpPort>";
+	/// No camera sent `forceHttps`.
+	const HTTPS: &str = "<HttpsPort version=\"1.1\"><httpsPort>443</httpsPort><enable>1</enable>\
+		<forceHttps>0</forceHttps></HttpsPort>";
+	const RTSP: &str =
+		"<RtspPort version=\"1.1\"><rtspPort>554</rtspPort><enable>0</enable></RtspPort>";
+	const RTMP: &str =
+		"<RtmpPort version=\"1.1\"><rtmpPort>1935</rtmpPort><enable>0</enable></RtmpPort>";
+	const ONVIF: &str =
+		"<OnvifPort version=\"1.1\"><onvifPort>8000</onvifPort><enable>1</enable></OnvifPort>";
+
+	fn reply_services(req: &Bc) -> Bc {
+		reply_200_block(req, &[SERVER, HTTP, HTTPS, RTSP, RTMP, ONVIF].concat())
 	}
 
 	#[tokio::test]
@@ -411,111 +391,53 @@ mod tests {
 		for _ in 0..6 {
 			mock = mock
 				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-				.reply_with(|req| reply_200_xml(req, services()));
+				.reply_with(reply_services);
 		}
 		let cam = BcCamera::from_mock_connection(mock.build().await).await;
 		let cam: &dyn CameraDriver = &cam;
-		let got = BcXml {
-			server_port: cam.get_serverport().await.ok(),
-			http_port: cam.get_http().await.ok(),
-			https_port: cam.get_https().await.ok(),
-			rtsp_port: cam.get_rtsp().await.ok(),
-			rtmp_port: cam.get_rtmp().await.ok(),
-			onvif_port: cam.get_onvif().await.ok(),
-			..Default::default()
-		};
-		assert_eq!(got, services());
+		let server = cam.get_serverport().await.unwrap();
+		assert_eq!((server.port, server.enable), (9000, None));
+		let http = cam.get_http().await.unwrap();
+		assert_eq!((http.port, http.enable), (80, Some(1)));
+		let https = cam.get_https().await.unwrap();
+		assert_eq!((https.port, https.enable), (443, Some(1)));
+		let rtsp = cam.get_rtsp().await.unwrap();
+		assert_eq!((rtsp.port, rtsp.enable), (554, Some(0)));
+		let rtmp = cam.get_rtmp().await.unwrap();
+		assert_eq!((rtmp.port, rtmp.enable), (1935, Some(0)));
+		let onvif = cam.get_onvif().await.unwrap();
+		assert_eq!((onvif.port, onvif.enable), (8000, Some(1)));
 	}
 
+	/// The camera sent no `<enable>` for its own port, so that one goes to the end of the block.
 	#[tokio::test]
 	async fn each_setter_sends_only_its_own_service() {
-		let cases = [
-			(
-				"server",
-				Some(true),
-				Some(9001),
-				BcXml {
-					server_port: Some(ServerPort {
-						version: xml_ver(),
-						port: 9001,
-						enable: Some(1),
-					}),
-					..Default::default()
-				},
-			),
-			(
-				"http",
-				Some(false),
-				None,
-				BcXml {
-					http_port: Some(HttpPort {
-						version: xml_ver(),
-						port: 80,
-						enable: Some(0),
-					}),
-					..Default::default()
-				},
-			),
-			(
-				"https",
-				None,
-				Some(8443),
-				BcXml {
-					https_port: Some(HttpsPort {
-						version: xml_ver(),
-						port: 8443,
-						enable: Some(1),
-					}),
-					..Default::default()
-				},
-			),
-			(
-				"rtsp",
-				Some(true),
-				Some(10554),
-				BcXml {
-					rtsp_port: Some(RtspPort {
-						version: xml_ver(),
-						port: 10554,
-						enable: Some(1),
-					}),
-					..Default::default()
-				},
-			),
-			(
-				"rtmp",
-				Some(true),
-				None,
-				BcXml {
-					rtmp_port: Some(RtmpPort {
-						version: xml_ver(),
-						port: 1935,
-						enable: Some(1),
-					}),
-					..Default::default()
-				},
-			),
-			(
-				"onvif",
-				None,
-				Some(8080),
-				BcXml {
-					onvif_port: Some(OnvifPort {
-						version: xml_ver(),
-						port: 8080,
-						enable: Some(1),
-					}),
-					..Default::default()
-				},
-			),
+		let services = [
+			("server", SERVER, ">9000<"),
+			("http", HTTP, ">80<"),
+			("https", HTTPS, ">443<"),
+			("rtsp", RTSP, ">554<"),
+			("rtmp", RTMP, ">1935<"),
+			("onvif", ONVIF, ">8000<"),
 		];
-		for (service, on, port, sent) in cases {
+		let requests = [(Some(true), None), (Some(false), None), (None, Some(1234))];
+		for ((service, block, old_port), (on, port)) in services
+			.into_iter()
+			.flat_map(|service| requests.map(|request| (service, request)))
+		{
+			let want = match on.map(|on| format!("<enable>{}</enable>", u8::from(on))) {
+				None => block.replace(old_port, ">1234<"),
+				Some(enable) if block.contains("<enable>") => block
+					.replace("<enable>0</enable>", &enable)
+					.replace("<enable>1</enable>", &enable),
+				Some(enable) => block.replace("</ServerPort>", &format!("{enable}</ServerPort>")),
+			};
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-				.reply_with(|req| reply_200_xml(req, services()))
+				.reply_with(reply_services)
 				.expect_msg(MSG_ID_SET_SERVICE_PORTS)
-				.reply_with_xml(move |req, xml| {
-					assert_eq!(*xml, sent);
+				.reply_with(move |req| {
+					assert_eq!(sent_block(req), want);
 					reply_200_empty(req)
 				})
 				.build()

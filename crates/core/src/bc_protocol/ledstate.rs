@@ -2,12 +2,16 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_block, settings_camera};
 
 impl BcCamera {
 	/// Get the night-vision mode (`state`) and the status LED (`lightState`); a feature that the
 	/// camera lacks holds a placeholder. Checks no ability: some Argus models omit `ledState`.
 	pub async fn get_ledstate(&self) -> Result<LedState> {
+		self.led_settings().await?.read()
+	}
+
+	async fn led_settings(&self) -> Result<Settings> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_GET_LED_STATUS, msg_num).await?;
@@ -55,16 +59,14 @@ impl BcCamera {
 		}
 	}
 
-	/// Write the [LedState] xml
-	pub async fn set_ledstate(&self, mut led_state: LedState) -> Result<()> {
+	async fn set_led_settings(&self, mut led_state: Settings) -> Result<()> {
 		let connection = self.get_connection();
 
 		let msg_num = self.new_message_num();
 		let mut sub_set = connection.subscribe(MSG_ID_SET_LED_STATUS, msg_num).await?;
 
-		// led_version is a field received from the camera but not sent
-		// we set to None to ensure we don't send it to the camera
-		led_state.led_version = None;
+		// Only the camera sends this one.
+		led_state.remove("ledVersion");
 		let get = Bc {
 			meta: BcMeta {
 				msg_id: MSG_ID_SET_LED_STATUS,
@@ -96,25 +98,21 @@ impl BcCamera {
 
 	/// Set the infrared night-vision mode
 	pub async fn irled_light_set(&self, state: LightState) -> Result<()> {
-		let mut led_state = self.get_ledstate().await?;
-		led_state.state = match state {
-			LightState::On => "open".to_string(),
-			LightState::Off => "close".to_string(),
-			LightState::Auto => "auto".to_string(),
+		let mut led_state = self.led_settings().await?;
+		let mode = match state {
+			LightState::On => "open",
+			LightState::Off => "close",
+			LightState::Auto => "auto",
 		};
-		self.set_ledstate(led_state).await?;
-		Ok(())
+		led_state.set("state", mode);
+		self.set_led_settings(led_state).await
 	}
 
 	/// Switch the blue status LED on or off
 	pub async fn led_light_set(&self, state: bool) -> Result<()> {
-		let mut led_state = self.get_ledstate().await?;
-		led_state.light_state = match state {
-			true => "open".to_string(),
-			false => "close".to_string(),
-		};
-		self.set_ledstate(led_state).await?;
-		Ok(())
+		let mut led_state = self.led_settings().await?;
+		led_state.set("lightState", if state { "open" } else { "close" });
+		self.set_led_settings(led_state).await
 	}
 }
 
@@ -133,139 +131,50 @@ pub enum LightState {
 mod tests {
 	use super::*;
 
+	/// The last two elements are only known from other clients.
+	const LEDS: &str = "<LedState version=\"1.1\"><channelId>0</channelId><ledVersion>2</ledVersion>\
+		<state>auto</state><lightState>close</lightState><doorbellLightState>open</doorbellLightState>\
+		<IRLedBrightness>60</IRLedBrightness></LedState>";
+
 	#[tokio::test]
-	async fn get_ledstate_happy_path_parses_reply() {
+	async fn get_ledstate_reads_both_leds() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_LED_STATUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						led_state: Some(sample_led_state()),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_200_block(req, LEDS))
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		assert_eq!(cam.get_ledstate().await.expect("ok"), sample_led_state());
+		let leds = cam.get_ledstate().await.expect("ok");
+		assert_eq!((&*leds.state, &*leds.light_state), ("auto", "close"));
 	}
 
-	fn sample_led_state() -> LedState {
-		LedState {
-			version: "1".into(),
-			channel_id: 0,
-			led_version: Some(2),
-			state: "auto".into(),
-			light_state: "close".into(),
-		}
-	}
-
-	#[tokio::test]
-	async fn set_ledstate_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_LED_STATUS)
-			.reply_with_xml(|req, xml| {
-				let ls = xml
-					.led_state
-					.as_ref()
-					.expect("led_state on the SET request");
-				assert_eq!(ls.state, "auto");
-				assert_eq!(ls.light_state, "close");
-				assert!(
-					ls.led_version.is_none(),
-					"led_version must be stripped on outbound"
-				);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_ledstate(sample_led_state()).await.expect("ok");
+	/// The camera whose `from` must go back as `to`, without its `ledVersion`
+	async fn camera(from: &str, to: &str) -> BcCamera {
+		let want = LEDS
+			.replace("<ledVersion>2</ledVersion>", "")
+			.replace(from, to);
+		settings_camera((MSG_ID_GET_LED_STATUS, LEDS), (MSG_ID_SET_LED_STATUS, want)).await
 	}
 
 	#[tokio::test]
-	async fn irled_light_set_covers_all_three_states() {
-		for (state, expected_state, expected_light_state) in [
-			(LightState::On, "open", "close"),
-			(LightState::Off, "close", "close"),
-			(LightState::Auto, "auto", "close"),
+	async fn irled_light_set_changes_only_the_state() {
+		for (mode, to) in [
+			(LightState::On, "<state>open<"),
+			(LightState::Off, "<state>close<"),
+			(LightState::Auto, "<state>auto<"),
 		] {
-			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_GET_LED_STATUS)
-				.reply_with(|req| {
-					reply_200_xml(
-						req,
-						BcXml {
-							led_state: Some(LedState {
-								version: "1".into(),
-								channel_id: 0,
-								led_version: Some(2),
-								state: "auto".into(),
-								light_state: "close".into(),
-							}),
-							..Default::default()
-						},
-					)
-				})
-				.expect_msg(MSG_ID_SET_LED_STATUS)
-				.reply_with_xml(move |req, xml| {
-					let ls = xml.led_state.as_ref().expect("led_state on SET");
-					assert_eq!(
-						ls.state, expected_state,
-						"irled_light_set({:?}) must send state={:?}",
-						state, expected_state,
-					);
-					// Kept from the read.
-					assert_eq!(ls.light_state, expected_light_state);
-					reply_200_empty(req)
-				})
-				.build()
-				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("ledState", true).await;
-			cam.irled_light_set(state).await.expect("ok");
+			let cam = camera("<state>auto<", to).await;
+			let done = cam.irled_light_set(mode).await;
+			done.unwrap_or_else(|e| panic!("{mode:?}: {e}"));
 		}
 	}
 
 	#[tokio::test]
-	async fn led_light_set_on_and_off() {
-		for (state, expected_light_state) in [(true, "open"), (false, "close")] {
-			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_GET_LED_STATUS)
-				.reply_with(|req| {
-					reply_200_xml(
-						req,
-						BcXml {
-							led_state: Some(LedState {
-								version: "1".into(),
-								channel_id: 0,
-								led_version: Some(2),
-								state: "auto".into(),
-								light_state: "close".into(),
-							}),
-							..Default::default()
-						},
-					)
-				})
-				.expect_msg(MSG_ID_SET_LED_STATUS)
-				.reply_with_xml(move |req, xml| {
-					let ls = xml.led_state.as_ref().expect("led_state on SET");
-					assert_eq!(
-						ls.light_state, expected_light_state,
-						"led_light_set({}) must send light_state={:?}",
-						state, expected_light_state,
-					);
-					// Kept from the read.
-					assert_eq!(ls.state, "auto");
-					reply_200_empty(req)
-				})
-				.build()
-				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("ledState", true).await;
-			cam.led_light_set(state).await.expect("ok");
+	async fn led_light_set_changes_only_the_light_state() {
+		for (on, to) in [(true, "<lightState>open<"), (false, "<lightState>close<")] {
+			let cam = camera("<lightState>close<", to).await;
+			let done = cam.led_light_set(on).await;
+			done.unwrap_or_else(|e| panic!("{on}: {e}"));
 		}
 	}
 }

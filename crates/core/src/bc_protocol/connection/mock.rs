@@ -320,6 +320,40 @@ pub fn reply_200_xml(req: &Bc, xml: crate::bc::xml::BcXml) -> Bc {
 	)
 }
 
+/// A 200 reply to `req` with the literal XML `block`.
+#[cfg(test)]
+pub(crate) fn reply_200_block(req: &Bc, block: &str) -> Bc {
+	let body = format!("<body>{block}</body>");
+	reply_200_xml(req, BcXml::try_parse(body.as_bytes()).expect(block))
+}
+
+/// A camera that answers `get` with the settings `block` and must then get `want` in a `set`
+#[cfg(test)]
+pub(crate) async fn settings_camera(
+	(get, block): (u32, &'static str),
+	(set, want): (u32, String),
+) -> crate::bc_protocol::BcCamera {
+	let mock = MockConnection::new()
+		.expect_msg(get)
+		.reply_with(move |req| reply_200_block(req, block))
+		.expect_msg(set)
+		.reply_with(move |req| {
+			assert_eq!(sent_block(req), want);
+			reply_200_empty(req)
+		})
+		.build()
+		.await;
+	crate::bc_protocol::BcCamera::from_mock_connection(mock).await
+}
+
+/// The XML in the `<body>` of a request
+#[cfg(test)]
+pub(crate) fn sent_block(req: &Bc) -> String {
+	let xml = String::from_utf8(inspect_xml(req).serialize(vec![]).unwrap()).unwrap();
+	let (_, body) = xml.split_once("<body>").unwrap();
+	body.strip_suffix("</body>").unwrap().to_string()
+}
+
 /// A 200 reply to `req` without a payload.
 pub fn reply_200_empty(req: &Bc) -> Bc {
 	Bc {

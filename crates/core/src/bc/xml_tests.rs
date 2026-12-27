@@ -65,10 +65,8 @@ const BLOCKS: &[Block] = &[
 		<loginLock>1</loginLock><lockTime>300</lockTime><allowedTimes>5</allowedTimes>
 		<deviceId>0</deviceId></SystemGeneral>"#,
 		|x| {
-			let g = x.system_general.as_ref().unwrap();
-			(g.time_zone, g.year, g.month, g.day) == (Some(-25200), Some(2026), Some(4), Some(23))
-				&& (g.hour, g.minute, g.second) == (Some(14), Some(30), Some(15))
-				&& g.device_name.as_deref() == Some("FrontYard")
+			let general = x.system_general.as_ref().unwrap();
+			general.text("deviceName") == Some("FrontYard")
 		},
 	),
 	(
@@ -90,8 +88,8 @@ const BLOCKS: &[Block] = &[
 		r#"<LedState version="1.1"><channelId>0</channelId><ledVersion>2</ledVersion>
 		<state>auto</state><lightState>open</lightState></LedState>"#,
 		|x| {
-			let l = x.led_state.as_ref().unwrap();
-			(l.state.as_str(), l.light_state.as_str(), l.led_version) == ("auto", "open", Some(2))
+			let leds: LedState = x.led_state.as_ref().unwrap().read().unwrap();
+			(leds.state.as_str(), leds.light_state.as_str()) == ("auto", "open")
 		},
 	),
 	(
@@ -130,17 +128,31 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		// Legacy firmware; `test_rf_alarm_cfg_v11_without_rfid` has the newer block.
+		// Older firmware
 		r#"<rfAlarmCfg version="1.1"><rfID>0</rfID><enable>1</enable><sensitivity>50</sensitivity>
 		<reduceFalseAlarm>1</reduceFalseAlarm><timeBlockList><timeBlock><enable>1</enable>
 		<weekDay>Monday</weekDay><beginHour>0</beginHour><endHour>23</endHour></timeBlock></timeBlockList>
 		<alarmHandle><item><channel>0</channel><handleType>email</handleType></item></alarmHandle>
 		</rfAlarmCfg>"#,
 		|x| {
-			let r = x.rf_alarm_cfg.as_ref().unwrap();
-			(r.enable, r.rf_id, r.sensitivity) == (1, Some(0), Some(50))
-				&& r.time_block_list.is_some()
-				&& r.alarm_handle.is_some()
+			let pir: RfAlarmCfg = x.rf_alarm_cfg.as_ref().unwrap().read().unwrap();
+			(pir.enable, pir.rf_id, pir.sensitivity) == (1, Some(0), Some(50))
+				&& pir.time_block_list.is_some()
+				&& pir.alarm_handle.is_some()
+		},
+	),
+	(
+		// From a battery camera with newer firmware
+		r#"<rfAlarmCfg version="1.1"><enable>1</enable><sensiValue>11</sensiValue>
+		<reduceFalseAlarm>0</reduceFalseAlarm><interval>0</interval><maxAlarmTime>6320216</maxAlarmTime>
+		<intervalUseRange>1</intervalUseRange><intervalSecMin>5</intervalSecMin>
+		<intervalSecMax>120</intervalSecMax></rfAlarmCfg>"#,
+		|x| {
+			let pir: RfAlarmCfg = x.rf_alarm_cfg.as_ref().unwrap().read().unwrap();
+			(pir.enable, pir.rf_id, pir.sensitivity) == (1, None, None)
+				&& (pir.sensiValue, pir.reduceFalseAlarm) == (Some(11), Some(0))
+				&& (pir.interval, pir.maxAlarmTime) == (Some(0), Some(6320216))
+				&& (pir.intervalSecMin, pir.intervalSecMax) == (Some(5), Some(120))
 		},
 	),
 	(
@@ -222,11 +234,8 @@ const BLOCKS: &[Block] = &[
 		<def>10</def></alarmDelay></nightLongViewMultiBrightness><detectType>none</detectType>
 		</FloodlightTask>"#,
 		|x| {
-			let f = x.floodlight_task.as_ref().unwrap();
-			(f.enable, f.duration, f.brightness_max) == (1, 300, Some(100))
-				&& f.schedule.start_hour == 18
-				&& f.light_sens_threshold.light_cur == 1000
-				&& f.floodlight_schedule_list.max_num == 32
+			let tasks = x.floodlight_task.as_ref().unwrap();
+			(tasks.text("enable"), tasks.text("duration")) == (Some("1"), Some("300"))
 		},
 	),
 	(
@@ -299,16 +308,16 @@ const BLOCKS: &[Block] = &[
 		<RtmpPort version="1.1"><rtmpPort>1935</rtmpPort><enable>0</enable></RtmpPort>
 		<OnvifPort version="1.1"><onvifPort>8000</onvifPort><enable>1</enable></OnvifPort>"#,
 		|x| {
-			let server = x.server_port.as_ref().unwrap();
-			let (http, https) = (
-				x.http_port.as_ref().unwrap(),
-				x.https_port.as_ref().unwrap(),
-			);
-			let (rtsp, rtmp) = (x.rtsp_port.as_ref().unwrap(), x.rtmp_port.as_ref().unwrap());
-			(server.port, server.enable) == (9000, Some(1))
-				&& (http.port, https.port, https.enable) == (80, 443, Some(0))
-				&& (rtsp.port, rtmp.port) == (554, 1935)
-				&& x.onvif_port.as_ref().unwrap().port == 8000
+			let enabled = |port: &Option<Settings>| {
+				let enable = port.as_ref().unwrap().text("enable");
+				enable == Some("1")
+			};
+			enabled(&x.server_port)
+				&& enabled(&x.http_port)
+				&& !enabled(&x.https_port)
+				&& enabled(&x.rtsp_port)
+				&& !enabled(&x.rtmp_port)
+				&& enabled(&x.onvif_port)
 		},
 	),
 	(
@@ -373,6 +382,21 @@ fn bcxml_blocks_round_trip() {
 	}
 }
 
+/// Reads each settings block as the type that its command returns.
+fn read_settings(xml: &BcXml) -> Result<(), crate::Error> {
+	fn read<T: serde::de::DeserializeOwned>(block: &Option<Settings>) -> Result<(), crate::Error> {
+		block.as_ref().map_or(Ok(()), |b| b.read::<T>().map(drop))
+	}
+	read::<LedState>(&xml.led_state)?;
+	read::<RfAlarmCfg>(&xml.rf_alarm_cfg)?;
+	read::<ServerPort>(&xml.server_port)?;
+	read::<HttpPort>(&xml.http_port)?;
+	read::<HttpsPort>(&xml.https_port)?;
+	read::<RtspPort>(&xml.rtsp_port)?;
+	read::<RtmpPort>(&xml.rtmp_port)?;
+	read::<OnvifPort>(&xml.onvif_port)
+}
+
 /// Firmwares leave elements out. One that is missing must not cost the rest of the message.
 #[test]
 fn bcxml_blocks_survive_a_missing_element() {
@@ -388,8 +412,9 @@ fn bcxml_blocks_survive_a_missing_element() {
 			let close = format!("</{name}>");
 			let end = start + block[start..].find(&close).expect(block) + close.len();
 			let rest = body(&format!("{}{}", &block[..start], &block[end..]));
-			if let Err(e) = BcXml::try_parse(rest.as_bytes()) {
-				panic!("without <{name}>: {e}\n{block}");
+			match BcXml::try_parse(rest.as_bytes()) {
+				Ok(xml) => read_settings(&xml).expect(&rest),
+				Err(e) => panic!("without <{name}>: {e}\n{block}"),
 			}
 		}
 	}

@@ -4,7 +4,9 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+use crate::bc_protocol::connection::mock::{
+	MockConnection, reply_200_block, reply_200_empty, settings_camera,
+};
 
 impl BcCamera {
 	/// Receive the floodlight states that the camera pushes
@@ -89,8 +91,7 @@ impl BcCamera {
 		.await
 	}
 
-	/// Get the Flood Light tasks XML
-	pub async fn get_floodlight_tasks(&self) -> Result<FloodlightTask> {
+	async fn get_floodlight_tasks(&self) -> Result<Settings> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection
@@ -140,8 +141,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Set the Flood Light tasks XML
-	pub async fn set_floodlight_tasks(&self, new_xml: FloodlightTask) -> Result<()> {
+	async fn set_floodlight_tasks(&self, new_xml: Settings) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection
@@ -182,19 +182,19 @@ impl BcCamera {
 
 	/// Switch the night mode of the floodlight on or off
 	pub async fn floodlight_tasks_enable(&self, state: bool) -> Result<()> {
-		let mut curr_state = self.get_floodlight_tasks().await?;
-		let want: u32 = u32::from(state);
-		if curr_state.enable != want {
-			curr_state.enable = want;
-			self.set_floodlight_tasks(curr_state).await?;
+		let mut tasks = self.get_floodlight_tasks().await?;
+		let want = if state { "1" } else { "0" };
+		if tasks.text("enable") != Some(want) {
+			tasks.set("enable", want);
+			self.set_floodlight_tasks(tasks).await?;
 		}
 		Ok(())
 	}
 
 	/// Whether the night mode of the floodlight is on
 	pub async fn is_floodlight_tasks_enabled(&self) -> Result<bool> {
-		let curr_state = self.get_floodlight_tasks().await?;
-		Ok(curr_state.enable == 1)
+		let tasks = self.get_floodlight_tasks().await?;
+		Ok(tasks.text("enable") == Some("1"))
 	}
 }
 
@@ -240,82 +240,43 @@ mod tests {
 			.expect("no-reply path returns Ok");
 	}
 
+	/// Without `lastAlarmMode`, `schedule` and `detectType`. The last two elements are only known from
+	/// other clients.
+	const TASKS_OFF: &str = "<FloodlightTask version=\"1.1\"><channel>0</channel>\
+		<alarmMode>1</alarmMode><enable>0</enable><duration>300</duration>\
+		<brightness_cur>50</brightness_cur><lightSensThreshold><lightCur>1000</lightCur>\
+		</lightSensThreshold><newColorTemperature>40</newColorTemperature><flickerDurationListSL>\
+		<duration>5</duration><duration>10</duration></flickerDurationListSL></FloodlightTask>";
+
+	fn tasks_on() -> String {
+		TASKS_OFF.replace("<enable>0<", "<enable>1<")
+	}
+
+	/// A camera that answers each read with `tasks` and takes no write
+	async fn camera_with(tasks: impl Into<String>) -> BcCamera {
+		let tasks = tasks.into();
+		let reply = move |req: &Bc| reply_200_block(req, &tasks);
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
+			.reply_with(reply.clone())
+			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
+			.reply_with(reply);
+		BcCamera::from_mock_connection(mock.build().await).await
+	}
+
 	#[tokio::test]
-	async fn is_floodlight_tasks_enabled_true_and_false() {
-		for (enable, want) in [(1, true), (0, false)] {
-			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-				.reply_with(move |req| reply_task(req, enable))
-				.build()
-				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			assert_eq!(cam.is_floodlight_tasks_enabled().await.unwrap(), want);
+	async fn floodlight_tasks_that_are_right_are_only_read() {
+		for (tasks, on) in [(tasks_on(), true), (TASKS_OFF.to_string(), false)] {
+			let cam = camera_with(tasks).await;
+			assert_eq!(cam.is_floodlight_tasks_enabled().await.unwrap(), on);
+			cam.floodlight_tasks_enable(on).await.expect("no write");
 		}
 	}
 
-	fn task(enable: u32) -> FloodlightTask {
-		FloodlightTask {
-			version: "1.1".into(),
-			channel: 1,
-			alarm_mode: 2,
-			enable,
-			last_alarm_mode: 3,
-			preview_auto: 4,
-			duration: 300,
-			brightness_cur: 50,
-			brightness_max: Some(100),
-			brightness_min: Some(5),
-			schedule: ScheduleFloodLight {
-				start_hour: 18,
-				..Default::default()
-			},
-			light_sens_threshold: LightSensThreshold {
-				min: Some(1000),
-				..Default::default()
-			},
-			floodlight_schedule_list: FloodlightScheduleList { max_num: 32 },
-			night_long_view_multi_brightness: NightLongViewMultiBrightness {
-				enable: 1,
-				..Default::default()
-			},
-			detect_type: "people".into(),
-		}
-	}
-
-	fn reply_task(req: &Bc, enable: u32) -> Bc {
-		reply_200_xml(
-			req,
-			BcXml {
-				floodlight_task: Some(task(enable)),
-				..Default::default()
-			},
-		)
-	}
-
 	#[tokio::test]
-	async fn floodlight_tasks_enable_short_circuits_when_already_correct() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| reply_task(req, 1))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.floodlight_tasks_enable(true).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn floodlight_tasks_enable_writes_the_block_back_with_only_enable_changed() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| reply_task(req, 0))
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_WRITE)
-			.reply_with_xml(|req, xml| {
-				assert_eq!(xml.floodlight_task, Some(task(1)));
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+	async fn floodlight_tasks_enable_changes_only_enable() {
+		let read = (MSG_ID_FLOODLIGHT_TASKS_READ, TASKS_OFF);
+		let cam = settings_camera(read, (MSG_ID_FLOODLIGHT_TASKS_WRITE, tasks_on())).await;
 		cam.floodlight_tasks_enable(true).await.expect("ok");
 	}
 

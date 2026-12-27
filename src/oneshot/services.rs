@@ -177,42 +177,36 @@ mod tests {
 				Ok(ServerPort {
 					port: 9000,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.with_http(|| {
 				Ok(HttpPort {
 					port: 80,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.with_https(|| {
 				Ok(HttpsPort {
 					port: 443,
 					enable: Some(0),
-					..Default::default()
 				})
 			})
 			.with_rtsp(|| {
 				Ok(RtspPort {
 					port: 554,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.with_rtmp(|| {
 				Ok(RtmpPort {
 					port: 1935,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.with_onvif(|| {
 				Ok(OnvifPort {
 					port: 8000,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.build()
@@ -321,7 +315,6 @@ mod tests {
 				Ok(HttpPort {
 					port: 80,
 					enable: Some(1),
-					..Default::default()
 				})
 			})
 			.with_https(|| Err(Error::Other("none")))
@@ -329,7 +322,6 @@ mod tests {
 				Ok(RtspPort {
 					port: 554,
 					enable: None,
-					..Default::default()
 				})
 			})
 			.with_rtmp(|| Err(Error::Other("none")))

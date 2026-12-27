@@ -2456,7 +2456,6 @@ mod tests {
 				Ok(bairelay_neolink_core::bc::xml::LedState {
 					state: "close".into(),
 					light_state: "close".into(),
-					..Default::default()
 				})
 			})
 			.with_support(|| {

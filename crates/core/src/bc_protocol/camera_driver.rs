@@ -464,12 +464,12 @@ mod tests {
 	/// Every block that a command reads before its own request
 	fn state() -> BcXml {
 		BcXml {
-			rf_alarm_cfg: Some(RfAlarmCfg::default()),
-			floodlight_task: Some(FloodlightTask::default()),
+			rf_alarm_cfg: Some(Settings::default()),
+			floodlight_task: Some(Settings::default()),
 			ptz_zoom_focus: Some(PtzZoomFocus::default()),
-			led_state: Some(LedState::default()),
+			led_state: Some(Settings::default()),
 			dst: Some(Dst::default()),
-			system_general: Some(SystemGeneral::default()),
+			system_general: Some(Settings::default()),
 			user_list: Some(UserList {
 				user_list: Some(vec![User {
 					user_name: "admin".to_string(),
@@ -477,12 +477,12 @@ mod tests {
 				}]),
 				..Default::default()
 			}),
-			server_port: Some(ServerPort::default()),
-			http_port: Some(HttpPort::default()),
-			https_port: Some(HttpsPort::default()),
-			rtsp_port: Some(RtspPort::default()),
-			rtmp_port: Some(RtmpPort::default()),
-			onvif_port: Some(OnvifPort::default()),
+			server_port: Some(Settings::default()),
+			http_port: Some(Settings::default()),
+			https_port: Some(Settings::default()),
+			rtsp_port: Some(Settings::default()),
+			rtmp_port: Some(Settings::default()),
+			onvif_port: Some(Settings::default()),
 			..Default::default()
 		}
 	}

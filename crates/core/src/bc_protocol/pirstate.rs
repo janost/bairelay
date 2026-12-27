@@ -4,12 +4,16 @@ use tokio::time::{Duration, interval};
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
+	MockConnection, reply_200_block, reply_err_code, settings_camera,
 };
 
 impl BcCamera {
 	/// Get the [RfAlarmCfg] xml which contains the PIR status of the camera
 	pub async fn get_pirstate(&self) -> Result<RfAlarmCfg> {
+		self.pir_settings().await?.read()
+	}
+
+	async fn pir_settings(&self) -> Result<Settings> {
 		self.has_ability_ro("rfAlarm").await?;
 		let connection = self.get_connection();
 		let mut reties: usize = 0;
@@ -74,8 +78,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Set the PIR sensor using the [RfAlarmCfg] xml
-	pub async fn set_pirstate(&self, rf_alarm_cfg: RfAlarmCfg) -> Result<()> {
+	async fn set_pir_settings(&self, rf_alarm_cfg: Settings) -> Result<()> {
 		self.has_ability_rw("rfAlarm").await?;
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -114,13 +117,9 @@ impl BcCamera {
 
 	/// Turns the PIR sensor on or off.
 	pub async fn pir_set(&self, state: bool) -> Result<()> {
-		let mut pir_state = self.get_pirstate().await?;
-		pir_state.enable = match state {
-			true => 1,
-			false => 0,
-		};
-		self.set_pirstate(pir_state).await?;
-		Ok(())
+		let mut pir_state = self.pir_settings().await?;
+		pir_state.set("enable", u8::from(state));
+		self.set_pir_settings(pir_state).await
 	}
 }
 
@@ -128,40 +127,20 @@ impl BcCamera {
 mod tests {
 	use super::*;
 
+	/// From a battery camera
+	const PIR_ON: &str = "<rfAlarmCfg version=\"1.1\"><enable>1</enable><sensiValue>11</sensiValue>\
+		<reduceFalseAlarm>0</reduceFalseAlarm><interval>0</interval>\
+		<maxAlarmTime>6320216</maxAlarmTime><intervalUseRange>1</intervalUseRange>\
+		<intervalSecMin>5</intervalSecMin><intervalSecMax>120</intervalSecMax></rfAlarmCfg>";
+
 	#[tokio::test]
-	async fn pir_set_toggle_happy_path() {
-		for (state, before, enable) in [(true, 0, 1), (false, 1, 0)] {
-			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_GET_PIR_ALARM)
-				.reply_with(move |req| {
-					reply_200_xml(
-						req,
-						BcXml {
-							rf_alarm_cfg: Some(RfAlarmCfg {
-								version: "1.1".to_string(),
-								enable: before,
-								..Default::default()
-							}),
-							..Default::default()
-						},
-					)
-				})
-				.expect_msg(MSG_ID_START_PIR_ALARM)
-				.reply_with_xml(move |req, xml| {
-					let cfg = xml
-						.rf_alarm_cfg
-						.as_ref()
-						.expect("rf_alarm_cfg on SET round-trip");
-					assert_eq!(cfg.enable, enable, "pir_set({state})");
-					assert_eq!(cfg.version, "1.1");
-					reply_200_empty(req)
-				})
-				.build()
-				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.pir_set(state)
-				.await
-				.unwrap_or_else(|e| panic!("{state}: {e}"));
+	async fn pir_set_changes_only_enable() {
+		for (on, enable) in [(true, "<enable>1<"), (false, "<enable>0<")] {
+			let want = PIR_ON.replace("<enable>1<", enable);
+			let read = (MSG_ID_GET_PIR_ALARM, PIR_ON);
+			let cam = settings_camera(read, (MSG_ID_START_PIR_ALARM, want)).await;
+			let done = cam.pir_set(on).await;
+			done.unwrap_or_else(|e| panic!("{on}: {e}"));
 		}
 	}
 
@@ -172,19 +151,7 @@ mod tests {
 			.expect_msg(MSG_ID_GET_PIR_ALARM)
 			.reply_with(|req| reply_err_code(req, 400))
 			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						rf_alarm_cfg: Some(RfAlarmCfg {
-							version: "1.1".to_string(),
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_200_block(req, PIR_ON))
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
@@ -195,7 +162,7 @@ mod tests {
 			tokio::task::yield_now().await;
 		}
 		let pir = task.await.expect("join").expect("returns Ok");
-		assert_eq!(pir.enable, 1);
+		assert_eq!((pir.enable, pir.sensiValue), (1, Some(11)));
 	}
 
 	#[tokio::test]

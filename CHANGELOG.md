@@ -146,7 +146,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - docs: the guide for cloud cameras said that video never takes Reolink's relay, but it can, for them and for every camera with only a `uid`; README.md lists the discovery modes and how to keep bairelay off Reolink's servers
 - docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
 - nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
-- set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
+- changing the floodlight schedule, a LED, the IR light, the PIR sensor, a service port or the clock sends the camera's other settings back as they were; settings that bairelay does not know were lost, and floodlight settings that the camera had left out went back as 0
 - wake server only serves configured UIDs, matches exactly (or plus the 4-character firmware suffix) and runs one wake burst per camera
 - push listener matches cameras by address without the wake server (upstream #9); backs off on accept errors; handles v4-mapped peers
 - webhook alarm takes the wake hold before publishing
