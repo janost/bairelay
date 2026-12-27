@@ -59,7 +59,6 @@ async fn cancel_token_returns_the_token() {
 	let config = two_camera_config();
 	let orch = bairelay::orchestrator::Orchestrator::new(config, cancel.clone(), None);
 
-	// The orchestrator's cancel token should be the same one we passed in
 	assert!(!orch.cancel_token().is_cancelled());
 	cancel.cancel();
 	assert!(orch.cancel_token().is_cancelled());
@@ -107,7 +106,6 @@ async fn orchestrator_run_exits_on_cancel() {
 	let cancel = CancellationToken::new();
 	let orch = bairelay::orchestrator::Orchestrator::new(config, cancel.clone(), None);
 
-	// With no cameras, run() holds until shutdown, then returns.
 	let handle = tokio::spawn(async move {
 		orch.run().await;
 	});

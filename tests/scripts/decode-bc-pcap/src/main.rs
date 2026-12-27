@@ -1,16 +1,5 @@
-//! Offline decoder for captured Reolink Baichuan-over-UDP sessions.
-//!
-//! Reads a tcpdump capture, demuxes UDP datagrams between the camera and
-//! one peer (bairelay or the official client), drives
-//! `bairelay_neolink_core`'s `pcap_decode_api::Session` to reassemble + decrypt the
-//! Bc message stream, and prints the decoded XML for each message.
-//!
-//! Used to identify Bc message IDs and XML schemas bairelay does not
-//! yet model.
-//!
-//! tshark is required at runtime (Wireshark's CLI). It handles both
-//! classic pcap and pcapng input transparently and gives the raw UDP
-//! payload bytes per packet, sparing the tool any pcap-format parsing.
+//! Decodes a capture of a Baichuan session (UDP, or TCP with `--tcp`) to find messages that bairelay
+//! does not model yet. Needs tshark.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -128,10 +117,7 @@ fn parse_args() -> Result<Args, String> {
 	})
 }
 
-/// Captures `log::trace!` records from bairelay_neolink_core's BcCodex and
-/// surfaces them via a side channel: the most recent payload XML
-/// (per-thread). The decoder pulls this back after each Bc decode call
-/// to attach the raw decrypted XML to the corresponding output line.
+/// The core logs decrypted XML at trace level. Keeps the last one for `print_message`.
 struct CaptureLogger {
 	last_payload: Mutex<Option<String>>,
 	last_extension: Mutex<Option<String>>,
@@ -159,25 +145,16 @@ impl Log for CaptureLogger {
 	}
 	fn log(&self, record: &Record) {
 		let msg = format!("{}", record.args());
-		// bairelay_neolink_core's de.rs format strings:
-		//   "Extension Txt: {:?}"
-		//   "Payload Txt: {:?}"
-		// where `{:?}` Debug-formats a `String` (so the inner value is
-		// "..."-quoted). Strip the leading prefix + outer quotes.
+		// The format strings are in the core's `bc/de.rs`.
 		if let Some(rest) = msg.strip_prefix("Payload Txt: ") {
 			*self.last_payload.lock().unwrap() = Some(unquote_debug_string(rest));
 		} else if let Some(rest) = msg.strip_prefix("Extension Txt: ") {
 			*self.last_extension.lock().unwrap() = Some(unquote_debug_string(rest));
 		}
-		// Other trace records (Encoding/Decoding chatter from the
-		// codex layers) are dropped — they're not informative here.
 	}
 	fn flush(&self) {}
 }
 
-/// Convert the Debug-format of a Rust `String` (e.g. `"<?xml ...>"`) back
-/// to its content. Handles the quoting + the small set of escapes Rust's
-/// default Debug emits (`\n`, `\t`, `\\`, `\"`).
 fn unquote_debug_string(s: &str) -> String {
 	let s = s.trim();
 	let inner = s.strip_prefix('"').unwrap_or(s);
@@ -213,7 +190,6 @@ fn main() {
 		std::process::exit(2);
 	});
 
-	// Install the capture logger before any Bc::deserialize call.
 	let captured: &'static CaptureLogger = Box::leak(Box::new(CaptureLogger::new()));
 	let _ = LOGGER.set(captured);
 	log::set_logger(captured).expect("logger init");
@@ -226,11 +202,7 @@ fn main() {
 }
 
 fn run(args: Args, log: &'static CaptureLogger) -> Result<(), String> {
-	// tshark `-Y` is a display filter (Wireshark syntax), not BPF.
-	// `proto` selects the transport: UDP-wrapped BcUdp (battery cameras)
-	// or Baichuan-over-TCP on port 9000 (always-on cameras / official
-	// client). The TCP path adds a `tcp.seq` column so out-of-order /
-	// retransmitted segments can be dropped before reassembly.
+	// `bpf` is a display filter despite its name: that is what `-Y` takes.
 	let proto = if args.tcp { "tcp" } else { "udp" };
 	let bpf = match args.camera_port {
 		Some(p) => format!(
@@ -281,11 +253,8 @@ fn run(args: Args, log: &'static CaptureLogger) -> Result<(), String> {
 	let mut session = Session::new(creds);
 	let mut total = 0usize;
 	let mut decoded = 0usize;
-	// TCP-only: highest contiguous seq consumed per direction, to drop
-	// retransmits / out-of-order segments before they corrupt the byte
-	// stream (UDP ordering is handled inside Session by packet_id).
+	// TCP only: the next sequence number per direction. `Session` orders UDP itself.
 	let mut next_seq: std::collections::HashMap<bool, u64> = std::collections::HashMap::new();
-	// Column layout differs: TCP inserts a tcp.seq column before payload.
 	let (seq_idx, pay_idx, min_cols) = if args.tcp {
 		(Some(5usize), 6usize, 7)
 	} else {
@@ -329,8 +298,6 @@ fn run(args: Args, log: &'static CaptureLogger) -> Result<(), String> {
 			}
 		}
 
-		// TCP retransmit / reorder guard: skip a segment whose relative
-		// seq is behind what we've already consumed for its direction.
 		if let Some(si) = seq_idx {
 			let is_c2d = matches!(dir, Direction::ClientToCamera);
 			if let Ok(seq) = parts[si].parse::<u64>() {
@@ -344,17 +311,10 @@ fn run(args: Args, log: &'static CaptureLogger) -> Result<(), String> {
 
 		total += 1;
 
-		// Drain any stale captured XML from before this datagram so
-		// the per-message attachment in the closure starts clean.
 		let _ = log.take_payload();
 		let _ = log.take_extension();
 
-		// Per-message closure — called by Session AFTER each
-		// Bc::deserialize completes. This is the only place we can
-		// drain the trace logger between successive decodes; if we
-		// collected all messages first and drained later, the global
-		// last-payload state would be the LAST message's, attributed
-		// to the FIRST.
+		// Called after each decode: afterwards the logger holds the XML of the last message only.
 		let filter = args.filter.clone();
 		let brief = args.brief;
 		let mut local_decoded = 0usize;
@@ -396,8 +356,6 @@ fn run(args: Args, log: &'static CaptureLogger) -> Result<(), String> {
 	Ok(())
 }
 
-/// Print bytes as hexdump — 16 bytes per line, hex on the left, printable
-/// ASCII on the right. Same shape as `xxd` / `hexdump -C`.
 fn print_hex_ascii(buf: &[u8]) {
 	for (i, chunk) in buf.chunks(16).enumerate() {
 		let off = i * 16;
@@ -453,28 +411,19 @@ fn print_message(
 		println!("--- Payload XML (raw decrypted, before serde parse) ---");
 		println!("{payload}");
 	} else {
-		// Either body had no payload, or the payload was binary, or trace
-		// capture missed it (shouldn't happen for XML payloads).
 		use bairelay_neolink_core::bc::model::BcBody;
 		match &msg.bc.body {
 			BcBody::ModernMsg(modern) => match &modern.payload {
 				Some(bairelay_neolink_core::bc::xml::BcPayloads::Binary(b)) => {
 					println!("--- Payload binary, {} bytes ---", b.len());
 					print_hex_ascii(b);
-					// Surface a UTF-8 XML view if the raw wire bytes are
-					// already plaintext (which is how some msg_ids — e.g.
-					// stream chunks in FullAes mode — are sent).
 					if let Ok(s) = std::str::from_utf8(b) {
 						if s.trim_start().starts_with("<?xml") {
 							println!("--- Payload (binary blob is UTF-8 XML) ---");
 							println!("{s}");
 						}
 					}
-					// FullAes-on-the-wire case: the production codec
-					// returned wire bytes for `(FullAes, no encryptLen)`
-					// because it can't tell ciphertext from plaintext
-					// without that hint. The Session attached the
-					// would-be-plaintext view; print it if it's text-like.
+					// Without an `encryptLen` the codec returns raw bytes. `Session` adds a decrypted view.
 					if let Some(plain) = &msg.manually_decrypted_binary {
 						if let Ok(s) = std::str::from_utf8(plain) {
 							if s.trim_start().starts_with("<?xml") {

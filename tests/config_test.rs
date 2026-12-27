@@ -4,8 +4,6 @@ use bairelay::config::{
 };
 use bairelay_mqtt::discovery::Feature;
 
-// ── Enum variant deserialization ──────────────────────────────────────
-
 #[test]
 fn tls_client_auth_request() {
 	let toml_str = r#"
@@ -42,8 +40,6 @@ fn tls_client_auth_default_is_none() {
 
 #[test]
 fn tls_client_auth_required_alias_neolink_compat() {
-	// Neolink writes `"required"`; bairelay accepts that as a serde alias
-	// for Require so a copy-pasted neolink config Just Works.
 	let toml_str = r#"
 		tls_client_auth = "required"
 		[[cameras]]
@@ -167,17 +163,10 @@ fn pause_config_truly_unknown_field_rejected() {
 	assert!(err.to_string().contains("unknown field"));
 }
 
-// Convenience for the resolve_* tests: the configured prune grace
-// most production paths see is 30 s. None of the assertions in this
-// block exercise the floor itself (see the `_floor_*` tests below),
-// so 30 s is just a stable input.
 const PRUNE_30: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[test]
 fn resolve_idle_disconnect_timeout_default_is_45s() {
-	// Default raised from 30 → 45 s so it sits strictly above the
-	// 30 s `stream_prune_grace_secs` default. See the invariant on
-	// `Config::stream_prune_grace_secs` for the reasoning.
 	let cam = test_helpers::minimal_camera_config("c");
 	assert_eq!(
 		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
@@ -218,9 +207,6 @@ fn resolve_idle_disconnect_timeout_explicit_wins_over_pause_alias() {
 
 #[test]
 fn resolve_idle_disconnect_floor_clamps_when_shorter_than_prune() {
-	// Operator misconfig: idle (10 s) < prune (30 s). Clamp to
-	// prune + 15 s = 45 s so the cached StreamSource cannot outlive
-	// the Baichuan session that feeds it.
 	let mut cam = test_helpers::minimal_camera_config("c");
 	cam.idle_disconnect_timeout_secs = Some(10.0);
 	assert_eq!(
@@ -231,9 +217,6 @@ fn resolve_idle_disconnect_floor_clamps_when_shorter_than_prune() {
 
 #[test]
 fn resolve_idle_disconnect_floor_does_not_clamp_at_boundary() {
-	// Boundary: idle == prune. No clamp — at the moment the source
-	// is pruned, the camera also disconnects, so the windows just
-	// touch instead of overlapping.
 	let mut cam = test_helpers::minimal_camera_config("c");
 	cam.idle_disconnect_timeout_secs = Some(30.0);
 	assert_eq!(
@@ -244,10 +227,6 @@ fn resolve_idle_disconnect_floor_does_not_clamp_at_boundary() {
 
 #[test]
 fn resolve_idle_disconnect_floor_disabled_when_prune_is_zero() {
-	// `prune_grace = 0` (e.g. test default, or operator-disabled
-	// caching) means no `configured < prune_grace` value exists, so
-	// the floor never fires. Lets the camera's grace-period unit
-	// tests use sub-second timeouts under paused tokio time.
 	let mut cam = test_helpers::minimal_camera_config("c");
 	cam.idle_disconnect_timeout_secs = Some(1.0);
 	assert_eq!(
@@ -258,8 +237,6 @@ fn resolve_idle_disconnect_floor_disabled_when_prune_is_zero() {
 
 #[test]
 fn resolve_idle_disconnect_floor_with_large_prune_picks_safe_floor() {
-	// Operator picks a long prune cache (120 s) but leaves idle
-	// at the default 45 s. 45 < 120 so we clamp to 120 + 15 = 135 s.
 	let cam = test_helpers::minimal_camera_config("c");
 	assert_eq!(
 		resolve_idle_disconnect_timeout(&cam, std::time::Duration::from_secs(120)),
@@ -269,10 +246,6 @@ fn resolve_idle_disconnect_floor_with_large_prune_picks_safe_floor() {
 
 #[test]
 fn pause_config_neolink_compat_fields_parse() {
-	// Neolink migration: old fields must parse cleanly (no
-	// deny_unknown_fields error) so existing configs still load.
-	// Warnings are emitted at startup via warn_deprecated_pause_fields;
-	// here we only assert the parse survives.
 	let toml = r#"
 		on_motion = true
 		on_client = true
@@ -288,7 +261,6 @@ fn pause_config_neolink_compat_fields_parse() {
 	assert_eq!(cfg.motion_timeout, Some(2.5));
 	assert_eq!(cfg.mode.as_deref(), Some("still"));
 	assert_eq!(cfg.timeout, Some(45.0));
-	// Defaults for the real fields stay intact.
 	assert_eq!(cfg.bridge_gaps, None);
 	assert_eq!(cfg.gap_threshold_secs, 3.0);
 	assert!(cfg.preview_overlay);
@@ -452,8 +424,6 @@ fn max_encryption_default_is_aes() {
 	assert_eq!(config.max_encryption, MaxEncryption::Aes);
 }
 
-// ── Validation edge cases ─────────────────────────────────────────────
-
 #[test]
 fn accept_camera_name_with_hyphens_and_underscores() {
 	let toml_str = r#"
@@ -576,8 +546,6 @@ fn camera_config_default_values() {
 	assert_eq!(cam.idle_disconnect, None);
 	assert!(cam.enabled);
 }
-
-// ── Existing tests ────────────────────────────────────────────────────
 
 #[test]
 fn parse_minimal_config() {
@@ -917,8 +885,6 @@ fn empty_user_password_is_rejected() {
 
 #[test]
 fn user_without_pass_field_is_rejected_at_validation() {
-	// `pass` defaults to empty (see UserConfig); absence is treated as empty
-	// and should therefore be rejected.
 	let toml_str = r#"
 		[[users]]
 		name = "alice"
@@ -975,8 +941,6 @@ fn non_empty_user_password_is_accepted() {
 	let config: Config = toml::from_str(toml_str).unwrap();
 	validate_config(&config).expect("valid");
 }
-
-// ── mqtt.topic_prefix knob ─────────────────────────────────
 
 #[test]
 fn topic_prefix_defaults_to_bairelay() {
@@ -1051,14 +1015,8 @@ fn topic_prefix_rejects_empty() {
 	);
 }
 
-// ── stream_prune_grace_secs ───────────────────────────────
-
 #[test]
 fn stream_prune_grace_secs_defaults_to_30() {
-	// Lowered from 60 → 30 s so the cached `StreamSource` cannot
-	// outlive the Baichuan session that feeds it (default
-	// `idle_disconnect_timeout_secs` is 45 s). See the invariant on
-	// `Config::stream_prune_grace_secs`.
 	let toml_str = r#"
 		[[cameras]]
 		name = "cam"
@@ -1099,8 +1057,6 @@ fn stream_prune_grace_secs_zero_is_allowed() {
 	validate_config(&config).expect("zero grace is legal");
 }
 
-// ── MQTT HA discovery config ──────────────────────────────────────────
-
 #[test]
 fn discovery_absent_by_default() {
 	let toml_str = r#"
@@ -1134,7 +1090,6 @@ fn discovery_present_defaults_to_all_features() {
 	validate_config(&config).expect("valid");
 	let d = config.mqtt.unwrap().discovery.unwrap();
 	assert_eq!(d.topic, "homeassistant");
-	// Full default set.
 	assert_eq!(d.features.len(), Feature::ALL.len());
 }
 
@@ -1159,8 +1114,6 @@ fn discovery_features_can_be_narrowed() {
 
 #[test]
 fn discovery_topic_rejects_slashes_and_empty() {
-	// Slashes split the discovery root and silently relocate every
-	// config topic.
 	let toml_slash = r#"
 		[mqtt]
 		broker_addr = "127.0.0.1"
@@ -1190,8 +1143,6 @@ fn discovery_topic_rejects_slashes_and_empty() {
 	assert!(validate_config(&config).is_err());
 }
 
-// ── PauseConfig.gap_threshold_secs validation ──────────────
-
 #[test]
 fn validate_rejects_negative_gap_threshold() {
 	let mut cfg = Config {
@@ -1215,8 +1166,6 @@ fn validate_rejects_nan_gap_threshold() {
 	let err = validate_config(&cfg).expect_err("must reject");
 	assert!(err.contains("gap_threshold_secs"), "error: {err}");
 }
-
-// ── idle_disconnect_timeout_secs validation ────────────────
 
 #[test]
 fn validate_rejects_negative_idle_disconnect_timeout() {
@@ -1250,8 +1199,6 @@ fn validate_rejects_zero_idle_disconnect_timeout() {
 	let err = validate_config(&cfg).expect_err("must reject");
 	assert!(err.contains("idle_disconnect_timeout_secs"), "error: {err}");
 }
-
-// ── motion_wake_hold_secs validation ─────────────────────────────────
 
 #[test]
 fn motion_wake_hold_secs_defaults_to_30() {
@@ -1297,7 +1244,6 @@ fn validate_rejects_infinite_motion_wake_hold() {
 
 #[test]
 fn validate_accepts_zero_motion_wake_hold() {
-	// 0 means "release the wake lock immediately on Stop" — legal.
 	let mut cfg = Config {
 		cameras: vec![test_helpers::minimal_camera_config("cam1")],
 		..Default::default()
@@ -1328,8 +1274,6 @@ fn validate_rejects_nan_pause_timeout() {
 	assert!(err.contains("pause.timeout"), "error: {err}");
 }
 
-// ── warn_idle_timeout_below_prune_floor runs without panicking ──────
-
 #[test]
 fn warn_idle_timeout_below_prune_floor_runs_for_clamped_camera() {
 	use bairelay::config::warn_idle_timeout_below_prune_floor;
@@ -1339,8 +1283,6 @@ fn warn_idle_timeout_below_prune_floor_runs_for_clamped_camera() {
 		..Default::default()
 	};
 	cfg.cameras[0].idle_disconnect_timeout_secs = Some(5.0);
-	// Branch where a warning is emitted: configured < prune_grace.
-	// Output isn't captured here; we just exercise the path.
 	warn_idle_timeout_below_prune_floor(&cfg);
 }
 
@@ -1352,11 +1294,8 @@ fn warn_idle_timeout_below_prune_floor_silent_when_above_prune() {
 		cameras: vec![test_helpers::minimal_camera_config("cam-ok")],
 		..Default::default()
 	};
-	// Default cam → 45 s timeout > 30 s prune. No-op branch.
 	warn_idle_timeout_below_prune_floor(&cfg);
 }
-
-// ── warn_deprecated_pause_fields runs without panicking ────
 
 #[test]
 fn warn_deprecated_pause_fields_exercises_every_compat_field() {
@@ -1372,8 +1311,6 @@ fn warn_deprecated_pause_fields_exercises_every_compat_field() {
 	p.motion_timeout = Some(2.5);
 	p.mode = Some("still".into());
 	p.timeout = Some(45.0);
-	// Runs without panicking; tracing output isn't captured here but the
-	// function executes every branch when all fields are set.
 	warn_deprecated_pause_fields(&cfg);
 }
 
@@ -1384,7 +1321,6 @@ fn warn_deprecated_pause_fields_flags_shadowed_timeout() {
 		cameras: vec![test_helpers::minimal_camera_config("cam1")],
 		..Default::default()
 	};
-	// Both set: the warn path reports the shadow-by-override case.
 	cfg.cameras[0].idle_disconnect_timeout_secs = Some(60.0);
 	cfg.cameras[0].pause.timeout = Some(10.0);
 	warn_deprecated_pause_fields(&cfg);
@@ -1397,11 +1333,8 @@ fn warn_deprecated_pause_fields_noop_when_clean() {
 		cameras: vec![test_helpers::minimal_camera_config("cam1")],
 		..Default::default()
 	};
-	// No compat fields set → function iterates and does nothing.
 	warn_deprecated_pause_fields(&cfg);
 }
-
-// ── Layer 2: TOML top-level key placement scan ───────────────────────
 
 #[test]
 fn placement_scan_flags_certificate_inside_mqtt_section() {
@@ -1436,8 +1369,6 @@ fn placement_scan_flags_multiple_misplaced_keys() {
 
 #[test]
 fn placement_scan_flags_keys_inside_nested_table() {
-	// `[mqtt.discovery]` is a nested table; an unrelated `bind_port`
-	// landing inside it must still be flagged.
 	let toml_str = r#"
 		[mqtt]
 		broker_addr = "127.0.0.1"
@@ -1453,11 +1384,6 @@ fn placement_scan_flags_keys_inside_nested_table() {
 
 #[test]
 fn push_listener_uses_prefixed_keys_not_bind() {
-	// `[push_listener]` exposes `push_listener_addr` / `push_listener_port`
-	// rather than `bind_addr` / `bind_port` so the placement scanner can
-	// stay strict (any `bind_addr` / `bind_port` outside the document root
-	// is still a misplaced top-level key) and operators can't shadow the
-	// RTSP `bind_addr` by accident.
 	let toml_str = r#"
 		[mqtt]
 		broker_addr = "127.0.0.1"
@@ -1481,10 +1407,6 @@ fn push_listener_uses_prefixed_keys_not_bind() {
 
 #[test]
 fn placement_scan_still_flags_bind_addr_inside_push_listener() {
-	// Operators following the original (pre-rename) docs may still type
-	// `bind_addr` inside `[push_listener]`. With `deny_unknown_fields`
-	// on the section + the placement scanner watching every section for
-	// stray top-level scalars, the misplaced-key path catches it first.
 	let toml_str = r#"
 		[wake_server]
 		enable = true
@@ -1502,8 +1424,6 @@ fn placement_scan_still_flags_bind_addr_inside_push_listener() {
 
 #[test]
 fn placement_scan_flags_keys_inside_array_of_tables() {
-	// `[[cameras]]` enters a per-camera table; misplaced top-level key
-	// here must surface with a `cameras[N]` path.
 	let toml_str = r#"
 		[[cameras]]
 		name = "front"
@@ -1540,8 +1460,6 @@ fn placement_scan_passes_well_formed_config() {
 
 #[test]
 fn placement_scan_does_not_flag_unrelated_keys_inside_sections() {
-	// `enable_motion` is a normal per-camera-mqtt key, not a top-level
-	// field; it must not trip the scanner.
 	let toml_str = r#"
 		[[cameras]]
 		name = "front"
@@ -1554,8 +1472,6 @@ fn placement_scan_does_not_flag_unrelated_keys_inside_sections() {
 	"#;
 	parse_config(toml_str).expect("section-local keys must parse");
 }
-
-// ── Real aliases from neolink ────────────────────────────────────────
 
 #[test]
 fn stream_both_alias_maps_to_all() {
@@ -1603,8 +1519,6 @@ fn username_alias_maps_to_user_name() {
 	assert_eq!(cfg.users[0].name, "admin");
 }
 
-// ── Neolink compat optional fields (accept-and-warn) ────────────────
-
 #[test]
 fn neolink_top_level_tokio_console_parses_as_optional() {
 	let toml_str = r#"
@@ -1621,9 +1535,6 @@ fn neolink_top_level_tokio_console_parses_as_optional() {
 
 #[test]
 fn neolink_per_camera_compat_fields_all_parse() {
-	// Every neolink per-camera field that bairelay accepts as a
-	// no-op compat alias. None of these has a runtime effect; the
-	// goal is "old config parses cleanly".
 	let toml_str = r#"
 		[[cameras]]
 		name = "front"
@@ -1653,7 +1564,6 @@ fn neolink_per_camera_compat_fields_all_parse() {
 
 #[test]
 fn neolink_per_camera_aliases_all_parse() {
-	// Same fields under their neolink aliases.
 	let toml_str = r#"
 		[[cameras]]
 		name = "front"
@@ -1683,9 +1593,6 @@ fn neolink_per_camera_aliases_all_parse() {
 
 #[test]
 fn neolink_push_noti_alias_alone_parses() {
-	// `push_noti` is the alternate alias; serde rejects when both
-	// `push` and `push_noti` appear (duplicate field). Tested in
-	// isolation here.
 	let toml_str = r#"
 		[[cameras]]
 		name = "front"
@@ -1736,7 +1643,6 @@ fn warn_neolink_compat_fields_runs_for_every_field() {
 		topic: "homeassistant".into(),
 		features: Default::default(),
 	});
-	// Exercises every branch; tracing output isn't captured.
 	warn_neolink_compat_fields(&cfg);
 }
 
@@ -1749,8 +1655,6 @@ fn warn_neolink_compat_fields_noop_when_clean() {
 	};
 	warn_neolink_compat_fields(&cfg);
 }
-
-// ── Per-camera wire-debug knob ──────────────────────────────────────
 
 #[test]
 fn camera_debug_knob_parses_and_defaults_off() {
@@ -1789,12 +1693,8 @@ fn warn_wire_debug_enabled_covers_set_and_unset() {
 	};
 	cfg.cameras[0].debug = Some(true); // warns
 	cfg.cameras[1].debug = Some(false); // silent
-	// cameras[2] stays None — silent.
-	// Exercises every branch; tracing output isn't captured.
 	warn_wire_debug_enabled(&cfg);
 }
-
-// ── deny_unknown_fields enforcement on previously-lax structs ───────
 
 #[test]
 fn unknown_field_on_users_is_rejected() {
@@ -1857,8 +1757,6 @@ fn unknown_field_on_camera_mqtt_is_rejected() {
 	);
 }
 
-// ── Validate rejects empty user name ────────────────────────────────
-
 #[test]
 fn validate_rejects_empty_user_name() {
 	let mut cfg = Config {
@@ -1872,16 +1770,6 @@ fn validate_rejects_empty_user_name() {
 	let err = validate_config(&cfg).expect_err("must reject");
 	assert!(err.contains("name must not be empty"), "error: {err}");
 }
-
-// ── [push_listener] validation ────────────────────────────────────────
-//
-// Camera-level `motion_wake_hold_secs` is gated on finite + non-negative
-// (see config.rs:1137); the matching field on `[push_listener]` had no
-// validation, so a NaN / infinite / negative value would panic later
-// inside `Duration::from_secs_f64` at startup. `bind_port = 0` is also
-// rejected: the chosen ephemeral port is never surfaced, so DNS-redirect
-// from the camera would never reach it. And push_listener needs a way
-// to attribute a push: the wake server's registry or a camera `address`.
 
 fn push_listener_cfg(
 	motion_wake_hold_secs: f64,
@@ -1964,7 +1852,6 @@ fn validate_rejects_push_listener_zero_port() {
 
 #[test]
 fn validate_accepts_push_listener_without_wake_server_when_a_camera_has_an_address() {
-	// No heartbeat registry, but pushes match the camera's `address`.
 	let mut cfg = push_listener_cfg(30.0, 443);
 	cfg.wake_server = None;
 	cfg.cameras[0].address = Some("cam.local:9000".to_string());
@@ -1994,7 +1881,6 @@ fn validate_rejects_push_listener_with_no_way_to_match_a_camera() {
 
 #[test]
 fn validate_accepts_disabled_push_listener_without_wake_server() {
-	// A disabled `[push_listener]` block should not force wake_server on.
 	let mut cfg = Config {
 		cameras: vec![test_helpers::minimal_camera_config("cam1")],
 		..Default::default()
@@ -2007,8 +1893,6 @@ fn validate_accepts_disabled_push_listener_without_wake_server() {
 	});
 	validate_config(&cfg).expect("disabled push_listener must pass");
 }
-
-// ── [webhook] ─────────────────────────────────────────────────────────
 
 const WEBHOOK_CAMERA: &str = r#"
 	[[cameras]]
@@ -2268,8 +2152,6 @@ fn validate_rejects_webhook_port_collisions() {
 
 #[test]
 fn validate_ignores_webhook_port_clash_with_disabled_listeners() {
-	// No certificate: the TLS port is unused. Disabled push listener and
-	// plain RTSP off (TLS-only) leave their ports free too.
 	let no_tls = webhook_cfg("tls_bind_port = 8780\n[webhook]\nenable = true").expect("parse");
 	validate_config(&no_tls).expect("TLS off");
 	let push_off = webhook_cfg(

@@ -6,8 +6,6 @@ use bairelay_neolink_core::fuzz_api::{
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-	// A known total exceeds the input, stays within the limits, and
-	// completes the request whatever the missing bytes hold.
 	if let Err(HttpRequestError::Incomplete { needed: Some(n) }) = parse_http_request(data) {
 		assert!(n > data.len());
 		assert!(n <= MAX_HEADER_BYTES + MAX_BODY_BYTES);

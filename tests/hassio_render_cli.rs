@@ -1,6 +1,3 @@
-//! End-to-end shell test for `bairelay render-hassio-config`. Drives
-//! the real binary against a synthetic options.json + overlay.toml.
-
 use assert_cmd::Command;
 use predicates::str::contains;
 use tempfile::TempDir;
@@ -62,7 +59,6 @@ channel_id = 0
 	assert!(rendered.contains("Hallway"));
 	assert!(rendered.contains("[wake_server]"));
 
-	// Round-trip via check-config to validate it's a real bairelay TOML.
 	Command::cargo_bin("bairelay")
 		.unwrap()
 		.args(["check-config", "-c", out.to_str().unwrap()])
@@ -72,9 +68,7 @@ channel_id = 0
 
 #[test]
 fn render_hassio_config_accepts_port_zero_sentinel() {
-	// The s6 entrypoint passes `--mqtt-port 0` when bashio's MQTT
-	// service lookup fails. Verify the binary accepts this and emits
-	// a config with mqtt unset (overlay can fill it in later).
+	// The add-on's run script passes port 0 when Home Assistant offers no MQTT service.
 	let tmp = TempDir::new().unwrap();
 	let opts = tmp.path().join("options.json");
 	let out = tmp.path().join("merged.toml");
@@ -110,7 +104,6 @@ fn render_hassio_config_accepts_port_zero_sentinel() {
 		.success();
 
 	let rendered = std::fs::read_to_string(&out).unwrap();
-	// No [mqtt] block — overlay must supply broker if needed.
 	assert!(
 		!rendered.contains("[mqtt]"),
 		"mqtt should be absent when no service injection"

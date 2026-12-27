@@ -32,21 +32,16 @@ async fn resets_on_reacquire() {
 
 	drop(guard1); // Start grace period
 
-	// Reacquire before grace period expires (at 30ms of 100ms)
 	tokio::time::sleep(Duration::from_millis(30)).await;
 	let guard2 = wl.acquire();
 
-	// Hold for a bit, then release
 	tokio::time::sleep(Duration::from_millis(30)).await;
 	drop(guard2); // Grace period restarts
 
-	// Should complete ~100ms after second release (not before)
 	let result = tokio::time::timeout(Duration::from_millis(200), handle).await;
 	assert!(result.is_ok()); // Grace period fired after second release
 }
 
-/// A brief acquire+release inside the countdown restarts it: the
-/// camera must be idle for the full duration after the last release.
 #[tokio::test(start_paused = true)]
 async fn brief_reacquire_inside_the_window_restarts_the_countdown() {
 	let wl = WakeLockCounter::new();

@@ -30,11 +30,6 @@ fn backoff_resets() {
 	assert_eq!(backoff.next_delay(), Duration::from_secs(1));
 }
 
-// ── republish_cached_status ─────────────────────────────────────────
-
-/// On a broker reconnect, every cached status value flows back out via
-/// retained publishes so HA recovers full state even when the broker
-/// has lost retained messages. Empty cache → no publishes.
 #[tokio::test]
 async fn republish_cached_status_emits_each_set_field_as_retained() {
 	use bairelay::camera::CameraHandle;
@@ -107,9 +102,7 @@ async fn republish_cached_status_emits_each_set_field_as_retained() {
 	}
 }
 
-/// Replay skips a cached `off` for an AI object whose topic discovery
-/// retracts (doorbell-only objects on a camera without a doorbell);
-/// a cached `on` is evidence and replays.
+/// A cached `on` is replayed all the same: it proves that the camera has the object.
 #[tokio::test]
 async fn republish_cached_status_skips_retracted_ai_off() {
 	use bairelay::camera::CameraHandle;
@@ -156,9 +149,6 @@ async fn republish_cached_status_skips_retracted_ai_off() {
 	);
 }
 
-/// Replay reads the AI cache under the AI publish lock: a set the
-/// motion listener caches while the replay waits (its session-start
-/// reset) is the set the replay emits, never the stale one.
 #[tokio::test(start_paused = true)]
 async fn republish_cached_status_reads_ai_cache_under_publish_lock() {
 	use bairelay::camera::CameraHandle;
@@ -235,8 +225,6 @@ async fn republish_cached_status_is_noop_without_mqtt_client() {
 	let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, None);
 	cam.status_cache().set_battery_level(50);
 
-	// No mqtt_client → republish is a no-op; the call must succeed
-	// without panicking even with cache data present.
 	cam.republish_cached_status()
 		.await
 		.expect("no-mqtt republish must succeed");

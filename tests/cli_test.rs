@@ -36,7 +36,6 @@ fn require_subcommand() {
 
 #[test]
 fn default_config_path_is_config_toml() {
-	// When no -c is specified, default should be "config.toml"
 	let cli_mqtt =
 		Cli::try_parse_from(["bairelay", "mqtt"]).expect("should parse mqtt without config flag");
 	assert_eq!(cli_mqtt.config_path(), Path::new("config.toml"));
@@ -111,7 +110,6 @@ fn dump_bcmedia_accepted_for_rtsp_and_mqtt_rtsp() {
 
 #[test]
 fn dump_bcmedia_rejected_for_mqtt_only_subcommand() {
-	// The flag must NOT exist on `mqtt` (no video to capture).
 	let result = Cli::try_parse_from(["bairelay", "mqtt", "--dump-bcmedia", "/tmp/fx"]);
 	assert!(
 		result.is_err(),
