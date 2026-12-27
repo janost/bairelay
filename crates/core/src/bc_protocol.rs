@@ -268,13 +268,13 @@ async fn attempt_tcp(
 	socket: SocketAddr,
 	connect_limit: Duration,
 ) -> Search {
-	info!("Trying TCP discovery at {socket}");
+	debug!("Trying TCP discovery at {socket}");
 	match discovery
 		.check_tcp(socket, options.channel_id, connect_limit)
 		.await
 	{
 		Ok(()) => {
-			info!("TCP discovery success at {socket}");
+			debug!("TCP discovery success at {socket}");
 			Ok(CameraLocation::Tcp(socket))
 		}
 		Err(e) => {
@@ -290,11 +290,10 @@ async fn attempt(
 	method: impl Future<Output = Result<DiscoveryResult>>,
 ) -> Search {
 	let way = path.as_str();
-	info!("Trying {way} discovery");
+	debug!("Trying {way} discovery");
 	match method.await {
 		Ok(result) => {
-			// Info logs end up in bug reports, so they show only the tail of the UID.
-			info!(
+			debug!(
 				"{way} discovery success {} at {}",
 				UidTail(uid),
 				result.get_addr()
@@ -360,7 +359,7 @@ async fn register_with_retry(
 		}
 		let pause = 1 << retry;
 		retry += 1;
-		info!(
+		debug!(
 			"discovery attempt {retry}/{} failed ({why}); retrying in {pause}s",
 			REGISTRATION_RETRIES + 1
 		);
@@ -412,7 +411,7 @@ impl BcCamera {
 		if let (Some(uid), ConnectionProtocol::Udp | ConnectionProtocol::TcpUdp) =
 			(&options.uid, options.protocol)
 		{
-			debug!("UDP discovery for UID {uid}");
+			debug!("UDP discovery for UID {}", UidTail(uid));
 			let flags = resolution::discovery_flags_for(options.discovery);
 			let mut ways = vec![];
 			if flags.local {

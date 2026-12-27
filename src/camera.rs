@@ -756,7 +756,7 @@ impl CameraHandle {
 			let raw = tokio::select! {
 				biased;
 				_ = session.cancelled() => {
-					tracing::info!(camera = %self.config.name, "Session cancelled (shutdown, grace period or watchdog)");
+					tracing::debug!(camera = %self.config.name, "Session cancelled (shutdown, grace period or watchdog)");
 					return SessionEnd::Requested;
 				}
 				raw = async {
@@ -890,7 +890,7 @@ impl CameraHandle {
 		*self.bc_camera_concrete.write_recover() = None;
 
 		session.cancel();
-		self.teardown_session_tasks(tasks, concrete).await;
+		self.teardown_session_tasks(tasks, concrete, end).await;
 		end
 	}
 
@@ -1238,6 +1238,7 @@ impl CameraHandle {
 		self: &Arc<Self>,
 		mut tasks: tokio::task::JoinSet<()>,
 		concrete: Option<Arc<BcCamera>>,
+		end: SessionEnd,
 	) {
 		let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
 		tokio::pin!(drain_deadline);
@@ -1283,7 +1284,12 @@ impl CameraHandle {
 			let _ = cam.shutdown().await;
 		}
 
-		tracing::info!(camera = %self.config.name, "Disconnected");
+		let reason = match end {
+			SessionEnd::Lost => "connection lost",
+			SessionEnd::Requested if self.cancel.is_cancelled() => "shutdown",
+			SessionEnd::Requested => "not in use",
+		};
+		tracing::info!(camera = %self.config.name, reason, "Disconnected");
 
 		if let Some(ref mqtt) = self.mqtt_client {
 			let publisher =
@@ -1330,6 +1336,8 @@ impl CameraHandle {
 		};
 
 		let mut policy = ReconnectPolicy::new();
+		// The log says already, at info or above, that the camera is woken or away.
+		let mut announced = false;
 
 		loop {
 			if self.cancel.is_cancelled() {
@@ -1340,18 +1348,23 @@ impl CameraHandle {
 			// until its first session nothing is known about it.
 			let may_sleep = self.was_connected.load(Ordering::Acquire) || policy.gave_up;
 			if may_sleep && self.idle_disconnect() && self.wake_lock.is_idle() {
-				tracing::info!(camera = %self.config.name, "Idle disconnect enabled, waiting for wake lock...");
+				tracing::debug!(camera = %self.config.name, "Letting the camera sleep until a client, a command or a motion event needs it");
 				tokio::select! {
 					_ = self.cancel.cancelled() => break,
 					_ = self.wake_lock.wait_for_acquire() => {
 						policy.woken();
-						tracing::info!(camera = %self.config.name, "Wake lock acquired, connecting...");
+						tracing::info!(camera = %self.config.name, "Waking the camera");
+						announced = true;
 					}
 				}
 			}
 
 			self.set_state(CameraState::Connecting);
-			tracing::info!(camera = %self.config.name, "Connecting...");
+			if std::mem::replace(&mut announced, true) {
+				tracing::debug!(camera = %self.config.name, "Connecting...");
+			} else {
+				tracing::info!(camera = %self.config.name, "Connecting...");
+			}
 
 			let connect_result = tokio::select! {
 				_ = self.cancel.cancelled() => break,
@@ -1369,6 +1382,7 @@ impl CameraHandle {
 							device_type.as_deref(),
 						)
 						.await;
+					announced = false;
 					(policy.after_session(end, started.elapsed()), false)
 				}
 				Err(ConnectFailure { error: e, found }) => {
@@ -1454,7 +1468,7 @@ impl CameraHandle {
 async fn grace_period_watch(gp: GracePeriod, session_cancel: CancellationToken, camera: String) {
 	tokio::select! {
 		_ = gp.run() => {
-			tracing::info!(camera = %camera, "Grace period expired, disconnecting");
+			tracing::debug!(camera = %camera, "Grace period expired, disconnecting");
 			session_cancel.cancel();
 		}
 		_ = session_cancel.cancelled() => {}
@@ -2301,6 +2315,7 @@ mod tests {
 
 		let mut seen = vec![];
 		for push in [true, false] {
+			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let mut config = minimal_camera_config("cam");
 			config.power = Some(crate::config::PowerSource::Mains);
 			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
@@ -2336,6 +2351,10 @@ mod tests {
 			handle.cancel_token().cancel();
 			run.await.unwrap();
 			seen.push(tries.lock_recover().clone());
+			let logs = logs.text();
+			let connecting = logs.matches("Connecting...").count();
+			assert_eq!(connecting, 2, "at the start and after the session: {logs}");
+			assert!(logs.contains(r#"reason="connection lost""#), "{logs}");
 		}
 		assert!(seen[1].len() > 1, "{seen:?}");
 		assert_eq!(seen[0], seen[1]);
@@ -3653,11 +3672,14 @@ mod tests {
 			let handle = Arc::new(handle);
 			handle.status_cache().set_floodlight(true);
 			let _lock = lock_held.then(|| handle.wake_lock().acquire(Linger::Viewer));
+			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let session = tokio::time::timeout(
 				Duration::from_secs(120),
 				handle.run_connected_session_for_test(fake, None),
 			);
 			assert_eq!(session.await.is_ok(), ends, "wake lock held: {lock_held}");
+			let logs = logs.text();
+			assert_eq!(logs.contains(r#"reason="not in use""#), ends, "{logs}");
 			let light = mock.on("bairelay/cam-idle/status/floodlight");
 			let off = (br#"{"state":"off"}"#.to_vec(), true);
 			assert_eq!(light, vec![off; ends.into()], "wake lock held: {lock_held}");

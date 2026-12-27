@@ -93,7 +93,7 @@ impl BcCamera {
 						.unwrap_or_default();
 					sigv3 = match (&encryption.ecdhe, encryption.sig_ver.as_deref()) {
 						(Some(ecdhe), Some("v3")) => {
-							log::info!(
+							log::debug!(
 								"login: camera offers sigV3/ECDHE (algo={}, iterations={})",
 								ecdhe.public_key_algo,
 								ecdhe.iterations
@@ -111,7 +111,7 @@ impl BcCamera {
 				}
 			}
 
-			log::info!(
+			log::debug!(
 				"login: camera offered auth types {:?} (sigV3={})",
 				auth_types,
 				sigv3.is_some()
@@ -290,11 +290,11 @@ impl BcCamera {
 				..Default::default()
 			},
 		);
-		log::info!("sigV3 login: sending (nonce={nonce}, iterations={iters})");
+		log::debug!("sigV3 login: sending (nonce={nonce}, iterations={iters})");
 		log::debug!("sigV3 login body: {:?}", modern_login.body);
 		sub.send(modern_login).await?;
 		let reply = sub.recv().await?;
-		log::info!(
+		log::debug!(
 			"sigV3 login: camera replied response_code={}",
 			reply.meta.response_code
 		);

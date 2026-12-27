@@ -26,7 +26,7 @@ pub async fn warm_last_frame_buffers(
 		return;
 	}
 
-	tracing::info!(cameras = cameras.len(), "Starting startup wake cycle");
+	tracing::info!(cameras = cameras.len(), "Connecting every camera once");
 
 	let mut set = tokio::task::JoinSet::new();
 	for (name, handle) in cameras.iter() {
@@ -38,6 +38,8 @@ pub async fn warm_last_frame_buffers(
 		let wake = async move {
 			let _guard = handle.wake_lock().acquire(Linger::Viewer);
 			tokio::select! {
+				// First: at the shutdown the camera ends too, which is no failure.
+				biased;
 				_ = cancel_task.cancelled() => {
 					tracing::debug!(camera = %name, "startup wake cancelled");
 				}
@@ -47,13 +49,13 @@ pub async fn warm_last_frame_buffers(
 				) => match result {
 					Ok(Ok(())) => {}
 					Ok(Err(e)) => {
-						tracing::warn!(camera = %name, error = %e, "startup wake failed");
+						tracing::warn!(camera = %name, error = %e, "The camera was not ready at the start");
 					}
 					Err(_) => {
 						tracing::warn!(
 							camera = %name,
 							timeout_s = PER_CAMERA_TIMEOUT.as_secs(),
-							"startup wake timed out"
+							"The camera was not ready at the start: no answer in time"
 						);
 					}
 				},
@@ -213,16 +215,22 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn warm_last_frame_buffers_propagates_cancel() {
-		let (handle, _source) = silent_camera();
-		handle.set_driver_for_test(driver());
-		let cancel = CancellationToken::new();
-		let canceller = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_secs(1)).await;
-			canceller.cancel();
-		});
-		assert_eq!(seconds_to_warm(&handle, true, cancel).await, 1);
+	async fn a_shutdown_ends_the_wake_without_a_warning() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		// Many times: a `select!` without an order takes the right arm half the time.
+		for _ in 0..20 {
+			let cancel = CancellationToken::new();
+			let config = crate::config::test_helpers::minimal_camera_config("cam");
+			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			let after_1_s = async {
+				tokio::time::sleep(Duration::from_secs(1)).await;
+				cancel.cancel();
+			};
+			let warm = seconds_to_warm(&handle, true, cancel.clone());
+			let (took, ()) = tokio::join!(warm, after_1_s);
+			assert_eq!(took, 1);
+		}
+		assert_eq!(logs.text(), "");
 	}
 
 	#[tokio::test(start_paused = true)]

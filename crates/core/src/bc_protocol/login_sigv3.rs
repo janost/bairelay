@@ -119,7 +119,7 @@ pub(crate) fn build_sigv3_extras(
 	};
 
 	// Key material only as 4-byte fingerprints.
-	log::info!(
+	log::debug!(
 		"sigV3: built login extras (iterations={iterations}, cipherContent_len={})",
 		ct.len()
 	);
