@@ -435,7 +435,7 @@ pub struct CameraConfig {
 	#[serde(default, alias = "idle", alias = "idle_disc")]
 	pub idle_disconnect: Option<bool>,
 
-	/// Falls back to `[cameras.pause] timeout` (neolink's key), then to 45 s.
+	/// Unset: 45 s.
 	#[serde(default)]
 	pub idle_disconnect_timeout_secs: Option<f64>,
 
@@ -713,8 +713,6 @@ pub struct PauseConfig {
 	pub on_disconnect: Option<bool>,
 	pub motion_timeout: Option<f64>,
 	pub mode: Option<String>,
-
-	/// Neolink's key, used when `idle_disconnect_timeout_secs` is unset.
 	pub timeout: Option<f64>,
 }
 
@@ -961,7 +959,6 @@ pub mod test_helpers {
 	}
 }
 
-/// Of these keys only `pause.timeout` still has an effect, see [`resolve_idle_disconnect_timeout`].
 pub(crate) fn warn_neolink_keys(config: &Config) {
 	if config.tokio_console.is_some() {
 		tracing::warn!(
@@ -976,6 +973,10 @@ pub(crate) fn warn_neolink_keys(config: &Config) {
 			(pause.on_disconnect.is_some(), "pause.on_disconnect"),
 			(pause.motion_timeout.is_some(), "pause.motion_timeout"),
 			(pause.mode.is_some(), "pause.mode"),
+			(
+				pause.timeout.is_some(),
+				"pause.timeout. Use idle_disconnect_timeout_secs",
+			),
 			(
 				cam.print_format.is_some(),
 				"print_format (print). `--dump-bcmedia <dir>` records media",
@@ -1011,20 +1012,6 @@ pub(crate) fn warn_neolink_keys(config: &Config) {
 				tracing::warn!(camera = %cam.name, "config: remove this neolink key, it has no effect: {key}");
 			}
 		}
-		if let Some(t) = pause.timeout {
-			if cam.idle_disconnect_timeout_secs.is_some() {
-				tracing::warn!(
-					camera = %cam.name,
-					"config: [cameras.pause] timeout is deprecated and overridden by idle_disconnect_timeout_secs; remove this field."
-				);
-			} else {
-				tracing::warn!(
-					camera = %cam.name,
-					seconds = t,
-					"config: [cameras.pause] timeout is deprecated (neolink migration compat); mapped to idle_disconnect_timeout_secs. Move the value under [cameras] to silence this warning."
-				);
-			}
-		}
 	}
 }
 
@@ -1041,11 +1028,7 @@ pub(crate) fn warn_wire_debug_enabled(config: &Config) {
 }
 
 pub fn resolve_idle_disconnect_timeout(cam: &CameraConfig) -> std::time::Duration {
-	let secs = cam
-		.idle_disconnect_timeout_secs
-		.or(cam.pause.timeout)
-		.unwrap_or(45.0);
-	std::time::Duration::from_secs_f64(secs)
+	std::time::Duration::from_secs_f64(cam.idle_disconnect_timeout_secs.unwrap_or(45.0))
 }
 
 pub const DEFAULT_TLS_BIND_PORT: u16 = 8555;
@@ -1274,9 +1257,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		}
 		if let Some(t) = cam.idle_disconnect_timeout_secs {
 			cam_secs("idle_disconnect_timeout_secs", t, false)?;
-		}
-		if let Some(t) = cam.pause.timeout {
-			cam_secs("pause.timeout", t, false)?;
 		}
 		// 0 releases the wake lock as soon as motion stops.
 		cam_secs("motion_wake_hold_secs", cam.motion_wake_hold_secs, true)?;
@@ -1588,7 +1568,6 @@ mod tests {
 				"idle_disconnect_timeout_secs = 0.0",
 				"idle_disconnect_timeout_secs",
 			),
-			("", "pause.timeout = 0.0", "pause.timeout"),
 			(
 				"",
 				"motion_wake_hold_secs = nan",
@@ -1966,17 +1945,16 @@ preview_overlay = false
 
 	#[test]
 	fn resolve_idle_disconnect_timeout_table() {
-		for (idle, alias, want) in [
+		for (idle, neolink, want) in [
 			(None, None, 45),
 			(Some(10.0), None, 10),
-			(None, Some(20.0), 20),
-			(Some(60.0), Some(10.0), 60),
+			(None, Some(2.1), 45),
 		] {
 			let mut cam = test_helpers::minimal_camera_config("c");
 			cam.idle_disconnect_timeout_secs = idle;
-			cam.pause.timeout = alias;
+			cam.pause.timeout = neolink;
 			let got = resolve_idle_disconnect_timeout(&cam);
-			assert_eq!(got.as_secs(), want, "{idle:?} {alias:?}");
+			assert_eq!(got.as_secs(), want, "{idle:?} {neolink:?}");
 		}
 	}
 
@@ -2229,11 +2207,10 @@ preview_overlay = false
 			("", "pause.on_disconnect = true", "on_disconnect"),
 			("", "pause.motion_timeout = 2.5", "motion_timeout"),
 			("", "pause.mode = 'still'", "pause.mode"),
-			("", "pause.timeout = 45.0", "timeout is deprecated"),
 			(
 				"",
-				"idle_disconnect_timeout_secs = 60\npause.timeout = 45.0",
-				"overridden by idle_disconnect_timeout_secs",
+				"pause.timeout = 2.1",
+				"pause.timeout. Use idle_disconnect_timeout_secs",
 			),
 			("", "debug = true", "debug"),
 			("", "debug = false", ""),

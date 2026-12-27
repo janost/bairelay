@@ -176,7 +176,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
 2. **The power source decides the defaults**, see the [table](#from-scratch-config). Wired cameras can stay in the config, and a value that you set always wins.
 
-3. **`[cameras.pause]` is simpler.** Bairelay wakes a battery camera on demand (RTSP client, MQTT command, motion push) and lets it sleep some seconds after the last use. `on_motion`, `on_client`, `on_disconnect`, `motion_timeout` and `mode` have no effect. `timeout` still counts, exactly as written, unless `idle_disconnect_timeout_secs` is set: remove a neolink value such as `2.1`, or a battery camera sleeps 2 s after the last viewer.
+3. **`[cameras.pause]` is simpler.** Bairelay wakes a battery camera on demand (RTSP client, MQTT command, motion push) and lets it sleep some seconds after the last use. `on_motion`, `on_client`, `on_disconnect`, `motion_timeout`, `mode` and `timeout` have no effect. In place of `timeout` set `idle_disconnect_timeout_secs` of the camera; a neolink value such as `2.1` is too short there, because each new viewer then has to wake the camera.
 
 4. **Some keys have no effect any more**, for example `update_time` and `print_format`. Bairelay accepts them with a warning at start, which names the replacement where there is one: here `bairelay set-time <camera>` and `--dump-bcmedia <dir>`. `debug = true` still works per camera: it dumps decrypted protocol payloads at trace level, including credential hashes.
 

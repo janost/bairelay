@@ -731,7 +731,7 @@ timeout = 9.0
 		let logs = logs.text();
 		for says in [
 			"tokio_console",
-			"[cameras.pause] timeout",
+			"pause.timeout",
 			"[cameras] debug",
 			"webhook_advertise",
 		] {

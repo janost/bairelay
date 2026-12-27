@@ -152,9 +152,9 @@ uid = "ABCDEF1234567890"
 # preview_overlay = true
 #
 # Neolink migration compat (all accepted with a startup warning):
-#   on_motion, on_client, on_disconnect, motion_timeout, mode
-# have no effect in bairelay and can be removed.
-# timeout = 30  # deprecated alias for idle_disconnect_timeout_secs
+#   on_motion, on_client, on_disconnect, motion_timeout, mode, timeout
+# have no effect in bairelay and can be removed. In place of timeout
+# set idle_disconnect_timeout_secs under [[cameras]].
 
 # [cameras.talk_config]
 # Pins the two-way audio TalkConfig. Battery doorbells need this table,

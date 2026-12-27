@@ -216,7 +216,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag
-- `idle_disconnect_timeout_secs` and its old name `pause.timeout` work as written below 30 s; 10 s was raised to 45 s with a warning
+- `idle_disconnect_timeout_secs` works as written below 30 s; 10 s was raised to 45 s with a warning
+- `timeout` under `[cameras.pause]`, neolink's key for it, has no effect any more, and a warning at the start says so: a neolink value such as `2.1` would send a battery camera to sleep 2 s after the last viewer. Set `idle_disconnect_timeout_secs` instead; without it the time is 45 s
 - grace period requires the full idle window; motion wake hold released 60 s after the last Start; motion/AI cleared on teardown
 
 ### Services, commands and configuration

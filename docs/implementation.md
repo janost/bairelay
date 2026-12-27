@@ -375,8 +375,6 @@ A battery camera is awake for a short time only, so a push, a webhook call and `
 
 Keys of neolink without an effect stay in the structs as `Option<_>`, so that an old config parses; `config::warn_neolink_keys` names them at startup.
 
-`pause.timeout` is an alias for `idle_disconnect_timeout_secs`, which wins; without both it is 45 s. `config::resolve_idle_disconnect_timeout` decides that, and takes either value as written.
-
 `#[serde(deny_unknown_fields)]` on all config structs makes typos and truly-unknown keys fail at startup.
 
 ---
