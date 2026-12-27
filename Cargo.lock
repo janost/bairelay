@@ -263,7 +263,6 @@ dependencies = [
  "rcgen",
  "regex",
  "rpassword",
- "rustix",
  "rustls",
  "serde",
  "serde_json",

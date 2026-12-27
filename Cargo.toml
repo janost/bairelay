@@ -69,7 +69,6 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -98,9 +97,6 @@ rpassword = "8"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
-
 # Strip symbols from release builds via rustc itself, not a post-build
 # `strip` step. The cross-compile aarch64-musl release matrix cell can't
 # rely on the runner's host `strip` (x86_64 only), and asking cargo to
@@ -118,6 +114,7 @@ strip = "symbols"
 assert_cmd = "2"
 predicates = "3"
 regex = "1"
+tempfile = "3"
 rcgen = "0.14"
 
 # Enable bairelay_neolink_core's test scaffolding (`FakeCamera*`, `MockConnection*`,
