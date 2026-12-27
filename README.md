@@ -281,8 +281,8 @@ Key recommended defaults and why. Several follow the camera's power source when 
 | `discovery` | How the camera is found | What reaches Reolink's servers |
 |---|---|---|
 | `local` | broadcast on the local network, and a packet to the `address` | nothing |
-| `remote` | as `local`, or Reolink's servers wake the camera and give its address | the search |
-| `map` | as `remote`, or the camera connects to bairelay from its public address | the search |
+| `remote` | as `local`, or Reolink's servers wake the camera and exchange the addresses: bairelay connects to the camera, or the camera to bairelay | the search |
+| `map` | as `remote`, or the camera connects to bairelay over the internet | the search |
 | `relay` (default) | as `map`, or through Reolink's relay | the search, and the video when it takes the relay |
 | `cellular` | only what `map` and `relay` add, for cameras on a mobile network | as `relay` |
 | `cloud` | as `relay`, for a [camera bound to a Reolink account](#cloud-account-device-cameras) | as `relay`, and the account login |
