@@ -326,14 +326,14 @@ fn short(v: &Value) -> String {
 /// Login-verification scenario for the account password login.
 pub const MFA_LOGIN_SCENARIO: &str = "users.login_with_password";
 
-/// Written by `cloud-authorise`, read with the config. Reolink always returns a refresh token, but
-/// no second trust token while one is active. A mint uses the refresh token first; if Reolink
+/// Written by `cloud-authorise`, read with the config. A mint uses the refresh token first; if Reolink
 /// refuses it, the password with the trust token.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CloudAuth {
 	/// The account it belongs to; it is not used for another account
 	pub account: String,
-	/// Lasts about 30 days. Sent with the password grant to pass MFA.
+	/// Lasts about 30 days, and Reolink returns no second one while it is active. Sent with the
+	/// password grant to pass MFA.
 	#[serde(default)]
 	pub mfa_trust_token: Option<String>,
 	/// Lasts 90 days. A refresh grant skips the password grant, and so MFA.

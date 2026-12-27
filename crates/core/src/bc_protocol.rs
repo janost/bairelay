@@ -601,14 +601,8 @@ impl BcCamera {
 		Ok(())
 	}
 
-	/// Construct a `BcCamera` wired to a scripted `MockConnection`,
-	/// skipping discovery / TCP-UDP / login / keepalive. The resulting
-	/// camera has `channel_id = 0`, no credentials, `logged_in = true`,
-	/// and an empty ability table. Tests that exercise ability-gated
-	/// commands must install abilities via [`BcCamera::test_set_ability`].
-	///
-	/// Gated on `#[cfg(any(test, feature = "test-util"))]` so release
-	/// builds cannot accidentally substitute a fake for a real camera.
+	/// A logged-in camera on a scripted connection: channel 0, user `admin` without a password. Every
+	/// ability check passes until [`BcCamera::test_set_ability`] adds a first ability.
 	#[cfg(any(test, feature = "test-util"))]
 	pub async fn from_mock_connection(mock: connection::mock::MockConnection) -> Self {
 		Self::from_mock_connection_with_credentials(
@@ -854,9 +848,8 @@ mod find_camera_tests {
 		}
 	}
 
-	/// One character each for TCP, local, registration, remote, map, relay and TCP at the address
-	/// that the search found: `+` succeeds, `-` fails, `.` never answers, and `x`, also for those left
-	/// out, would succeed but must not be asked.
+	/// One character each for TCP, local, registration, remote, map, relay and TCP again: `+` succeeds,
+	/// `-` fails, `.` never answers, `x` or a missing one would succeed but must not be asked.
 	async fn search(
 		opts: &BcCameraOpt,
 		outcomes: &str,

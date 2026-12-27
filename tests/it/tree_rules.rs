@@ -54,6 +54,50 @@ fn production<'a>(path: &str, lines: &'a [String]) -> &'a [String] {
 	&lines[..lines.windows(2).position(test_mod).unwrap_or(lines.len())]
 }
 
+fn report(rule: &str, hits: &[String]) {
+	assert!(
+		hits.is_empty(),
+		"{rule} ({} places):\n{}",
+		hits.len(),
+		hits.join("\n")
+	);
+}
+
+#[test]
+fn comments_are_short_and_cite_no_line_task_or_commit() {
+	// clap prints its doc comments as the help text.
+	let help = "src/cli.rs";
+	let cites = Regex::new(
+		r"(^|\s)//.*(\b(Task|Phase)[- ]?\d|\b[Ll]ines? \d|\w\.rs:\d|\bcommit [0-9a-f]{7}|\b[Pp]re-fix\b|[Ss]pec §)",
+	)
+	.unwrap();
+	let (mut long, mut citing) = (Vec::new(), Vec::new());
+	for (path, lines) in sources() {
+		let mut block = 0;
+		for (i, line) in lines.iter().enumerate() {
+			block = if line.trim_start().starts_with("//") {
+				block + 1
+			} else {
+				0
+			};
+			if block == 3 && path != help {
+				long.push(format!("{path}:{}", i - 1));
+			}
+			if cites.is_match(line) {
+				citing.push(format!("{path}:{}", i + 1));
+			}
+		}
+	}
+	report(
+		"name the function or state the rule; lines, tasks and commits belong in git",
+		&citing,
+	);
+	report(
+		"a comment has at most two lines; the rest belongs in docs/",
+		&long,
+	);
+}
+
 #[test]
 fn every_test_checks_something() {
 	let check = Regex::new(r"assert|panic|expect|unwrap|matches!|unreachable!|\?;").unwrap();
@@ -98,10 +142,5 @@ fn every_test_checks_something() {
 			}
 		}
 	}
-	assert!(
-		hits.is_empty(),
-		"a test without a check cannot fail ({} places):\n{}",
-		hits.len(),
-		hits.join("\n")
-	);
+	report("a test without a check cannot fail", &hits);
 }

@@ -1,21 +1,5 @@
-//! sigV3 / ECDHE login crypto for newer Reolink firmware.
-//!
-//! Newer battery-camera firmware rejects the legacy plain-MD5 modern
-//! login (response_code 406) and instead negotiates an X25519 ECDHE
-//! handshake ("sigV3"). The camera advertises its ephemeral public key
-//! in the `<Encryption><ECDHE>` block of its (unauthenticated) login
-//! reply; the client generates its own X25519 key and sends, on top of
-//! the legacy login fields, its public key plus an AES-encrypted proof
-//! (`cipherContent`).
-//!
-//! The cloud token authenticates the login. It is part of `cipherContent`,
-//! AES-encrypted under a key derived from `PBKDF2(nonce, salt = X25519
-//! shared secret)`; that key proves that we hold the private key for the
-//! `publicKey` we sent (anti-replay/MITM). The legacy `<password>` field is
-//! only `md5(nonce)` and proves nothing.
-//!
-//! Construction recovered by reverse-engineering the official app
-//! (`BaichuanDevice::signatureLoginV3`).
+//! The sigV3 login of newer firmware, as in the official app (`BaichuanDevice::signatureLoginV3`). The
+//! cloud token in `cipherContent` authenticates us; nothing authenticates the camera's public key.
 
 use base64::Engine as _;
 use cfb_mode::cipher::KeyIvInit;

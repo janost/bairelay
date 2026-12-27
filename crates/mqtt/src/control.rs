@@ -81,9 +81,8 @@ pub enum ControlCommand {
 #[derive(Debug, PartialEq)]
 pub struct BadPayload;
 
-/// The camera's name and the command. `Ok(None)` for a topic that is no command, for our own
-/// `OK`/`FAIL` reply, and for an empty payload that the command does not take: the empty one clears a
-/// retained message.
+/// The camera's name and the command. `Ok(None)` for another topic, for our own `OK`/`FAIL` reply, and
+/// for an empty payload that the command does not take, because that clears a retained message.
 pub fn parse_control_message<'a>(
 	prefix: &str,
 	topic: &'a str,

@@ -226,9 +226,7 @@ mod tests {
 
 	#[test]
 	fn overlay_renders_on_tiny_image_without_panic() {
-		// A 16 x 16 image is smaller than the caption's typical glyph
-		// bounding box at 10 % text-height → exercises the "pixel out of
-		// bounds, skip" branches in both the outline and fill passes.
+		// The caption is wider than this picture: what falls outside must be skipped.
 		let src = fake_jpeg(16, 16);
 		let rendered = render(&src, PreviewState::Connecting);
 		assert!(rendered.starts_with(&[0xFF, 0xD8, 0xFF]));

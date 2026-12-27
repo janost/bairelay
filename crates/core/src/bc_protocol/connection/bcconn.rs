@@ -127,9 +127,8 @@ impl BcConnection {
 		Ok(BcSubscription::new(rx, Some(msg_num as u32), self))
 	}
 
-	/// Install a handler for camera-initiated messages; it may return a reply to send. It runs in the
-	/// task that routes every message, one after the other, so it must not block.
-	/// A `msg_id` that has a handler keeps it and gives [`Error::SimultaneousSubscriptionId`].
+	/// Answers messages that the camera starts. `handler` runs in the task that routes every message, so
+	/// it must not block. A second one for a `msg_id` gives [`Error::SimultaneousSubscriptionId`].
 	pub async fn handle_msg<T>(&self, msg_id: u32, handler: T) -> Result<()>
 	where
 		T: 'static + Send + Sync + Fn(&Bc) -> Option<Bc>,

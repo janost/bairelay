@@ -69,8 +69,7 @@ pub struct UdpData {
 	// Unknown 4 bytes always 0
 	/// The ID of the data packet
 	pub packet_id: u32,
-	// Unknown 4 bytes always 0
-	// 4 Byte payload size
+	// Not kept: 4 bytes that are always 0, and the payload size.
 	/// The payload
 	pub payload: Vec<u8>,
 }

@@ -238,13 +238,8 @@ impl MqttEventLoop {
 		format!("{host}:{port}")
 	}
 
-	/// Poll the event loop for the next MQTT event. The error is boxed: at
-	/// 144 bytes, `ConnectionError` trips clippy's `result_large_err`.
-	///
-	/// On each ConnAck this queues `{topic_prefix}/status = online`
-	/// (retained) ahead of everything else, replacing the retained LWT
-	/// `offline` left by a crash or network loss, followed by the
-	/// retained publishes deferred while disconnected.
+	/// On each ConnAck the retained bridge status `online` goes out first, over the `offline` that the
+	/// Last Will left, then the retained publishes deferred while disconnected.
 	pub async fn poll(&mut self) -> Result<Event, Box<rumqttc::ConnectionError>> {
 		let event = self.event_loop.poll().await.map_err(Box::new);
 		match &event {

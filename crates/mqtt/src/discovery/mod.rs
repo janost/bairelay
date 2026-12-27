@@ -1,7 +1,5 @@
 //! Home Assistant discovery payloads. With `topic_prefix = "neolink"` the `unique_id`s are the same
-//! as neolink's, so HA keeps its entities. HA puts the device name in front of `name` itself.
-//! Unlike neolink's, no payload holds the UID or the address: with the UID every client of the
-//! broker could find the camera in Reolink's cloud, and HA ties an address to one device for good.
+//! as neolink's, so HA keeps its entities.
 
 use crate::ai::AiObject;
 use crate::topics;
@@ -109,6 +107,7 @@ impl Presence {
 
 #[derive(Serialize)]
 struct EntityConfig<'a> {
+	/// HA puts the device name in front of it.
 	name: &'a str,
 	unique_id: &'a str,
 	icon: &'a str,
@@ -119,6 +118,8 @@ struct EntityConfig<'a> {
 	kind: Value,
 }
 
+/// Without the UID and the address: with the UID every client of the broker could find the camera in
+/// Reolink's cloud, and HA ties an address to one device for good.
 #[derive(Serialize)]
 struct Device<'a> {
 	name: String,

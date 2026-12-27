@@ -45,18 +45,8 @@ pub struct AdtsHeader {
 	pub channels: u8,
 	/// Includes the ADTS header.
 	pub frame_length: usize,
-	/// Number of raw AAC frames carried in this ADTS packet (1..=4).
-	/// ADTS encodes `n - 1` in the low 2 bits of byte 6. Each AAC frame
-	/// is exactly the codec's per-AU sample count (1024 for AAC-LC at
-	/// 16 kHz; 2048 for HE-AAC). When the camera packs multiple frames
-	/// in one ADTS packet, the RTP timestamp must advance by
-	/// `aac_frames * samples_per_au` per packet, not by a single AU.
-	///
-	/// RFC 3640 carries one raw_data_block per AU, and splitting a
-	/// multi-block frame needs `raw_data_block_position` (CRC-protected
-	/// frames) or a bitstream parse (unprotected ones). Callers that
-	/// forward `[header_len..frame_length]` as one AU must drop frames
-	/// with `aac_frames > 1` instead.
+	/// Raw AAC frames in this packet, 1 to 4. RFC 3640 wants an AU for each, but only a parser of
+	/// the bitstream could split them, and ffmpeg decodes an AU with several.
 	pub aac_frames: u8,
 }
 

@@ -39,10 +39,8 @@ fn default_topic_prefix() -> String {
 	"bairelay".into()
 }
 
-/// Only what the form and Supervisor set, so that the operator's file can override it key by key.
-///
-/// Without the `ssl` of the service: the certificate of `core-mosquitto` does not verify and Supervisor
-/// gives out no CA. TLS to the broker is set in the overlay.
+/// Only what the form and Supervisor set, so that the operator's file can override it key by key. Not
+/// the service's `ssl`: `core-mosquitto`'s certificate does not verify, and Supervisor gives no CA.
 pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Table {
 	// Discovery is the reason to run the add-on, so it is on without an overlay.
 	let mut broker = toml::toml! { discovery = { topic = "homeassistant" } };

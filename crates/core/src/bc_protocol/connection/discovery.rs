@@ -1062,9 +1062,8 @@ impl Discovery {
 		reg_result: &RegisterResult,
 	) -> Result<DiscoveryResult> {
 		trace!("Start remote");
-		// Race only the paths the register gave us an address for, and take
-		// the first success: a path that fails fast (no `dev`) must not
-		// cancel the other.
+		// Only the paths that have an address, and the first success wins: one that fails at once must
+		// not end the other.
 		if reg_result.dev.is_none() && reg_result.dmap.is_none() {
 			return Err(Error::NoDev);
 		}
