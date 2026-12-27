@@ -64,6 +64,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - hassio: a broker without a login works; bairelay logged in as the user `null`
 - hassio: the log no longer shows the passwords of the cameras and the broker; with `log_level: trace` the start script wrote them there when bairelay restarted
 - hassio: the port fields of the app are gone. They had no effect, because the app uses the network of the host; set `bind_port`, `tls_bind_port` and the ports of the listeners in `config.toml`
+- hassio: the options form shows its names and descriptions again; the file with them could not be read
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - hassio: the `config.toml` that the app writes on its first start shows the right defaults for `gap_threshold_secs` and `discovery`, and names the keys for talk, the cloud account and TLS to the broker. The old file stays as it is: check it for `gap_threshold_secs = 1.0`
 - the feature lists to copy from the README and the sample config left out the PTZ preset select and the PIR switch; without `features` Home Assistant gets all entities

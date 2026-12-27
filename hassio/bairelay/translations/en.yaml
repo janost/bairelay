@@ -7,7 +7,7 @@ configuration:
     description: Set "debug" to see protocol-level traces, "trace" for per-packet detail. Leave at "info" unless troubleshooting.
   cameras:
     name: Cameras
-    description: One entry per camera. Fill in an Address (LAN-direct connect), a UID (Reolink P2P), or both: the Address is tried first, then UID discovery. Username and password are the camera's account credentials.
+    description: One entry per camera. Fill in an Address (LAN-direct connect), a UID (Reolink P2P), or both; the Address is tried first, then UID discovery. Username and password are the camera's account credentials.
     fields:
       name:
         name: Name
