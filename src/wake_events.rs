@@ -139,20 +139,14 @@ mod tests {
 	use super::*;
 	use crate::config::test_helpers::minimal_camera_config;
 
+	const MOTION: &str = "bairelay/cam1/status/motion";
+
 	fn handle() -> Arc<CameraHandle> {
 		Arc::new(CameraHandle::new(
 			minimal_camera_config("cam1"),
 			CancellationToken::new(),
 			None,
 		))
-	}
-
-	fn motion_payloads(mock: &bairelay_mqtt::test_support::MockHandle) -> Vec<Vec<u8>> {
-		mock.published()
-			.into_iter()
-			.filter(|(t, _, _)| t == "bairelay/cam1/status/motion")
-			.map(|(_, p, _)| p)
-			.collect()
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -191,10 +185,13 @@ mod tests {
 			&cancel,
 		);
 		tokio::time::sleep(Duration::from_secs(1)).await;
-		assert_eq!(motion_payloads(&mock), [b"on".to_vec()]);
+		assert_eq!(mock.on(MOTION), [(b"on".to_vec(), true)]);
 		assert_eq!(h.wake_lock().count(), 1);
 		tokio::time::sleep(Duration::from_secs(5)).await;
-		assert_eq!(motion_payloads(&mock), [b"on".to_vec(), b"off".to_vec()]);
+		assert_eq!(
+			mock.on(MOTION),
+			[(b"on".to_vec(), true), (b"off".to_vec(), true)]
+		);
 		assert_eq!(h.status_cache().motion(), Some(false));
 		assert_eq!(h.wake_lock().count(), 0);
 	}
@@ -209,11 +206,18 @@ mod tests {
 		tokio::time::sleep(Duration::from_secs(4)).await;
 		motion_edge(Arc::clone(&h), Some(&mqtt), "bairelay", hold, &cancel);
 		tokio::time::sleep(Duration::from_secs(4)).await;
-		assert_eq!(motion_payloads(&mock), [b"on".to_vec(), b"on".to_vec()]);
+		assert_eq!(
+			mock.on(MOTION),
+			[(b"on".to_vec(), true), (b"on".to_vec(), true)]
+		);
 		tokio::time::sleep(Duration::from_secs(4)).await;
 		assert_eq!(
-			motion_payloads(&mock),
-			[b"on".to_vec(), b"on".to_vec(), b"off".to_vec()]
+			mock.on(MOTION),
+			[
+				(b"on".to_vec(), true),
+				(b"on".to_vec(), true),
+				(b"off".to_vec(), true)
+			]
 		);
 	}
 
@@ -259,12 +263,19 @@ mod tests {
 			&cancel
 		));
 		tokio::time::sleep(Duration::from_secs(4)).await;
-		assert_eq!(motion_payloads(&mock), [b"on".to_vec(), b"on".to_vec()]);
+		assert_eq!(
+			mock.on(MOTION),
+			[(b"on".to_vec(), true), (b"on".to_vec(), true)]
+		);
 		assert_eq!(h.wake_lock().count(), 1, "the later edge extends the hold");
 		tokio::time::sleep(Duration::from_secs(4)).await;
 		assert_eq!(
-			motion_payloads(&mock),
-			[b"on".to_vec(), b"on".to_vec(), b"off".to_vec()]
+			mock.on(MOTION),
+			[
+				(b"on".to_vec(), true),
+				(b"on".to_vec(), true),
+				(b"off".to_vec(), true)
+			]
 		);
 	}
 

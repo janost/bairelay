@@ -445,6 +445,7 @@ Three reply helpers:
 Returns `(SharedMqttClient, MockHandle)`. The handle exposes:
 
 - `published()` — `Vec<(topic, payload, retained)>` of all publishes.
+- `on(topic)` — `Vec<(payload, retained)>` of one topic. Compare the whole list: `any` does not see a message that is sent twice or in the wrong order.
 - `published_topics()` / `published_payloads()` — projections.
 - `count()` — total publish count.
 

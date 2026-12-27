@@ -412,6 +412,7 @@ mod tests {
 	use super::*;
 	use crate::camera::CameraHandle;
 	use crate::config::test_helpers::minimal_camera_config;
+	use crate::test_values::{fake_jpeg, led_state, preview_rows};
 	use bairelay_neolink_core::bc_protocol::{FakeCamera, FakeCameraBuilder};
 	use std::sync::Arc as StdArc;
 	use tokio_util::sync::CancellationToken;
@@ -554,14 +555,6 @@ mod tests {
 		mock
 	}
 
-	fn published_on(mock: &bairelay_mqtt::test_support::MockHandle, topic: &str) -> Vec<Vec<u8>> {
-		mock.published()
-			.into_iter()
-			.filter(|(t, _, _)| t == topic)
-			.map(|(_, p, _)| p)
-			.collect()
-	}
-
 	#[tokio::test]
 	async fn dispatch_talk_plays_wav_and_reports_status() {
 		let dir = tempfile::tempdir().unwrap();
@@ -579,13 +572,14 @@ mod tests {
 		assert_eq!(calls.len(), 1);
 		assert_eq!(calls[0].0.len(), 2 * 516);
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk/status/talk"),
-			vec![b"playing".to_vec(), b"done".to_vec()]
+			mock.on("bairelay/cam-talk/status/talk"),
+			[(b"playing".to_vec(), false), (b"done".to_vec(), false)]
 		);
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk/control/talk"),
-			vec![b"OK".to_vec()]
+			mock.on("bairelay/cam-talk/control/talk"),
+			[(b"OK".to_vec(), false)]
 		);
+		assert!(cameras["cam-talk"].wake_lock().idle_since().is_some());
 	}
 
 	#[tokio::test]
@@ -605,9 +599,10 @@ mod tests {
 
 		assert!(fake.calls().talk.lock().unwrap().is_empty());
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk-dir/status/talk"),
-			vec![b"error: outside_talk_dir".to_vec()]
+			mock.on("bairelay/cam-talk-dir/status/talk"),
+			[(b"error: outside_talk_dir".to_vec(), false)]
 		);
+		assert!(cameras["cam-talk-dir"].wake_lock().idle_since().is_none());
 	}
 
 	#[tokio::test]
@@ -622,9 +617,10 @@ mod tests {
 
 		assert!(fake.calls().talk.lock().unwrap().is_empty());
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk-busy/status/talk"),
-			vec![b"error: busy".to_vec()]
+			mock.on("bairelay/cam-talk-busy/status/talk"),
+			[(b"error: busy".to_vec(), false)]
 		);
+		assert!(cameras["cam-talk-busy"].wake_lock().idle_since().is_none());
 	}
 
 	#[tokio::test]
@@ -641,14 +637,14 @@ mod tests {
 
 		assert!(fake.calls().talk.lock().unwrap().is_empty());
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk-off/status/talk"),
-			vec![b"error: disabled".to_vec()]
+			mock.on("bairelay/cam-talk-off/status/talk"),
+			[(b"error: disabled".to_vec(), false)]
 		);
 		assert_eq!(
-			published_on(&mock, "bairelay/cam-talk-off/control/talk"),
-			vec![b"FAIL".to_vec()]
+			mock.on("bairelay/cam-talk-off/control/talk"),
+			[(b"FAIL".to_vec(), false)]
 		);
-		assert_eq!(cameras["cam-talk-off"].wake_lock().count(), 0);
+		assert!(cameras["cam-talk-off"].wake_lock().idle_since().is_none());
 	}
 
 	#[tokio::test]
@@ -672,12 +668,9 @@ mod tests {
 			1,
 			"reboot should be invoked exactly once"
 		);
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| { t == "bairelay/cam-reboot/control/reboot" && p == b"OK" }),
-			"OK reply should be published on the control topic; observed: {:?}",
-			mock.published_topics()
+		assert_eq!(
+			mock.on("bairelay/cam-reboot/control/reboot"),
+			[(b"OK".to_vec(), false)]
 		);
 	}
 
@@ -746,18 +739,13 @@ mod tests {
 		.await;
 
 		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![true]);
-		let rows = mock.published();
-		assert!(
-			rows.iter()
-				.any(|(t, p, r)| t == "bairelay/cam-pir/status/pir" && p == b"on" && *r),
-			"Pir set should re-publish retained status/pir=on; observed: {:?}",
-			rows
+		assert_eq!(
+			mock.on("bairelay/cam-pir/status/pir"),
+			[(b"on".to_vec(), true)]
 		);
-		assert!(
-			rows.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-pir/control/pir" && p == b"OK"),
-			"Pir set should reply OK on the control topic; observed: {:?}",
-			rows
+		assert_eq!(
+			mock.on("bairelay/cam-pir/control/pir"),
+			[(b"OK".to_vec(), false)]
 		);
 	}
 
@@ -778,12 +766,10 @@ mod tests {
 		)
 		.await;
 
-		let publishes = mock.published();
-		let reply = publishes
-			.iter()
-			.find(|(t, _, _)| t == "bairelay/cam-pn/control/ptz/preset")
-			.expect("dispatcher must publish on the reply topic");
-		assert_eq!(reply.1, b"FAIL", "cache-miss must reply FAIL");
+		assert_eq!(
+			mock.on("bairelay/cam-pn/control/ptz/preset"),
+			[(b"FAIL".to_vec(), false)]
+		);
 	}
 
 	#[tokio::test]
@@ -810,59 +796,30 @@ mod tests {
 		);
 	}
 
-	/// `amount: 0.0` makes the move last zero seconds.
 	#[tokio::test]
-	async fn dispatch_ptz_directional_move_sends_direction_then_stop() {
-		use bairelay_neolink_core::bc_protocol::Direction;
-
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-pd", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
-		dispatch_control(
-			ControlCommand::Ptz {
+	async fn dispatch_ptz_moves_in_each_direction_then_stops() {
+		for (direction, moved) in [
+			(PtzDirection::Up, Direction::Up),
+			(PtzDirection::Down, Direction::Down),
+			(PtzDirection::Left, Direction::Left),
+			(PtzDirection::Right, Direction::Right),
+		] {
+			let fake = FakeCameraBuilder::new().build();
+			let (cameras, fake) = test_cameras_with_fake("cam-pd", fake);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cmd = ControlCommand::Ptz {
 				camera: "cam-pd".to_string(),
-				direction: PtzDirection::Up,
+				direction,
+				// The move lasts zero seconds.
 				amount: 0.0,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
+			};
+			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 
-		let calls = fake.calls().send_ptz.lock().unwrap().clone();
-		assert_eq!(
-			calls,
-			vec![(Direction::Up, 32.0_f32), (Direction::Stop, 32.0_f32)],
-			"directional Ptz should issue the direction then an unconditional Stop"
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_ptz_directional_still_stops_on_error() {
-		use bairelay_neolink_core::bc_protocol::Direction;
-
-		// The fake can't fail `send_ptz`, so this only checks that a stop follows the move.
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-pe", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
-		dispatch_control(
-			ControlCommand::Ptz {
-				camera: "cam-pe".to_string(),
-				direction: PtzDirection::Left,
-				amount: 0.0,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		let calls = fake.calls().send_ptz.lock().unwrap().clone();
-		assert_eq!(calls.len(), 2, "must record two send_ptz calls");
-		assert_eq!(calls[1].0, Direction::Stop, "second call must be Stop");
+			let calls = fake.calls().send_ptz.lock().unwrap().clone();
+			assert_eq!(calls, [(moved, 32.0), (Direction::Stop, 32.0)]);
+			let reply = mock.on("bairelay/cam-pd/control/ptz");
+			assert_eq!(reply, [(b"OK".to_vec(), false)]);
+		}
 	}
 
 	#[tokio::test]
@@ -906,15 +863,13 @@ mod tests {
 		.await;
 
 		assert_eq!(*fake.calls().led_light_set.lock().unwrap(), vec![true]);
-		let rows = mock.published();
-		assert!(
-			rows.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-led/control/led" && p == b"OK")
+		assert_eq!(
+			mock.on("bairelay/cam-led/control/led"),
+			[(b"OK".to_vec(), false)]
 		);
-		assert!(
-			rows.iter()
-				.any(|(t, p, r)| t == "bairelay/cam-led/status/led" && p == b"on" && *r),
-			"status/led must be republished; observed: {rows:?}"
+		assert_eq!(
+			mock.on("bairelay/cam-led/status/led"),
+			[(b"on".to_vec(), true)]
 		);
 		assert_eq!(cameras["cam-led"].status_cache().led(), Some(true));
 	}
@@ -952,12 +907,9 @@ mod tests {
 			let calls = fake.calls().irled_light_set.lock().unwrap().clone();
 			assert_eq!(calls.len(), 1, "one irled_light_set call per dispatch");
 			assert_eq!(calls[0], expected);
-			assert!(
-				mock.published()
-					.iter()
-					.any(|(t, p, r)| t == "bairelay/cam-ir/status/ir"
-						&& p == mode.as_payload().as_bytes()
-						&& *r)
+			assert_eq!(
+				mock.on("bairelay/cam-ir/status/ir"),
+				[(mode.as_payload().as_bytes().to_vec(), true)]
 			);
 			assert_eq!(cameras["cam-ir"].status_cache().ir(), Some(mode));
 		}
@@ -992,8 +944,8 @@ mod tests {
 		dispatch_control(ir, &cameras, &mqtt, "bairelay").await;
 		assert_eq!(fake.calls().led_light_set.lock().unwrap().len(), 1);
 		assert_eq!(fake.calls().irled_light_set.lock().unwrap().len(), 1);
-		assert!(status_rows(&mock, "bairelay/cam-unk/status/led").is_empty());
-		assert!(status_rows(&mock, "bairelay/cam-unk/status/ir").is_empty());
+		assert!(mock.on("bairelay/cam-unk/status/led").is_empty());
+		assert!(mock.on("bairelay/cam-unk/status/ir").is_empty());
 		let cache = cameras["cam-unk"].status_cache();
 		assert_eq!((cache.led(), cache.ir()), (None, None));
 	}
@@ -1016,23 +968,7 @@ mod tests {
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 		assert_eq!(fake.calls().led_light_set.lock().unwrap().len(), 1);
-		assert!(status_rows(&mock, "bairelay/cam-noled/status/led").is_empty());
-	}
-
-	fn led_state(ir: &str, light: &str) -> bairelay_neolink_core::bc::xml::LedState {
-		bairelay_neolink_core::bc::xml::LedState {
-			state: ir.into(),
-			light_state: light.into(),
-			..Default::default()
-		}
-	}
-
-	fn status_rows(mock: &bairelay_mqtt::test_support::MockHandle, topic: &str) -> Vec<Vec<u8>> {
-		mock.published()
-			.into_iter()
-			.filter(|(t, _, _)| t == topic)
-			.map(|(_, p, _)| p)
-			.collect()
+		assert!(mock.on("bairelay/cam-noled/status/led").is_empty());
 	}
 
 	#[tokio::test]
@@ -1049,8 +985,8 @@ mod tests {
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 		assert_eq!(
-			status_rows(&mock, "bairelay/cam-ir/status/ir"),
-			vec![b"auto".to_vec()]
+			mock.on("bairelay/cam-ir/status/ir"),
+			[(b"auto".to_vec(), true)]
 		);
 		assert_eq!(cameras["cam-ir"].status_cache().ir(), Some(IrMode::Auto));
 	}
@@ -1073,8 +1009,8 @@ mod tests {
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 		assert_eq!(
-			status_rows(&mock, "bairelay/cam-led/status/led"),
-			vec![b"off".to_vec()]
+			mock.on("bairelay/cam-led/status/led"),
+			[(b"off".to_vec(), true)]
 		);
 		assert_eq!(cameras["cam-led"].status_cache().led(), Some(false));
 	}
@@ -1097,7 +1033,7 @@ mod tests {
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 		assert_eq!(fake.calls().irled_light_set.lock().unwrap().len(), 1);
-		assert!(status_rows(&mock, "bairelay/cam-noir/status/ir").is_empty());
+		assert!(mock.on("bairelay/cam-noir/status/ir").is_empty());
 		assert_eq!(cameras["cam-noir"].status_cache().ir(), None);
 	}
 
@@ -1116,13 +1052,13 @@ mod tests {
 		};
 		dispatch_control(led, &cameras, &mqtt, "bairelay").await;
 		dispatch_control(ir, &cameras, &mqtt, "bairelay").await;
-		assert!(status_rows(&mock, "bairelay/cam-x/status/led").is_empty());
-		assert!(status_rows(&mock, "bairelay/cam-x/status/ir").is_empty());
+		assert!(mock.on("bairelay/cam-x/status/led").is_empty());
+		assert!(mock.on("bairelay/cam-x/status/ir").is_empty());
 		let cache = cameras["cam-x"].status_cache();
 		assert_eq!((cache.led(), cache.ir()), (None, None));
 		assert_eq!(
-			status_rows(&mock, "bairelay/cam-x/control/led"),
-			vec![b"FAIL".to_vec()]
+			mock.on("bairelay/cam-x/control/led"),
+			[(b"FAIL".to_vec(), false)]
 		);
 	}
 
@@ -1221,12 +1157,11 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-qb/status/battery"
-					&& std::str::from_utf8(p).unwrap_or("").contains("42"))
-		);
+		let status = mock.on("bairelay/cam-qb/status/battery");
+		let [(xml, false)] = status.as_slice() else {
+			panic!("one publish, not retained: {status:?}");
+		};
+		assert!(str::from_utf8(xml).unwrap().contains("42"));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1234,15 +1169,7 @@ mod tests {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use bairelay_neolink_core::bc_protocol::Error;
 		use std::sync::atomic::{AtomicUsize, Ordering};
-		let jpeg = {
-			// The overlay renderer needs a JPEG that decodes.
-			let img = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
-			let mut out = std::io::Cursor::new(Vec::new());
-			image::DynamicImage::ImageRgb8(img)
-				.write_to(&mut out, image::ImageFormat::Jpeg)
-				.expect("encode");
-			out.into_inner()
-		};
+		let jpeg = fake_jpeg(32, 32).to_vec();
 		let waking = |id| Error::CameraServiceUnavailable { id, code: 400 };
 		type Row = (&'static str, usize, fn(u32) -> Error, usize, bool);
 		let rows: [Row; 4] = [
@@ -1288,20 +1215,11 @@ mod tests {
 				dispatch_control(command, &cameras, &mqtt, "bairelay").await;
 
 				assert_eq!(calls.load(Ordering::Relaxed), asked, "{query}, {name}");
-				let published = mock.published();
-				let status = format!("bairelay/cam/status/{query}");
-				assert_eq!(
-					published.iter().any(|(t, _, _)| *t == status),
-					ok,
-					"{query}, {name}: {status}"
-				);
-				let topic = format!("bairelay/cam/query/{query}");
-				let reply: &[u8] = if ok { b"OK" } else { b"FAIL" };
-				assert!(
-					published.iter().any(|(t, p, _)| *t == topic && p == reply),
-					"{query}, {name}: {:?}",
-					mock.published_topics()
-				);
+				let status = mock.on(&format!("bairelay/cam/status/{query}"));
+				assert_eq!(status.len(), usize::from(ok), "{query}, {name}");
+				let reply = mock.on(&format!("bairelay/cam/query/{query}"));
+				let want: &[u8] = if ok { b"OK" } else { b"FAIL" };
+				assert_eq!(reply, [(want.to_vec(), false)], "{query}, {name}");
 				assert_eq!(
 					cameras["cam"].preview_jpeg().is_some(),
 					ok && query == "preview",
@@ -1312,48 +1230,40 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_query_preview_passthrough_when_overlay_disabled() {
-		let jpeg: Vec<u8> = {
-			let img = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
-			let mut out = Vec::new();
-			image::DynamicImage::ImageRgb8(img)
-				.write_to(
-					&mut std::io::Cursor::new(&mut out),
-					image::ImageFormat::Jpeg,
-				)
-				.expect("encode");
-			out
-		};
-		let jpeg_clone = jpeg.clone();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(jpeg_clone.clone()))
-			.build();
+	async fn dispatch_query_preview_publishes_the_picture() {
+		use crate::preview_state::PreviewState;
 
-		let cancel = CancellationToken::new();
-		let mut cfg = minimal_camera_config("cam-qpov");
-		cfg.pause.preview_overlay = false;
-		let handle = Arc::new(CameraHandle::new(cfg, cancel, None));
-		let driver: Arc<dyn CameraDriver> = fake;
-		handle.set_driver_for_test(driver);
-		let mut cameras = HashMap::new();
-		cameras.insert("cam-qpov".to_string(), handle);
+		let jpeg = fake_jpeg(32, 32);
+		let captioned = crate::preview_overlay::render(&jpeg, PreviewState::Connecting);
+		assert_ne!(captioned, jpeg);
+		for (overlay, state, picture) in [
+			(false, PreviewState::Connecting, &jpeg),
+			(true, PreviewState::Live, &jpeg),
+			(true, PreviewState::Connecting, &captioned),
+		] {
+			let snapshot = jpeg.to_vec();
+			let fake = FakeCameraBuilder::new()
+				.with_snapshot(move || Ok(snapshot.clone()))
+				.build();
+			let mut cfg = minimal_camera_config("cam-qp");
+			cfg.pause.preview_overlay = overlay;
+			let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
+			handle.set_driver_for_test(fake);
+			handle.set_preview_state(state);
+			let cameras = HashMap::from([("cam-qp".to_string(), handle)]);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cmd = ControlCommand::QueryPreview {
+				camera: "cam-qp".to_string(),
+			};
+			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryPreview {
-				camera: "cam-qpov".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpov/status/preview")
-		);
+			let published = mock.on("bairelay/cam-qp/status/preview");
+			assert_eq!(
+				published,
+				preview_rows(picture).await,
+				"{overlay} {state:?}"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -1378,11 +1288,7 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpir/status/pir")
-		);
+		assert_eq!(mock.on("bairelay/cam-qpir/status/pir").len(), 1);
 	}
 
 	#[tokio::test]
@@ -1405,12 +1311,7 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpe/status/pir")
-		);
+		assert!(mock.on("bairelay/cam-qpe/status/pir").is_empty());
 	}
 
 	#[tokio::test]
@@ -1457,10 +1358,9 @@ mod tests {
 			vec![(1u8, "Garden".to_string()), (2u8, "Driveway".to_string())],
 			"QueryPtzPreset must replace the cache with fresh camera data"
 		);
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-qptz/query/ptz/preset" && p == b"OK")
+		assert_eq!(
+			mock.on("bairelay/cam-qptz/query/ptz/preset"),
+			[(b"OK".to_vec(), false)]
 		);
 	}
 
@@ -1493,10 +1393,9 @@ mod tests {
 			vec![(7u8, "Front".to_string())],
 			"driver error must not clobber the previously-cached presets"
 		);
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-qptze/query/ptz/preset" && p == b"OK")
+		assert_eq!(
+			mock.on("bairelay/cam-qptze/query/ptz/preset"),
+			[(b"OK".to_vec(), false)]
 		);
 	}
 
@@ -1571,17 +1470,10 @@ mod tests {
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qbt/status/battery"),
-			"timeout path must NOT publish status/battery"
-		);
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-qbt/query/battery" && p == b"FAIL")
+		assert!(mock.on("bairelay/cam-qbt/status/battery").is_empty());
+		assert_eq!(
+			mock.on("bairelay/cam-qbt/query/battery"),
+			[(b"FAIL".to_vec(), false)]
 		);
 	}
 
@@ -1601,12 +1493,7 @@ mod tests {
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpit/status/pir")
-		);
+		assert!(mock.on("bairelay/cam-qpit/status/pir").is_empty());
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1625,16 +1512,10 @@ mod tests {
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpvt/status/preview")
-		);
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, p, _)| t == "bairelay/cam-qpvt/query/preview" && p == b"FAIL")
+		assert!(mock.on("bairelay/cam-qpvt/status/preview").is_empty());
+		assert_eq!(
+			mock.on("bairelay/cam-qpvt/query/preview"),
+			[(b"FAIL".to_vec(), false)]
 		);
 	}
 
@@ -1668,7 +1549,7 @@ mod tests {
 	async fn dispatch_siren_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_siren_pending().build();
 		let (cameras, fake) = test_cameras_with_fake("cam-st", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let dispatch = dispatch_control(
 			ControlCommand::Siren {
 				camera: "cam-st".to_string(),
@@ -1682,6 +1563,8 @@ mod tests {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
 		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
+		let reply = mock.on("bairelay/cam-st/control/siren");
+		assert_eq!(reply, [(b"FAIL".to_vec(), false)]);
 	}
 
 	#[test]

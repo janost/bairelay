@@ -627,10 +627,6 @@ mod tests {
 			exchange(self.port, &post_request(&self.hook_path(), body)).await
 		}
 
-		fn payloads(&self, suffix: &str) -> Vec<Vec<u8>> {
-			payloads(&self.mock, suffix)
-		}
-
 		async fn stop(self) {
 			self.cancel.cancel();
 			tokio::time::timeout(Duration::from_secs(1), self.server)
@@ -698,15 +694,6 @@ mod tests {
 		rig_with(webhook_camera()).await
 	}
 
-	fn payloads(mock: &MockHandle, suffix: &str) -> Vec<Vec<u8>> {
-		let topic = format!("bairelay/cam1/{suffix}");
-		mock.published()
-			.into_iter()
-			.filter(|(t, _, _)| *t == topic)
-			.map(|(_, p, _)| p)
-			.collect()
-	}
-
 	const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
 	/// The listener's connection handling without sockets, for tests on
@@ -761,12 +748,8 @@ mod tests {
 			)
 		}
 
-		fn payloads(&self, suffix: &str) -> Vec<Vec<u8>> {
-			payloads(&self.mock, suffix)
-		}
-
 		fn presses(&self) -> usize {
-			self.payloads("status/doorbell").len()
+			self.mock.on("bairelay/cam1/status/doorbell").len()
 		}
 
 		fn push(&self) -> bool {
@@ -779,8 +762,8 @@ mod tests {
 			)
 		}
 
-		fn motion(&self) -> Vec<Vec<u8>> {
-			self.payloads("status/motion")
+		fn motion(&self) -> Vec<(Vec<u8>, bool)> {
+			self.mock.on("bairelay/cam1/status/motion")
 		}
 
 		fn holds(&self) -> usize {
@@ -999,11 +982,11 @@ mod tests {
 		let resp = rig.post(WAKE_DOORBELL).await;
 		assert_eq!(status(&resp), 200);
 		wait_for("press", || {
-			rig.payloads("status/doorbell") == [b"press".to_vec()]
+			rig.mock.on("bairelay/cam1/status/doorbell") == [(b"press".to_vec(), false)]
 		})
 		.await;
 		wait_for("wake lock", || rig.handle.wake_lock().count() == 1).await;
-		assert!(rig.payloads("status/motion").is_empty());
+		assert!(rig.mock.on("bairelay/cam1/status/motion").is_empty());
 		wait_for("hold release", || rig.handle.wake_lock().count() == 0).await;
 		rig.stop().await;
 	}
@@ -1030,16 +1013,17 @@ mod tests {
 		let rig = rig().await;
 		assert_eq!(status(&rig.post(WAKE_PIR).await), 200);
 		wait_for("motion on", || {
-			rig.payloads("status/motion") == [b"on".to_vec()]
+			rig.mock.on("bairelay/cam1/status/motion") == [(b"on".to_vec(), true)]
 		})
 		.await;
 		assert_eq!(rig.handle.wake_lock().count(), 1);
 		wait_for("fallback off", || {
-			rig.payloads("status/motion") == [b"on".to_vec(), b"off".to_vec()]
+			rig.mock.on("bairelay/cam1/status/motion")
+				== [(b"on".to_vec(), true), (b"off".to_vec(), true)]
 		})
 		.await;
 		wait_for("hold release", || rig.handle.wake_lock().count() == 0).await;
-		assert!(rig.payloads("status/doorbell").is_empty());
+		assert!(rig.mock.on("bairelay/cam1/status/doorbell").is_empty());
 		rig.stop().await;
 	}
 
@@ -1060,15 +1044,15 @@ mod tests {
 		assert_eq!(local.post(WAKE_PIR).await, 200);
 		// t=7H/4: past A's and P's windows, inside B's.
 		tokio::time::sleep(TEST_HOLD * 3 / 4).await;
-		assert_eq!(local.motion(), vec![b"on".to_vec(); 3]);
+		assert_eq!(local.motion(), vec![(b"on".to_vec(), true); 3]);
 		tokio::time::sleep(TEST_HOLD / 2).await;
 		assert_eq!(
 			local.motion(),
 			[
-				b"on".to_vec(),
-				b"on".to_vec(),
-				b"on".to_vec(),
-				b"off".to_vec()
+				(b"on".to_vec(), true),
+				(b"on".to_vec(), true),
+				(b"on".to_vec(), true),
+				(b"off".to_vec(), true)
 			]
 		);
 	}
@@ -1105,11 +1089,11 @@ mod tests {
 		let rig = rig().await;
 		assert_eq!(status(&rig.post(&alarm_body("MD", "people")).await), 200);
 		wait_for("motion on", || {
-			rig.payloads("status/motion") == [b"on".to_vec()]
+			rig.mock.on("bairelay/cam1/status/motion") == [(b"on".to_vec(), true)]
 		})
 		.await;
 		wait_for("person on", || {
-			rig.payloads("status/ai/person").last() == Some(&b"on".to_vec())
+			rig.mock.on("bairelay/cam1/status/ai/person").last() == Some(&(b"on".to_vec(), true))
 		})
 		.await;
 		assert_eq!(
@@ -1120,23 +1104,23 @@ mod tests {
 
 		assert_eq!(status(&rig.post(&alarm_body("visitor", "none")).await), 200);
 		wait_for("press", || {
-			rig.payloads("status/doorbell") == [b"press".to_vec()]
+			rig.mock.on("bairelay/cam1/status/doorbell") == [(b"press".to_vec(), false)]
 		})
 		.await;
 		assert_eq!(status(&rig.post(&alarm_body("visitor", "none")).await), 200);
 		assert_eq!(status(&rig.post(&alarm_body("none", "none")).await), 200);
 		wait_for("motion off", || {
-			rig.payloads("status/motion").last() == Some(&b"off".to_vec())
+			rig.mock.on("bairelay/cam1/status/motion").last() == Some(&(b"off".to_vec(), true))
 		})
 		.await;
 		assert_eq!(
-			rig.payloads("status/doorbell"),
-			[b"press".to_vec()],
+			rig.mock.on("bairelay/cam1/status/doorbell"),
+			[(b"press".to_vec(), false)],
 			"a held visitor state is one press"
 		);
 		assert_eq!(
-			rig.payloads("status/ai/person").last(),
-			Some(&b"off".to_vec())
+			rig.mock.on("bairelay/cam1/status/ai/person").last(),
+			Some(&(b"off".to_vec(), true))
 		);
 		rig.stop().await;
 	}
@@ -1178,13 +1162,16 @@ mod tests {
 	async fn alarm_start_without_stop_clears_motion_after_the_hold() {
 		let local = Local::new(webhook_camera());
 		assert_eq!(local.post(&alarm_body("MD", "none")).await, 200);
-		assert_eq!(local.payloads("status/motion"), [b"on".to_vec()]);
+		assert_eq!(
+			local.mock.on("bairelay/cam1/status/motion"),
+			[(b"on".to_vec(), true)]
+		);
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		assert_eq!(local.handle.wake_lock().count(), 1);
 		tokio::time::sleep(TEST_HOLD).await;
 		assert_eq!(
-			local.payloads("status/motion"),
-			[b"on".to_vec(), b"off".to_vec()]
+			local.mock.on("bairelay/cam1/status/motion"),
+			[(b"on".to_vec(), true), (b"off".to_vec(), true)]
 		);
 		assert_eq!(local.handle.wake_lock().count(), 0);
 	}
@@ -1216,11 +1203,16 @@ mod tests {
 		);
 		// Past the alarm's window, inside the push edge's.
 		tokio::time::sleep(TEST_HOLD * 3 / 4).await;
-		assert!(!local.payloads("status/motion").contains(&b"off".to_vec()));
+		assert!(
+			!local
+				.mock
+				.on("bairelay/cam1/status/motion")
+				.contains(&(b"off".to_vec(), true))
+		);
 		tokio::time::sleep(TEST_HOLD / 2).await;
 		assert_eq!(
-			local.payloads("status/motion").last(),
-			Some(&b"off".to_vec())
+			local.mock.on("bairelay/cam1/status/motion").last(),
+			Some(&(b"off".to_vec(), true))
 		);
 	}
 
@@ -1288,10 +1280,13 @@ mod tests {
 			"{text}"
 		);
 		assert!(!text.contains("PIR wake (motion edge)"), "{text}");
-		assert_eq!(local.motion(), [b"on".to_vec()]);
+		assert_eq!(local.motion(), [(b"on".to_vec(), true)]);
 		assert_eq!(local.holds(), 1);
 		tokio::time::sleep(TEST_HOLD).await;
-		assert_eq!(local.motion(), [b"on".to_vec(), b"off".to_vec()]);
+		assert_eq!(
+			local.motion(),
+			[(b"on".to_vec(), true), (b"off".to_vec(), true)]
+		);
 		assert_eq!(local.holds(), 0);
 	}
 
@@ -1302,10 +1297,13 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		assert!(!local.push());
 		tokio::time::sleep(SETTLE).await;
-		assert_eq!(local.motion(), [b"on".to_vec()]);
+		assert_eq!(local.motion(), [(b"on".to_vec(), true)]);
 		assert_eq!(local.holds(), 1);
 		tokio::time::sleep(TEST_HOLD).await;
-		assert_eq!(local.motion(), [b"on".to_vec(), b"off".to_vec()]);
+		assert_eq!(
+			local.motion(),
+			[(b"on".to_vec(), true), (b"off".to_vec(), true)]
+		);
 		assert_eq!(local.holds(), 0);
 	}
 
@@ -1317,7 +1315,7 @@ mod tests {
 		assert_eq!(local.post(WAKE_DOORBELL).await, 200);
 		tokio::time::sleep(SETTLE).await;
 		assert_eq!(local.presses(), 1);
-		assert_eq!(local.motion(), [b"on".to_vec()]);
+		assert_eq!(local.motion(), [(b"on".to_vec(), true)]);
 		assert_eq!(local.holds(), 1, "the push edge's hold covers the press");
 	}
 
@@ -1342,7 +1340,7 @@ mod tests {
 		assert!(local.push());
 		tokio::time::sleep(SETTLE).await;
 		assert_eq!(local.holds(), 2);
-		assert_eq!(local.motion(), [b"on".to_vec()]);
+		assert_eq!(local.motion(), [(b"on".to_vec(), true)]);
 		tokio::time::sleep(crate::status_cache::WAKE_DEDUPE_WINDOW).await;
 		assert!(local.push());
 		assert_eq!(local.post(WAKE_NETWORK).await, 200);
@@ -1359,7 +1357,11 @@ mod tests {
 		tokio::time::sleep(SETTLE).await;
 		assert_eq!(
 			local.motion(),
-			[b"on".to_vec(), b"off".to_vec(), b"on".to_vec()]
+			[
+				(b"on".to_vec(), true),
+				(b"off".to_vec(), true),
+				(b"on".to_vec(), true)
+			]
 		);
 		assert_eq!(local.holds(), 1);
 	}

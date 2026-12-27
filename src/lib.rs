@@ -95,3 +95,31 @@ pub(crate) mod test_logs {
 		assert!(logs.text().contains("one callsite"));
 	}
 }
+
+#[cfg(test)]
+pub(crate) mod test_values {
+	use bairelay_neolink_core::bc::xml::LedState;
+
+	pub(crate) fn fake_jpeg(width: u32, height: u32) -> bytes::Bytes {
+		let img = image::RgbImage::from_pixel(width, height, image::Rgb([127, 127, 127]));
+		let mut out = std::io::Cursor::new(Vec::new());
+		img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+		out.into_inner().into()
+	}
+
+	/// What the mock client records for a `publish_preview` of `picture`.
+	pub(crate) async fn preview_rows(picture: &[u8]) -> Vec<(Vec<u8>, bool)> {
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let publisher = bairelay_mqtt::StatusPublisher::new(&mqtt, "bairelay", "cam");
+		publisher.publish_preview(picture).await.unwrap();
+		mock.on("bairelay/cam/status/preview")
+	}
+
+	pub(crate) fn led_state(ir: &str, light: &str) -> LedState {
+		LedState {
+			state: ir.into(),
+			light_state: light.into(),
+			..Default::default()
+		}
+	}
+}

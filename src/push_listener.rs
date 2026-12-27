@@ -559,14 +559,6 @@ mod tests {
 			cancel.clone(),
 		));
 
-		let motion_payloads = |mock: &bairelay_mqtt::test_support::MockHandle| -> Vec<Vec<u8>> {
-			mock.published()
-				.into_iter()
-				.filter(|(t, _, _)| t == "bairelay/yard/status/motion")
-				.map(|(_, p, _)| p)
-				.collect()
-		};
-
 		let _a = tokio::net::TcpStream::connect(("127.0.0.1", port))
 			.await
 			.unwrap();
@@ -578,22 +570,26 @@ mod tests {
 		// t≈800 ms: past A's window, inside B's, ~200 ms of slack each way.
 		tokio::time::sleep(Duration::from_millis(400)).await;
 		assert_eq!(
-			motion_payloads(&mock),
-			[b"on".to_vec(), b"on".to_vec()],
+			mock.on("bairelay/yard/status/motion"),
+			[(b"on".to_vec(), true), (b"on".to_vec(), true)],
 			"A's expiry must not clear while B is live"
 		);
 		assert_eq!(handle.status_cache().motion(), Some(true));
 
 		let cleared = tokio::time::timeout(Duration::from_secs(2), async {
-			while motion_payloads(&mock).len() < 3 {
+			while mock.on("bairelay/yard/status/motion").len() < 3 {
 				tokio::time::sleep(Duration::from_millis(10)).await;
 			}
 		})
 		.await;
 		assert!(cleared.is_ok(), "B's expiry clears motion");
 		assert_eq!(
-			motion_payloads(&mock),
-			[b"on".to_vec(), b"on".to_vec(), b"off".to_vec()]
+			mock.on("bairelay/yard/status/motion"),
+			[
+				(b"on".to_vec(), true),
+				(b"on".to_vec(), true),
+				(b"off".to_vec(), true)
+			]
 		);
 		assert_eq!(handle.status_cache().motion(), Some(false));
 

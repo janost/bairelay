@@ -1167,9 +1167,9 @@ pub(crate) fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::test_values::{fake_jpeg, led_state, preview_rows};
 	use bairelay_mqtt::test_support::MockHandle;
 	use bairelay_neolink_core::bc_protocol::{AiObject, CameraDriver, FakeCameraBuilder};
-	use bytes::Bytes;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	fn empty_cache() -> Arc<StatusCache> {
@@ -1210,8 +1210,8 @@ mod tests {
 		cancel.cancel();
 		task.await.unwrap();
 
-		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
-		assert_eq!(levels.first(), Some(&b"100".to_vec()));
+		let levels = mock.on("bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&(b"100".to_vec(), true)));
 		assert_eq!(cache.battery_level(), Some(100));
 	}
 
@@ -1256,8 +1256,8 @@ mod tests {
 		cancel.cancel();
 		task.await.unwrap();
 
-		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
-		assert_eq!(levels.first(), Some(&b"33".to_vec()));
+		let levels = mock.on("bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&(b"33".to_vec(), true)));
 	}
 
 	#[test]
@@ -1421,8 +1421,8 @@ mod tests {
 		cancel.cancel();
 		task.await.unwrap();
 
-		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
-		assert_eq!(levels.first(), Some(&b"42".to_vec()));
+		let levels = mock.on("bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&(b"42".to_vec(), true)));
 		assert!(
 			!unsupported.load(Ordering::Acquire),
 			"battery_unsupported must stay clear when the streak was broken"
@@ -1471,8 +1471,8 @@ mod tests {
 		task.await.unwrap();
 
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/battery_level"),
-			vec![b"55".to_vec()]
+			mock.on("bairelay/cam1/status/battery_level"),
+			[(b"55".to_vec(), true)]
 		);
 		assert!(
 			call.load(Ordering::Acquire) > BATTERY_MAX_UNSUPPORTED + 1,
@@ -1521,8 +1521,8 @@ mod tests {
 		task.await.unwrap();
 
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/floodlight"),
-			vec![br#"{"state":"on"}"#.to_vec()]
+			mock.on("bairelay/cam1/status/floodlight"),
+			[(br#"{"state":"on"}"#.to_vec(), true)]
 		);
 		assert_eq!(cache.floodlight(), Some(true));
 	}
@@ -1553,8 +1553,8 @@ mod tests {
 		cancel.cancel();
 		task.await.unwrap();
 
-		let tasks = retained(&mock, "bairelay/cam1/status/floodlight_tasks");
-		assert_eq!(tasks.first(), Some(&b"on".to_vec()));
+		let tasks = mock.on("bairelay/cam1/status/floodlight_tasks");
+		assert_eq!(tasks.first(), Some(&(b"on".to_vec(), true)));
 		assert_eq!(cache.floodlight_tasks(), Some(true));
 	}
 
@@ -1586,34 +1586,22 @@ mod tests {
 		.await;
 
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/pir"),
-			vec![b"on".to_vec()]
+			mock.on("bairelay/cam1/status/pir"),
+			[(b"on".to_vec(), true)]
 		);
 		assert_eq!(cache.pir(), Some(true));
 	}
 
-	fn fake_jpeg() -> Bytes {
-		let img = image::RgbImage::from_pixel(32, 32, image::Rgb([64, 64, 64]));
-		let mut out = Vec::new();
-		image::DynamicImage::ImageRgb8(img)
-			.write_to(
-				&mut std::io::Cursor::new(&mut out),
-				image::ImageFormat::Jpeg,
-			)
-			.expect("encode fake jpeg");
-		Bytes::from(out)
-	}
-
 	#[test]
 	fn overlay_applies_when_enabled_and_not_live() {
-		let jpeg = fake_jpeg();
+		let jpeg = fake_jpeg(32, 32);
 		let rendered = crate::preview_overlay::render(&jpeg, PreviewState::Connecting);
 		assert_ne!(rendered, jpeg, "non-Live state must change the bytes");
 	}
 
 	#[test]
 	fn overlay_passthrough_on_live_state() {
-		let jpeg = fake_jpeg();
+		let jpeg = fake_jpeg(32, 32);
 		let rendered = crate::preview_overlay::render(&jpeg, PreviewState::Live);
 		assert_eq!(rendered, jpeg, "Live state must be passthrough");
 	}
@@ -1626,7 +1614,7 @@ mod tests {
 		use PreviewState::{Connecting, Live, Sleeping};
 
 		type Snapshot = Option<Result<Vec<u8>, &'static str>>;
-		let old = fake_jpeg();
+		let old = fake_jpeg(32, 32);
 		let new: Snapshot = Some(Ok(b"new".to_vec()));
 		let refused: Snapshot = Some(Err("refused"));
 		let drawn = |state| Some(render(&old, state));
@@ -1681,12 +1669,11 @@ mod tests {
 			cancel.cancel();
 			task.await.unwrap();
 
-			let (mqtt, expected) = bairelay_mqtt::test_support::mock_client();
-			if let Some(jpeg) = want {
-				let publisher = StatusPublisher::new(&mqtt, "bairelay", "cam");
-				publisher.publish_preview(&jpeg).await.unwrap();
-			}
-			assert!(mock.published() == expected.published(), "row {i}");
+			let want = match want {
+				Some(jpeg) => preview_rows(&jpeg).await,
+				None => Vec::new(),
+			};
+			assert!(mock.on("bairelay/cam/status/preview") == want, "row {i}");
 		}
 	}
 
@@ -1816,12 +1803,10 @@ mod tests {
 
 		/// `(payload, retained)` of every publish on `status/<suffix>`.
 		fn rows(&self, suffix: &str) -> Vec<(String, bool)> {
-			let topic = format!("bairelay/cam1/status/{suffix}");
 			self.mock
-				.published()
+				.on(&format!("bairelay/cam1/status/{suffix}"))
 				.into_iter()
-				.filter(|(t, _, _)| *t == topic)
-				.map(|(_, p, r)| (String::from_utf8(p).unwrap(), r))
+				.map(|(p, r)| (String::from_utf8(p).unwrap(), r))
 				.collect()
 		}
 
@@ -2583,14 +2568,6 @@ mod tests {
 		assert!(mock.published().is_empty());
 	}
 
-	fn led_state(ir: &str, light: &str) -> bairelay_neolink_core::bc::xml::LedState {
-		bairelay_neolink_core::bc::xml::LedState {
-			state: ir.into(),
-			light_state: light.into(),
-			..Default::default()
-		}
-	}
-
 	#[test]
 	fn camera_led_values_map_to_mqtt_payloads() {
 		assert_eq!(ir_mode_from_camera("open"), Some(IrMode::On));
@@ -2706,24 +2683,13 @@ mod tests {
 		(mock, cache)
 	}
 
-	fn retained(mock: &bairelay_mqtt::test_support::MockHandle, topic: &str) -> Vec<Vec<u8>> {
-		mock.published()
-			.into_iter()
-			.filter(|(t, _, r)| t == topic && *r)
-			.map(|(_, p, _)| p)
-			.collect()
-	}
-
 	#[tokio::test]
 	async fn publish_led_state_publishes_both_when_both_present() {
 		let (mock, cache) = run_led_state(("open", "close"), caps(true, true)).await;
+		assert_eq!(mock.on("bairelay/cam1/status/ir"), [(b"on".to_vec(), true)]);
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/ir"),
-			vec![b"on".to_vec()]
-		);
-		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/led"),
-			vec![b"off".to_vec()]
+			mock.on("bairelay/cam1/status/led"),
+			[(b"off".to_vec(), true)]
 		);
 		assert_eq!(cache.ir(), Some(IrMode::On));
 		assert_eq!(cache.led(), Some(false));
@@ -2732,10 +2698,10 @@ mod tests {
 	#[tokio::test]
 	async fn publish_led_state_status_led_only_ignores_ir_placeholder() {
 		let (mock, cache) = run_led_state(("close", "close"), caps(true, false)).await;
-		assert!(retained(&mock, "bairelay/cam1/status/ir").is_empty());
+		assert!(mock.on("bairelay/cam1/status/ir").is_empty());
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/led"),
-			vec![b"off".to_vec()]
+			mock.on("bairelay/cam1/status/led"),
+			[(b"off".to_vec(), true)]
 		);
 		assert_eq!((cache.ir(), cache.led()), (None, Some(false)));
 	}
@@ -2744,20 +2710,20 @@ mod tests {
 	async fn publish_led_state_ir_only_ignores_status_led_placeholder() {
 		let (mock, cache) = run_led_state(("auto", "open"), caps(false, true)).await;
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/ir"),
-			vec![b"auto".to_vec()]
+			mock.on("bairelay/cam1/status/ir"),
+			[(b"auto".to_vec(), true)]
 		);
-		assert!(retained(&mock, "bairelay/cam1/status/led").is_empty());
+		assert!(mock.on("bairelay/cam1/status/led").is_empty());
 		assert_eq!((cache.ir(), cache.led()), (Some(IrMode::Auto), None));
 	}
 
 	#[tokio::test]
 	async fn publish_led_state_skips_unknown_values() {
 		let (mock, cache) = run_led_state(("dusk", "open"), caps(true, true)).await;
-		assert!(retained(&mock, "bairelay/cam1/status/ir").is_empty());
+		assert!(mock.on("bairelay/cam1/status/ir").is_empty());
 		assert_eq!(
-			retained(&mock, "bairelay/cam1/status/led"),
-			vec![b"on".to_vec()]
+			mock.on("bairelay/cam1/status/led"),
+			[(b"on".to_vec(), true)]
 		);
 		assert_eq!(cache.ir(), None);
 	}

@@ -512,7 +512,14 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		assert!(mock.count() >= 2, "expected at least 2 publishes");
+		let gone = |cam: &str| {
+			(
+				format!("bairelay/{cam}/status"),
+				b"disconnected".to_vec(),
+				true,
+			)
+		};
+		assert_eq!(mock.published(), [gone("cam-a"), gone("cam-b")]);
 	}
 
 	#[tokio::test]
@@ -662,8 +669,9 @@ mod tests {
 			self.tx.send(Err(error)).unwrap();
 		}
 
-		async fn publish(&self, topic: &str, payload: &str) {
-			let msg = Publish::new(topic, QoS::AtLeastOnce, payload);
+		async fn publish(&self, topic: &str, payload: &str, retain: bool) {
+			let mut msg = Publish::new(topic, QoS::AtLeastOnce, payload);
+			msg.retain = retain;
 			self.tx
 				.send(Ok(Event::Incoming(Packet::Publish(msg))))
 				.unwrap();
@@ -790,12 +798,7 @@ mod tests {
 	async fn event_loop_takes_the_bridge_status_back_until_shutdown() {
 		let rig = LoopRig::spawn();
 		let overwrite = async |payload: &str, retain: bool| {
-			let mut msg = Publish::new("bairelay/status", QoS::AtLeastOnce, payload);
-			msg.retain = retain;
-			rig.tx
-				.send(Ok(Event::Incoming(Packet::Publish(msg))))
-				.unwrap();
-			tokio::time::sleep(Duration::from_millis(10)).await;
+			rig.publish("bairelay/status", payload, retain).await;
 			rig.mock.published()
 		};
 		let online = ("bairelay/status".to_string(), b"online".to_vec(), true);
@@ -870,11 +873,36 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn event_loop_runs_a_live_command_and_ignores_a_retained_one() {
+		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		let rig = LoopRig::spawn();
+		let fake = FakeCameraBuilder::new().build();
+		rig.cam.set_driver_for_test(fake.clone());
+		let topic = "bairelay/cam1/control/reboot";
+
+		rig.publish(topic, "PRESS", true).await;
+		assert_eq!(*fake.calls().reboot.lock().unwrap(), 0);
+		assert!(rig.mock.published().is_empty());
+
+		rig.publish(topic, "PRESS", false).await;
+		assert_eq!(*fake.calls().reboot.lock().unwrap(), 1);
+		let ok = (b"OK".to_vec(), false);
+		assert_eq!(rig.mock.on(topic), std::slice::from_ref(&ok));
+
+		// The new connection brings no retained message, so an empty one clears nothing.
+		rig.tx.send(connack_event()).unwrap();
+		rig.publish(topic, "", false).await;
+		assert_eq!(*fake.calls().reboot.lock().unwrap(), 2);
+		assert_eq!(rig.mock.on(topic), [ok.clone(), ok]);
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn event_loop_names_a_payload_that_it_cannot_read() {
 		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let rig = LoopRig::spawn();
 		let topic = "bairelay/cam1/control/ptz";
-		rig.publish(topic, &format!("stop{}", "x".repeat(100)))
+		rig.publish(topic, &format!("stop{}", "x".repeat(100)), false)
 			.await;
 		let fail = [(topic.to_string(), b"FAIL".to_vec(), false)];
 		assert_eq!(rig.mock.published(), fail);
@@ -882,8 +910,8 @@ mod tests {
 		assert!(logs.text().contains(&shown), "{}", logs.text());
 
 		// The broker sends the reply back to us; the empty payload clears a retained one.
-		rig.publish(topic, "FAIL").await;
-		rig.publish(topic, "").await;
+		rig.publish(topic, "FAIL", false).await;
+		rig.publish(topic, "", false).await;
 		assert_eq!(rig.mock.published(), fail);
 		assert_eq!(logs.text().lines().count(), 1, "{}", logs.text());
 		rig.stop().await;

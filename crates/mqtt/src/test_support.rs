@@ -21,6 +21,15 @@ impl MockHandle {
 		capture_lock(&self.buf).clone()
 	}
 
+	/// `(payload, retained)` of each publish on `topic`, in arrival order.
+	pub fn on(&self, topic: &str) -> Vec<(Vec<u8>, bool)> {
+		self.published()
+			.into_iter()
+			.filter(|(t, _, _)| t == topic)
+			.map(|(_, payload, retained)| (payload, retained))
+			.collect()
+	}
+
 	pub fn published_topics(&self) -> Vec<String> {
 		capture_lock(&self.buf)
 			.iter()

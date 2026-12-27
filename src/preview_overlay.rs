@@ -246,40 +246,25 @@ fn fast_hash(b: &Bytes) -> u64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn sample_jpeg() -> Bytes {
-		gray_jpeg(64, 64)
-	}
-
-	fn gray_jpeg(width: u32, height: u32) -> Bytes {
-		let img = image::RgbImage::from_pixel(width, height, image::Rgb([127, 127, 127]));
-		let mut out = Vec::new();
-		image::DynamicImage::ImageRgb8(img)
-			.write_to(
-				&mut std::io::Cursor::new(&mut out),
-				image::ImageFormat::Jpeg,
-			)
-			.expect("encode sample");
-		Bytes::from(out)
-	}
+	use crate::test_values::fake_jpeg;
 
 	#[test]
 	fn render_live_is_passthrough() {
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let out = render(&src, PreviewState::Live);
 		assert_eq!(out, src);
 	}
 
 	#[test]
 	fn render_nonlive_changes_bytes() {
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let out = render(&src, PreviewState::Connecting);
 		assert_ne!(out, src);
 	}
 
 	#[test]
 	fn render_deterministic_for_same_inputs() {
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let a = render(&src, PreviewState::Sleeping);
 		let b = render(&src, PreviewState::Sleeping);
 		assert_eq!(a, b);
@@ -291,7 +276,7 @@ mod tests {
 		assert_eq!(render(&bogus, PreviewState::Sleeping), bogus);
 		// Wide enough that the caption would show.
 		for (width, height) in [(8193, 16), (240, 8193)] {
-			let src = gray_jpeg(width, height);
+			let src = fake_jpeg(width, height);
 			let unchanged = render(&src, PreviewState::Sleeping) == src;
 			assert!(unchanged, "{width} x {height}");
 		}
@@ -299,7 +284,7 @@ mod tests {
 
 	#[test]
 	fn the_caption_is_no_taller_than_on_a_4k_picture() {
-		let out = render(&gray_jpeg(200, 4320), PreviewState::Connecting);
+		let out = render(&fake_jpeg(200, 4320), PreviewState::Connecting);
 		let img = image::load_from_memory(&out).unwrap().to_luma8();
 		let is_dark = |p: &image::Luma<u8>| p[0] < 40;
 		let rows = img.rows().filter(|row| row.clone().any(is_dark)).count();
@@ -309,7 +294,7 @@ mod tests {
 	#[test]
 	fn cache_serves_repeat_request_from_storage() {
 		let cache = OverlayCache::new();
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let a = cache.render(&src, PreviewState::Sleeping);
 		let b = cache.render(&src, PreviewState::Sleeping);
 		assert_eq!(a, b);
@@ -318,7 +303,7 @@ mod tests {
 	#[test]
 	fn cache_invalidates_on_state_change() {
 		let cache = OverlayCache::new();
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let a = cache.render(&src, PreviewState::Sleeping);
 		let b = cache.render(&src, PreviewState::Connecting);
 		assert_ne!(a, b);
@@ -328,7 +313,7 @@ mod tests {
 	fn overlay_cache_default_equals_new() {
 		let a = OverlayCache::default();
 		let b = OverlayCache::new();
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		assert_eq!(
 			a.render(&src, PreviewState::Sleeping),
 			b.render(&src, PreviewState::Sleeping)
@@ -340,7 +325,7 @@ mod tests {
 		// A 16 x 16 image is smaller than the caption's typical glyph
 		// bounding box at 10 % text-height → exercises the "pixel out of
 		// bounds, skip" branches in both the outline and fill passes.
-		let src = gray_jpeg(16, 16);
+		let src = fake_jpeg(16, 16);
 		let rendered = render(&src, PreviewState::Connecting);
 		assert!(rendered.starts_with(&[0xFF, 0xD8, 0xFF]));
 	}
@@ -349,7 +334,7 @@ mod tests {
 	fn overlay_caption_with_space_character_handles_empty_glyph_bbox() {
 		// No `PreviewState` caption has a space, so this only checks that a second render is the same.
 		let cache = OverlayCache::new();
-		let src = sample_jpeg();
+		let src = fake_jpeg(64, 64);
 		let a = cache.render(&src, PreviewState::Connecting);
 		let b = cache.render(&src, PreviewState::Connecting);
 		assert_eq!(a, b);
