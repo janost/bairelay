@@ -62,7 +62,7 @@ impl StreamProvider for CameraProvider {
 		let guard: WakeLockGuard = handle.wake_lock().acquire(Linger::Viewer);
 
 		let source = handle.stream_source(kind).await?;
-		// Held to the end, so that the prune sweep sees the source in use during the waits.
+		// Held to the end: the stream ends itself after some time without a receiver.
 		let _in_use = source.subscribe();
 		// Covers a cold battery wake and the first keyframe; short on mains power.
 		source
@@ -176,11 +176,7 @@ mod tests {
 		handle.set_driver_for_test(FakeCameraBuilder::new().build());
 		let keyframe_after_1_s = async {
 			tokio::time::sleep(Duration::from_secs(1)).await;
-			assert_eq!(
-				source.subscribers(),
-				1,
-				"the prune sweep must not see it unused"
-			);
+			assert_eq!(source.subscribers(), 1, "a stream without viewers ends");
 			for _ in 0..100 {
 				let iframe = BcMediaIframe {
 					video_type: VideoType::H264,

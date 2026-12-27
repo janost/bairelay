@@ -257,20 +257,21 @@ bairelay takes these commands:
 
 ### Watchdog
 
-A tokio task that runs every 30 seconds. For each camera:
-
-1. If there are stream sources with no subscribers older than `stream_prune_grace_secs` (default 30), drop them. Sources whose reader has exited are dropped on the same sweep. The sweep holds the per-camera create lock until each dropped reader has finished its `stop_video`, so a new SETUP can't overlap it with `start_video`.
-2. If the effective `idle_disconnect` is on (see [Power source](#power-source)), the camera is connected and the wake lock is free with its deadline passed, call `request_disconnect()` to cancel the session. Normally the grace-period task has done that before.
-
-A source whose reader exits (`start_video` failed or timed out, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging.
+A tokio task that runs every 30 seconds. If the effective `idle_disconnect` of a camera is on (see [Power source](#power-source)), the camera is connected and the wake lock is free with its deadline passed, it calls `request_disconnect()` to cancel the session. Normally the grace-period task has done that before.
 
 The watchdog is a safety net, not the primary lifecycle mechanism.
+
+### End of a stream
+
+The reader of a `StreamSource` ends itself when the stream has had no subscriber for `stream_prune_grace_secs`; its 200 ms ticker checks that. Whoever waits for a stream holds a subscription: a SETUP that waits for the first keyframe, and the startup wake. The end of a session stops all its streams, and a stream without video ends as described under [Placeholder streams during gaps](#placeholder-streams-during-gaps).
+
+A source whose reader exits (no subscriber, `start_video` failed or timed out, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging. The new source starts only after the old reader has finished its `stop_video`, else that would stop the new stream.
 
 ### Power source
 
 Each camera has an effective power source: the per-camera `power` setting (`battery` / `mains`), else what the camera reported, else `Unknown`. `run_connected_session` fetches `<Support>` before it sets `Connected` and reads the channel item's `battery` field: `> 0` is battery, `0` is mains, and a missing field falls back to any login ability name containing "battery" (`src/power.rs`). A failed request detects nothing; the session repeats it after 5, 10, 15 and 20 s and then every 30 s until the camera answers, then publishes the HA entities and, on battery, starts the grace period. The result lives on `CameraHandle` for the process lifetime; a later session that detects nothing keeps it. The `Connected` log line carries `power`, `power_from` (`configured` / `detected`), the Support `battery` value or why detection found nothing, the login device type and the session path (TCP or the UDP discovery method). A repeated request that succeeds logs its result in a line of its own, and a detection that contradicts the `power` setting logs one warning.
 
-Defaults for unset fields follow it, resolved through `CameraConfig::effective_*` / `CameraHandle::power`:
+Defaults for unset fields follow it, resolved through `CameraConfig::effective_*`, `Power::timeouts` and `CameraHandle::power`:
 
 | | battery | mains | unknown |
 |---|---|---|---|
@@ -278,6 +279,7 @@ Defaults for unset fields follow it, resolved through `CameraConfig::effective_*
 | `stream_latency_ms` | 1500 | 200 | 1500 |
 | `[cameras.pause] bridge_gaps` | true | false | true |
 | `[cameras.mqtt] preview_update` | 30000 | 2000 | 30000 |
+| `stream_prune_grace_secs` | 10 | 30 | 10 |
 | `start_video` / wait for `Connected` / SDP ready | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
 | battery poller and HA battery entity | yes | no (entity retracted) | no (an entity from before is left alone) |
 | UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
@@ -294,9 +296,8 @@ RTSP client connects
   → relay frames as RTP to client
 
 RTSP client disconnects
-  → stop Baichuan video stream
-  → release wake lock
-  → grace period starts (45 s)
+  → release wake lock, grace period starts (45 s)
+  → no viewer for stream_prune_grace_secs: stop Baichuan video stream
   → no new clients: camera disconnects and sleeps
 ```
 

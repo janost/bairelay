@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -139,6 +139,7 @@ pub struct CameraHandle {
 	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
 	detected_power: Mutex<Power>,
 	stall_budget: Arc<StallBudget>,
+	stream_prune_grace_secs: Option<u64>,
 	/// Only ever `try_lock`: the camera answers a second talk with 422, and the core's retry would
 	/// stop the first clip.
 	talk_lock: tokio::sync::Mutex<()>,
@@ -214,6 +215,7 @@ impl CameraHandle {
 			was_connected: AtomicBool::new(false),
 			detected_power: Mutex::new(Power::Unknown),
 			stall_budget: Arc::new(StallBudget::default()),
+			stream_prune_grace_secs: None,
 			talk_lock: tokio::sync::Mutex::new(()),
 			push_seq: AtomicU64::new(0),
 			camera_ip: std::sync::RwLock::new(None),
@@ -226,6 +228,12 @@ impl CameraHandle {
 	#[must_use]
 	pub fn with_webhook_target(mut self, target: WebhookTarget) -> Self {
 		self.webhook_target = Some(target);
+		self
+	}
+
+	#[must_use]
+	pub fn with_stream_prune_grace(mut self, secs: Option<u64>) -> Self {
+		self.stream_prune_grace_secs = secs;
 		self
 	}
 
@@ -417,6 +425,11 @@ impl CameraHandle {
 	pub fn power(&self) -> Power {
 		self.config
 			.effective_power(*self.detected_power.lock_recover())
+	}
+
+	pub(crate) fn stream_prune_grace(&self) -> Duration {
+		self.stream_prune_grace_secs
+			.map_or(self.power().timeouts().prune_grace, Duration::from_secs)
 	}
 
 	pub fn idle_disconnect(&self) -> bool {
@@ -612,7 +625,7 @@ impl CameraHandle {
 		// Wait for the dead reader: its `stop_video` must not overlap the new `start_video`.
 		let dead = self.stream_sources.write_recover().remove(&kind);
 		if let Some(dead) = dead {
-			tracing::info!(camera = %self.config.name, stream = ?kind, "Replacing a stream source whose reader exited");
+			tracing::debug!(camera = %self.config.name, stream = ?kind, "Replacing a stream source whose reader exited");
 			self.await_stream_source_stop(kind, &dead).await;
 		}
 
@@ -648,6 +661,7 @@ impl CameraHandle {
 				self.config.effective_stream_latency_ms(power).into(),
 			),
 			start_video_timeout: power.timeouts().start_video,
+			idle_grace: self.stream_prune_grace(),
 			stall: (!bridge_gaps).then(|| StallGuard {
 				timeout: crate::stream_source::MEDIA_STALL_TIMEOUT,
 				budget: Arc::clone(&self.stall_budget),
@@ -688,41 +702,13 @@ impl CameraHandle {
 		}
 	}
 
-	/// Also drops sources whose reader has exited. Holds the create lock until the pruned readers
-	/// are gone, so that a new `start_video` cannot overlap their `stop_video`.
-	pub(crate) async fn prune_idle_stream_sources_at(&self, now: Instant, grace: Duration) {
-		let _create_guard = self.stream_source_create_lock.lock().await;
-		let mut pruned = Vec::new();
-		self.stream_sources.write_recover().retain(|&kind, source| {
-			let expired = !source.is_alive() || {
-				let mut marker = source.last_idle_since.lock_recover();
-				if source.subscribers() > 0 {
-					*marker = None;
-					false
-				} else {
-					let since = *marker.get_or_insert(now);
-					now.saturating_duration_since(since) >= grace
-				}
-			};
-			if expired {
-				pruned.push((kind, Arc::clone(source)));
-			}
-			!expired
-		});
-		self.stop_together(pruned).await;
-	}
-
 	/// Waits for the readers: a detached one keeps its `Arc<BcCamera>` and races the next session.
 	async fn stop_all_stream_sources(&self) {
 		// Keeps a SETUP that is past its state check from inserting a source after the drain.
 		let _create_guard = self.stream_source_create_lock.lock().await;
-		let drained = self.stream_sources.write_recover().drain().collect();
-		self.stop_together(drained).await;
-	}
-
-	/// Not one after the other: a silent camera takes 5 s for each.
-	async fn stop_together(&self, sources: Vec<(RtspStreamKind, Arc<StreamSource>)>) {
-		let stops = sources
+		let drained: Vec<_> = self.stream_sources.write_recover().drain().collect();
+		// Not one after the other: a silent camera takes 5 s for each.
+		let stops = drained
 			.iter()
 			.map(|(kind, source)| self.await_stream_source_stop(*kind, source));
 		futures::future::join_all(stops).await;
@@ -1600,17 +1586,6 @@ impl CameraHandle {
 		self.stream_sources.read_recover().contains_key(&kind)
 	}
 
-	pub(crate) fn subscribe_stream_for_test(
-		&self,
-		kind: RtspStreamKind,
-	) -> tokio::sync::broadcast::Receiver<bairelay_rtsp::provider::Frame> {
-		let guard = self.stream_sources.read_recover();
-		guard
-			.get(&kind)
-			.expect("stream source present for test")
-			.subscribe_for_test()
-	}
-
 	/// `bc_camera_concrete` stays `None`, so `stream_source` cannot start a stream.
 	pub(crate) fn set_driver_for_test(&self, driver: Arc<dyn CameraDriver>) {
 		*self.bc_camera.write_recover() = Some(driver);
@@ -2480,12 +2455,34 @@ mod tests {
 		assert!(Arc::ptr_eq(&got, &source));
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn a_stream_without_viewers_ends_after_the_grace_of_its_camera() {
+		use bairelay_neolink_core::bc::model::MSG_ID_VIDEO;
+		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
+
+		let mut config = crate::config::test_helpers::minimal_camera_config("cam");
+		config.power = Some(crate::config::PowerSource::Battery);
+		let handle = CameraHandle::new(config, CancellationToken::new(), None);
+		let connection = MockConnection::new().expect_msg(MSG_ID_VIDEO).reply_none();
+		let camera = BcCamera::from_mock_connection(connection.build().await).await;
+		let camera = Arc::new(camera);
+		*handle.bc_camera_concrete.write_recover() = Some(Arc::clone(&camera));
+		handle.set_driver_for_test(camera);
+
+		let source = handle.stream_source(RtspStreamKind::Main).await.unwrap();
+		tokio::time::sleep(Duration::from_secs(9)).await;
+		assert!(source.is_alive());
+		tokio::time::sleep(Duration::from_secs(2)).await;
+		assert!(!source.is_alive());
+	}
+
 	/// The call fails only because the fake has no concrete `BcCamera`.
 	#[tokio::test]
 	async fn stream_source_replaces_a_dead_source() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use crate::stream_source::StreamSource;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use tokio::sync::broadcast::error::TryRecvError;
 
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("cam-dead"),
@@ -2494,6 +2491,7 @@ mod tests {
 		));
 		handle.set_driver_for_test(FakeCameraBuilder::new().build());
 		let dead = StreamSource::start_inert_for_test();
+		let mut frames = dead.subscribe();
 		dead.stop();
 		handle.insert_stream_source_for_test(RtspStreamKind::Main, dead);
 
@@ -2507,6 +2505,9 @@ mod tests {
 			"got {err:?}"
 		);
 		assert!(!handle.has_stream_source_for_test(RtspStreamKind::Main));
+		// The reader drops its sender when it exits.
+		let frames = frames.try_recv();
+		assert!(matches!(frames, Err(TryRecvError::Closed)), "{frames:?}");
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -4106,90 +4107,5 @@ mod tests {
 			true,
 		);
 		assert_eq!(mock.published(), [connection]);
-	}
-}
-
-#[cfg(test)]
-mod prune_grace_tests {
-	use super::*;
-	use crate::config::test_helpers::minimal_camera_config;
-	use crate::stream_source::StreamSource;
-	use bairelay_rtsp::url::StreamKind;
-	use std::time::{Duration, Instant};
-
-	const GRACE: Duration = Duration::from_secs(60);
-
-	fn new_handle() -> Arc<CameraHandle> {
-		let config = minimal_camera_config("prune-test-cam");
-		let cancel = CancellationToken::new();
-		Arc::new(CameraHandle::new(config, cancel, None))
-	}
-
-	fn insert_inert_source(handle: &CameraHandle, kind: StreamKind) -> Arc<StreamSource> {
-		let source = StreamSource::start_inert_for_test();
-		handle.insert_stream_source_for_test(kind, Arc::clone(&source));
-		source
-	}
-
-	#[tokio::test]
-	async fn prune_with_zero_grace_drops_idle_source_on_first_sweep() {
-		let handle = new_handle();
-		let source = insert_inert_source(&handle, StreamKind::Main);
-		let rx = source.subscribe_for_test();
-		drop(rx);
-
-		handle
-			.prune_idle_stream_sources_at(Instant::now(), Duration::ZERO)
-			.await;
-		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
-	}
-
-	/// The channel closes when the reader drops its sender, so `Closed` proves that it has exited.
-	#[tokio::test]
-	async fn prune_drops_a_dead_source_and_awaits_its_reader() {
-		let handle = new_handle();
-		let source = insert_inert_source(&handle, StreamKind::Main);
-		let mut rx = source.subscribe_for_test();
-		source.stop();
-
-		handle
-			.prune_idle_stream_sources_at(Instant::now(), GRACE)
-			.await;
-		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
-		assert!(matches!(
-			rx.try_recv(),
-			Err(tokio::sync::broadcast::error::TryRecvError::Closed)
-		));
-	}
-
-	#[tokio::test]
-	async fn prune_resets_idle_marker_on_new_subscriber() {
-		let handle = new_handle();
-		let source = insert_inert_source(&handle, StreamKind::Main);
-		let rx = source.subscribe_for_test();
-		drop(rx);
-
-		let t0 = Instant::now();
-		handle.prune_idle_stream_sources_at(t0, GRACE).await;
-
-		let rx2 = handle.subscribe_stream_for_test(StreamKind::Main);
-
-		handle
-			.prune_idle_stream_sources_at(t0 + Duration::from_secs(30), GRACE)
-			.await;
-		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-
-		// The grace starts again here, not at `t0`.
-		drop(rx2);
-		let t1 = t0 + Duration::from_secs(30);
-		handle.prune_idle_stream_sources_at(t1, GRACE).await;
-		handle
-			.prune_idle_stream_sources_at(t1 + Duration::from_secs(59), GRACE)
-			.await;
-		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-		handle
-			.prune_idle_stream_sources_at(t1 + Duration::from_secs(61), GRACE)
-			.await;
-		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
 	}
 }

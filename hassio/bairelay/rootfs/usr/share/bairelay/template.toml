@@ -25,8 +25,11 @@ bind = "0.0.0.0"
 # tls_client_auth = "none"   # none | request | require
 # tls_client_ca = "/path/to/ca.pem"   # required when client_auth != none
 
-# Grace window before idle StreamSources are pruned. 0 disables.
-# stream_prune_grace_secs = 30
+# Seconds that the camera goes on streaming after the last viewer has
+# left, so that a quick reconnect needs no new stream start. Unset, the
+# power source decides: 30 for mains, else 10. With 0 the stream can end
+# between two requests of one player, which then waits for a new one.
+# stream_prune_grace_secs = 10
 
 # Directory that MQTT control/talk WAV paths must lie under (absolute,
 # must exist; HA's /config is /homeassistant here). Unset, MQTT talk is refused.

@@ -81,6 +81,9 @@ async fn warm_one(
 		}
 	};
 
+	// Without a receiver the stream could end before a slow camera sends its first keyframe.
+	let _in_use = source.subscribe();
+
 	let start = tokio::time::Instant::now();
 	while !source.last_frame().has_video() {
 		if !source.is_alive() {
@@ -186,13 +189,15 @@ mod tests {
 		for (stream_ends, gives_up_after_secs) in [(false, 15), (true, 1)] {
 			let (handle, source) = silent_camera();
 			handle.set_driver_for_test(driver());
-			if stream_ends {
-				tokio::spawn(async move {
-					tokio::time::sleep(Duration::from_secs(1)).await;
+			let after_1_s = async {
+				tokio::time::sleep(Duration::from_secs(1)).await;
+				assert_eq!(source.subscribers(), 1, "a stream without viewers ends");
+				if stream_ends {
 					source.stop();
-				});
-			}
-			let took = seconds_to_warm(&handle, CancellationToken::new()).await;
+				}
+			};
+			let warm = seconds_to_warm(&handle, CancellationToken::new());
+			let (took, ()) = tokio::join!(warm, after_1_s);
 			assert_eq!(took, gives_up_after_secs);
 		}
 	}

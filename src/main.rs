@@ -123,7 +123,6 @@ async fn async_main() -> Result<()> {
 
 	let rtsp_bind_addr = config.bind_addr;
 	let rtsp_bind_port = config.bind_port;
-	let stream_prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
 	let rtsp_users = build_rtsp_users(&config);
 
 	let tls_bind_port = config
@@ -233,7 +232,7 @@ async fn async_main() -> Result<()> {
 
 	let mut sup = bairelay::supervisor::Supervisor::new(token.clone());
 
-	let watchdog = Watchdog::new(Duration::from_secs(30), stream_prune_grace, token.clone());
+	let watchdog = Watchdog::new(Duration::from_secs(30), token.clone());
 	let cameras_ref = orchestrator.cameras_arc();
 	sup.spawn("watchdog", move |_cancel| async move {
 		watchdog.run(cameras_ref).await;

@@ -2,7 +2,7 @@
 //! [`Frame`]s and broadcast to every RTSP session.
 
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
@@ -48,6 +48,8 @@ pub struct SourceTuning {
 	/// Pacer startup buffer; zero disables pacing.
 	pub stream_latency: Duration,
 	pub start_video_timeout: Duration,
+	/// Time without a subscriber after which the reader ends itself.
+	pub idle_grace: Duration,
 	pub stall: Option<StallGuard>,
 }
 
@@ -145,8 +147,6 @@ pub struct StreamSource {
 	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's
 	// `stop_video`. `Drop` only cancels.
 	task: Mutex<Option<JoinHandle<()>>>,
-	/// When the prune sweep first saw no subscribers; `None` while there are any.
-	pub(crate) last_idle_since: Mutex<Option<Instant>>,
 	gap_state: Arc<Mutex<GapState>>,
 }
 
@@ -193,7 +193,6 @@ impl StreamSourceParts {
 			audio_deadline: std::sync::OnceLock::new(),
 			cancel: self.cancel,
 			task: Mutex::new(Some(task)),
-			last_idle_since: Mutex::new(None),
 			gap_state: self.gap_state,
 		})
 	}
@@ -220,6 +219,7 @@ struct ReaderTaskArgs {
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
 	last_emit_wallclock_at: Arc<Mutex<Option<tokio::time::Instant>>>,
 	start_video_timeout: Duration,
+	idle_grace: Duration,
 	stall: Option<StallGuard>,
 }
 
@@ -308,6 +308,7 @@ impl StreamSource {
 			gap_threshold,
 			stream_latency,
 			start_video_timeout,
+			idle_grace,
 			stall,
 		} = tuning;
 		let parts = StreamSourceParts::new(&camera_name, kind);
@@ -335,6 +336,7 @@ impl StreamSource {
 			last_emitted_pts_90khz: Arc::clone(&parts.last_emitted_pts_90khz),
 			last_emit_wallclock_at: Arc::clone(&parts.last_emit_wallclock_at),
 			start_video_timeout,
+			idle_grace,
 			stall,
 		};
 		// No parent: the viewer that opens the stream would be named on its lines to the end.
@@ -375,6 +377,7 @@ impl StreamSource {
 			last_live_frame_at: Arc::clone(&parts.last_live_frame_at),
 			last_emitted_pts_90khz: Arc::clone(&parts.last_emitted_pts_90khz),
 			last_emit_wallclock_at: Arc::clone(&parts.last_emit_wallclock_at),
+			idle_grace: Duration::MAX,
 			stall: None,
 		};
 		let stop_on_exit = parts.cancel.clone().drop_guard();
@@ -444,10 +447,6 @@ impl StreamSource {
 		Arc::clone(&self.last_frame)
 	}
 
-	pub fn subscribers(&self) -> usize {
-		self.tx.upgrade().map_or(0, |tx| tx.receiver_count())
-	}
-
 	pub fn gap_state(&self) -> GapState {
 		*lock_recover(&self.gap_state)
 	}
@@ -492,8 +491,8 @@ impl StreamSource {
 		Self::start_fed_for_test(gap_threshold).0
 	}
 
-	pub(crate) fn subscribe_for_test(&self) -> broadcast::Receiver<Frame> {
-		self.subscribe()
+	pub(crate) fn subscribers(&self) -> usize {
+		self.tx.upgrade().map_or(0, |tx| tx.receiver_count())
 	}
 
 	pub(crate) fn set_sdp_params_for_test(&self, params: SdpParams) {
@@ -825,6 +824,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 		last_emitted_pts_90khz,
 		last_emit_wallclock_at,
 		start_video_timeout,
+		idle_grace,
 		stall,
 	} = args;
 	// Marks the source dead on every exit, so that `CameraHandle::stream_source` replaces it.
@@ -872,6 +872,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 		last_live_frame_at,
 		last_emitted_pts_90khz,
 		last_emit_wallclock_at,
+		idle_grace,
 		stall,
 	};
 	// Own task, so that a panic in the translator still reaches `stop_video` below.
@@ -927,6 +928,7 @@ struct TranslatorLoopArgs {
 	last_live_frame_at: Arc<Mutex<tokio::time::Instant>>,
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
 	last_emit_wallclock_at: Arc<Mutex<Option<tokio::time::Instant>>>,
+	idle_grace: Duration,
 	stall: Option<StallGuard>,
 }
 
@@ -974,6 +976,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 		last_live_frame_at,
 		last_emitted_pts_90khz,
 		last_emit_wallclock_at,
+		idle_grace,
 		stall,
 	} = args;
 
@@ -984,6 +987,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 	// Not from source creation: `start_video` may have taken most of its timeout.
 	let loop_started = tokio::time::Instant::now();
 	let mut stall_cap_logged = false;
+	let mut idle_since = None;
 
 	loop {
 		tokio::select! {
@@ -993,6 +997,15 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 				break;
 			}
 			_ = gap_ticker.tick() => {
+				if tx.receiver_count() > 0 {
+					idle_since = None;
+				} else if idle_since.get_or_insert_with(tokio::time::Instant::now).elapsed()
+					>= idle_grace
+				{
+					tracing::debug!(camera = %camera_name, stream = ?core_kind,
+						"no viewer for {}s; ending the stream", idle_grace.as_secs());
+					break;
+				}
 				check_gap_and_update_state(&last_live_frame_at, &gap_state, gap_threshold);
 				// Replays do not go through the pacer and would overtake the frames in it.
 				if video_pace_tx.as_ref().is_none_or(VideoPaceQueue::is_empty) {
@@ -1994,7 +2007,7 @@ mod tests {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
 		src.last_frame()
 			.replace_video(fake_burst_with_pts_90khz(7_500_000));
-		let mut rx = src.subscribe_for_test();
+		let mut rx = src.subscribe();
 		// The age of the source must not show in the PTS.
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
@@ -2743,6 +2756,7 @@ mod tests {
 			last_live_frame_at: Arc::new(Mutex::new(tokio::time::Instant::now())),
 			last_emitted_pts_90khz: Arc::new(Mutex::new(None)),
 			last_emit_wallclock_at: Arc::new(Mutex::new(None)),
+			idle_grace: Duration::MAX,
 			stall: None,
 		}
 	}
@@ -2841,6 +2855,29 @@ mod tests {
 		// The first restart, ~30 s in, leaves the window at ~90 s.
 		tokio::time::sleep(StallBudget::WINDOW).await;
 		assert!(capped.is_finished(), "ends once the cap frees up");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stream_ends_when_nobody_has_watched_for_the_grace() {
+		let (mut args, viewer) = translator();
+		args.idle_grace = Duration::from_secs(10);
+		let tx = args.tx.clone();
+		let reader = tokio::spawn(async move {
+			let queue = std::collections::VecDeque::new();
+			drive_translator_loop(args, &mut ScriptedSource { queue }).await;
+		});
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		assert!(!reader.is_finished(), "it has a viewer");
+
+		drop(viewer);
+		tokio::time::sleep(Duration::from_secs(9)).await;
+		let next_viewer = tx.subscribe();
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		drop(next_viewer);
+		tokio::time::sleep(Duration::from_secs(9)).await;
+		assert!(!reader.is_finished(), "the grace starts again");
+		tokio::time::sleep(Duration::from_millis(1_500)).await;
+		assert!(reader.is_finished());
 	}
 
 	#[tokio::test]

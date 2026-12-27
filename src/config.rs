@@ -127,9 +127,10 @@ pub struct Config {
 	#[serde(default)]
 	pub tokio_console: Option<bool>,
 
-	/// Seconds an idle `StreamSource` is kept for a quick reconnect; the watchdog checks every 30 s.
-	#[serde(default = "default_prune_grace_secs")]
-	pub stream_prune_grace_secs: u64,
+	/// Seconds that a stream without viewers goes on, for a quick reconnect. Unset, the power source
+	/// decides, see [`PowerTimeouts::prune_grace`].
+	#[serde(default)]
+	pub stream_prune_grace_secs: Option<u64>,
 
 	/// Reolink account for all cameras with `discovery = "cloud"`.
 	#[serde(default)]
@@ -165,7 +166,7 @@ impl Default for Config {
 			push_listener: None,
 			webhook: None,
 			tokio_console: None,
-			stream_prune_grace_secs: default_prune_grace_secs(),
+			stream_prune_grace_secs: None,
 			cloud_account: None,
 			cloud_password: None,
 			cloud_auth: None,
@@ -578,11 +579,13 @@ impl Power {
 				start_video: std::time::Duration::from_secs(10),
 				wait_connected: std::time::Duration::from_secs(10),
 				sdp_ready: std::time::Duration::from_secs(5),
+				prune_grace: std::time::Duration::from_secs(30),
 			},
 			Power::Battery | Power::Unknown => PowerTimeouts {
 				start_video: std::time::Duration::from_secs(30),
 				wait_connected: std::time::Duration::from_secs(30),
 				sdp_ready: std::time::Duration::from_secs(15),
+				prune_grace: std::time::Duration::from_secs(10),
 			},
 		}
 	}
@@ -595,6 +598,8 @@ pub struct PowerTimeouts {
 	pub wait_connected: std::time::Duration,
 	/// A SETUP waits this long for the SDP parameters of the first keyframe.
 	pub sdp_ready: std::time::Duration,
+	/// Default of `stream_prune_grace_secs`: on battery each second of video costs.
+	pub prune_grace: std::time::Duration,
 }
 
 impl CameraConfig {
@@ -754,10 +759,6 @@ fn default_gap_threshold() -> f64 {
 	// An Argus sends each GOP as a burst, with gaps of 700-1400 ms: 1 s fired in normal operation and
 	// made timestamps jump back.
 	3.0
-}
-
-const fn default_prune_grace_secs() -> u64 {
-	30
 }
 
 /// Covers the bursts and gaps of an Argus.

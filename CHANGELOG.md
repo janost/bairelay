@@ -31,6 +31,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mains with an `address`: after TCP, the `uid` is searched on the local network only, and a camera found there is asked over TCP again. So a camera with a new IP address is found, and a down PoE camera never lands on the Reolink relay; a `cloud` camera uses TCP only. Before the first detection only an explicit `power = "mains"` counts.
 - without gap bridging, a stream with no video for 30 s is ended so clients reconnect, at most 3 times a minute per camera.
 - a battery camera without a `uid` cannot be woken once it sleeps: the `Connection failed` line says so, and so do the README and the sample config
+- the camera stops streaming 10 s after the last viewer has left, or 30 s on mains power; it went on for 30 to 60 s. `stream_prune_grace_secs` sets another time, which is now exact
 - the `Connected` log line carries `power`, `power_from`, the Support `battery` value or why detection found nothing, `device_type` and the session `path`.
 
 ### Home Assistant and MQTT

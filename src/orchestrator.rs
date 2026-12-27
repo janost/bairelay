@@ -67,7 +67,8 @@ impl Orchestrator {
 					mqtt_client.clone(),
 					topic_prefix.clone(),
 					bcmedia_dump.clone(),
-				);
+				)
+				.with_stream_prune_grace(config.stream_prune_grace_secs);
 				if let Some(ref target) = webhook_target {
 					handle = handle.with_webhook_target(target.clone());
 				}
@@ -251,6 +252,26 @@ mod tests {
 			for cam in orch.cameras() {
 				assert_eq!(cam.webhook_target().is_some(), want, "{webhook:?}");
 			}
+		}
+	}
+
+	#[test]
+	fn an_unused_stream_ends_after_the_setting_or_by_power() {
+		use crate::config::PowerSource::{Auto, Battery, Mains};
+		for (setting, power, secs) in [
+			(None, Battery, 10),
+			(None, Mains, 30),
+			(None, Auto, 10),
+			(Some(0), Mains, 0),
+			(Some(60), Battery, 60),
+		] {
+			let mut cfg = two_camera_config();
+			cfg.stream_prune_grace_secs = setting;
+			cfg.cameras[0].power = Some(power);
+			let name = cfg.cameras[0].name.clone();
+			let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+			let grace = orch.get_camera(&name).unwrap().stream_prune_grace();
+			assert_eq!(grace.as_secs(), secs, "{setting:?} {power:?}");
 		}
 	}
 
