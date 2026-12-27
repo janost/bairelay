@@ -111,7 +111,7 @@ pub struct BcCameraOpt {
 	pub addrs: Vec<IpAddr>,
 	/// The UID of the camera
 	pub uid: Option<String>,
-	/// Extra port to try; the known BC ports are always tried
+	/// Replaces the standard port over TCP; over UDP the standard ports are tried too
 	pub port: Option<u16>,
 	/// Protocol decides if UDP/TCP are used for the camera
 	pub protocol: ConnectionProtocol,
@@ -226,23 +226,10 @@ pub(crate) type RegFactory = std::sync::Arc<
 		+ Sync,
 >;
 
-/// Each address at `port` and at the standard 9000.
+/// Each address at `port`, or else at the standard 9000.
 pub(crate) fn pick_tcp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<SocketAddr> {
-	let mut sockets = Vec::new();
-	match port {
-		Some(9000) | None => {
-			for addr in addrs.iter() {
-				sockets.push(SocketAddr::new(*addr, 9000));
-			}
-		}
-		Some(n) => {
-			for addr in addrs.iter() {
-				sockets.push(SocketAddr::new(*addr, n));
-				sockets.push(SocketAddr::new(*addr, 9000));
-			}
-		}
-	}
-	sockets
+	let port = port.unwrap_or(9000);
+	addrs.iter().map(|a| SocketAddr::new(*a, port)).collect()
 }
 
 /// Each address at `port` and at the standard 2018 and 2015.
@@ -1081,25 +1068,13 @@ mod pick_sockets_tests {
 		);
 	}
 
+	/// Behind one router another camera can answer on 9000.
 	#[test]
-	fn tcp_explicit_9000_is_same_as_none() {
-		let addrs = [v4("10.0.0.1")];
+	fn tcp_tries_only_the_given_port() {
+		let addr = v4("10.0.0.5");
 		assert_eq!(
-			pick_tcp_sockets(&addrs, Some(9000)),
-			pick_tcp_sockets(&addrs, None),
-		);
-	}
-
-	#[test]
-	fn tcp_non_standard_port_falls_back_to_9000() {
-		let addrs = [v4("10.0.0.5")];
-		let out = pick_tcp_sockets(&addrs, Some(9500));
-		assert_eq!(
-			out,
-			vec![
-				SocketAddr::new(addrs[0], 9500),
-				SocketAddr::new(addrs[0], 9000),
-			]
+			pick_tcp_sockets(&[addr], Some(9500)),
+			vec![SocketAddr::new(addr, 9500)]
 		);
 	}
 
