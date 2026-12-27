@@ -186,8 +186,7 @@ impl EventWakeHold {
 	}
 
 	fn motion_stop(&mut self) {
-		self.motion_until = None;
-		if self.guard.is_some() {
+		if self.motion_until.take().is_some() {
 			self.release_at = Some(tokio::time::Instant::now() + self.hold);
 		}
 	}
@@ -346,7 +345,16 @@ pub async fn motion_listener(
 	};
 
 	loop {
-		let mut motion_data = match bc_camera.listen_on_motion().await {
+		let Some(subscribed) = cancellable(
+			&cancel,
+			Duration::from_secs(10),
+			bc_camera.listen_on_motion(),
+		)
+		.await
+		else {
+			return;
+		};
+		let mut motion_data = match subscribed.unwrap_or_else(|e| Err(e.into())) {
 			Ok(md) => md,
 			Err(e @ CoreError::MissingAbility { .. }) => {
 				// Retrying can't grant the ability.
@@ -420,6 +428,50 @@ pub async fn motion_listener(
 	}
 }
 
+/// Often enough for a battery camera that refuses for its first seconds and may sleep again before
+/// one long interval has passed.
+const EARLY_POLL: Duration = Duration::from_secs(5);
+const EARLY_POLLS: u32 = 4;
+
+/// Up to [`EARLY_POLLS`] polls [`EARLY_POLL`] apart until the first answer, then one per `interval`.
+struct PollTimer {
+	interval: Duration,
+	early_polls: u32,
+	ticker: tokio::time::Interval,
+}
+
+impl PollTimer {
+	fn new(interval: Duration) -> Self {
+		Self {
+			interval,
+			early_polls: EARLY_POLLS,
+			ticker: Self::ticker(interval.min(EARLY_POLL)),
+		}
+	}
+
+	fn ticker(period: Duration) -> tokio::time::Interval {
+		let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+		// Burst would fire the ticks missed during a 10 s timeout back to back and complete the
+		// refusal streak within milliseconds.
+		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+		ticker
+	}
+
+	async fn tick(&mut self) {
+		self.ticker.tick().await;
+	}
+
+	fn polled(&mut self, answered: bool) {
+		self.early_polls = match answered {
+			true => 0,
+			false => self.early_polls.saturating_sub(1),
+		};
+		if self.early_polls == 0 && self.ticker.period() != self.interval {
+			self.ticker = Self::ticker(self.interval);
+		}
+	}
+}
+
 /// A garbled 200 reply raises `UnintelligibleReply` too, so a single refusal proves nothing.
 pub(crate) const BATTERY_MAX_UNSUPPORTED: u32 = 3;
 
@@ -474,25 +526,20 @@ pub async fn battery_poller(
 	battery_unsupported: Option<Arc<AtomicBool>>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-	// Burst would fire the ticks missed during a 10 s timeout back to back and complete the refusal
-	// streak within milliseconds.
-	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// Skip the tick at session start, when a just-woken camera is least likely to answer.
-	ticker.tick().await;
-
+	let mut timer = PollTimer::new(Duration::from_millis(interval_ms));
 	let mut consecutive_unsupported: u32 = 0;
 	let mut ever_succeeded = false;
 
 	loop {
 		tokio::select! {
 			_ = cancel.cancelled() => break,
-			_ = ticker.tick() => {
+			_ = timer.tick() => {
 				let Some(tick) =
 					cancellable(&cancel, BATTERY_INFO_TIMEOUT, bc_camera.battery_info()).await
 				else {
 					break;
 				};
+				timer.polled(matches!(tick, Ok(Ok(_))));
 
 				let outcome = classify_battery_tick(&tick);
 				let (next, streak_tripped) = advance_battery_counter(
@@ -626,19 +673,17 @@ pub async fn floodlight_poller(
 	status_cache: Arc<StatusCache>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-	// As in `battery_poller`.
-	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	ticker.tick().await;
+	let mut timer = PollTimer::new(Duration::from_millis(interval_ms));
 
 	loop {
 		tokio::select! {
 			_ = cancel.cancelled() => break,
-			_ = ticker.tick() => {
+			_ = timer.tick() => {
 				let request = bc_camera.is_floodlight_tasks_enabled();
 				let Some(result) = cancellable(&cancel, Duration::from_secs(10), request).await else {
 					break;
 				};
+				timer.polled(matches!(result, Ok(Ok(_))));
 				match result {
 					Ok(Ok(enabled)) => {
 						tracing::debug!(camera = %camera_name, enabled, "Floodlight tasks");
@@ -1126,9 +1171,15 @@ pub async fn publish_led_state(
 	topic_prefix: String,
 	status_cache: Arc<StatusCache>,
 	caps: CameraCapabilities,
+	cancel: CancellationToken,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	match tokio::time::timeout(Duration::from_secs(10), bc_camera.get_ledstate()).await {
+	let Some(result) =
+		cancellable(&cancel, Duration::from_secs(10), bc_camera.get_ledstate()).await
+	else {
+		return;
+	};
+	match result {
 		Ok(Ok(led)) => {
 			tracing::debug!(
 				camera = %camera_name, ir = %led.state, status_led = %led.light_state,
@@ -1917,10 +1968,16 @@ mod tests {
 		assert!(rig.rows("motion").is_empty());
 		assert_eq!(rig.wake_lock.count(), 1, "press must acquire the wake lock");
 
-		tokio::time::sleep(Duration::from_secs(29)).await;
+		tokio::time::sleep(Duration::from_secs(15)).await;
+		rig.send(MotionStatus::Stop, None, false).await;
+		tokio::time::sleep(Duration::from_secs(14)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "held through the hold window");
 		tokio::time::sleep(Duration::from_secs(2)).await;
-		assert_eq!(rig.wake_lock.count(), 0, "released after the hold");
+		assert_eq!(
+			rig.wake_lock.count(),
+			0,
+			"a Stop without motion does not extend the hold"
+		);
 		rig.stop().await;
 	}
 
@@ -2175,6 +2232,39 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn motion_listener_subscribes_again_when_no_answer_comes() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let cancel = CancellationToken::new();
+		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+		let task = tokio::spawn(motion_listener(
+			"cam1".to_string(),
+			FakeCameraBuilder::new()
+				.with_motion_stream_pending()
+				.build(),
+			mqtt,
+			"bairelay".to_string(),
+			WakeLockCounter::new(),
+			cancel.clone(),
+			Duration::from_secs(30),
+			empty_cache(),
+			CameraCapabilities::default(),
+			None,
+		));
+		// Subscribes at 0, 11 and 23 s, each for 10 s. The third is in flight.
+		tokio::time::sleep(Duration::from_secs(25)).await;
+		let text = logs.text();
+		assert_eq!(
+			text.matches("Failed to start motion listener").count(),
+			2,
+			"{text}"
+		);
+		let cancelled = tokio::time::Instant::now();
+		cancel.cancel();
+		task.await.unwrap();
+		assert_eq!(cancelled.elapsed(), Duration::ZERO);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn motion_listener_returns_on_missing_ability() {
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream_error(|| {
@@ -2351,7 +2441,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn pollers_abandon_a_request_in_flight_on_cancel() {
+	async fn session_tasks_abandon_a_request_in_flight_on_cancel() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 		let cancel = CancellationToken::new();
@@ -2364,12 +2454,14 @@ mod tests {
 			.with_snapshot_pending()
 			.with_battery_info_pending()
 			.with_is_floodlight_tasks_enabled_pending()
+			.with_pirstate_pending()
+			.with_ledstate_pending()
 			.build();
 		handle.set_driver_for_test(Arc::clone(&fake) as Arc<dyn CameraDriver>);
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 		let name = || "cam1".to_string();
 		let prefix = || "bairelay".to_string();
-		let pollers = [
+		let tasks = [
 			(
 				"preview",
 				tokio::spawn(preview_poller(
@@ -2400,12 +2492,35 @@ mod tests {
 				"floodlight",
 				tokio::spawn(floodlight_poller(
 					name(),
-					fake,
-					mqtt,
+					Arc::clone(&fake) as Arc<dyn CameraDriver>,
+					mqtt.clone(),
 					prefix(),
 					10,
 					cancel.clone(),
 					empty_cache(),
+				)),
+			),
+			(
+				"PIR",
+				tokio::spawn(publish_pir_state(
+					name(),
+					Arc::clone(&fake) as Arc<dyn CameraDriver>,
+					mqtt.clone(),
+					prefix(),
+					empty_cache(),
+					cancel.clone(),
+				)),
+			),
+			(
+				"LED",
+				tokio::spawn(publish_led_state(
+					name(),
+					fake,
+					mqtt,
+					prefix(),
+					empty_cache(),
+					caps(true, true),
+					cancel.clone(),
 				)),
 			),
 		];
@@ -2413,9 +2528,9 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
-		for (poller, task) in pollers {
+		for (name, task) in tasks {
 			task.await.unwrap();
-			assert_eq!(cancelled.elapsed(), Duration::ZERO, "{poller}");
+			assert_eq!(cancelled.elapsed(), Duration::ZERO, "{name}");
 		}
 	}
 
@@ -2472,6 +2587,7 @@ mod tests {
 				"bairelay".into(),
 				Arc::clone(&cache),
 				hardware,
+				CancellationToken::new(),
 			)
 			.await;
 			for (topic, want) in [("ir", ir), ("led", led)] {
@@ -2481,23 +2597,6 @@ mod tests {
 			}
 			assert_eq!((cache.ir(), cache.led()), cached, "{reply:?}");
 		}
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn publish_led_state_timeout_branch() {
-		let fake = FakeCameraBuilder::new().with_ledstate_pending().build();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let task = tokio::spawn(publish_led_state(
-			"cam1".into(),
-			fake,
-			mqtt,
-			"bairelay".into(),
-			empty_cache(),
-			caps(true, true),
-		));
-		tokio::time::advance(Duration::from_secs(11)).await;
-		let _ = task.await;
-		assert!(mock.published().is_empty());
 	}
 
 	fn ha_cfg_sample() -> bairelay_neolink_core::bc::xml::HaCfg {

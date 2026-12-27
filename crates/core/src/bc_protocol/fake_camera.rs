@@ -114,6 +114,7 @@ struct FakeState {
 	/// One [`MotionData`] per `listen_on_motion` call, in order.
 	motion_stream: Mutex<VecDeque<MotionData>>,
 	floodlight_stream: Mutex<Option<Receiver<FloodlightStatusList>>>,
+	motion_stream_pending: bool,
 	motion_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
 	floodlight_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
 	calls: FakeCalls,
@@ -209,6 +210,12 @@ impl FakeCameraBuilder {
 		F: Fn() -> Error + Send + Sync + 'static,
 	{
 		self.state.motion_stream_error = Some(Box::new(f));
+		self
+	}
+
+	/// `listen_on_motion` never returns.
+	pub fn with_motion_stream_pending(mut self) -> Self {
+		self.state.motion_stream_pending = true;
 		self
 	}
 
@@ -470,6 +477,10 @@ fn unset(method: &'static str) -> ! {
 #[async_trait]
 impl CameraDriver for FakeCamera {
 	async fn listen_on_motion(&self) -> Result<MotionData> {
+		if self.inner.motion_stream_pending {
+			std::future::pending::<()>().await;
+			unreachable!()
+		}
 		if let Some(f) = self.inner.motion_stream_error.as_ref() {
 			return Err(f());
 		}

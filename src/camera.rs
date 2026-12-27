@@ -921,7 +921,9 @@ impl CameraHandle {
 		);
 		self.probe_capabilities(&*driver, &support, device_type.as_deref(), &session)
 			.await;
-		Arc::clone(&self).publish_led_state(driver).await;
+		Arc::clone(&self)
+			.publish_led_state(driver, session.clone())
+			.await;
 		if !watched && self.idle_disconnect() {
 			self.watch_grace_period(session).await;
 		}
@@ -1083,7 +1085,9 @@ impl CameraHandle {
 				));
 			}
 			// Spawned, so that a silent camera does not hold up the grace-period task.
-			tasks.spawn(Arc::clone(self).publish_led_state(Arc::clone(driver)));
+			tasks.spawn(
+				Arc::clone(self).publish_led_state(Arc::clone(driver), session_cancel.clone()),
+			);
 		}
 
 		if self.idle_disconnect() {
@@ -1093,7 +1097,11 @@ impl CameraHandle {
 		tasks
 	}
 
-	async fn publish_led_state(self: Arc<Self>, driver: Arc<dyn CameraDriver>) {
+	async fn publish_led_state(
+		self: Arc<Self>,
+		driver: Arc<dyn CameraDriver>,
+		session: CancellationToken,
+	) {
 		let Some(ref mqtt) = self.mqtt_client else {
 			return;
 		};
@@ -1107,6 +1115,7 @@ impl CameraHandle {
 				self.topic_prefix.clone(),
 				self.status_cache(),
 				caps,
+				session,
 			)
 			.await;
 		}
@@ -2201,6 +2210,142 @@ mod tests {
 				.iter()
 				.any(|(t, p, _)| t.ends_with("status/battery_level") && p == b"42")
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_session_polls_early_until_the_camera_answers() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::xml::{BatteryInfo, LinkType, Support, SupportItem};
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+		use std::sync::atomic::AtomicU32;
+
+		const HOUR: Duration = Duration::from_secs(3600);
+		struct Row {
+			name: &'static str,
+			battery: Option<u32>,
+			/// Until then every request is refused with 400.
+			ready_after: Duration,
+			link_drops: bool,
+			/// Requests in one hour and ten seconds, with an interval of one hour.
+			battery_polls: u32,
+			floodlight_polls: u32,
+			session: Option<Duration>,
+		}
+		let base = Row {
+			name: "battery camera, asleep after its session",
+			battery: Some(3),
+			ready_after: Duration::ZERO,
+			link_drops: false,
+			battery_polls: 1,
+			floodlight_polls: 1,
+			session: Some(Duration::from_secs(45)),
+		};
+		let rows = [
+			Row {
+				name: "waking battery camera",
+				ready_after: Duration::from_secs(8),
+				battery_polls: 2,
+				floodlight_polls: 2,
+				..base
+			},
+			Row {
+				name: "mains camera",
+				battery: Some(0),
+				battery_polls: 0,
+				floodlight_polls: 2,
+				session: None,
+				..base
+			},
+			Row {
+				name: "mains camera with a dropped link",
+				battery: Some(0),
+				link_drops: true,
+				battery_polls: 0,
+				session: Some(Duration::from_secs(20)),
+				..base
+			},
+			Row {
+				name: "power unknown, never an answer",
+				battery: None,
+				ready_after: Duration::MAX,
+				battery_polls: camera_tasks::BATTERY_MAX_UNSUPPORTED,
+				floodlight_polls: 4,
+				session: None,
+				..base
+			},
+			base,
+		];
+		for row in rows {
+			let name = row.name;
+			let mut config = minimal_camera_config("cam");
+			config.mqtt.enable_motion = false;
+			config.mqtt.battery_update = 3_600_000;
+			config.mqtt.enable_floodlight = true;
+			config.mqtt.floodlight_update = 3_600_000;
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let handle = Arc::new(CameraHandle::new(
+				config,
+				CancellationToken::new(),
+				Some(mqtt),
+			));
+
+			let started = tokio::time::Instant::now();
+			let polls = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+			let answer = |poll: usize| {
+				let polls = Arc::clone(&polls);
+				move || {
+					polls[poll].fetch_add(1, Ordering::Relaxed);
+					if started.elapsed() < row.ready_after {
+						return Err(camera_tasks::battery_refused());
+					}
+					Ok(())
+				}
+			};
+			let (battery, floodlight) = (answer(0), answer(1));
+			let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+				.with_support(move || {
+					Ok(Support {
+						items: vec![SupportItem {
+							battery: row.battery,
+							..Default::default()
+						}],
+						..Default::default()
+					})
+				})
+				.with_battery_info(move || battery().map(|()| BatteryInfo::default()))
+				.with_is_floodlight_tasks_enabled(move || floodlight().map(|()| true))
+				.with_floodlight_stream_error(|| Error::Other("not scripted"))
+				.with_linktype(move || {
+					if row.link_drops {
+						return Err(Error::Other("link fail"));
+					}
+					Ok(LinkType::default())
+				})
+				.build();
+			let session = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move {
+					handle.run_connected_session_for_test(driver, None).await;
+					started.elapsed()
+				}
+			});
+			tokio::time::sleep(HOUR + Duration::from_secs(10)).await;
+
+			let polls = [0, 1].map(|poll| polls[poll].load(Ordering::Relaxed));
+			assert_eq!(polls, [row.battery_polls, row.floodlight_polls], "{name}");
+			assert_eq!(session.is_finished(), row.session.is_some(), "{name}");
+			if let Some(lasted) = row.session {
+				assert_eq!(session.await.unwrap(), lasted, "{name}");
+			}
+			let levels = mock.published_topics();
+			let levels = levels.iter().filter(|t| t.ends_with("battery_level"));
+			assert_eq!(
+				levels.count(),
+				usize::from(handle.power() == Power::Battery),
+				"{name}: battery level"
+			);
+			handle.cancel_token().cancel();
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]

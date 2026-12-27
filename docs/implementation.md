@@ -45,7 +45,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s) |
 | Keepalive         | 5 s      |
 | Pollers           | 10 s     |
-| Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, PIR read), abandoned on session cancel |
+| Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, `listen_on_motion`, PIR read, LED read), abandoned on session cancel |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, skipped when none came at startup. The last two end with the stream |
 | Media stall       | 30 s without video ends the reader when gap bridging is off |
@@ -127,7 +127,7 @@ Behaviour per state:
 - Any other push is motion `Start` when a status token is outside {`none`, `visitor`, `dn`, `daynight`} or any `AItype` token is not `none`, else `Stop`, and `objects` is `Some(set)` where the set replaces the previous one (an empty set clears every class).
 - `AItype` mapping: `people` / `person` / `human` to person, `vehicle` / `car` to vehicle, `dog_cat` / `dog` / `cat` / `pet` to animal, `face`, `package`. Unknown tokens (`other`) still count as active motion but map to no class.
 - Argus cameras report motion as AI detections: `status` is `none` and `AItype` carries `people` / `vehicle` / `dog_cat`. Doorbells report `MD` plus the AI types.
-- Cameras repeat motion `Start` in every push while motion lasts. The motion listener logs, publishes and caches `status/motion` on transitions only (`camera_tasks::report_motion`; the state is unknown on each subscribe, so the first Start or Stop publishes). A Start or Stop also publishes and caches when the status cache holds the other state, e.g. the push listener's fallback `off` while motion is still on. The wake hold sees every Start and Stop: a Start cancels a pending release and holds the lock, a Stop schedules the release. Active motion with no fresh Start for `MOTION_START_TIMEOUT` (60 s) releases the lock, so a lost Stop can't keep a battery camera awake. Session teardown publishes `status/motion` and any AI object still `on` as `off` (`camera_tasks::clear_alarm_state`), since the Stop that would clear them can no longer arrive.
+- Cameras repeat motion `Start` in every push while motion lasts. The motion listener logs, publishes and caches `status/motion` on transitions only (`camera_tasks::report_motion`; the state is unknown on each subscribe, so the first Start or Stop publishes). A Start or Stop also publishes and caches when the status cache holds the other state, e.g. the push listener's fallback `off` while motion is still on. The wake hold sees every Start and Stop: a Start cancels a pending release and holds the lock, the Stop that ends it schedules the release. A Stop without motion changes nothing. Active motion with no fresh Start for `MOTION_START_TIMEOUT` (60 s) releases the lock, so a lost Stop can't keep a battery camera awake. Session teardown publishes `status/motion` and any AI object still `on` as `off` (`camera_tasks::clear_alarm_state`), since the Stop that would clear them can no longer arrive.
 
 Presence is resolved at connect into three-state `Presence` values (see Status LED above for `Unknown` semantics):
 
@@ -239,7 +239,9 @@ Battery and motion default to enabled. Floodlight and PIR default to disabled so
 
 `enable_battery` defaults to `true`, so mains-powered cameras get polled and refuse every probe. `battery_poller` gives up after `BATTERY_MAX_UNSUPPORTED` (3) consecutive refusals *and only if the camera never once answered*, latching the sticky `battery_unsupported` flag that `spawn_session_tasks` checks before respawning it.
 
-Why the guards: `battery_info` raises `CameraServiceUnavailable` for a refusal and `UnintelligibleReply` for a 200 without a level, and `classify_battery_tick` counts both. A garbled 200 or the 400 of a waking Argus can therefore look like missing hardware, so one success grants permanent immunity. Transient errors and `MissingAbility` reset the streak (a missing ability key doesn't prove missing hardware). The ticker is `Delay` with the first tick dropped; the default `Burst` would fire the streak's probes back-to-back after any stalled poll.
+Why the guards: `battery_info` raises `CameraServiceUnavailable` for a refusal and `UnintelligibleReply` for a 200 without a level, and `classify_battery_tick` counts both. A garbled 200 or the 400 of a waking Argus can therefore look like missing hardware, so one success grants permanent immunity. Transient errors and `MissingAbility` reset the streak (a missing ability key doesn't prove missing hardware). The ticker is `Delay`; the default `Burst` would fire the streak's probes back-to-back after any stalled poll.
+
+The battery and the floodlight-schedule poller ask after 5 s, or after their interval if that is shorter, and up to three more times 5 s apart until the camera answers; after that they follow the interval (`camera_tasks::PollTimer`). A battery session often ends before one long interval has passed, and an Argus refuses everything in its first seconds.
 
 `[mqtt.discovery].features` gates only the HA entity, never the poller — `[cameras.mqtt] enable_battery` is the sole knob for that, and the only one that also removes the battery entity left at "Unknown" after a give-up.
 

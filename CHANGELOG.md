@@ -110,6 +110,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 ### Camera lifecycle fixes
 
 - camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
+- motion: a motion subscription that the camera never answers is tried again after 10 s, with a warning; motion and doorbell presses used to stay silent for the whole session
+- mqtt: with a `battery_update` or `floodlight_update` above 5 s the first poll comes 5 s after the connect, and up to three more follow until the camera answers; a battery camera went back to sleep before a long interval had passed, so its level never appeared
+- camera: an end of motion without motion no longer restarts `motion_wake_hold_secs`; it kept a doorbell awake for longer than set after a press
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - a watchdog disconnect request can no longer kill the next session
