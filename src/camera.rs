@@ -2889,14 +2889,23 @@ mod tests {
 			.build()
 			.await;
 		let script = mock.script();
-		let camera = BcCamera::from_mock_connection(mock).await;
+		let camera = Arc::new(BcCamera::from_mock_connection(mock).await);
 		let handle = test_camera(None, |_| {});
+		let logged_out = std::cell::Cell::new(false);
+		let connect = async || {
+			let login = handle.login(&camera).await;
+			logged_out.set(login.is_err());
+			match login {
+				Ok(info) => Ok((Arc::clone(&camera), info.device_type)),
+				Err(error) => Err(ConnectFailure { error, found: true }),
+			}
+		};
 		let stop = async {
 			tokio::time::sleep(Duration::from_secs(1)).await;
 			handle.cancel_token().cancel();
 		};
-		let (login, ()) = tokio::join!(handle.login(&camera), stop);
-		login.expect_err("cancelled");
+		tokio::join!(handle.run_with(connect), stop);
+		assert!(logged_out.get(), "the loop dropped the try");
 		script.finished().await;
 	}
 
