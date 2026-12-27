@@ -272,11 +272,18 @@ fn encode_certchain_newlines(buf: &[u8]) -> Vec<u8> {
 	out
 }
 
+/// Parsed XML takes many times its length in memory. The longest message that I have from a camera
+/// has 3 KiB.
+pub(crate) const MAX_XML_LEN: usize = 256 * 1024;
+
 /// Lossy, because quick-xml rejects a whole document for one bad UTF-8 byte, and firmware can carry
 /// legacy-encoded text in fields that we never read.
 pub(crate) fn parse_lossy_utf8<T: serde::de::DeserializeOwned>(
 	bytes: &[u8],
 ) -> Result<T, quick_xml::de::DeError> {
+	if bytes.len() > MAX_XML_LEN {
+		return Err(serde::de::Error::custom("the XML is too long"));
+	}
 	quick_xml::de::from_str(&String::from_utf8_lossy(bytes))
 }
 

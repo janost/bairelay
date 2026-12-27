@@ -557,77 +557,92 @@ mod tests {
 		init();
 		let protocol = EncryptionProtocol::full_aes([7u8; 16]);
 		let plain: Vec<u8> = (0..64u8).collect();
-		let encrypt_len = 20;
-		let mut wire = protocol.encrypt(0, &plain[..encrypt_len]);
-		wire.extend_from_slice(&plain[encrypt_len..]);
-		let bc = Bc::new(
-			BcMeta {
-				msg_id: MSG_ID_VIDEO,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 0,
-				msg_num: 5,
-				class: 0x0000,
-			},
-			Some(Extension {
-				binary_data: Some(1),
-				encrypt_len: Some(encrypt_len as u32),
-				..Default::default()
-			}),
-			Some(BcPayloads::Binary(wire)),
-		);
-		let bytes = bc.serialize(vec![], &protocol).expect("serialize ok");
+		// The camera sends `encryptLen`: it can be more than the payload.
+		for encrypt_len in [20, 64, 1000] {
+			let encrypted = plain.len().min(encrypt_len);
+			let mut wire = protocol.encrypt(0, &plain[..encrypted]);
+			wire.extend_from_slice(&plain[encrypted..]);
+			let bc = Bc::new(
+				BcMeta {
+					msg_id: MSG_ID_VIDEO,
+					channel_id: 0,
+					stream_type: 0,
+					response_code: 0,
+					msg_num: 5,
+					class: 0x0000,
+				},
+				Some(Extension {
+					binary_data: Some(1),
+					encrypt_len: Some(encrypt_len as u32),
+					..Default::default()
+				}),
+				Some(BcPayloads::Binary(wire)),
+			);
+			let bytes = bc.serialize(vec![], &protocol).expect("serialize ok");
 
-		let context = BcContext::new_with_encryption(protocol);
-		let decoded =
-			Bc::deserialize(&context, &mut BytesMut::from(bytes.as_slice())).expect("decode ok");
+			let context = BcContext::new_with_encryption(protocol.clone());
+			let decoded = Bc::deserialize(&context, &mut BytesMut::from(bytes.as_slice()))
+				.expect("decode ok");
+			assert_matches!(
+				decoded.body,
+				BcBody::ModernMsg(ModernMsg {
+					payload: Some(BcPayloads::Binary(b)),
+					..
+				}) if b == plain
+			);
+		}
+	}
+
+	/// `NomIncomplete` would let the read buffer grow to the length in the header.
+	#[test]
+	fn bad_lengths_are_errors_not_incomplete() {
+		let deserialize = |body_len: u32, payload_offset: u32| {
+			let mut bytes = modern_msg_bytes(&[0; 200]);
+			bytes[BODY_LEN].copy_from_slice(&body_len.to_le_bytes());
+			bytes[PAYLOAD_OFFSET].copy_from_slice(&payload_offset.to_le_bytes());
+			let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+			Bc::deserialize(&context, &mut BytesMut::from(&bytes[..]))
+		};
+		for (body_len, payload_offset) in
+			[(u32::MAX, 0), (MAX_BC_BODY_LEN + 1, 0), (10, 11), (10, 100)]
+		{
+			let result = deserialize(body_len, payload_offset);
+			assert_matches!(
+				result,
+				Err(Error::NomError(_)),
+				"{body_len} {payload_offset}"
+			);
+		}
 		assert_matches!(
-			decoded.body,
-			BcBody::ModernMsg(ModernMsg {
-				payload: Some(BcPayloads::Binary(b)),
-				..
-			}) if b == plain
+			deserialize(MAX_BC_BODY_LEN, 0),
+			Err(Error::NomIncomplete(_))
 		);
 	}
 
 	#[test]
-	fn body_len_above_cap_rejected() {
-		let mut buf = Vec::new();
-		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
-		buf.extend_from_slice(&1u32.to_le_bytes()); // msg_id
-		buf.extend_from_slice(&u32::MAX.to_le_bytes()); // body_len = 4 GiB - 1
-		buf.push(0); // channel_id
-		buf.push(0); // stream_type
-		buf.extend_from_slice(&0u16.to_le_bytes()); // msg_num
-		buf.extend_from_slice(&0u16.to_le_bytes()); // response_code
-		buf.extend_from_slice(&0u16.to_le_bytes()); // class
-		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let result = Bc::deserialize(&context, &mut BytesMut::from(&buf[..]));
-		assert!(
-			result.is_err(),
-			"body_len above MAX_BC_BODY_LEN must be rejected, got {result:?}"
-		);
-	}
+	fn xml_above_its_limit_is_not_parsed() {
+		for (len, parsed) in [(MAX_XML_LEN, true), (MAX_XML_LEN + 1, false)] {
+			let fill = |start: &str, end: &str| {
+				let spaces = " ".repeat(len - start.len() - end.len());
+				format!("{start}{spaces}{end}").into_bytes()
+			};
+			let body = fill("<body>", "</body>");
+			let extension = fill("<Extension>", "</Extension>");
+			let mut bytes = modern_msg_bytes(&[&extension[..], &body[..]].concat());
+			bytes[PAYLOAD_OFFSET].copy_from_slice(&(len as u32).to_le_bytes());
 
-	#[test]
-	fn payload_offset_greater_than_body_len_rejected() {
-		let mut buf = Vec::new();
-		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
-		buf.extend_from_slice(&26u32.to_le_bytes()); // msg_id (any modern)
-		buf.extend_from_slice(&10u32.to_le_bytes()); // body_len = 10
-		buf.push(0); // channel_id
-		buf.push(0); // stream_type
-		buf.extend_from_slice(&0u16.to_le_bytes()); // msg_num
-		buf.extend_from_slice(&0u16.to_le_bytes()); // response_code
-		buf.extend_from_slice(&0x6414u16.to_le_bytes()); // class with extension
-		buf.extend_from_slice(&100u32.to_le_bytes()); // payload_offset = 100 > body_len
-		buf.extend_from_slice(&[0u8; 10][..]); // body bytes
-		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let result = Bc::deserialize(&context, &mut BytesMut::from(&buf[..]));
-		assert!(
-			result.is_err(),
-			"payload_offset > body_len must reject without panic, got {result:?}"
-		);
+			let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+			let bc = Bc::deserialize(&context, &mut BytesMut::from(&bytes[..])).expect("decodes");
+			let BcBody::ModernMsg(ModernMsg { extension, payload }) = bc.body else {
+				panic!("{:?}", bc.meta);
+			};
+			assert_eq!(extension.is_some(), parsed, "{len}");
+			assert_eq!(
+				matches!(payload, Some(BcPayloads::BcXml(_))),
+				parsed,
+				"{len}"
+			);
+		}
 	}
 
 	use proptest::prelude::*;
@@ -707,6 +722,7 @@ mod tests {
 			.expect("serialize ok")
 	}
 
+	const BODY_LEN: std::ops::Range<usize> = 8..12;
 	/// Where a modern header holds the payload offset, which is the extension's length.
 	const PAYLOAD_OFFSET: std::ops::Range<usize> = 20..24;
 

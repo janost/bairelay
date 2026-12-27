@@ -289,7 +289,7 @@ mod tests {
 		use crate::bcudp::xml_crypto::encrypt;
 
 		let tid: u32 = 123;
-		let plaintext = b"<P><dummy/></P>";
+		let plaintext = b"<P2P><C2D_DISC><cid>1</cid><did>2</did></C2D_DISC></P2P>";
 		let encrypted = encrypt(tid, plaintext);
 		let bad_checksum: u32 = 0xDEADBEEF; // intentionally not the real CRC
 
@@ -374,34 +374,45 @@ mod tests {
 
 	use proptest::prelude::*;
 
-	proptest! {
-		#![proptest_config(ProptestConfig {
-			cases: 1024,
-			..ProptestConfig::default()
-		})]
+	/// A datagram whose length and checksum fit; `skew` makes it announce more.
+	fn datagram() -> impl Strategy<Value = Vec<u8>> {
+		use crate::bcudp::{crc::calc_crc, xml_crypto::encrypt};
+		use proptest::collection::vec;
+		use proptest::sample::{Index, select};
 
-		#[test]
-		fn bcudp_deserialize_never_panics_on_arbitrary_bytes(
-			bytes in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = BcUdp::deserialize(&mut buf);
-		}
-
-		#[test]
-		fn bcudp_deserialize_with_valid_magic_prefix_never_panics(
-			magic_idx in 0u8..3,
-			tail in proptest::collection::vec(any::<u8>(), 0..2048),
-		) {
-			const MAGICS: [u32; 3] = [
+		const XML: &[u8] = include_bytes!("samples/xml_crypto_sample1_plaintext.bin");
+		(
+			select(vec![
 				MAGIC_HEADER_UDP_NEGO,
 				MAGIC_HEADER_UDP_ACK,
 				MAGIC_HEADER_UDP_DATA,
-			];
-			let mut bytes = MAGICS[magic_idx as usize].to_le_bytes().to_vec();
-			bytes.extend_from_slice(&tail);
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = BcUdp::deserialize(&mut buf);
+			]),
+			any::<[u32; 3]>(),
+			prop_oneof![
+				vec(any::<u8>(), 0..64),
+				any::<Index>().prop_map(|end| XML[..=end.index(XML.len())].to_vec()),
+			],
+			prop_oneof![3 => Just(0), 1 => 0..200u32],
+		)
+			.prop_map(|(magic, [id, b, c], payload, skew)| {
+				let size = payload.len() as u32 + skew;
+				let (header, payload) = match magic {
+					MAGIC_HEADER_UDP_NEGO => {
+						let encrypted = encrypt(id, &payload);
+						(vec![size, 1, id, calc_crc(&encrypted)], encrypted)
+					}
+					MAGIC_HEADER_UDP_ACK => (vec![id, 0, 0, b, c, size], payload),
+					_ => (vec![id, 0, b, size], payload),
+				};
+				let words = std::iter::once(magic).chain(header);
+				words.flat_map(u32::to_le_bytes).chain(payload).collect()
+			})
+	}
+
+	proptest! {
+		#[test]
+		fn bcudp_deserialize_never_panics_on_a_complete_datagram(bytes in datagram()) {
+			let _ = BcUdp::deserialize(&mut BytesMut::from(&bytes[..]));
 		}
 	}
 }

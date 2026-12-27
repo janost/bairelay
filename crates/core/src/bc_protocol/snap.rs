@@ -69,7 +69,7 @@ impl BcCamera {
 		}) = msg.body
 		{
 			log::trace!("Got snap XML {} with size {}", filename, expected_size);
-			// The loop below only ends when the camera says so. No 4K JPEG comes near this limit.
+			// No 4K JPEG comes near this limit.
 			const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 			if (expected_size as usize) > MAX_SNAPSHOT_BYTES {
 				return Err(Error::CameraServiceUnavailable {
@@ -96,7 +96,8 @@ impl BcCamera {
 				}) = msg.body
 				{
 					result.extend_from_slice(&data);
-					if result.len() > MAX_SNAPSHOT_BYTES {
+					// The loop only ends when the camera says so.
+					if result.len() > expected_size {
 						return Err(Error::CameraServiceUnavailable {
 							id: MSG_ID_SNAP,
 							code: 200,
@@ -257,14 +258,13 @@ mod tests {
 			chunk.body = BcBody::ModernMsg(ModernMsg::default());
 			chunk
 		};
-		let mib = || binary_chunk(42, 200, vec![0; 1024 * 1024]);
 		// The code of `CameraServiceUnavailable`, or `None` for `UnintelligibleReply`.
 		for (name, picture_size, chunks, want) in [
-			("too large as announced", 32 << 20, vec![], Some(200)),
+			("too large", (16 << 20) + 1, vec![], Some(200)),
 			(
-				"too large as sent",
+				"larger than announced, without an end",
 				4,
-				(0..17).map(|_| mib()).collect(),
+				vec![binary_chunk(42, 200, vec![0; 5])],
 				Some(200),
 			),
 			(
