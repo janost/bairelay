@@ -14,6 +14,7 @@ Day-to-day implementation knowledge: API gotchas, design decisions and their rea
 |---------------------------------------|-----------------------------------------------------------|
 | `BcCamera::new(&BcCameraOpt)`         | Connects via discovery. Local/direct: 2–15 s. Remote/relay registration retries 5 times w/ backoff, up to ~80 s for an asleep cam. |
 | `login_with_maxenc(MaxEncryption)`    | MD5 challenge-response auth.                              |
+| `ask_abilities()`                     | Follows each login (`bc_opts::login`). Waits for a waking camera like `get_snapshot()`. A refusal or silence is no error: the session starts without the list. |
 | `logout()`                            | Concrete-only (not on `CameraDriver`). Waits up to 1 s for the answer, because closing the connection drops what is still queued. |
 | `get_linktype()`                      | Behind `keepalive_probe()` (see "Keepalive").              |
 | `get_support()`                       | Capability probe (PTZ, status LED, AI, doorbell) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated during the session, first after 5 s. Cache result. |
@@ -40,7 +41,7 @@ A command sends its requests through `BcCamera::request` (`bc_protocol/request.r
 
 | Operation         | Deadline |
 |-------------------|----------|
-| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`) |
+| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`). The question for the abilities comes after these 30 s and ends by itself after 22 s at most, so it cannot undo a login |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |

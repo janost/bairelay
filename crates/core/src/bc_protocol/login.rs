@@ -1,4 +1,4 @@
-use super::{BcCamera, Error, Result, Truncate, md5_string};
+use super::{BcCamera, Error, Result, Truncate, md5_string, retry_while_waking};
 use crate::bc::{model::*, xml::*};
 use std::sync::atomic::Ordering;
 
@@ -29,7 +29,7 @@ pub enum MaxEncryption {
 
 impl BcCamera {
 	/// Log in with `max_encryption` as the highest encryption. Most other commands need a login
-	/// first.
+	/// first. Ask for the abilities next, with [`Self::ask_abilities`].
 	#[expect(
 		clippy::disallowed_methods,
 		reason = "the callers limit the whole login"
@@ -41,13 +41,11 @@ impl BcCamera {
 			&& let Some((nonce, pl)) = &self.sigv3_handshake
 			&& let Some((cam_pub, iters)) = super::login_sigv3::parse_pl(pl)
 		{
-			let di = self
+			return self
 				.run_sigv3_login(&nonce.to_string(), &cam_pub, iters, bundle)
-				.await?;
-			return self.finish_login(di).await;
+				.await;
 		}
 
-		let device_info;
 		{
 			let credentials = self.get_credentials();
 			let connection = self.get_connection();
@@ -127,10 +125,7 @@ impl BcCamera {
 				// Other cameras advertise sigV3 too, but take the password.
 				if let Some((cam_pub, iters)) = sigv3.clone() {
 					drop(sub_login);
-					let di = self
-						.run_sigv3_login(&nonce, &cam_pub, iters, bundle)
-						.await?;
-					return self.finish_login(di).await;
+					return self.run_sigv3_login(&nonce, &cam_pub, iters, bundle).await;
 				}
 				return Err(Error::CameraLoginFail {
 					code: None,
@@ -181,11 +176,9 @@ impl BcCamera {
 					}
 					None => "check username and password",
 				};
-				device_info = self.accept_login(reply, hint)?;
+				self.accept_login(reply, hint)
 			}
 		}
-
-		self.finish_login(device_info).await
 	}
 
 	/// The device information in the answer to a login. `hint` is for a refusal.
@@ -226,11 +219,11 @@ impl BcCamera {
 		}
 	}
 
-	/// The abilities are advisory, and account cameras refuse the query with 421: neither that nor
-	/// silence may fail a login that the camera has accepted.
-	async fn finish_login(&self, device_info: DeviceInfo) -> Result<DeviceInfo> {
+	/// Account cameras refuse this with 421: neither that nor silence is an error. A battery camera
+	/// can show its battery only in this list. Takes 22 s at most.
+	pub async fn ask_abilities(&self) -> Result<()> {
 		log::debug!("Populating abilities");
-		match self.populate_abilities().await {
+		match retry_while_waking(|| self.populate_abilities()).await {
 			Err(
 				e @ (Error::CameraServiceUnavailable { .. }
 				| Error::UnintelligibleReply { .. }
@@ -238,7 +231,7 @@ impl BcCamera {
 			) => log::warn!("AbilityInfo unavailable ({e}); continuing without it"),
 			populated => populated?,
 		}
-		Ok(device_info)
+		Ok(())
 	}
 
 	#[expect(
@@ -407,14 +400,12 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_password_login_sends_digests_and_reads_the_abilities() {
+	async fn a_password_login_sends_digests() {
 		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_encryption(req, encryption("nonce-xyz")))
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(reply_device_info)
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(reply_can_reboot)
 			.build()
 			.await;
 		let script = mock.script();
@@ -422,10 +413,6 @@ mod tests {
 		let info = cam.login_with_maxenc(MaxEncryption::Aes).await.expect("ok");
 		assert_eq!(info.version.as_deref(), Some("9"));
 		assert!(cam.logged_in.load(Ordering::Relaxed));
-		cam.has_ability_rw("reboot").await.expect("listed");
-		cam.has_ability_ro("ledState")
-			.await
-			.expect_err("not listed");
 
 		let login = &script.finished().await[1];
 		assert_eq!(login.meta.class, 0x6414);
@@ -459,8 +446,6 @@ mod tests {
 			let mut mock = mock
 				.expect_msg(MSG_ID_LOGIN)
 				.reply_with(reply_device_info)
-				.expect_msg(MSG_ID_ABILITY_INFO)
-				.reply_with(|req| reply_err_code(req, 421))
 				.build()
 				.await;
 			let script = mock.script();
@@ -473,7 +458,7 @@ mod tests {
 			assert!(cam.logged_in.load(Ordering::Relaxed));
 
 			let sent = script.finished().await;
-			let login = &sent[sent.len() - 2];
+			let login = sent.last().unwrap();
 			assert_eq!(login.meta.class, 0);
 			let user = inspect_xml(login).login_user.as_ref().expect("LoginUser");
 			// printf 123456 | md5sum, without the last character
@@ -547,27 +532,37 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn only_a_lost_connection_in_the_ability_query_ends_the_login() {
-		type Replies = fn(&Bc) -> Vec<Bc>;
-		let rows: [(&str, Option<Replies>, bool); 3] = [
-			("refused", Some(|req| vec![reply_err_code(req, 400)]), true),
-			("no reply", Some(|_| vec![]), true),
-			("connection lost", None, false),
+	async fn only_a_lost_connection_fails_the_question_for_the_abilities() {
+		type Reply = fn(&Bc) -> Vec<Bc>;
+		let refused: Reply = |req| vec![reply_err_code(req, 421)];
+		let waking: Reply = |req| vec![reply_err_code(req, 400)];
+		let list: Reply = |req| vec![reply_can_reboot(req)];
+		let silence: Reply = |_| vec![];
+		type Row<'a> = (&'static str, &'a [Reply], bool, Option<bool>, u64);
+		let rows: [Row; 5] = [
+			("account camera", &[refused], true, None, 0),
+			(
+				"waking camera",
+				&[waking, waking, list],
+				true,
+				Some(true),
+				4,
+			),
+			("never ready", &[waking; 7], true, None, 12),
+			("no reply", &[silence], true, None, 10),
+			("connection lost", &[], false, None, 0),
 		];
-		for (name, replies, logged_in) in rows {
-			let mut mock = MockConnection::new()
-				.expect_msg(MSG_ID_LOGIN)
-				.reply_with(|req| reply_encryption(req, encryption("1")))
-				.expect_msg(MSG_ID_LOGIN)
-				.reply_with(reply_device_info);
-			if let Some(replies) = replies {
-				mock = mock
-					.expect_msg(MSG_ID_ABILITY_INFO)
-					.reply_with_many(replies);
+		for (name, replies, ok, can_reboot, secs) in rows {
+			let mut mock = MockConnection::new();
+			for reply in replies {
+				mock = mock.expect_msg(MSG_ID_ABILITY_INFO).reply_with_many(*reply);
 			}
 			let cam = camera(mock.build().await).await;
-			let login = cam.login_with_maxenc(MaxEncryption::Aes).await;
-			assert_eq!(login.is_ok(), logged_in, "{name}: {login:?}");
+			let start = tokio::time::Instant::now();
+			let asked = cam.ask_abilities().await;
+			assert_eq!(asked.is_ok(), ok, "{name}: {asked:?}");
+			assert_eq!(cam.ability_advertised("reboot").await, can_reboot, "{name}");
+			assert_eq!(start.elapsed().as_secs(), secs, "{name}");
 		}
 	}
 }

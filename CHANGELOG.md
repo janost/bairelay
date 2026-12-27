@@ -209,7 +209,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a camera that refuses the login because it is still waking up (code 400) is tried again after 2, 4, 8 and 16 s, not after 5 min; if it still says so, the pause is 5–30 min as after a wrong password
 - a camera that accepts the connection but does not answer the login is given up after 30 s, as in the one-shots, no longer after up to 100 s, and it has these 30 s also after a long search
 - a camera that offers the cloud login but accepts its password no longer logs a warning at every connect
-- a camera that accepts the password but refuses the list of its abilities stays connected; bairelay dropped the session and tried again for ever
+- a camera that accepts the password but refuses the list of its abilities stays connected; bairelay dropped the session and tried again for ever. A camera that is still waking up (code 400) is asked for the list again for up to 12 s; without it, a battery camera that shows its battery only there was held awake
 - a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`
 - a refused pan, zoom, preset, reboot, clock, motion or talk request names the code of the camera too; the message said only `unexpected camera reply`
 - a request that the camera never answers fails after 10 s, so an MQTT command replies `FAIL` after 10 s and not after 30 s. When the camera does not answer the question for its abilities, the session starts without them; the login failed

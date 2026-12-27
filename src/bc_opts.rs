@@ -211,10 +211,13 @@ pub async fn connect(opts: &BcCameraOpt) -> anyhow::Result<BcCamera> {
 }
 
 pub async fn login(camera: &BcCamera, cfg: &CameraConfig) -> anyhow::Result<DeviceInfo> {
-	timeout(LOGIN_TIMEOUT, camera.login_with_maxenc(max_encryption(cfg)))
+	let device_info = timeout(LOGIN_TIMEOUT, camera.login_with_maxenc(max_encryption(cfg)))
 		.await
 		.context("login timed out")?
-		.context("login failed")
+		.context("login failed")?;
+	// Outside the limit: a camera that is slow to answer this has accepted the login already.
+	camera.ask_abilities().await.context("login failed")?;
+	Ok(device_info)
 }
 
 fn max_encryption(cfg: &CameraConfig) -> MaxEncryption {
@@ -422,6 +425,56 @@ mod tests {
 		let mut policy = crate::camera::ReconnectPolicy::new();
 		let pause = policy.after_connect_error(&err, true);
 		assert_eq!(pause.as_secs(), 2, "not the pause of a refused login");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_question_for_the_abilities_does_not_undo_the_login() {
+		use bairelay_neolink_core::bc::model::{MSG_ID_ABILITY_INFO, MSG_ID_LOGIN};
+		use bairelay_neolink_core::bc::xml::{BcXml, Encryption};
+		use bairelay_neolink_core::bc_protocol::connection::mock::{
+			MockConnection, reply_200_xml, reply_err_code,
+		};
+
+		let (accept, accepted) = tokio::sync::oneshot::channel();
+		let mut mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| {
+				let encryption = Some(Encryption::default());
+				let xml = BcXml {
+					encryption,
+					..Default::default()
+				};
+				reply_200_xml(req, xml)
+			})
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with_many(|req| {
+				let device_info = Some(DeviceInfo::default());
+				let xml = BcXml {
+					device_info,
+					..Default::default()
+				};
+				let _ = accept.send(reply_200_xml(req, xml));
+				vec![]
+			});
+		for _ in 0..6 {
+			let asked = mock.expect_msg(MSG_ID_ABILITY_INFO);
+			mock = asked.reply_with(|req| reply_err_code(req, 400));
+		}
+		let mock = mock.expect_msg(MSG_ID_ABILITY_INFO).reply_none();
+		let mock = mock.build().await;
+		let injector = mock.injector();
+		let camera = BcCamera::from_mock_connection(mock).await;
+		let start = tokio::time::Instant::now();
+		let answer = async {
+			let accepted = accepted.await.unwrap();
+			tokio::time::sleep(LOGIN_TIMEOUT - Duration::from_secs(1)).await;
+			injector.push(accepted).await;
+		};
+		let cfg = sample_cfg();
+		let (login, ()) = tokio::join!(login(&camera, &cfg), answer);
+		login.expect("the camera has accepted it");
+		// 29 s for the login, 12 s of refusals and 10 s of silence.
+		assert_eq!(start.elapsed().as_secs(), 51);
 	}
 
 	async fn capture_warns<T>(fut: impl std::future::Future<Output = T>) -> (T, String) {
