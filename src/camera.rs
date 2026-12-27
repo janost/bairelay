@@ -8,6 +8,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use bairelay_neolink_core::bc::xml::DeviceInfo;
 use bairelay_neolink_core::bc_protocol::{
 	BcCamera, BcCameraOpt, CameraDriver, ErrorClass, NOT_READY_CODE, SessionPath,
 };
@@ -709,19 +710,33 @@ impl CameraHandle {
 			.await
 	}
 
-	/// The string is the device type from the login reply.
+	/// The string is the device type from the login reply. A cancel ends it within a second.
 	async fn try_connect(&self) -> Result<(Arc<BcCamera>, Option<String>), ConnectFailure> {
 		let mut found = false;
 		let connect = async {
-			let opts = self.connect_options().await?;
-			let camera = crate::bc_opts::connect(&opts).await?;
+			let search = async { crate::bc_opts::connect(&self.connect_options().await?).await };
+			let Some(camera) = self.cancel.run_until_cancelled(search).await else {
+				anyhow::bail!("cancelled");
+			};
+			let camera = camera?;
 			found = true;
-			let device_info = crate::bc_opts::login(&camera, &self.config).await?;
+			let device_info = self.login(&camera).await?;
 			Ok((Arc::new(camera), device_info.device_type))
 		};
 		connect
 			.await
 			.map_err(|error| ConnectFailure { error, found })
+	}
+
+	/// A camera that is still waking up accepts the login and refuses the question after it for some
+	/// seconds: a cancel in that time needs the logout too.
+	async fn login(&self, camera: &BcCamera) -> anyhow::Result<DeviceInfo> {
+		let login = crate::bc_opts::login(camera, &self.config);
+		if let Some(done) = self.cancel.run_until_cancelled(login).await {
+			return done;
+		}
+		let _ = camera.logout().await;
+		anyhow::bail!("cancelled")
 	}
 
 	async fn keepalive_loop(
@@ -1423,10 +1438,7 @@ impl CameraHandle {
 					}
 				}
 			};
-			let Some(connect_result) = self.cancel.run_until_cancelled(connecting).await else {
-				break;
-			};
-			let (delay, refused) = match connect_result {
+			let (delay, refused) = match connecting.await {
 				Ok((camera, device_type)) => {
 					let driver: Arc<dyn CameraDriver> =
 						Arc::clone(&camera) as Arc<dyn CameraDriver>;
@@ -1441,6 +1453,7 @@ impl CameraHandle {
 					announced = false;
 					(policy.after_session(end, started.elapsed()), false)
 				}
+				Err(_) if self.cancel.is_cancelled() => break,
 				Err(ConnectFailure { error: e, found }) => {
 					self.set_state(CameraState::Disconnected);
 					let had_given_up = policy.gave_up;
@@ -2820,6 +2833,41 @@ mod tests {
 			end.unwrap().contains("camera{name=cam stream=Main}"),
 			"{logs}"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_cancel_after_the_camera_accepted_the_login_logs_out() {
+		use bairelay_neolink_core::bc::model::{MSG_ID_ABILITY_INFO, MSG_ID_LOGIN, MSG_ID_LOGOUT};
+		use bairelay_neolink_core::bc::xml::{BcXml, Encryption};
+		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
+
+		let mut mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_xml(BcXml {
+				encryption: Some(Encryption::default()),
+				..Default::default()
+			})
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_xml(BcXml {
+				device_info: Some(DeviceInfo::default()),
+				..Default::default()
+			})
+			.expect_msg(MSG_ID_ABILITY_INFO)
+			.reply_err(400)
+			.expect_msg(MSG_ID_LOGOUT)
+			.reply_ok()
+			.build()
+			.await;
+		let script = mock.script();
+		let camera = BcCamera::from_mock_connection(mock).await;
+		let handle = test_camera(None, |_| {});
+		let stop = async {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			handle.cancel_token().cancel();
+		};
+		let (login, ()) = tokio::join!(handle.login(&camera), stop);
+		login.expect_err("cancelled");
+		script.finished().await;
 	}
 
 	/// The camera is stopped once, and starts again for the next viewer. The viewers do not wait for
