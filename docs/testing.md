@@ -107,13 +107,13 @@ RUST_LOG=bairelay=info cargo run -- mqtt-rtsp \
 
 Step by step:
 
-1. Bairelay starts, connects every camera, runs the startup-wake cycle. Startup wake subscribes to Main just long enough to warm the last-frame buffer, so the first `<cam>-main.bcmedia` gets bytes immediately.
+1. Bairelay starts, connects every camera, runs the startup-wake cycle. Startup wake opens the first stream that the camera's `stream` option serves, just long enough to warm the last-frame buffer. So the first capture gets bytes immediately: `<cam>-main.bcmedia`, unless `stream` is `sub`, `extern` or `none`.
 2. Whenever any `StreamSource` is active (startup wake, MQTT wakeup, RTSP client), packets append to the matching capture file.
 3. Ctrl+C / SIGTERM triggers the graceful shutdown path; the capture buffer flushes before the camera's stop-video handshake. No packets lost on a clean exit.
 
 ### Capturing specific streams
 
-Main is automatic via startup-wake. For Sub / Extern, subscribe via RTSP in a second terminal so the corresponding `StreamSource` starts:
+By default Main is automatic via startup-wake. For Sub / Extern, subscribe via RTSP in a second terminal so the corresponding `StreamSource` starts:
 
 ```
 ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/<cam>/sub

@@ -1,5 +1,6 @@
 use bairelay_mqtt::discovery::Feature;
 use bairelay_neolink_core::cloud::{CloudAuth, CloudLogin};
+use bairelay_rtsp::url::StreamKind;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -44,6 +45,18 @@ pub enum StreamConfig {
 		alias = "ExternStream"
 	)]
 	Extern,
+}
+
+impl StreamConfig {
+	/// The only stream that RTSP serves, or main if it serves all.
+	pub(crate) fn first(self) -> Option<StreamKind> {
+		match self {
+			StreamConfig::None => None,
+			StreamConfig::All | StreamConfig::Main => Some(StreamKind::Main),
+			StreamConfig::Sub => Some(StreamKind::Sub),
+			StreamConfig::Extern => Some(StreamKind::Extern),
+		}
+	}
 }
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]

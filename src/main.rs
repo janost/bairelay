@@ -242,7 +242,7 @@ async fn async_main() -> Result<()> {
 	{
 		let cameras = orchestrator.cameras_arc();
 		sup.spawn("startup_wake", move |cancel| async move {
-			bairelay::startup_wake::warm_last_frame_buffers(&cameras, cancel).await;
+			bairelay::startup_wake::warm_last_frame_buffers(&cameras, services.rtsp, cancel).await;
 		});
 	}
 

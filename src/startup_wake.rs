@@ -1,10 +1,11 @@
-//! At boot, connects every camera once to fetch a keyframe of its main stream. A camera that cannot be
-//! reached starts without it.
+//! At boot, connects every camera once, and fetches a keyframe of the stream that RTSP serves first.
+//! A camera that cannot be reached starts without.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bairelay_rtsp::url::StreamKind;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -16,10 +17,9 @@ const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
-const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
 pub async fn warm_last_frame_buffers(
 	cameras: &Arc<HashMap<String, Arc<CameraHandle>>>,
+	serve_rtsp: bool,
 	cancel: CancellationToken,
 ) {
 	if cameras.is_empty() {
@@ -34,6 +34,7 @@ pub async fn warm_last_frame_buffers(
 		let name = name.clone();
 		let cancel_task = cancel.clone();
 		let span = crate::orchestrator::camera_span(&name);
+		let stream = handle.config().stream.first().filter(|_| serve_rtsp);
 		let wake = async move {
 			let _guard = handle.wake_lock().acquire(Linger::Viewer);
 			tokio::select! {
@@ -42,7 +43,7 @@ pub async fn warm_last_frame_buffers(
 				}
 				result = tokio::time::timeout(
 					PER_CAMERA_TIMEOUT,
-					warm_one(&handle, &name, cancel_task.clone()),
+					warm_one(&handle, &name, stream),
 				) => match result {
 					Ok(Ok(())) => {}
 					Ok(Err(e)) => {
@@ -68,40 +69,26 @@ pub async fn warm_last_frame_buffers(
 async fn warm_one(
 	handle: &CameraHandle,
 	name: &str,
-	cancel: CancellationToken,
+	kind: Option<StreamKind>,
 ) -> anyhow::Result<()> {
-	use bairelay_rtsp::url::StreamKind;
-
-	tracing::info!(camera = %name, "Warming last-frame buffer");
-
-	let source = tokio::select! {
-		_ = cancel.cancelled() => anyhow::bail!("cancelled"),
-		r = handle.stream_source(StreamKind::Main) => {
-			r.map_err(|e| anyhow::anyhow!("stream_source failed: {e}"))?
-		}
+	let Some(kind) = kind else {
+		let deadline = tokio::time::Instant::now() + PER_CAMERA_TIMEOUT;
+		let connected = handle.wait_connected(deadline).await;
+		anyhow::ensure!(connected.is_some(), "the camera did not connect");
+		return Ok(());
 	};
+	tracing::info!(camera = %name, stream = %kind, "Warming last-frame buffer");
 
-	// Without a receiver the stream could end before a slow camera sends its first keyframe.
+	let source = handle.stream_source(kind).await?;
+	// Without a receiver the stream could end before a slow camera sends its first keyframe. It
+	// goes on after this, for a client that connects now.
 	let _in_use = source.subscribe();
+	source
+		.await_sdp_ready(FIRST_FRAME_TIMEOUT)
+		.await
+		.map_err(anyhow::Error::msg)?;
 
-	let start = tokio::time::Instant::now();
-	while !source.last_frame().has_video() {
-		if !source.is_alive() {
-			anyhow::bail!("the camera ended the stream before the first keyframe");
-		}
-		if start.elapsed() > FIRST_FRAME_TIMEOUT {
-			anyhow::bail!("no video in {}s", FIRST_FRAME_TIMEOUT.as_secs());
-		}
-		tokio::select! {
-			_ = cancel.cancelled() => anyhow::bail!("cancelled"),
-			_ = tokio::time::sleep(FRAME_POLL_INTERVAL) => {}
-		}
-	}
-
-	let has_audio = tokio::select! {
-		_ = cancel.cancelled() => anyhow::bail!("cancelled"),
-		has_audio = source.await_audio() => has_audio,
-	};
+	let has_audio = source.await_audio().await;
 	// A stream that ended says nothing about audio, and another stream may have sent some.
 	let presence = handle.audio_presence();
 	if !has_audio && source.is_alive() {
@@ -115,19 +102,15 @@ async fn warm_one(
 		presence = ?*presence.read().expect("presence lock poisoned"),
 		"audio presence observed at startup"
 	);
-
-	// The source stays registered: an RTSP client that connects now uses it. Stopping it here
-	// would race with that client's SETUP and leave it without RTP.
-	drop(source);
-
 	Ok(())
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::sync::Arc;
-	use std::time::Duration;
+	use crate::config::StreamConfig;
+	use bairelay_rtsp::codec::VideoCodec;
+	use bairelay_rtsp::sdp::{SdpParams, VideoParams};
 
 	/// Its stream delivers no frame. It has its own cancel token.
 	fn silent_camera() -> (Arc<CameraHandle>, Arc<crate::stream_source::StreamSource>) {
@@ -148,11 +131,85 @@ mod tests {
 		bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new().build()
 	}
 
-	async fn seconds_to_warm(handle: &Arc<CameraHandle>, cancel: CancellationToken) -> u64 {
+	async fn seconds_to_warm(
+		handle: &Arc<CameraHandle>,
+		serve_rtsp: bool,
+		cancel: CancellationToken,
+	) -> u64 {
 		let cameras = Arc::new(HashMap::from([("cam".to_string(), Arc::clone(handle))]));
 		let start = tokio::time::Instant::now();
-		warm_last_frame_buffers(&cameras, cancel).await;
+		warm_last_frame_buffers(&cameras, serve_rtsp, cancel).await;
 		start.elapsed().as_secs()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_first_stream_that_rtsp_serves_is_opened() {
+		use StreamKind::{Extern, Main, Sub};
+		for (serve_rtsp, option, opened) in [
+			(true, StreamConfig::All, Some(Main)),
+			(true, StreamConfig::Sub, Some(Sub)),
+			(true, StreamConfig::Extern, Some(Extern)),
+			(true, StreamConfig::None, None),
+			(false, StreamConfig::All, None),
+		] {
+			let mut config = crate::config::test_helpers::minimal_camera_config("cam");
+			config.stream = option;
+			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			handle.set_driver_for_test(driver());
+			let sources = [Main, Sub, Extern].map(|kind| {
+				let source = crate::stream_source::StreamSource::start_inert_for_test();
+				handle.insert_stream_source_for_test(kind, Arc::clone(&source));
+				(kind, source)
+			});
+			let wake = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move { seconds_to_warm(&handle, serve_rtsp, CancellationToken::new()).await }
+			});
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			for (kind, source) in &sources {
+				let viewers = usize::from(opened == Some(*kind));
+				assert_eq!(
+					source.subscribers(),
+					viewers,
+					"{serve_rtsp} {option:?} {kind}"
+				);
+			}
+			let secs = if opened.is_some() { 15 } else { 0 };
+			assert_eq!(wake.await.unwrap(), secs, "{serve_rtsp} {option:?}");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn without_a_stream_the_wake_ends_when_the_camera_connects() {
+		use crate::config::PowerSource::{Auto, Battery, Mains};
+		for (case, power, connects_after_secs, awake_secs) in [
+			("battery, asleep", Battery, Some(3), 3),
+			(
+				"battery, answers 400 while it wakes up",
+				Battery,
+				Some(20),
+				20,
+			),
+			("mains", Mains, Some(0), 0),
+			("mains, link down", Mains, None, 30),
+			("power unknown", Auto, Some(3), 3),
+		] {
+			let mut config = crate::config::test_helpers::minimal_camera_config("cam");
+			config.power = Some(power);
+			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let wake = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move { seconds_to_warm(&handle, false, CancellationToken::new()).await }
+			});
+			tokio::task::yield_now().await;
+			if let Some(secs) = connects_after_secs {
+				tokio::time::sleep(Duration::from_secs(secs)).await;
+				assert_eq!(handle.wake_lock().count(), 1, "{case}");
+				handle.set_driver_for_test(driver());
+			}
+			assert_eq!(wake.await.unwrap(), awake_secs, "{case}");
+			assert_eq!(handle.wake_lock().count(), 0, "{case}");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -165,7 +222,7 @@ mod tests {
 			tokio::time::sleep(Duration::from_secs(1)).await;
 			canceller.cancel();
 		});
-		assert_eq!(seconds_to_warm(&handle, cancel).await, 1);
+		assert_eq!(seconds_to_warm(&handle, true, cancel).await, 1);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -173,7 +230,7 @@ mod tests {
 		let (handle, _source) = silent_camera();
 		let warm = tokio::spawn({
 			let handle = Arc::clone(&handle);
-			async move { seconds_to_warm(&handle, CancellationToken::new()).await }
+			async move { seconds_to_warm(&handle, true, CancellationToken::new()).await }
 		});
 		// Connected after 20 s, so that the limit for the first frame would end at 35 s.
 		tokio::time::sleep(Duration::from_secs(20)).await;
@@ -196,7 +253,7 @@ mod tests {
 					source.stop();
 				}
 			};
-			let warm = seconds_to_warm(&handle, CancellationToken::new());
+			let warm = seconds_to_warm(&handle, true, CancellationToken::new());
 			let (took, ()) = tokio::join!(warm, after_1_s);
 			assert_eq!(took, gives_up_after_secs);
 		}
@@ -210,14 +267,16 @@ mod tests {
 			(AudioPresence::Present, false, AudioPresence::Present),
 		] {
 			let (handle, source) = silent_camera();
-			source
-				.last_frame()
-				.replace_video(bairelay_rtsp::buffer::VideoBurst {
-					codec: bairelay_rtsp::codec::VideoCodec::H264,
-					iframe_nals: vec![vec![0x65, 0xaa].into()],
-					captured_pts_90khz: 0,
-					audio_pts: 1,
-				});
+			source.set_sdp_params_for_test(SdpParams {
+				session_name: "cam".into(),
+				video: Some(VideoParams {
+					codec: VideoCodec::H264,
+					sps: vec![0x67],
+					pps: vec![0x68],
+					vps: None,
+				}),
+				audio: None,
+			});
 			handle.set_driver_for_test(driver());
 			*handle.audio_presence().write().unwrap() = before;
 			if stream_ends {
@@ -227,7 +286,7 @@ mod tests {
 				});
 			}
 
-			seconds_to_warm(&handle, CancellationToken::new()).await;
+			seconds_to_warm(&handle, true, CancellationToken::new()).await;
 
 			assert_eq!(*handle.audio_presence().read().unwrap(), after);
 		}

@@ -39,14 +39,7 @@ impl StreamProvider for CameraProvider {
 
 		// Before the wake lock: a refused stream must not wake the camera.
 		let configured = handle.config().stream;
-		let served = match configured {
-			StreamConfig::None => false,
-			StreamConfig::All => true,
-			StreamConfig::Main => kind == StreamKind::Main,
-			StreamConfig::Sub => kind == StreamKind::Sub,
-			StreamConfig::Extern => kind == StreamKind::Extern,
-		};
-		if !served {
+		if configured != StreamConfig::All && configured.first() != Some(kind) {
 			return Err(StreamError::Unavailable(format!(
 				"camera {camera} does not serve {kind}: its `stream` option is {configured:?}"
 			)));
