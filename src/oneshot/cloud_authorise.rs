@@ -16,10 +16,13 @@ fn now_unix() -> i64 {
 		.unwrap_or(0)
 }
 
-/// The token is an account credential: a new file is created `0600`, an old one narrowed to it before
-/// the write.
 pub fn write_auth(path: &Path, auth: &CloudAuth) -> std::io::Result<()> {
 	let json = serde_json::to_string_pretty(auth).map_err(std::io::Error::other)?;
+	write_private(path, json.as_bytes())
+}
+
+/// For credentials: a new file is created `0600`, an old one narrowed to it before the write.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 	let mut options = std::fs::OpenOptions::new();
 	options.write(true).create(true).truncate(true);
 	#[cfg(unix)]
@@ -31,7 +34,7 @@ pub fn write_auth(path: &Path, auth: &CloudAuth) -> std::io::Result<()> {
 		use std::os::unix::fs::PermissionsExt;
 		file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
 	}
-	file.write_all(json.as_bytes())
+	file.write_all(bytes)
 }
 
 fn prompt(label: &str) -> String {

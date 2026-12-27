@@ -3,22 +3,19 @@
 use serde::Deserialize;
 use toml::{Table, Value};
 
-/// From `bashio::services 'mqtt'`; all `None` without Supervisor's MQTT integration.
-#[derive(Debug, Clone, Default)]
+/// From `bashio::services mqtt`; all `None` without a broker in Home Assistant.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MqttServiceFlags {
 	pub host: Option<String>,
 	pub port: Option<u16>,
 	pub username: Option<String>,
 	pub password: Option<String>,
-	pub ssl: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HassioOptions {
 	#[serde(default = "default_topic_prefix")]
 	pub topic_prefix: String,
-	#[serde(default = "default_log_level")]
-	pub log_level: String,
 	#[serde(default)]
 	pub cameras: Vec<HassioCamera>,
 }
@@ -42,14 +39,10 @@ fn default_topic_prefix() -> String {
 	"bairelay".into()
 }
 
-fn default_log_level() -> String {
-	"info".into()
-}
-
 /// Only what the form and Supervisor set, so that the operator's file can override it key by key.
 ///
-/// `mqtt.ssl` is ignored: the certificate of `core-mosquitto` does not verify and Supervisor gives out
-/// no CA. TLS to the broker is set in the overlay.
+/// Without the `ssl` of the service: the certificate of `core-mosquitto` does not verify and Supervisor
+/// gives out no CA. TLS to the broker is set in the overlay.
 pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Table {
 	// Discovery is the reason to run the add-on, so it is on without an overlay.
 	let mut broker = toml::toml! { discovery = { topic = "homeassistant" } };
@@ -128,7 +121,6 @@ mod tests {
 				port,
 				username: username.map(Into::into),
 				password: password.map(Into::into),
-				ssl: true,
 			};
 			let mut want: Table = toml::from_str(want).unwrap();
 			want.extend(toml::toml! {

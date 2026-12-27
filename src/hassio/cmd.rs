@@ -2,16 +2,12 @@ use std::path::Path;
 
 use crate::config::validate_config;
 use crate::hassio::{merge, options};
+use crate::oneshot::cloud_authorise::write_private;
 
-#[allow(clippy::too_many_arguments)]
 pub fn run(
 	options_json: &Path,
 	overlay: Option<&Path>,
-	mqtt_host: Option<String>,
-	mqtt_port: Option<u16>,
-	mqtt_user: Option<String>,
-	mqtt_pass: Option<String>,
-	mqtt_ssl: bool,
+	mqtt_service: Option<&Path>,
 	output: Option<&Path>,
 ) -> anyhow::Result<()> {
 	let opts_src = std::fs::read_to_string(options_json)
@@ -19,16 +15,20 @@ pub fn run(
 	let opts: options::HassioOptions =
 		serde_json::from_str(&opts_src).map_err(|e| anyhow::anyhow!("parse options.json: {e}"))?;
 
-	let mqtt_flags = options::MqttServiceFlags {
-		host: mqtt_host.filter(|s| !s.is_empty()),
-		// The entrypoint passes `--mqtt-port 0` when the MQTT service lookup fails.
-		port: mqtt_port.filter(|&p| p != 0),
-		username: mqtt_user.filter(|s| !s.is_empty()),
-		password: mqtt_pass.filter(|s| !s.is_empty()),
-		ssl: mqtt_ssl,
+	let service_src = match mqtt_service {
+		Some(p) => std::fs::read_to_string(p)
+			.map_err(|e| anyhow::anyhow!("read MQTT service at {}: {e}", p.display()))?,
+		None => String::new(),
+	};
+	let service = if service_src.is_empty() {
+		options::MqttServiceFlags::default()
+	} else {
+		// Without the text of the error, which can quote the password.
+		serde_json::from_str(&service_src)
+			.map_err(|e| anyhow::anyhow!("parse MQTT service: column {}", e.column()))?
 	};
 
-	let base = options::build_base_config(&opts, &mqtt_flags);
+	let base = options::build_base_config(&opts, &service);
 	let overlay = overlay.filter(|p| p.exists());
 	let overlay_src = match overlay {
 		Some(p) => std::fs::read_to_string(p)
@@ -42,7 +42,7 @@ pub fn run(
 	let rendered = toml::to_string_pretty(&table)
 		.map_err(|e| anyhow::anyhow!("serialise merged config: {e}"))?;
 	match output {
-		Some(p) => std::fs::write(p, rendered)
+		Some(p) => write_private(p, rendered.as_bytes())
 			.map_err(|e| anyhow::anyhow!("write {}: {e}", p.display()))?,
 		None => print!("{rendered}"),
 	}

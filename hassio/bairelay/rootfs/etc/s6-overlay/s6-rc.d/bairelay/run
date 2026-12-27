@@ -1,21 +1,9 @@
 #!/command/with-contenv bashio
 set -eu
 
-# Bashio errors to /dev/null: when the MQTT broker app isn't installed,
-# bashio::services prints "Service not enabled" for every call. The script's
-# `|| ...` fallbacks already handle the absent service; the messages are
-# just noise.
-
-MQTT_HOST="$(bashio::services 'mqtt' 'host' 2>/dev/null || true)"
-MQTT_PORT="$(bashio::services 'mqtt' 'port' 2>/dev/null || echo 0)"
-MQTT_USER="$(bashio::services 'mqtt' 'username' 2>/dev/null || true)"
-MQTT_PASS="$(bashio::services 'mqtt' 'password' 2>/dev/null || true)"
-
-# `--mqtt-ssl` is a flag (no value). Pass it only when bashio reports ssl=true.
-SSL_FLAG=""
-if [ "$(bashio::services 'mqtt' 'ssl' 2>/dev/null || true)" = "true" ]; then
-	SSL_FLAG="--mqtt-ssl"
-fi
+# bashio follows the `log_level` of the form, and its debug and trace lines quote
+# the answers of Supervisor with all passwords.
+bashio::log.level info
 
 # `homeassistant_config:rw` mounts HA's /config at /homeassistant inside
 # the container. The bind point is the type name, *not* the shortcut name.
@@ -38,15 +26,12 @@ fi
 # on every start. Form values are overridden field-by-field by the file;
 # cameras are matched by `name`. MQTT broker creds are injected from
 # HA's Mosquitto integration into the base; the file can override them.
-# shellcheck disable=SC2086
-bairelay render-hassio-config \
+# They go over stdin, because any account of the host can read a command line.
+# Without a broker bashio fails, which counts as empty input here.
+{ bashio::services mqtt 2>/dev/null || true; } | bairelay render-hassio-config \
 	--options-json /data/options.json \
 	--overlay "$CFG" \
-	--mqtt-host "$MQTT_HOST" \
-	--mqtt-port "$MQTT_PORT" \
-	--mqtt-user "$MQTT_USER" \
-	--mqtt-pass "$MQTT_PASS" \
-	$SSL_FLAG \
+	--mqtt-service /dev/stdin \
 	--output "$EFFECTIVE"
 
 case "$(bashio::config 'log_level' 2>/dev/null || echo info)" in

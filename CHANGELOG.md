@@ -59,6 +59,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - hassio: each key in `config.toml` overrides the options form, also when it equals the default, such as `topic_prefix = "bairelay"` or `port = 1883`; single keys under `[mqtt]` and `[mqtt.discovery]` no longer stop the app with a missing `broker_addr`
 - hassio: with a broker from `config.toml` and none in Home Assistant, the topic prefix of the form counts and Home Assistant discovery is on, as documented; `features = []` under `[mqtt.discovery]` turns the entities off
 - hassio: a camera without a user name gets `admin`; the app wrote a config that bairelay refused
+- hassio: the password of the broker no longer stands on a command line, where any account of the host could read it, and `effective.toml`, which holds all passwords, can be read only by its owner
+- hassio: a broker without a login works; bairelay logged in as the user `null`
+- hassio: the log no longer shows the passwords of the cameras and the broker; with `log_level: trace` the start script wrote them there when bairelay restarted
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts

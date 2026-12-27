@@ -58,22 +58,14 @@ async fn async_main() -> Result<()> {
 	if let Command::RenderHassioConfig {
 		options_json,
 		overlay,
-		mqtt_host,
-		mqtt_port,
-		mqtt_user,
-		mqtt_pass,
-		mqtt_ssl,
+		mqtt_service,
 		output,
 	} = &cli.command
 	{
 		if let Err(e) = bairelay::hassio::cmd::run(
 			options_json,
 			overlay.as_deref(),
-			mqtt_host.clone(),
-			*mqtt_port,
-			mqtt_user.clone(),
-			mqtt_pass.clone(),
-			*mqtt_ssl,
+			mqtt_service.as_deref(),
 			output.as_deref(),
 		) {
 			eprintln!("{e}");

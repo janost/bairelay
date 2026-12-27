@@ -369,16 +369,9 @@ pub enum Command {
 		options_json: PathBuf,
 		#[arg(long = "overlay", value_name = "PATH")]
 		overlay: Option<PathBuf>,
-		#[arg(long = "mqtt-host")]
-		mqtt_host: Option<String>,
-		#[arg(long = "mqtt-port")]
-		mqtt_port: Option<u16>,
-		#[arg(long = "mqtt-user")]
-		mqtt_user: Option<String>,
-		#[arg(long = "mqtt-pass")]
-		mqtt_pass: Option<String>,
-		#[arg(long = "mqtt-ssl", default_value = "false")]
-		mqtt_ssl: bool,
+		/// Supervisor's JSON about its broker. An empty file means that there is none.
+		#[arg(long = "mqtt-service", value_name = "PATH")]
+		mqtt_service: Option<PathBuf>,
 		#[arg(long = "output", value_name = "PATH")]
 		output: Option<PathBuf>,
 	},
