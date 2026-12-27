@@ -461,4 +461,21 @@ mod tests {
 			Err(Error::DroppedSubscriber)
 		));
 	}
+
+	#[tokio::test]
+	async fn a_second_handler_is_refused_and_the_connection_goes_on() {
+		let (conn, tx) = conn().await;
+		conn.handle_msg(42, |_| None).await.unwrap();
+		let second = conn.handle_msg(42, |_| None).await;
+		assert!(
+			matches!(
+				second,
+				Err(Error::SimultaneousSubscriptionId { msg_id: 42 })
+			),
+			"{second:?}"
+		);
+		let mut sub = conn.subscribe(1, 7).await.unwrap();
+		tx.send(Ok(msg(1, 7))).await.unwrap();
+		assert_eq!(sub.recv().await.unwrap().meta.msg_num, 7);
+	}
 }

@@ -95,11 +95,9 @@ mod model_unit_tests {
 			packet_id: 99,
 			payload: vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02],
 		};
-		let s = format!("{:?}", d);
-		assert!(s.contains("connection_id"));
-		assert!(s.contains("packet_id"));
-		assert!(s.contains("payload_len"));
-		assert!(s.contains('6'), "payload_len=6 should appear");
-		assert!(!s.contains("de"), "raw payload bytes should not appear");
+		assert_eq!(
+			format!("{d:?}"),
+			r#"{"connection_id": 7, "packet_id": 99, "payload_len": 6}"#
+		);
 	}
 }

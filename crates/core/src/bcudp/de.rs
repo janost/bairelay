@@ -153,12 +153,6 @@ mod tests {
 	use crate::bcudp::model::*;
 	use crate::bcudp::xml::*;
 	use bytes::BytesMut;
-	use log::*;
-	use std::io::ErrorKind;
-
-	fn init() {
-		crate::test_logs::init();
-	}
 
 	#[test]
 	fn captured_packets_decode() {
@@ -296,8 +290,6 @@ mod tests {
 
 	#[test]
 	fn test_multi_packets() {
-		init();
-
 		let sample = [
 			include_bytes!("samples/udp_multi_0.bin").as_ref(),
 			include_bytes!("samples/udp_multi_1.bin").as_ref(),
@@ -313,22 +305,20 @@ mod tests {
 		.concat();
 
 		let mut buf = BytesMut::from(&sample[..]);
-		loop {
-			let e = BcUdp::deserialize(&mut buf);
-			match e {
-				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					break;
-				}
-				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					break;
-				}
-				Err(e) => {
-					error!("{:?}", e);
-					panic!();
-				}
-				Ok(_) => {}
-			}
+		let mut kinds = vec![];
+		while !buf.is_empty() {
+			kinds.push(match BcUdp::deserialize(&mut buf).unwrap() {
+				BcUdp::Discovery(_) => "xml",
+				BcUdp::Ack(_) => "ack",
+				BcUdp::Data(_) => "data",
+			});
 		}
+		assert_eq!(
+			kinds,
+			[
+				"xml", "xml", "xml", "data", "data", "xml", "xml", "data", "xml", "xml"
+			]
+		);
 	}
 
 	use proptest::prelude::*;

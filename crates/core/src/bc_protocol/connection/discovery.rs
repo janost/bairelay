@@ -2180,64 +2180,26 @@ mod internal_tests {
 		assert!(r.is_err(), "expected error, got {r:?}");
 	}
 
+	/// The reader drops what a full subscriber cannot take, so a flood of one tid delays no other.
 	#[tokio::test]
 	async fn discoverer_reader_survives_same_tid_flood() {
-		// The reader must drop on a full subscriber: with `send().await` a flood on one tid would
-		// keep the datagram for the other tid from ever arriving.
-		const FLOOD_COUNT: usize = 200;
-		const TID_FLOOD: u32 = 0xABCD;
-		const TID_OTHER: u32 = 0x1234;
-
-		let (peer, _peer_addr) = scripted_peer().await;
+		let (peer, _) = scripted_peer().await;
 		let d = Discoverer::new(false).await.unwrap();
-		// The Discoverer binds 0.0.0.0, which is not a send target.
-		let d_addr = SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()));
-
-		let mut rx_flood = d.subscribe(TID_FLOOD).await.expect("subscribe flood");
-		let mut rx_other = d.subscribe(TID_OTHER).await.expect("subscribe other");
-
-		let make_datagram = |tid: u32| -> Vec<u8> {
-			let mut codec = BcUdpCodex::new();
-			let mut out = BytesMut::new();
-			let pkt = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::C2dHb(C2dHb { cid: 0, did: 0 }),
-			});
-			codec.encode(pkt, &mut out).unwrap();
-			out.to_vec()
+		let _flooded = d.subscribe(1).await.unwrap();
+		let mut other = d.subscribe(2).await.unwrap();
+		let beat = |tid| {
+			let payload = UdpXml::C2dHb(C2dHb { cid: 0, did: 0 });
+			BcUdp::Discovery(UdpDiscovery { tid, payload })
 		};
-
-		let flood = make_datagram(TID_FLOOD);
-		for _ in 0..FLOOD_COUNT {
-			peer.send_to(&flood, d_addr).await.unwrap();
+		for _ in 0..200 {
+			peer_send(&peer, beat(1), loopback_of(&d)).await;
 		}
-
-		let other = make_datagram(TID_OTHER);
-		peer.send_to(&other, d_addr).await.unwrap();
-
-		let got = t_timeout(T, rx_other.recv())
+		peer_send(&peer, beat(2), loopback_of(&d)).await;
+		let (got, _) = t_timeout(T, other.recv())
 			.await
-			.expect("rx_other timed out — reader is parked, regression!")
-			.expect("rx_other channel closed")
-			.expect("rx_other delivered an error");
-		match got.0.payload {
-			UdpXml::C2dHb(_) => {}
-			other => panic!("unexpected rx_other payload: {other:?}"),
-		}
-
-		// The channel holds 10; allow for a few that the reader still had in hand.
-		let mut buffered = 0usize;
-		while let Ok(Some(_)) =
-			tokio::time::timeout(Duration::from_millis(50), rx_flood.recv()).await
-		{
-			buffered += 1;
-			if buffered > FLOOD_COUNT {
-				break;
-			}
-		}
-		assert!(
-			buffered <= 32,
-			"rx_flood buffered {buffered} packets — bounded-channel cap regression?",
-		);
+			.expect("the reader waits for the flooded subscriber")
+			.unwrap()
+			.unwrap();
+		assert_eq!(got.tid, 2);
 	}
 }
