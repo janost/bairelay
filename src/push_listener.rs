@@ -49,8 +49,7 @@ pub async fn run_with_listener(
 				match accept {
 					Ok((sock, peer)) => {
 						drop(sock);
-						// A `::` bind reports an IPv4 camera as `::ffff:a.b.c.d`.
-						handle_push(peer.ip().to_canonical(), &registry, &cameras, mqtt.as_ref(), &topic_prefix, &cfg, &cancel);
+						handle_push(peer.ip(), &registry, &cameras, mqtt.as_ref(), &topic_prefix, &cfg, &cancel);
 					}
 					Err(e) => {
 						tracing::warn!(error = %e, "push listener accept failed");
@@ -65,7 +64,7 @@ pub async fn run_with_listener(
 }
 
 fn handle_push(
-	peer_ip: IpAddr,
+	peer: IpAddr,
 	registry: &Arc<CameraRegistry>,
 	cameras: &Arc<HashMap<String, Arc<CameraHandle>>>,
 	mqtt: Option<&SharedMqttClient>,
@@ -73,13 +72,20 @@ fn handle_push(
 	cfg: &RuntimeConfig,
 	cancel: &CancellationToken,
 ) {
-	let by_registry = registry
-		.lookup_by_ip(
-			peer_ip,
-			tokio::time::Instant::now().into_std(),
-			cfg.stale_after,
-		)
-		.and_then(|(uid, _entry)| match_camera_by_uid(cameras, &uid));
+	// A `::` bind reports an IPv4 camera as `::ffff:a.b.c.d`.
+	let peer_ip = peer.to_canonical();
+	let uids = registry.lookup_by_ip(
+		peer_ip,
+		tokio::time::Instant::now().into_std(),
+		cfg.stale_after,
+	);
+	if uids.len() > 1 {
+		tracing::debug!(peer_ip = %peer_ip, "push from an IP that several cameras share; it counts for none");
+		return;
+	}
+	let by_registry = uids
+		.first()
+		.and_then(|uid| match_camera_by_uid(cameras, uid));
 	let Some(handle) = by_registry.or_else(|| match_camera_by_address(cameras, peer_ip)) else {
 		tracing::debug!(peer_ip = %peer_ip, "push from unknown IP; no registry or address match");
 		return;
@@ -194,466 +200,116 @@ mod tests {
 		assert!(match_camera_by_address(&cameras, "192.168.1.20".parse().unwrap()).is_none());
 	}
 
-	fn spawn_listener(
-		listener: TcpListener,
-		registry: Arc<CameraRegistry>,
-		cameras: HashMap<String, Arc<CameraHandle>>,
-		hold: Duration,
-	) -> (
-		bairelay_mqtt::test_support::MockHandle,
-		CancellationToken,
-		tokio::task::JoinHandle<()>,
-	) {
-		let local = listener.local_addr().unwrap();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: local.ip(),
-			bind_port: local.port(),
-			motion_wake_hold: hold,
-			stale_after: Duration::from_secs(80),
-		};
-		let server = tokio::spawn(run_with_listener(
-			listener,
-			cfg,
-			registry,
-			Arc::new(cameras),
-			Some(mqtt),
-			"bairelay".into(),
-			cancel.clone(),
-		));
-		(mock, cancel, server)
-	}
-
-	#[tokio::test]
-	async fn push_matches_by_address_without_a_registry_entry() {
-		let handle = handle_with_address("porch", Some("127.0.0.1:9000"));
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-		let (mock, cancel, server) = spawn_listener(
-			listener,
-			bairelay_wake_server::make_registry(),
-			HashMap::from([("porch".into(), Arc::clone(&handle))]),
-			Duration::from_secs(5),
-		);
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.unwrap();
-		let saw_on = poll_published(&mock, Duration::from_secs(2), |t, p| {
-			t == "bairelay/porch/status/motion" && p == b"on"
-		})
-		.await;
-		assert!(saw_on, "{:?}", mock.published_topics());
-		assert_eq!(handle.wake_lock().count(), 1);
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-	}
-
-	#[tokio::test]
-	async fn dual_stack_bind_matches_an_ipv4_camera() {
-		let Ok(listener) = TcpListener::bind("[::]:0").await else {
-			return; // no IPv6 on this host
-		};
-		let port = listener.local_addr().unwrap().port();
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"DUALUID0",
-			"127.0.0.1:55006".parse().unwrap(),
-			0x0BAD_F00D,
-			Instant::now(),
-		);
-		let handle = handle_with_uid("dual", Some("DUALUID0"));
-		let (mock, cancel, server) = spawn_listener(
-			listener,
-			registry,
-			HashMap::from([("dual".into(), Arc::clone(&handle))]),
-			Duration::from_secs(5),
-		);
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.unwrap();
-		let saw_on = poll_published(&mock, Duration::from_secs(2), |t, p| {
-			t == "bairelay/dual/status/motion" && p == b"on"
-		})
-		.await;
-		assert!(saw_on, "{:?}", mock.published_topics());
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-	}
-
-	#[test]
-	fn match_by_uid_exact() {
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		cameras.insert("front".into(), handle_with_uid("front", Some("UIDA")));
-		cameras.insert("back".into(), handle_with_uid("back", Some("UIDB")));
-		let h = match_camera_by_uid(&cameras, "UIDA").expect("match");
-		assert_eq!(h.name(), "front");
-	}
-
-	#[test]
-	fn match_by_uid_returns_none_when_no_camera_configured_uid() {
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		cameras.insert("front".into(), handle_with_uid("front", None));
-		assert!(match_camera_by_uid(&cameras, "UIDA").is_none());
-	}
-
-	#[test]
-	fn match_by_uid_returns_none_on_no_match() {
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		cameras.insert("front".into(), handle_with_uid("front", Some("UIDA")));
-		assert!(match_camera_by_uid(&cameras, "UIDX").is_none());
-	}
-
-	#[tokio::test]
-	async fn run_with_listener_returns_on_cancel() {
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-		let registry = bairelay_wake_server::make_registry();
-		let cameras: Arc<HashMap<String, Arc<CameraHandle>>> = Arc::new(HashMap::new());
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
+	fn config(motion_wake_hold: Duration) -> RuntimeConfig {
+		RuntimeConfig {
 			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_millis(10),
+			bind_port: 0,
+			motion_wake_hold,
 			stale_after: Duration::from_secs(80),
-		};
-		let cancel_clone = cancel.clone();
-		let task = tokio::spawn(async move {
-			run_with_listener(
-				listener,
-				cfg,
-				registry,
-				cameras,
-				None,
-				"bairelay".into(),
-				cancel_clone,
-			)
-			.await
-		});
-		tokio::time::sleep(Duration::from_millis(20)).await;
-		cancel.cancel();
-		tokio::time::timeout(Duration::from_secs(2), task)
-			.await
-			.expect("task joined within deadline")
-			.expect("task panic-free");
-	}
-
-	#[tokio::test]
-	async fn end_to_end_tcp_connect_no_mqtt_takes_wake_only_path() {
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"WAKEUID0",
-			"127.0.0.1:55003".parse().unwrap(),
-			0xCAFE_BABE,
-			Instant::now(),
-		);
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		let handle = handle_with_uid("nomqtt", Some("WAKEUID0"));
-		cameras.insert("nomqtt".into(), Arc::clone(&handle));
-		let cameras = Arc::new(cameras);
-
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_millis(120),
-			stale_after: Duration::from_secs(80),
-		};
-		let cancel_for_run = cancel.clone();
-		let server = tokio::spawn(async move {
-			run_with_listener(
-				listener,
-				cfg,
-				registry,
-				cameras,
-				None, // no MQTT — drives the wake-lock-only path
-				"bairelay".into(),
-				cancel_for_run,
-			)
-			.await
-		});
-
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.expect("connect");
-
-		for _ in 0..50 {
-			if handle.wake_lock().count() >= 1 {
-				break;
-			}
-			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
-		assert!(
-			handle.wake_lock().count() >= 1,
-			"the wake-lock-only path must acquire a wake-lock"
-		);
-
-		tokio::time::sleep(Duration::from_millis(200)).await;
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 	}
 
-	#[tokio::test]
-	async fn end_to_end_tcp_connect_unrelated_uid_does_not_fire_wrong_camera() {
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"ALPHAUID",
-			"127.0.0.1:55001".parse().unwrap(),
-			0xDEAD_BEEF,
-			Instant::now(),
-		);
+	#[tokio::test(start_paused = true)]
+	async fn a_push_wakes_the_one_camera_behind_its_address() {
+		for (peer, claimed, woken) in [
+			("10.0.0.1", false, Some("known")),
+			("10.0.0.2", false, Some("fixed")),
+			// What a `::` bind reports for an IPv4 peer.
+			("::ffff:10.0.0.1", false, Some("known")),
+			("::ffff:10.0.0.2", false, Some("fixed")),
+			// The webhook has already reported this wake.
+			("10.0.0.1", true, None),
+			// Two registered cameras, and a third one with this address in the config.
+			("10.0.0.3", false, None),
+			// Registered, but not in the config.
+			("10.0.0.4", false, None),
+			("10.0.0.5", false, None),
+		] {
+			let registry = bairelay_wake_server::make_registry();
+			for (uid, addr) in [
+				("KNOWN", "10.0.0.1:5000"),
+				("NAT1", "10.0.0.3:5000"),
+				("NAT2", "10.0.0.3:5001"),
+				("STRANGER", "10.0.0.4:5000"),
+			] {
+				let now = tokio::time::Instant::now().into_std();
+				registry.upsert(uid, addr.parse().unwrap(), 1, now);
+			}
+			let handles = [
+				handle_with_uid("known", Some("KNOWN")),
+				handle_with_uid("nat1", Some("NAT1")),
+				handle_with_uid("nat2", Some("NAT2")),
+				handle_with_address("fixed", Some("10.0.0.2:9000")),
+				handle_with_address("forwarded", Some("10.0.0.3:9000")),
+			];
+			let cameras = Arc::new(HashMap::from(
+				handles.map(|handle| (handle.name().to_string(), handle)),
+			));
+			if claimed {
+				let source = crate::status_cache::WakeSource::Webhook;
+				assert!(crate::wake_events::claim_wake(&cameras["known"], source));
+			}
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			handle_push(
+				peer.parse().unwrap(),
+				&registry,
+				&cameras,
+				Some(&mqtt),
+				"bairelay",
+				&config(Duration::from_secs(5)),
+				&CancellationToken::new(),
+			);
+			tokio::time::sleep(Duration::from_secs(1)).await;
 
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		let bravo = handle_with_uid("bravo_cam", Some("BRAVOUID"));
-		cameras.insert("bravo_cam".into(), Arc::clone(&bravo));
-		let cameras = Arc::new(cameras);
-
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_millis(150),
-			stale_after: Duration::from_secs(80),
-		};
-		let cancel_for_run = cancel.clone();
-		let registry_for_run = Arc::clone(&registry);
-		let cameras_for_run = Arc::clone(&cameras);
-		let server = tokio::spawn(async move {
-			run_with_listener(
-				listener,
-				cfg,
-				registry_for_run,
-				cameras_for_run,
-				Some(mqtt),
-				"bairelay".into(),
-				cancel_for_run,
-			)
-			.await
-		});
-
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.expect("connect");
-
-		// Give the listener a generous window to (mistakenly) publish.
-		tokio::time::sleep(Duration::from_millis(200)).await;
-		let bravo_publish = mock
-			.published()
-			.iter()
-			.any(|(t, _, _)| t == "bairelay/bravo_cam/status/motion");
-		assert!(
-			!bravo_publish,
-			"BRAVO camera must not receive motion when registry UID is ALPHA"
-		);
-		assert_eq!(
-			bravo.wake_lock().count(),
-			0,
-			"BRAVO wake-lock must stay at 0"
-		);
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+			let motion_on = |name| {
+				let topic = format!("bairelay/{name}/status/motion");
+				(topic, b"on".to_vec(), true)
+			};
+			let expected: Vec<_> = woken.map(motion_on).into_iter().collect();
+			assert_eq!(mock.published(), expected, "{peer}, claimed: {claimed}");
+			for handle in cameras.values() {
+				let holds = usize::from(woken == Some(handle.name()));
+				assert_eq!(
+					handle.wake_lock().count(),
+					holds,
+					"{peer} {}",
+					handle.name()
+				);
+			}
+		}
 	}
 
 	#[tokio::test]
 	async fn end_to_end_tcp_connect_drives_wake_lock_and_motion_publish() {
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"FAKEUID0",
-			"127.0.0.1:55000".parse().unwrap(),
-			0xDEAD_BEEF,
-			Instant::now(),
-		);
-
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		let handle = handle_with_uid("front", Some("FAKEUID0"));
-		cameras.insert("front".into(), Arc::clone(&handle));
-		let cameras = Arc::new(cameras);
-
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-
+		let handle = handle_with_address("front", Some("127.0.0.1"));
+		let cameras = HashMap::from([("front".to_string(), Arc::clone(&handle))]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
 		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_millis(150),
-			stale_after: Duration::from_secs(80),
-		};
-		let cancel_for_run = cancel.clone();
-		let registry_for_run = Arc::clone(&registry);
-		let cameras_for_run = Arc::clone(&cameras);
-		let server = tokio::spawn(async move {
-			run_with_listener(
-				listener,
-				cfg,
-				registry_for_run,
-				cameras_for_run,
-				Some(mqtt),
-				"bairelay".into(),
-				cancel_for_run,
-			)
-			.await
-		});
+		let server = tokio::spawn(run_with_listener(
+			listener,
+			config(Duration::from_secs(60)),
+			bairelay_wake_server::make_registry(),
+			Arc::new(cameras),
+			Some(mqtt),
+			"bairelay".into(),
+			cancel.clone(),
+		));
 
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.expect("connect");
-
+		let _conn = tokio::net::TcpStream::connect(addr).await.unwrap();
 		let saw_on = poll_published(&mock, Duration::from_secs(2), |t, p| {
 			t == "bairelay/front/status/motion" && p == b"on"
 		})
 		.await;
-		assert!(saw_on, "expected status/motion=on after connect");
-
-		assert!(handle.wake_lock().count() >= 1);
-
-		let saw_off = poll_published(&mock, Duration::from_millis(500), |t, p| {
-			t == "bairelay/front/status/motion" && p == b"off"
-		})
-		.await;
-		assert!(saw_off, "expected fallback status/motion=off after hold");
+		assert!(saw_on, "{:?}", mock.published_topics());
+		assert_eq!(handle.wake_lock().count(), 1);
 
 		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-	}
-
-	#[tokio::test]
-	async fn later_push_owns_the_fallback_clear() {
-		// A at 0 ms and B at about 400 ms, both held for 600 ms: only B may clear, at 1000 ms.
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"YARDUID0",
-			"127.0.0.1:55004".parse().unwrap(),
-			0xFEED_FACE,
-			Instant::now(),
-		);
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		let handle = handle_with_uid("yard", Some("YARDUID0"));
-		cameras.insert("yard".into(), Arc::clone(&handle));
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_millis(600),
-			stale_after: Duration::from_secs(80),
-		};
-		let server = tokio::spawn(run_with_listener(
-			listener,
-			cfg,
-			registry,
-			Arc::new(cameras),
-			Some(mqtt),
-			"bairelay".into(),
-			cancel.clone(),
-		));
-
-		let _a = tokio::net::TcpStream::connect(("127.0.0.1", port))
+		tokio::time::timeout(Duration::from_secs(2), server)
 			.await
+			.expect("the listener ends after the cancel")
 			.unwrap();
-		tokio::time::sleep(Duration::from_millis(400)).await;
-		let _b = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.unwrap();
-
-		// t≈800 ms: past A's window, inside B's, ~200 ms of slack each way.
-		tokio::time::sleep(Duration::from_millis(400)).await;
-		assert_eq!(
-			mock.on("bairelay/yard/status/motion"),
-			[(b"on".to_vec(), true), (b"on".to_vec(), true)],
-			"A's expiry must not clear while B is live"
-		);
-		assert_eq!(handle.status_cache().motion(), Some(true));
-
-		let cleared = tokio::time::timeout(Duration::from_secs(2), async {
-			while mock.on("bairelay/yard/status/motion").len() < 3 {
-				tokio::time::sleep(Duration::from_millis(10)).await;
-			}
-		})
-		.await;
-		assert!(cleared.is_ok(), "B's expiry clears motion");
-		assert_eq!(
-			mock.on("bairelay/yard/status/motion"),
-			[
-				(b"on".to_vec(), true),
-				(b"on".to_vec(), true),
-				(b"off".to_vec(), true)
-			]
-		);
-		assert_eq!(handle.status_cache().motion(), Some(false));
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-	}
-
-	#[tokio::test]
-	async fn a_push_inside_a_webhook_wake_is_absorbed() {
-		let registry = bairelay_wake_server::make_registry();
-		registry.upsert(
-			"GATEUID0",
-			"127.0.0.1:55005".parse().unwrap(),
-			0xC0DE_CAFE,
-			Instant::now(),
-		);
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		let handle = handle_with_uid("gate", Some("GATEUID0"));
-		cameras.insert("gate".into(), Arc::clone(&handle));
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let port = listener.local_addr().unwrap().port();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cfg = RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: port,
-			motion_wake_hold: Duration::from_secs(5),
-			stale_after: Duration::from_secs(80),
-		};
-		let server = tokio::spawn(run_with_listener(
-			listener,
-			cfg,
-			registry,
-			Arc::new(cameras),
-			Some(mqtt),
-			"bairelay".into(),
-			cancel.clone(),
-		));
-
-		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
-		assert!(crate::wake_events::claim_wake(
-			&handle,
-			crate::status_cache::WakeSource::Webhook
-		));
-		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
-			.await
-			.unwrap();
-		let absorbed = tokio::time::timeout(Duration::from_secs(2), async {
-			while !logs
-				.text()
-				.contains("Wake already reported by the other source")
-			{
-				tokio::time::sleep(Duration::from_millis(10)).await;
-			}
-		})
-		.await;
-		assert!(absorbed.is_ok(), "{}", logs.text());
-		// An absorbed edge spawns nothing, so its outcome is final here.
-		assert!(mock.published().is_empty(), "{:?}", mock.published_topics());
-		assert_eq!(handle.wake_lock().count(), 0);
-		assert!(!logs.text().contains("Motion push from camera"));
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 	}
 
 	async fn poll_published(

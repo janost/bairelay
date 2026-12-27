@@ -141,19 +141,21 @@ impl CameraRegistry {
 			.cloned()
 	}
 
-	/// A camera's push connection comes from the IP of its heartbeats.
+	/// The UIDs of all cameras behind `ip`: a camera's push connection comes from the IP of its
+	/// heartbeats, and cameras behind one NAT share it.
 	pub fn lookup_by_ip(
 		&self,
 		ip: std::net::IpAddr,
 		now: Instant,
 		stale_after: Duration,
-	) -> Option<(String, CameraEntry)> {
+	) -> Vec<String> {
 		let map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
 		map.iter()
-			.find(|(_, e)| {
+			.filter(|(_, e)| {
 				e.addr.ip() == ip && now.saturating_duration_since(e.last_seen) <= stale_after
 			})
-			.map(|(uid, e)| (uid.clone(), e.clone()))
+			.map(|(uid, _)| uid.clone())
+			.collect()
 	}
 
 	pub fn len(&self) -> usize {
@@ -216,16 +218,13 @@ mod tests {
 		let t = now();
 		reg.upsert(CAM, addr("10.0.0.1:5000"), 1, t);
 		reg.upsert("UID2", addr("10.0.0.2:6000"), 2, t);
-		let by_ip = |ip: &str, now| {
-			let found = reg.lookup_by_ip(ip.parse().unwrap(), now, STALE);
-			found.map(|(uid, entry)| (uid, entry.token))
-		};
+		let by_ip = |ip: &str, now| reg.lookup_by_ip(ip.parse().unwrap(), now, STALE);
 		let (edge, past) = (t + STALE, t + STALE + Duration::from_millis(1));
 		assert!(reg.lookup_fresh(CAM, edge, STALE).is_some());
 		assert!(reg.lookup_fresh(CAM, past, STALE).is_none());
-		assert_eq!(by_ip("10.0.0.2", edge), Some(("UID2".to_string(), 2)));
-		assert_eq!(by_ip("10.0.0.2", past), None);
-		assert_eq!(by_ip("10.0.0.9", t), None);
+		assert_eq!(by_ip("10.0.0.2", edge), ["UID2"]);
+		assert!(by_ip("10.0.0.2", past).is_empty());
+		assert!(by_ip("10.0.0.9", t).is_empty());
 	}
 
 	#[test]
