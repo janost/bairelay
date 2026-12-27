@@ -951,41 +951,57 @@ pub mod test_helpers {
 	}
 }
 
-/// `timeout` still has an effect, see [`resolve_idle_disconnect_timeout`]; the others have none.
-pub(crate) fn warn_deprecated_pause_fields(config: &Config) {
+/// Of these keys only `pause.timeout` still has an effect, see [`resolve_idle_disconnect_timeout`].
+pub(crate) fn warn_neolink_keys(config: &Config) {
+	if config.tokio_console.is_some() {
+		tracing::warn!(
+			"config: remove this neolink key, it has no effect: tokio_console. Use RUST_LOG or -v"
+		);
+	}
 	for cam in &config.cameras {
-		let p = &cam.pause;
-		if p.on_motion.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.pause] on_motion is deprecated (neolink migration compat); the motion-driven pause model is replaced by upstream gap-bridging. Remove this field."
-			);
+		let pause = &cam.pause;
+		for (is_set, key) in [
+			(pause.on_motion.is_some(), "pause.on_motion"),
+			(pause.on_client.is_some(), "pause.on_client"),
+			(pause.on_disconnect.is_some(), "pause.on_disconnect"),
+			(pause.motion_timeout.is_some(), "pause.motion_timeout"),
+			(pause.mode.is_some(), "pause.mode"),
+			(
+				cam.print_format.is_some(),
+				"print_format (print). `--dump-bcmedia <dir>` records media",
+			),
+			(
+				cam.update_time.is_some(),
+				"update_time (time). Use `bairelay set-time <camera>`",
+			),
+			(
+				cam.buffer_duration.is_some(),
+				"buffer_duration (duration, buffer). Use stream_latency_ms",
+			),
+			(
+				cam.use_splash.is_some(),
+				"use_splash (splash). See [cameras.pause] preview_overlay",
+			),
+			(cam.splash_pattern.is_some(), "splash_pattern (pattern)"),
+			(
+				cam.max_discovery_retries.is_some(),
+				"max_discovery_retries (retries, max_retries)",
+			),
+			(
+				cam.push_notifications.is_some(),
+				"push_notifications (push, push_noti)",
+			),
+			(cam.strict.is_some(), "strict"),
+			(
+				cam.mqtt.discovery.is_some(),
+				"mqtt.discovery. Use the global [mqtt.discovery]",
+			),
+		] {
+			if is_set {
+				tracing::warn!(camera = %cam.name, "config: remove this neolink key, it has no effect: {key}");
+			}
 		}
-		if p.on_client.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.pause] on_client is deprecated (neolink migration compat). Remove this field."
-			);
-		}
-		if p.on_disconnect.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.pause] on_disconnect is deprecated (neolink migration compat). Remove this field."
-			);
-		}
-		if p.motion_timeout.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.pause] motion_timeout is deprecated (neolink migration compat). Remove this field."
-			);
-		}
-		if p.mode.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.pause] mode is deprecated (neolink migration compat); bairelay's overlay always draws the PreviewState label. Remove this field."
-			);
-		}
-		if let Some(t) = p.timeout {
+		if let Some(t) = pause.timeout {
 			if cam.idle_disconnect_timeout_secs.is_some() {
 				tracing::warn!(
 					camera = %cam.name,
@@ -998,70 +1014,6 @@ pub(crate) fn warn_deprecated_pause_fields(config: &Config) {
 					"config: [cameras.pause] timeout is deprecated (neolink migration compat); mapped to idle_disconnect_timeout_secs. Move the value under [cameras] to silence this warning."
 				);
 			}
-		}
-	}
-}
-
-pub(crate) fn warn_neolink_compat_fields(config: &Config) {
-	if config.tokio_console.is_some() {
-		tracing::warn!(
-			"config: tokio_console is a neolink debugging knob; bairelay drives verbosity via RUST_LOG (or -v / -vv / -vvv on the CLI). Remove this field."
-		);
-	}
-	for cam in &config.cameras {
-		if cam.print_format.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] print_format is a neolink stdout-dump knob; bairelay uses --dump-bcmedia <dir> on the CLI for fixture capture. Remove this field."
-			);
-		}
-		if cam.update_time.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] update_time/time is a neolink connect-time clock-sync knob; bairelay exposes this via the `bairelay set-time <camera>` one-shot command. Remove this field."
-			);
-		}
-		if cam.buffer_duration.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] buffer_duration/duration/buffer is a neolink GStreamer queue knob and is ignored; bairelay's equivalent is stream_latency_ms. Remove this field."
-			);
-		}
-		if cam.use_splash.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] use_splash/splash is a neolink stream-overlay toggle; bairelay's nearest equivalent is `[cameras.pause] preview_overlay` (default true), which captions the MQTT preview JPEG. Remove this field."
-			);
-		}
-		if cam.splash_pattern.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] splash_pattern/pattern is a neolink GStreamer test-pattern selector; bairelay only renders CONNECTING / SLEEPING captions. Remove this field."
-			);
-		}
-		if cam.max_discovery_retries.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] max_discovery_retries/retries/max_retries is a neolink discovery cap; bairelay uses exponential backoff with cancellation. Remove this field."
-			);
-		}
-		if cam.push_notifications.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] push_notifications/push/push_noti is a neolink FCM toggle (deferred — spec §10); bairelay does not consume Reolink push at present. Remove this field."
-			);
-		}
-		if cam.strict.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras] strict is a neolink media-validation toggle; bairelay always validates parameter sets and NAL whitelists. Remove this field."
-			);
-		}
-		if cam.mqtt.discovery.is_some() {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: [cameras.mqtt] discovery is a neolink per-camera HA discovery override; bairelay uses a single global [mqtt.discovery] table. Move topic/features there. Remove this field."
-			);
 		}
 	}
 }
@@ -2266,7 +2218,7 @@ preview_overlay = false
 			("", "pause.on_client = true", "on_client"),
 			("", "pause.on_disconnect = true", "on_disconnect"),
 			("", "pause.motion_timeout = 2.5", "motion_timeout"),
-			("", "pause.mode = 'still'", "mode is deprecated"),
+			("", "pause.mode = 'still'", "pause.mode"),
 			("", "pause.timeout = 45.0", "timeout is deprecated"),
 			(
 				"",
@@ -2281,8 +2233,7 @@ preview_overlay = false
 			))
 			.expect(camera);
 			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
-			warn_deprecated_pause_fields(&cfg);
-			warn_neolink_compat_fields(&cfg);
+			warn_neolink_keys(&cfg);
 			warn_wire_debug_enabled(&cfg);
 			let out = logs.text();
 			assert_eq!(

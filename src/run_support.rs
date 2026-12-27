@@ -93,8 +93,7 @@ pub fn prepare(path: &Path, services: Services) -> Result<Prepared, LoadError> {
 		msg,
 	};
 	let mut config = load_config(path)?;
-	crate::config::warn_deprecated_pause_fields(&config);
-	crate::config::warn_neolink_compat_fields(&config);
+	crate::config::warn_neolink_keys(&config);
 	crate::config::warn_wire_debug_enabled(&config);
 	crate::config::warn_loopback_webhook_advertise(&config);
 
