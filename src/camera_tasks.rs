@@ -18,7 +18,6 @@ use bairelay_neolink_core::bc_protocol::{
 use bairelay_mqtt::control::IrMode;
 use bairelay_mqtt::discovery::CameraCapabilitiesView;
 use bairelay_mqtt::{AiObject, SharedMqttClient, StatusPublisher};
-use bairelay_rtsp::buffer::LastFrameBuffer;
 
 use crate::camera::ReconnectBackoff;
 use crate::capabilities::CameraCapabilities;
@@ -545,7 +544,6 @@ pub async fn battery_poller(
 pub async fn preview_poller(
 	camera_name: String,
 	camera: Arc<crate::camera::CameraHandle>,
-	last_frame: Arc<LastFrameBuffer>,
 	mqtt: SharedMqttClient,
 	topic_prefix: String,
 	interval_ms: u64,
@@ -574,7 +572,7 @@ pub async fn preview_poller(
 						match snapshot {
 							Ok(Ok(bytes)) => {
 								failing = false;
-								last_frame.set_jpeg(bytes::Bytes::from(bytes));
+								camera.set_preview_jpeg(bytes::Bytes::from(bytes));
 							}
 							Ok(Err(e)) => {
 								log_preview_failure(&mut failing, &camera_name, &e);
@@ -585,7 +583,7 @@ pub async fn preview_poller(
 						}
 					}
 
-				let Some(jpeg_bytes) = last_frame.jpeg() else {
+				let Some(jpeg_bytes) = camera.preview_jpeg() else {
 					continue;
 				};
 
@@ -1740,23 +1738,21 @@ mod tests {
 		use crate::config::test_helpers::minimal_camera_config;
 
 		for (jpeg, publishes) in [(Some(fake_jpeg()), true), (None, false)] {
-			let last_frame = Arc::new(LastFrameBuffer::new());
-			if let Some(jpeg) = jpeg {
-				last_frame.set_jpeg(jpeg);
-			}
 			let cancel = CancellationToken::new();
 			let handle = Arc::new(CameraHandle::new(
 				minimal_camera_config("cam"),
 				cancel.clone(),
 				None,
 			));
+			if let Some(jpeg) = jpeg {
+				handle.set_preview_jpeg(jpeg);
+			}
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let rx = handle.preview_state_rx();
 
 			let task = tokio::spawn(preview_poller(
 				"cam".to_string(),
 				handle,
-				last_frame,
 				mqtt,
 				"bairelay".to_string(),
 				10,
@@ -1780,15 +1776,13 @@ mod tests {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		last_frame.set_jpeg(fake_jpeg());
-
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("cam-preview-noovl"),
 			cancel.clone(),
 			None,
 		));
+		handle.set_preview_jpeg(fake_jpeg());
 
 		let mqtt = SharedMqttClient::for_test_stub("preview-poller-noovl");
 		let rx = handle.preview_state_rx();
@@ -1802,7 +1796,6 @@ mod tests {
 		preview_poller(
 			"cam-preview-noovl".to_string(),
 			Arc::clone(&handle),
-			Arc::clone(&last_frame),
 			mqtt,
 			"bairelay".to_string(),
 			10,
@@ -2821,8 +2814,7 @@ mod tests {
 		));
 		handle.set_driver_for_test(driver);
 
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		last_frame.set_jpeg(Bytes::from_static(&[0u8; 4]));
+		handle.set_preview_jpeg(Bytes::from_static(&[0u8; 4]));
 		let rx = handle.preview_state_rx();
 
 		let mqtt = SharedMqttClient::for_test_stub("preview-poller-connected");
@@ -2836,7 +2828,6 @@ mod tests {
 		preview_poller(
 			"cam-conn".to_string(),
 			Arc::clone(&handle),
-			Arc::clone(&last_frame),
 			mqtt,
 			"bairelay".to_string(),
 			10,
@@ -2847,7 +2838,7 @@ mod tests {
 		.await;
 		let _ = canceller.await;
 
-		let got = last_frame.jpeg().expect("buffer populated");
+		let got = handle.preview_jpeg().expect("buffer populated");
 		assert_eq!(
 			got.as_ref(),
 			fresh_jpeg.as_ref(),
@@ -2876,8 +2867,7 @@ mod tests {
 			None,
 		));
 		handle.set_driver_for_test(driver);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		last_frame.set_jpeg(fake_jpeg());
+		handle.set_preview_jpeg(fake_jpeg());
 		let rx = handle.preview_state_rx();
 
 		let mqtt = SharedMqttClient::for_test_stub("preview-snap-err");
@@ -2890,7 +2880,6 @@ mod tests {
 		preview_poller(
 			"cam-snap-err".to_string(),
 			Arc::clone(&handle),
-			Arc::clone(&last_frame),
 			mqtt,
 			"bairelay".to_string(),
 			10,
@@ -3161,7 +3150,6 @@ mod tests {
 		let poller = tokio::spawn(preview_poller(
 			"cam-pv".to_string(),
 			Arc::clone(&handle),
-			Arc::new(LastFrameBuffer::new()),
 			mqtt,
 			"bairelay".to_string(),
 			10,

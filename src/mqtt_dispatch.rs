@@ -296,7 +296,7 @@ async fn query_preview(
 		.ok_or(CoreError::Other("cancelled"))?;
 	let jpeg = bytes::Bytes::from(timeout_to_result(snapshot)?);
 	// Otherwise the preview poller publishes its older picture over this one.
-	cam.last_frame_main().set_jpeg(jpeg.clone());
+	cam.set_preview_jpeg(jpeg.clone());
 
 	// CPU work, so off the runtime.
 	let overlay = cam.config().pause.preview_overlay;
@@ -1293,7 +1293,7 @@ mod tests {
 					mock.published_topics()
 				);
 				assert_eq!(
-					cameras["cam"].last_frame_main().jpeg().is_some(),
+					cameras["cam"].preview_jpeg().is_some(),
 					ok && query == "preview",
 					"{query}, {name}: the preview poller's picture"
 				);

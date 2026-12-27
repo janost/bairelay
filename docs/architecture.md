@@ -238,8 +238,8 @@ Unknown leaves `idle_disconnect` off, so a battery camera connects once (the sta
 ```
 RTSP client connects
   → acquire wake lock
-  → if camera sleeping: wake camera, serve last-frame placeholder
-  → camera awake: start Baichuan video stream
+  → if camera sleeping: wake camera
+  → camera awake: start Baichuan video stream, wait for its first keyframe
   → relay frames as RTP to client
 
 RTSP client disconnects
@@ -255,16 +255,15 @@ The RTSP crate exposes connect/disconnect callbacks; the binary hooks these to t
 
 ```rust
 struct LastFrameBuffer {
-    frame: RwLock<Option<Bytes>>,  // most recent JPEG
+    video: RwLock<Option<VideoBurst>>,  // most recent keyframe
 }
 ```
 
-Owned by `CameraHandle` (one per camera, not per stream). Updated on every video frame during active streaming and by `BcCamera::get_snapshot` calls. Read by:
+Owned by the `StreamSource`, one per stream: main and sub differ in codec and clock. Replaced on every I-frame. Read by the RTSP server, which sends the keyframe at PLAY so that a new client has a picture at once, and by the replay below. A new source starts empty; a subscribe waits for the SDP, which the first I-frame fills together with the buffer.
 
-- The RTSP server as a placeholder while the camera wakes.
-- The MQTT preview publisher (`status/preview` topic).
+The preview JPEG is separate, one per camera (`CameraHandle::preview_jpeg`). The startup wake, the preview poller and `query/preview` store each `BcCamera::get_snapshot` in it, and the MQTT preview publisher (`status/preview` topic) reads it, also while the camera sleeps.
 
-Cleared on service restart; repopulated by the startup-wake cycle. Never persisted to disk.
+Neither is persisted to disk.
 
 ### Placeholder streams during gaps
 

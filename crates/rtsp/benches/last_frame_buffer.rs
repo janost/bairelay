@@ -1,33 +1,7 @@
 use bairelay_rtsp::buffer::{LastFrameBuffer, VideoBurst};
-use bytes::Bytes;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-
-fn jpeg_set_get(c: &mut Criterion) {
-	let buf = LastFrameBuffer::new();
-	let payload = Bytes::from(vec![0xffu8; 64 * 1024]); // typical 4K JPEG ≈ 1.5 MiB; 64 KiB sub-stream
-
-	let mut group = c.benchmark_group("last_frame_buffer/jpeg");
-	group.throughput(Throughput::Bytes(payload.len() as u64));
-
-	group.bench_function("set_jpeg/64KiB", |b| {
-		b.iter(|| {
-			buf.set_jpeg(black_box(payload.clone()));
-		});
-	});
-
-	// Pre-populate so the read isn't the empty fast-path.
-	buf.set_jpeg(payload.clone());
-	group.bench_function("jpeg/64KiB", |b| {
-		b.iter(|| {
-			let snap = buf.jpeg();
-			black_box(snap);
-		});
-	});
-
-	group.finish();
-}
 
 fn video_replace_snapshot(c: &mut Criterion) {
 	let buf = LastFrameBuffer::new();
@@ -57,5 +31,5 @@ fn video_replace_snapshot(c: &mut Criterion) {
 	group.finish();
 }
 
-criterion_group!(benches, jpeg_set_get, video_replace_snapshot);
+criterion_group!(benches, video_replace_snapshot);
 criterion_main!(benches);

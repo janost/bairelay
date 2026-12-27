@@ -1,4 +1,3 @@
-use bytes::Bytes;
 use std::sync::RwLock;
 
 use crate::codec::VideoCodec;
@@ -13,16 +12,15 @@ pub struct VideoBurst {
 	pub captured_pts_90khz: u32,
 }
 
+/// One per stream: a burst of another stream has another codec and another clock.
 pub struct LastFrameBuffer {
 	video: RwLock<Option<VideoBurst>>,
-	jpeg: RwLock<Option<Bytes>>,
 }
 
 impl LastFrameBuffer {
 	pub fn new() -> Self {
 		Self {
 			video: RwLock::new(None),
-			jpeg: RwLock::new(None),
 		}
 	}
 
@@ -36,14 +34,6 @@ impl LastFrameBuffer {
 
 	pub fn has_video(&self) -> bool {
 		self.video.read().expect("video lock poisoned").is_some()
-	}
-
-	pub fn set_jpeg(&self, bytes: Bytes) {
-		*self.jpeg.write().expect("jpeg lock poisoned") = Some(bytes);
-	}
-
-	pub fn jpeg(&self) -> Option<Bytes> {
-		self.jpeg.read().expect("jpeg lock poisoned").clone()
 	}
 }
 
@@ -68,10 +58,9 @@ mod tests {
 	}
 
 	#[test]
-	fn empty_buffer_has_no_video_or_jpeg() {
+	fn empty_buffer_has_no_video() {
 		let b = LastFrameBuffer::new();
 		assert!(!b.has_video());
-		assert!(b.jpeg().is_none());
 	}
 
 	#[test]
@@ -83,17 +72,9 @@ mod tests {
 	}
 
 	#[test]
-	fn jpeg_round_trip() {
-		let b = LastFrameBuffer::new();
-		b.set_jpeg(Bytes::from_static(b"\xFF\xD8\xFF"));
-		assert_eq!(b.jpeg().unwrap().len(), 3);
-	}
-
-	#[test]
 	fn default_constructs_empty_buffer() {
 		let b = LastFrameBuffer::default();
 		assert!(!b.has_video());
-		assert!(b.jpeg().is_none());
 	}
 
 	#[test]

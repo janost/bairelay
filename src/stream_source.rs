@@ -130,7 +130,6 @@ pub struct StreamSource {
 	/// Weak, so that the channel closes when the reader and the pacers exit: subscribers then see
 	/// `Closed` instead of waiting on a dead source.
 	tx: broadcast::WeakSender<Frame>,
-	/// Owned by the camera, shared by all its sources, and outlives them.
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
@@ -159,12 +158,7 @@ struct StreamSourceParts {
 }
 
 impl StreamSourceParts {
-	fn new(
-		camera_name: &str,
-		kind: RtspStreamKind,
-		last_frame: Arc<LastFrameBuffer>,
-		gap_threshold: Duration,
-	) -> Self {
+	fn new(camera_name: &str, kind: RtspStreamKind, gap_threshold: Duration) -> Self {
 		let (tx, _) = broadcast::channel::<Frame>(BROADCAST_CAPACITY);
 		let sdp_params: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
 			server_ip: "0.0.0.0".to_string(),
@@ -175,7 +169,7 @@ impl StreamSourceParts {
 		}));
 		Self {
 			tx,
-			last_frame,
+			last_frame: Arc::new(LastFrameBuffer::new()),
 			sdp_params,
 			translator_state: Arc::new(Mutex::new(StreamTranslatorState::default())),
 			cancel: CancellationToken::new(),
@@ -260,7 +254,6 @@ impl StreamSource {
 		camera: Arc<BcCamera>,
 		camera_name: String,
 		kind: RtspStreamKind,
-		last_frame: Arc<LastFrameBuffer>,
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		audio_presence: Arc<RwLock<crate::audio_presence::AudioPresence>>,
 		tuning: SourceTuning,
@@ -271,8 +264,7 @@ impl StreamSource {
 			start_video_timeout,
 			stall,
 		} = tuning;
-		let parts =
-			StreamSourceParts::new(&camera_name, kind, Arc::clone(&last_frame), gap_threshold);
+		let parts = StreamSourceParts::new(&camera_name, kind, gap_threshold);
 		let core_kind = map_stream_kind(kind);
 
 		let (audio_pace_tx, video_pace_tx) = match PacerTiming::for_stream_latency(stream_latency) {
@@ -329,15 +321,13 @@ impl StreamSource {
 	pub(crate) fn start_with_packet_source<S>(
 		camera_name: String,
 		kind: RtspStreamKind,
-		last_frame: Arc<LastFrameBuffer>,
 		gap_threshold: Duration,
 		source: S,
 	) -> Arc<Self>
 	where
 		S: PacketSource + 'static,
 	{
-		let parts =
-			StreamSourceParts::new(&camera_name, kind, Arc::clone(&last_frame), gap_threshold);
+		let parts = StreamSourceParts::new(&camera_name, kind, gap_threshold);
 		let core_kind = map_stream_kind(kind);
 		let args = TranslatorLoopArgs {
 			camera_name: camera_name.clone(),
@@ -471,26 +461,6 @@ impl StreamSource {
 		Self::start_inert_for_test_with_gap_and_injector(gap_threshold).0
 	}
 
-	pub(crate) fn start_inert_for_test_with_gap_and_injector(
-		gap_threshold: Duration,
-	) -> (Arc<Self>, FakeFrameInjector) {
-		Self::start_inert_for_test_with_gap_and_last_frame_and_injector(
-			gap_threshold,
-			Arc::new(LastFrameBuffer::new()),
-		)
-	}
-
-	pub(crate) fn start_inert_for_test_with_gap_and_last_frame(
-		gap_threshold: Duration,
-	) -> (Arc<Self>, Arc<LastFrameBuffer>) {
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let (src, _inject) = Self::start_inert_for_test_with_gap_and_last_frame_and_injector(
-			gap_threshold,
-			Arc::clone(&last_frame),
-		);
-		(src, last_frame)
-	}
-
 	pub(crate) fn subscribe_for_test(&self) -> broadcast::Receiver<Frame> {
 		self.subscribe()
 	}
@@ -504,11 +474,10 @@ impl StreamSource {
 #[cfg(any(test, feature = "test-util"))]
 impl StreamSource {
 	/// A source whose task only runs the gap ticker: no camera and no packets.
-	pub fn start_inert_for_test_with_gap_and_last_frame_and_injector(
+	pub fn start_inert_for_test_with_gap_and_injector(
 		gap_threshold: Duration,
-		last_frame: Arc<LastFrameBuffer>,
 	) -> (Arc<Self>, FakeFrameInjector) {
-		let parts = StreamSourceParts::new("test", RtspStreamKind::Main, last_frame, gap_threshold);
+		let parts = StreamSourceParts::new("test", RtspStreamKind::Main, gap_threshold);
 
 		let gap_state_task = Arc::clone(&parts.gap_state);
 		let last_live_frame_at_task = Arc::clone(&parts.last_live_frame_at);
@@ -2041,9 +2010,9 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_emits_replay_frames_on_broadcast() {
-		let (src, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
-		last_frame.replace_video(fake_burst_with_pts_90khz(90_000));
+		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
+		src.last_frame()
+			.replace_video(fake_burst_with_pts_90khz(90_000));
 		let mut rx = src.subscribe_for_test();
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
@@ -2056,9 +2025,9 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_first_replay_seeds_from_burst_captured_pts_when_no_live_frame() {
-		let (src, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
-		last_frame.replace_video(fake_burst_with_pts_90khz(7_500_000));
+		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
+		src.last_frame()
+			.replace_video(fake_burst_with_pts_90khz(7_500_000));
 		let mut rx = src.subscribe_for_test();
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
@@ -2071,13 +2040,13 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_first_replay_pts_independent_of_source_age() {
-		let (src, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
+		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
 		let mut rx = src.subscribe_for_test();
 		tokio::time::advance(Duration::from_secs(30)).await;
 		tokio::task::yield_now().await;
 		while rx.try_recv().is_ok() {}
-		last_frame.replace_video(fake_burst_with_pts_90khz(1_000_000));
+		src.last_frame()
+			.replace_video(fake_burst_with_pts_90khz(1_000_000));
 		tokio::time::advance(Duration::from_millis(250)).await;
 		tokio::task::yield_now().await;
 		let first = must_recv_video(&mut rx).await;
@@ -2089,9 +2058,8 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_replay_pts_advances_monotonically() {
-		let (src, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
-		last_frame.replace_video(fake_burst_with_pts_90khz(0));
+		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
+		src.last_frame().replace_video(fake_burst_with_pts_90khz(0));
 		let mut rx = src.subscribe_for_test();
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
@@ -2106,9 +2074,8 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_skips_emit_when_burst_has_no_iframe_nals() {
-		let (src, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
-		last_frame.replace_video(VideoBurst {
+		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
+		src.last_frame().replace_video(VideoBurst {
 			codec: VideoCodec::H265,
 			iframe_nals: Vec::new(),
 			captured_pts_90khz: 0,
@@ -4052,35 +4019,44 @@ mod tests {
 		.expect("cancel must exit loop after inner error");
 	}
 
-	#[tokio::test]
-	async fn start_with_packet_source_end_to_end() {
-		use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, VideoType};
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let packet = BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 1_000_000,
-			time: None,
-			data: vec![
-				0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xff, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
-				0x80, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc,
-			],
-		});
-		let mut queue = std::collections::VecDeque::new();
-		queue.push_back(Ok(Ok(packet)));
-		let source = ScriptedSource { queue };
-		let src = StreamSource::start_with_packet_source(
-			"cam-x".to_string(),
-			RtspStreamKind::Main,
-			Arc::clone(&last_frame),
-			Duration::from_secs(5),
-			source,
-		);
-		let mut rx = src.subscribe_for_test();
+	#[tokio::test(start_paused = true)]
+	async fn main_and_sub_each_keep_their_own_keyframe() {
+		let h264 = vec![
+			0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0xff, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
+			0x80, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb, 0xcc,
+		];
+		let start = |kind, video_type, data| {
+			let iframe = BcMedia::Iframe(BcMediaIframe {
+				video_type,
+				microseconds: 1_000_000,
+				time: None,
+				data,
+			});
+			StreamSource::start_with_packet_source(
+				"cam-x".to_string(),
+				kind,
+				Duration::from_secs(5),
+				ScriptedSource {
+					queue: std::collections::VecDeque::from([Ok(Ok(iframe))]),
+				},
+			)
+		};
+		let sub = start(RtspStreamKind::Sub, VideoType::H264, h264);
+		let mut sub_rx = sub.subscribe();
 		tokio::time::sleep(Duration::from_millis(50)).await;
-		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
-		assert!(last_frame.has_video());
-		let sdp = src.sdp_params();
-		assert!(sdp.video.is_some());
+		let main = start(
+			RtspStreamKind::Main,
+			VideoType::H265,
+			synthetic_h265_iframe_bytes(),
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+
+		assert!(matches!(sub_rx.try_recv(), Ok(Frame::Video { .. })));
+		for (source, codec) in [(sub, VideoCodec::H264), (main, VideoCodec::H265)] {
+			assert_eq!(source.sdp_params().video.unwrap().codec, codec);
+			let replayed_on_play = source.last_frame().video_snapshot().unwrap();
+			assert_eq!(replayed_on_play.codec, codec);
+		}
 	}
 
 	#[tokio::test]
@@ -4090,7 +4066,6 @@ mod tests {
 		let src = StreamSource::start_with_packet_source(
 			"cam-x".to_string(),
 			RtspStreamKind::Main,
-			Arc::new(LastFrameBuffer::new()),
 			Duration::from_secs(5),
 			ScriptedSource { queue },
 		);

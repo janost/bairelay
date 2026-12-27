@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,7 +8,6 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver};
-use bairelay_rtsp::buffer::LastFrameBuffer;
 use bairelay_rtsp::provider::StreamError;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
@@ -140,8 +140,8 @@ pub struct CameraHandle {
 	/// Held while a source starts or stops: cameras respond badly to overlapping `start_video`
 	/// commands.
 	stream_source_create_lock: tokio::sync::Mutex<()>,
-	/// One for all streams of the camera. It outlives the sources.
-	last_frame_main: Arc<LastFrameBuffer>,
+	/// The last snapshot, published while the camera sleeps.
+	preview_jpeg: RwLock<Option<Bytes>>,
 	bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 	audio_presence: Arc<RwLock<AudioPresence>>,
 	/// `None` until a `<Support>` reply has arrived.
@@ -225,7 +225,7 @@ impl CameraHandle {
 			session_cancel: Mutex::new(None),
 			stream_sources: std::sync::RwLock::new(HashMap::new()),
 			stream_source_create_lock: tokio::sync::Mutex::new(()),
-			last_frame_main: Arc::new(LastFrameBuffer::new()),
+			preview_jpeg: RwLock::new(None),
 			bcmedia_dump,
 			audio_presence: Arc::new(RwLock::new(AudioPresence::Unknown)),
 			capabilities: std::sync::RwLock::new(None),
@@ -269,8 +269,12 @@ impl CameraHandle {
 		self
 	}
 
-	pub fn last_frame_main(&self) -> Arc<LastFrameBuffer> {
-		Arc::clone(&self.last_frame_main)
+	pub fn preview_jpeg(&self) -> Option<Bytes> {
+		self.preview_jpeg.read_recover().clone()
+	}
+
+	pub fn set_preview_jpeg(&self, jpeg: Bytes) {
+		*self.preview_jpeg.write_recover() = Some(jpeg);
 	}
 
 	pub fn audio_presence(&self) -> Arc<RwLock<AudioPresence>> {
@@ -653,7 +657,6 @@ impl CameraHandle {
 			camera,
 			self.config.name.clone(),
 			kind,
-			Arc::clone(&self.last_frame_main),
 			self.bcmedia_dump.clone(),
 			self.audio_presence(),
 			tuning,
@@ -1252,7 +1255,6 @@ impl CameraHandle {
 				Some(tokio::spawn(camera_tasks::preview_poller(
 					self.config.name.clone(),
 					Arc::clone(self),
-					Arc::clone(&self.last_frame_main),
 					mqtt.clone(),
 					self.topic_prefix.clone(),
 					self.config.mqtt.preview_update,
@@ -2230,18 +2232,6 @@ mod tests {
 			None,
 		);
 		assert_eq!(handle.topic_prefix(), "neolink");
-	}
-
-	#[test]
-	fn last_frame_main_returns_clonable_arc() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(minimal_camera_config("cam-lfm"), cancel, None);
-		let a = handle.last_frame_main();
-		let b = handle.last_frame_main();
-		assert!(Arc::ptr_eq(&a, &b));
 	}
 
 	#[test]

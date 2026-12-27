@@ -76,6 +76,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 - ADPCM camera audio is decoded high nibble first; the wrong order distorted it
 - a camera whose audio was switched off serves its video without sound; every viewer got a 503 until bairelay was restarted
+- main and sub each keep their own last keyframe; with both open, a new viewer could first get the keyframe of the other stream, in the wrong codec
 - a stream that the camera refuses or ends is reported at once; DESCRIBE and SETUP waited out the 15 s (5 s on mains) for the first keyframe
 - demux client interleaved data (RTCP RR over TCP) and pipelined requests instead of replying 400 and closing
 - PLAY response is written before media; RTP-Info carries the track URL and the SETUP-chosen seq

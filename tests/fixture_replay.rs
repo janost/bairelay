@@ -1840,12 +1840,9 @@ async fn fixture_replay_bridges_injected_gap() {
 	use bairelay::stream_source::StreamSource;
 
 	let gap_threshold = Duration::from_millis(300);
-	let last_frame = Arc::new(LastFrameBuffer::new());
 	let (source, injector) =
-		StreamSource::start_inert_for_test_with_gap_and_last_frame_and_injector(
-			gap_threshold,
-			Arc::clone(&last_frame),
-		);
+		StreamSource::start_inert_for_test_with_gap_and_injector(gap_threshold);
+	let last_frame = source.last_frame();
 
 	// One IDR through the production translator fills the SDP and the burst that bridging repeats.
 	let sdp_seed: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
