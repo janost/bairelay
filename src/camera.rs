@@ -537,8 +537,8 @@ impl CameraHandle {
 		&self.wake_lock
 	}
 
-	/// Ends a pause of the connect loop, but not the one after a refused login. Take the wake lock
-	/// first.
+	/// Ends a pause of the connect loop, or the one after the try that is running, but none after a
+	/// refused login. Take the wake lock first.
 	pub(crate) fn try_now(&self) {
 		// Not `notify_one`: its permit would shorten a later pause.
 		self.try_now.notify_waiters();
@@ -1415,9 +1415,19 @@ impl CameraHandle {
 				tracing::info!(camera = %self.config.name, "Connecting...");
 			}
 
-			let connect_result = tokio::select! {
-				_ = self.cancel.cancelled() => break,
-				result = connect() => result,
+			let mut woken_at = None;
+			let connecting = connect();
+			tokio::pin!(connecting);
+			let connecting = async {
+				loop {
+					tokio::select! {
+						result = &mut connecting => break result,
+						_ = self.try_now.notified() => woken_at = Some(tokio::time::Instant::now()),
+					}
+				}
+			};
+			let Some(connect_result) = self.cancel.run_until_cancelled(connecting).await else {
+				break;
 			};
 			let (delay, refused) = match connect_result {
 				Ok((camera, device_type)) => {
@@ -1437,8 +1447,12 @@ impl CameraHandle {
 				Err(ConnectFailure { error: e, found }) => {
 					self.set_state(CameraState::Disconnected);
 					let had_given_up = policy.gave_up;
-					let delay = policy.after_connect_error(&e, found);
+					let mut delay = policy.after_connect_error(&e, found);
 					let refused = is_login_failure(&e);
+					let awake = woken_at.is_some_and(|at| at.elapsed() < STAYS_AWAKE);
+					if awake && !refused && policy.try_early(delay) {
+						delay = Duration::ZERO;
+					}
 					if refused {
 						tracing::error!(
 							camera = %self.config.name,
@@ -1582,6 +1596,9 @@ const NO_LOGIN_TRIES: u32 = 5;
 
 /// While motion goes on, a push can come every few seconds, and each would start the quick tries again.
 const EARLY_TRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A battery camera may sleep again this long after a push, a webhook call or a wakeup command.
+const STAYS_AWAKE: Duration = Duration::from_secs(30);
 
 /// Login failures climb their own ladder of 5 to 30 min: more tries can lock the account, and
 /// corrected credentials must work without a restart.
@@ -2092,6 +2109,7 @@ mod tests {
 	fn run_without_success(
 		config: &CameraConfig,
 		mqtt: &SharedMqttClient,
+		try_secs: u64,
 		failure: Failure,
 	) -> (
 		Arc<CameraHandle>,
@@ -2108,7 +2126,10 @@ mod tests {
 			tokio::spawn(async move {
 				let connect = || {
 					tries.lock_recover().push(started.elapsed().as_secs());
-					std::future::ready(Err(failure()))
+					async {
+						tokio::time::sleep(Duration::from_secs(try_secs)).await;
+						Err(failure())
+					}
 				};
 				handle.run_with(connect).await;
 			})
@@ -2227,7 +2248,7 @@ mod tests {
 			config.idle_disconnect = row.idle_disconnect;
 			config.mqtt.enable_preview = false;
 			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-			let start = || run_without_success(&config, &mqtt, row.failure);
+			let start = || run_without_success(&config, &mqtt, 0, row.failure);
 			let (handle, tries, run) = start();
 			tokio::time::sleep(HOUR).await;
 			let seen = tries.lock_recover().clone();
@@ -2269,16 +2290,19 @@ mod tests {
 		type Row = (
 			&'static str,
 			Option<PowerSource>,
+			// How long a try takes, in seconds.
+			u64,
 			Failure,
 			// In milliseconds after the start.
 			&'static [(u64, &'static str)],
 			// In seconds, until 190 s.
 			&'static [u64],
 		);
-		let rows: [Row; 9] = [
+		let rows: [Row; 15] = [
 			(
 				"battery asleep, push",
 				Some(Battery),
+				0,
 				NOT_FOUND,
 				&[(150_000, "PIR push")],
 				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
@@ -2286,6 +2310,7 @@ mod tests {
 			(
 				"battery asleep, a viewer and a command do not say that it is awake",
 				Some(Battery),
+				0,
 				NOT_FOUND,
 				&[(140_000, "viewer"), (150_000, "LED command")],
 				&[0, 2, 6, 14, 30, 62, 122, 182],
@@ -2293,6 +2318,7 @@ mod tests {
 			(
 				"battery waking, never ready, doorbell pressed twice",
 				Some(Battery),
+				0,
 				NOT_READY,
 				&[(150_000, "doorbell press"), (160_000, "doorbell press")],
 				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
@@ -2300,6 +2326,7 @@ mod tests {
 			(
 				"battery waking, never ready, wakeup command",
 				Some(Battery),
+				0,
 				NOT_READY,
 				&[(150_000, "wakeup command")],
 				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
@@ -2307,6 +2334,7 @@ mod tests {
 			(
 				"mains with a dropped link, two pushes within a second",
 				Some(Mains),
+				0,
 				SILENT,
 				&[(150_000, "PIR push"), (150_500, "PIR push")],
 				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
@@ -2314,6 +2342,7 @@ mod tests {
 			(
 				"mains with a dropped link, wakeup command",
 				Some(Mains),
+				0,
 				SILENT,
 				&[(150_000, "wakeup command")],
 				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
@@ -2321,6 +2350,7 @@ mod tests {
 			(
 				"power unknown, not found, push",
 				None,
+				0,
 				NOT_FOUND,
 				&[(150_000, "PIR push")],
 				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
@@ -2328,6 +2358,7 @@ mod tests {
 			(
 				"battery, wrong password",
 				Some(Battery),
+				0,
 				REFUSED,
 				&[
 					(60_000, "PIR push"),
@@ -2339,18 +2370,71 @@ mod tests {
 			(
 				"power unknown, wrong password",
 				None,
+				0,
 				REFUSED,
 				&[(60_000, "PIR push")],
 				&[0],
 			),
+			(
+				"battery asleep, push during a search",
+				Some(Battery),
+				20,
+				NOT_FOUND,
+				&[(120_000, "PIR push")],
+				&[0, 22, 46, 74, 110, 130, 152, 176],
+			),
+			(
+				"battery asleep, pushes 37 s and 21 s before the end of a search",
+				Some(Battery),
+				45,
+				NOT_FOUND,
+				&[(55_000, "PIR push"), (120_000, "PIR push")],
+				&[0, 47, 96, 141, 188],
+			),
+			(
+				"battery waking, never ready, doorbell pressed during the last quick try",
+				Some(Battery),
+				3,
+				NOT_READY,
+				&[(43_000, "doorbell press")],
+				&[0, 5, 12, 23, 42, 45, 50, 57, 68],
+			),
+			(
+				"mains with a dropped link, a push in each of three tries",
+				Some(Mains),
+				20,
+				SILENT,
+				&[
+					(120_000, "PIR push"),
+					(140_000, "PIR push"),
+					(165_000, "PIR push"),
+				],
+				&[0, 22, 46, 74, 110, 130, 152, 172],
+			),
+			(
+				"power unknown, wakeup command during a search",
+				None,
+				20,
+				NOT_FOUND,
+				&[(120_000, "wakeup command")],
+				&[0, 22, 46, 74, 110, 130, 152, 176],
+			),
+			(
+				"battery, wrong password, push during the login",
+				Some(Battery),
+				20,
+				REFUSED,
+				&[(10_000, "PIR push")],
+				&[0],
+			),
 		];
-		for (name, power, failure, wakes, want) in rows {
+		for (name, power, try_secs, failure, wakes, want) in rows {
 			let mut config = minimal_camera_config("cam");
 			config.power = power;
 			config.mqtt.enable_preview = false;
 			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 			let start = tokio::time::Instant::now();
-			let (handle, tries, run) = run_without_success(&config, &mqtt, failure);
+			let (handle, tries, run) = run_without_success(&config, &mqtt, try_secs, failure);
 			for &(at, who) in wakes {
 				tokio::time::sleep_until(start + Duration::from_millis(at)).await;
 				need_camera(who, &handle, &mqtt);
