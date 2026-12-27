@@ -89,6 +89,8 @@ Bairelay reaches a camera at its `address`, or by its Reolink P2P `uid`. By defa
 
 The **Log** tab on the add-on page shows the running output. Set `log_level: debug` in the options to surface bairelay-internal protocol traces, or `trace` for noisier per-packet detail. The add-on entrypoint sets `RUST_LOG` automatically based on `log_level`.
 
+When bairelay cannot start, for example because of a mistake in `config.toml` or a port that is in use, the app stops and the end of the log shows the reason. If the reason goes away by itself, such as a `bind` address that is not up yet, start the app again or turn on its **Watchdog**.
+
 ## Network ports
 
 The add-on uses host networking. By default it binds:

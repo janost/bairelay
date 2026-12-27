@@ -53,6 +53,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: two floodlight states that the camera sends together are published in their order; the second one was mostly handled first, so Home Assistant kept the old state
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
 - mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
+- hassio: an app that cannot start, for example because of a mistake in `config.toml`, stops and leaves the reason at the end of the log; it tried again every second while Home Assistant showed it as running. An error that passes by itself now needs a new start or the watchdog of the app
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts

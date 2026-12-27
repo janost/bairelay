@@ -1,5 +1,11 @@
 #!/command/with-contenv bashio
 bashio::log.info "bairelay service stopped with exit code $1 / signal $2"
-# Exit code 256 tells s6-overlay to bring the container down rather than
-# restart the service — HA Supervisor handles add-on restart policy.
-exit 256
+# s6 starts the service again after this script, unless it halts the container.
+# A crash starts it again: 101 is a panic, 256 a signal other than SIGTERM (15).
+if [ "$1" -ne 0 ] && [ "$1" -ne 101 ] && [ "$1" -ne 256 ]; then
+	echo "$1" > /run/s6-linux-init-container-results/exitcode
+	exec /run/s6/basedir/bin/halt
+fi
+if [ "$1" -eq 256 ] && [ "$2" -eq 15 ]; then
+	exec /run/s6/basedir/bin/halt
+fi
