@@ -350,9 +350,6 @@ pub struct R2cCr {
 	/// The location of the relay
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub relay: Option<IpPort>,
-	/// The location of the relayt (not sure what the t is for)
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub relayt: Option<IpPort>,
 	/// The nat type. Known values `"NULL"`
 	pub nat: String,
 	/// The camera SID, missing when rsp is `-3`

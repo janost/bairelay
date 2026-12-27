@@ -29,7 +29,6 @@ mod tests {
 						firmwareVersion: "v3.1.0.1234_23112233".into(),
 						hardwareVersion: "IPC_523SD8MP".into(),
 						buildDay: "build 23112233".into(),
-						..Default::default()
 					})
 				})
 				.build();

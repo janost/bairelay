@@ -118,13 +118,6 @@ pub struct BcXml {
 	/// Sent or received for the PTZ preset functionality
 	#[serde(default, rename = "PtzPreset", skip_serializing_if = "Option::is_none")]
 	pub ptz_preset: Option<PtzPreset>,
-	/// Received on login/low battery events
-	#[serde(
-		default,
-		rename = "BatteryList",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub battery_list: Option<BatteryList>,
 	/// Received on request for battery info
 	#[serde(
 		default,
@@ -281,9 +274,6 @@ impl Extension {
 pub struct Encryption {
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	#[serde(default, rename = "type")]
-	/// The hashing algorithm used. Only observed the value of "md5"
-	pub type_: String,
 	/// The nonce used to negotiate the login and to generate the AES key
 	#[serde(default)]
 	pub nonce: String,
@@ -319,9 +309,6 @@ pub struct Ecdhe {
 	/// The camera's ephemeral public key (base64).
 	#[serde(default, rename = "publicKey")]
 	pub public_key: String,
-	/// Signature over the camera's public key (base64).
-	#[serde(default, rename = "publicKeySign")]
-	pub public_key_sign: String,
 	/// KDF iteration count (observed: 1000).
 	#[serde(default)]
 	pub iterations: u32,
@@ -430,28 +417,17 @@ pub struct DeviceInfo {
 
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct VersionInfo {
-	/// Name assigned to the camera
-	#[serde(default)]
-	pub name: String,
 	#[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
 	pub model: Option<String>,
-	#[serde(default)]
-	pub serialNumber: String,
 	/// The camera build day e.g. `"build 19110800"`
 	#[serde(default)]
 	pub buildDay: String,
 	/// The hardware version e.g. `"IPC_517SD5"`
 	#[serde(default)]
 	pub hardwareVersion: String,
-	/// The config version e.g. `"v2.0.0.0"`
-	#[serde(default)]
-	pub cfgVersion: String,
 	/// Firmware version, e.g. `"v2.0.0.587_19110800"` (config version and build day)
 	#[serde(default)]
 	pub firmwareVersion: String,
-	/// Unusure possibly a more detailed hardware version e.g. `"IPC_51716M110000000100000"`
-	#[serde(default)]
-	pub detail: String,
 }
 
 /// Requests the start of a stream
@@ -893,15 +869,6 @@ pub struct Preset {
 	/// Known values: `"toPos"` and `"setPos"`. Newer Argus firmware omits it in the preset list.
 	#[serde(default)]
 	pub command: String,
-}
-
-/// Battery infos, sent by the camera as an event
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct BatteryList {
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	#[serde(default, rename = "BatteryInfo")]
-	pub battery_info: Vec<BatteryInfo>,
 }
 
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]

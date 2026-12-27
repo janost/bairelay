@@ -5,19 +5,18 @@ type Block = (&'static str, fn(&BcXml) -> bool);
 
 const BLOCKS: &[Block] = &[
 	(
-		r#"<Encryption version="1.1"><type>md5</type><nonce>9E6D1FCB9E69846D</nonce>
+		r#"<Encryption version="1.1"><nonce>9E6D1FCB9E69846D</nonce>
 		<authTypeList><authType>password</authType><authType>sigV3</authType></authTypeList>
 		<sigVer>v3</sigVer><ECDHE><publicKeyAlgo>X25519</publicKeyAlgo><publicKey>cVDyUYZvGuKK</publicKey>
-		<publicKeySign>KO0nVOr9ux0</publicKeySign><iterations>1000</iterations></ECDHE></Encryption>"#,
+		<iterations>1000</iterations></ECDHE></Encryption>"#,
 		|x| {
 			let e = x.encryption.as_ref().unwrap();
 			let ecdhe = e.ecdhe.as_ref().unwrap();
-			(e.type_.as_str(), e.nonce.as_str()) == ("md5", "9E6D1FCB9E69846D")
+			e.nonce == "9E6D1FCB9E69846D"
 				&& e.auth_type_list.as_ref().unwrap().auth_type == ["password", "sigV3"]
 				&& e.sig_ver.as_deref() == Some("v3")
 				&& ecdhe.public_key_algo == "X25519"
 				&& ecdhe.public_key == "cVDyUYZvGuKK"
-				&& ecdhe.public_key_sign == "KO0nVOr9ux0"
 				&& ecdhe.iterations == 1000
 		},
 	),
@@ -29,15 +28,12 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<VersionInfo><name>Argus</name><type>Argus3</type><serialNumber>ABCD12345678</serialNumber>
-		<buildDay>build 25111355</buildDay><hardwareVersion>IPC_585SD5</hardwareVersion>
-		<cfgVersion>v3.0.0.0</cfgVersion><firmwareVersion>v3.0.0.5649_25111355</firmwareVersion>
-		<detail>IPC_58516M110000000100000</detail></VersionInfo>"#,
+		r#"<VersionInfo><type>Argus3</type><buildDay>build 25111355</buildDay>
+		<hardwareVersion>IPC_585SD5</hardwareVersion>
+		<firmwareVersion>v3.0.0.5649_25111355</firmwareVersion></VersionInfo>"#,
 		|x| {
 			let v = x.version_info.as_ref().unwrap();
-			v.name == "Argus"
-				&& v.model.as_deref() == Some("Argus3")
-				&& v.firmwareVersion == "v3.0.0.5649_25111355"
+			v.model.as_deref() == Some("Argus3") && v.firmwareVersion == "v3.0.0.5649_25111355"
 		},
 	),
 	(
@@ -225,14 +221,6 @@ const BLOCKS: &[Block] = &[
 			let tasks = x.floodlight_task.as_ref().unwrap();
 			(tasks.text("enable"), tasks.text("duration")) == (Some("1"), Some("300"))
 		},
-	),
-	(
-		r#"<BatteryList version="1.1"><BatteryInfo><channelId>0</channelId>
-		<chargeStatus>charging</chargeStatus><adapterStatus>solarPanel</adapterStatus>
-		<voltage>4150</voltage><current>-250</current><temperature>25</temperature>
-		<batteryPercent>87</batteryPercent><lowPower>0</lowPower><batteryVersion>2</batteryVersion>
-		</BatteryInfo></BatteryList>"#,
-		|x| battery_is_right(&x.battery_list.as_ref().unwrap().battery_info[0]),
 	),
 	(
 		r#"<BatteryInfo><channelId>0</channelId><chargeStatus>charging</chargeStatus>

@@ -322,7 +322,6 @@ mod tests {
 		Encryption {
 			version: "1".into(),
 			nonce: nonce.into(),
-			type_: "md5".into(),
 			..Default::default()
 		}
 	}
@@ -336,7 +335,6 @@ mod tests {
 			ecdhe: Some(Ecdhe {
 				public_key_algo: "X25519".into(),
 				public_key: CAM_PUB.into(),
-				public_key_sign: String::new(),
 				iterations: 1000,
 			}),
 			..encryption(nonce)

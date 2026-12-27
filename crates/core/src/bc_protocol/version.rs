@@ -27,7 +27,6 @@ mod tests {
 					req,
 					BcXml {
 						version_info: Some(VersionInfo {
-							name: "Argus".to_string(),
 							firmwareVersion: "v3.0.0.5649_25111355".to_string(),
 							..Default::default()
 						}),
@@ -40,7 +39,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("version", false).await;
 		let info = cam.version().await.expect("ok");
-		assert_eq!(info.name, "Argus");
 		assert_eq!(info.firmwareVersion, "v3.0.0.5649_25111355");
 	}
 }
