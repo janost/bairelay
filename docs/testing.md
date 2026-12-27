@@ -621,7 +621,7 @@ Each `.snap.new` is a payload whose parsed or serialised form changed; review it
 
 Pre-requisite: a real Argus on the same LAN as bairelay, plus a LAN DNS resolver (Pi-hole, dnsmasq, unbound, the gateway's resolver, or whatever the cameras query) that returns the bairelay box's IP for `p2p.reolink.com` and `p2p1.reolink.com` … `p2p11.reolink.com`. **The cameras' DNS resolution is the load-bearing piece** — `/etc/hosts` on the bairelay box is irrelevant because cameras don't query it; they query their configured DNS (typically DHCP-provided, which points at your LAN resolver). Bairelay's outgoing discovery uses the same DNS, so once the resolver is configured both directions land on the wake server.
 
-After flipping the resolver, sleeping cameras may take up to one heartbeat cycle (~20 s) to send their first `D2R_HB` here — but only after their internal DNS cache expires. Some Argus firmwares cache DNS for the lifetime of the connection; if no heartbeats arrive within a few minutes, force a re-resolution by power-cycling the camera or issuing `bairelay reboot <camera>`.
+After flipping the resolver, sleeping cameras may take up to one heartbeat cycle (~10 s) to send their first `D2R_HB` here — but only after their internal DNS cache expires. Some Argus firmwares cache DNS for the lifetime of the connection; if no heartbeats arrive within a few minutes, force a re-resolution by power-cycling the camera or issuing `bairelay reboot <camera>`.
 
 ```
 1. Configure your LAN resolver (Pi-hole / dnsmasq / unbound / ...) so that

@@ -105,7 +105,7 @@ Where every peer goes first. Two query types arrive:
 
 A query for a UID that is not in `[[cameras]]` gets no reply. The first `D2M_Q` with such a UID is logged at info, for at most 32 UIDs, because anyone can send made-up ones.
 
-Both replies tell the peer where the register server is. **The schemas differ.** `M2C_Q_R` carries four `IpPort` fields (`reg`, `relay`, `log`, `t`) and no anchors; `M2D_Q_R` carries two `IpPort` fields (`reg`, `log`) plus `<timer/>`, `<retry/>`, `rsp`, `token`, `ac`. Cameras silently reject an `M2D_Q_R` shaped like `M2C_Q_R`.
+Both replies tell the peer where the register server is. **The schemas differ.** The cloud's `M2C_Q_R` carries four `IpPort` fields (`reg`, `relay`, `log`, `t`) plus `<timer/>`, `<retry/>`, `mtu`, `debug`, `ac`, `rsp`, and no `token`; bairelay sends only the four addresses. `M2D_Q_R` carries two `IpPort` fields (`reg`, `log`) plus `<timer/>`, `<retry/>`, `rsp`, `token`, `ac`. Cameras silently reject an `M2D_Q_R` shaped like `M2C_Q_R`.
 
 ### I.3.2 Register — UDP 58200
 
@@ -183,7 +183,7 @@ The full sequence a battery camera goes through after power-on, before it can be
          <token>...session token...</token>
        </D2R_HB></P2P>
    <dev> is the camera self-reported LAN address; do NOT use it as the
-   reply target — see §6.1. Some firmwares omit <dev>.
+   reply target — see §I.6.1. Some firmwares omit <dev>.
 
 7. register -> camera         (R2D_HB_R, ~82-180 B)
        <P2P><R2D_HB_R>
@@ -199,7 +199,7 @@ Steps 6–7 repeat indefinitely while the camera sleeps. Steps 1–5 happen on p
 
 ## I.5 Wake-on-demand sequence
 
-What happens when something — bairelay's MQTT wakeup handler, neolink, the official Reolink app — wants to wake a camera that is currently sleeping. The camera is already in steady-state heartbeats (§4 step 6).
+What happens when something — bairelay's MQTT wakeup handler, neolink, the official Reolink app — wants to wake a camera that is currently sleeping. The camera is already in steady-state heartbeats (§I.4 step 6).
 
 ```
 1. Client resolves p2p.reolink.com via DNS.
@@ -216,7 +216,9 @@ What happens when something — bairelay's MQTT wakeup handler, neolink, the off
          <log><ip>...</ip><port>58200</port></log>
          <t><ip>...</ip><port>58200</port></t>
        </M2C_Q_R></P2P>
-   Different shape from M2D_Q_R: four IpPort fields, no rsp/token/ac.
+   Different shape from M2D_Q_R: four IpPort fields and no token. The
+   cloud also sends <timer/>, <retry/>, <mtu>, <debug>, <ac> and <rsp>;
+   bairelay leaves them out.
 
 4. Client -> register:58200   (C2R_C, ~125 B)
        <P2P><C2R_C>
@@ -229,7 +231,7 @@ What happens when something — bairelay's MQTT wakeup handler, neolink, the off
          <p>MAC</p>
          <r>3</r>
        </C2R_C></P2P>
-   Short-form UID — see §6.2.
+   Short-form UID — see §I.6.2.
 
 5. register -> camera         (R2D_C, ~226 B; sent 10 times at ~100 ms)
        <P2P><R2D_C>
@@ -261,7 +263,7 @@ What happens when something — bairelay's MQTT wakeup handler, neolink, the off
          <sid>...</sid>
          <cid>...</cid>
        </R2C_T></P2P>
-   No rsp field on R2C_T.
+   The cloud also sends <rsp>0</rsp>; bairelay leaves it out.
 
 8. Camera -> register:58200   (D2R_C_R, ~150 B; usually 2-3 retransmits
                                at 500 ms / 1 s intervals)
@@ -301,13 +303,15 @@ Reolink's actual cloud sends `<rsp>-4</rsp>` in `R2D_R_R`. Cameras proceed to `D
 
 ### I.6.5 Random `token` and `ac`; matching is per-session
 
-The cloud generates a fresh `token` (u64) and `ac` (u32) per `D2M_Q`. Subsequent `D2R_R` and `R2D_R_R` echo these. Cameras anchor to the **`ac`** value across the M2D_Q_R → D2R_R → R2D_R_R triangle: replying with a different `ac` in `R2D_R_R` makes the camera silently re-query `D2M_Q`. The `token` does not appear to be checked end-to-end (logged mismatches do not stop the camera from proceeding), but echoing it back faithfully matches the cloud.
+The cloud generates a fresh `token` (u64) and `ac` (u32) per `D2M_Q`. Subsequent `D2R_R` and `R2D_R_R` echo these. Cameras anchor to the **`ac`** value across the M2D_Q_R → D2R_R → R2D_R_R triangle: replying with a different `ac` in `R2D_R_R` makes the camera silently re-query `D2M_Q`. The register loop checks the `token`: a `D2R_R` with another one, or without a `D2M_Q` before it, gets no reply, and the camera has to ask again.
 
-`crates/wake-server/src/registry.rs::SessionAnchors` keeps the `(token, ac)` pair under the camera's UID key. The middleman writes it on `D2M_Q`; the register reads it on `D2R_R`. Without that bookkeeping, every `R2D_R_R` would carry a fresh ac and the camera would loop on `D2M_Q` indefinitely.
+`crates/wake-server/src/registry.rs::SessionAnchors` keeps the `(token, ac)` pair under the camera's UID key. The middleman writes it on `D2M_Q`; the register reads it on `D2R_R`. Without that bookkeeping, every `R2D_R_R` would carry a fresh ac and the camera would loop on `D2M_Q` indefinitely. A second `D2M_Q` replaces the pair of the first, so a camera has to go on with the newer reply; no capture shows one that goes on with the older.
 
 ### I.6.6 What the server trusts
 
 A camera proves nothing but its UID, and a host that sends `D2M_Q` gets a valid `token` as well. So a host that reaches the two ports and knows a configured UID can send a heartbeat and move the camera's entry to itself: wakes then go to that host, and clients are told its address, until the camera's next heartbeat (~10 s) moves the entry back. The register loop warns once per camera when the entry of a registered camera moves to another IP. It does not hold on to the first address, because then a forger who comes first would lock the camera out for good.
+
+The same host can disturb the sign-in: its `D2M_Q` between the camera's `D2M_Q` and `D2R_R` replaces the pair, and the camera's `D2R_R` is dropped. One such packet costs the camera one round. A host that keeps sending them can keep the camera from signing in.
 
 ## I.7 Operator deployment
 
@@ -351,7 +355,7 @@ After changing the DNS redirect, cameras may take a long time (>5 minutes observ
 Behaviour not yet observed or characterised:
 
 - The exact rules under which a camera re-anchors (`D2M_Q` mid-session). Cold boot is the only confirmed trigger.
-- Whether `<token>` in `D2R_R` is checked at all by the camera, or only by the cloud's bookkeeping. Mismatches are tolerated today.
+- Whether Reolink's cloud checks the `<token>` in `D2R_R`. Bairelay does (§I.6.5).
 - The `<r>` value in `D2M_Q` (observed 2 and 3) — meaning unclear; not currently acted on.
 - The `<log>` server protocol on port 57850. Cameras emit this address in `M2D_Q_R` but no log connection has been observed during normal operation.
 - Cellular-camera variants; contributions welcome.
@@ -467,7 +471,7 @@ The fallback `motion=off` in step 9 can race with step 8's live `motion=off` in 
 To make the listener fire on real motion, three things must be in place:
 
 1. **DNS hijack of `pushx.reolink.com`.** Same mechanism as Part I (§I.7) — operator's LAN resolver overrides the hostname to the bairelay box's IP. Pi-hole / AdGuard / unbound / dnsmasq all support this. Verify with `dig +short pushx.reolink.com` from another LAN host.
-2. **DNS hijack of `p2p*.reolink.com`** (Part I prerequisite). The push_listener relies on the wake server's registry, which is populated by `D2R_HB` heartbeats. Without the heartbeats hitting our wake server, the registry stays empty, peer-IP lookups all miss, and every motion connect logs "push from unknown IP — no registry match" and bails. Both DNS overrides are required together.
+2. **A way to match the source IP to a camera.** Either the wake server with its DNS hijack of `p2p*.reolink.com` (Part I), which learns the IP from `D2R_HB` heartbeats, or an `address` on the camera: an IP, or a hostname once a session has connected to it. A push that matches neither does nothing and is logged only at debug (`RUST_LOG=bairelay=debug`), as "push from unknown IP; no registry or address match".
 3. **`[push_listener] enable = true`** in `config.toml`. Defaults are sensible for the common case (the top-level `bind`, port 443, 30 s wake-hold). Override `push_listener_port` only when the bairelay host already runs another HTTPS service. Override `push_listener_addr` only on multi-homed hosts. See `sample_config.toml`.
 
 Bind-permission caveat: port 443 needs root on Linux/macOS (or `CAP_NET_BIND_SERVICE` on Linux). Operators running bairelay as a non-root systemd unit either grant the capability via `AmbientCapabilities=CAP_NET_BIND_SERVICE` or override the port to something un-privileged plus a redirecting iptables / pf rule.
@@ -480,7 +484,7 @@ Same shape as Part I's recipe (`docs/testing.md` § "Local wake server live-veri
 
 | Concern                                       | Where                                                                |
 |-----------------------------------------------|----------------------------------------------------------------------|
-| TCP listener + accept loop                    | `src/push_listener.rs::run`                                          |
+| TCP listener + accept loop                    | `src/push_listener.rs::run_with_listener`                            |
 | Peer-IP → registry UID                        | `crates/wake-server/src/registry.rs::CameraRegistry::lookup_by_ip`   |
 | Registry UID → camera handle                  | `src/push_listener.rs::match_camera_by_uid`                          |
 | Motion publish + wake-lock + fallback off     | `src/wake_events.rs::push_edge` → `motion_edge`                      |
