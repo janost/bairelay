@@ -53,6 +53,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
 - mqtt: after `control/pir` the state that the camera reports is published, not the one that was asked for; `control/pir`, `control/led`, `control/ir` and, with `enable_floodlight`, `control/floodlight_tasks` get `FAIL` when the camera reports another value
 - mqtt: `control/floodlight` and `control/floodlight_tasks` publish the new state at once; Home Assistant could show the light as off while it burned, and the schedule in its old state when a battery camera with a long `floodlight_update` fell asleep before the next poll
+- mqtt: after `control/led`, `control/ir`, `control/pir`, `control/floodlight_tasks` or `control/ptz/assign` to a camera that is just connecting, Home Assistant could show the old state, or the list without the new preset, until the next session; bairelay's own question, answered before the command, was published after it
 - mqtt: a floodlight that is on when the camera goes to sleep or its link drops is set to off, since nothing reports its end; Home Assistant showed it as on until the camera reported again
 - mqtt: a stop waits until the broker has the last messages; motion or a person that was on at a stop could stay on in Home Assistant until the next start. With a broker that is connected but does not answer, the stop takes up to 2 s longer
 - mqtt: motion that ends while the broker connection comes back no longer stays on in Home Assistant until the next motion

@@ -16,7 +16,7 @@ use crate::camera::CameraHandle;
 use crate::camera_tasks::{LedWrite, battery_info_with_retry, publish_after_led_write};
 use crate::orchestrator::camera_span;
 use crate::preview_state::PreviewState;
-use crate::status_cache::SentPreview;
+use crate::status_cache::{SentPreview, Setting};
 use crate::wake_lock::Linger;
 
 /// Per camera.
@@ -225,7 +225,9 @@ async fn run_command(
 			if result.is_ok() && cam.config().mqtt.enable_floodlight {
 				let reread = bc.is_floodlight_tasks_enabled().await;
 				let reported = reread.unwrap_or(state);
-				cam.status_cache().set_floodlight_tasks(reported);
+				let cache = cam.status_cache();
+				let _held = cache.lock_written(Setting::FloodlightTasks).await;
+				cache.set_floodlight_tasks(reported);
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_floodlight_tasks_enabled(reported).await;
 				if reported != state {
@@ -275,7 +277,9 @@ async fn run_command(
 				let reread = timeout(REREAD_TIMEOUT, bc.get_pirstate()).await;
 				let reread = reread.ok().and_then(Result::ok);
 				let reported = reread.map_or(state, |pir| pir.enable == 1);
-				cam.status_cache().set_pir(reported);
+				let cache = cam.status_cache();
+				let _held = cache.lock_written(Setting::Pir).await;
+				cache.set_pir(reported);
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_pir(reported).await;
 				if reported != state {
@@ -379,6 +383,8 @@ async fn query_presets(
 	limit: Duration,
 ) -> Result<(), CoreError> {
 	let answer = timeout_to_result(timeout(limit, bc.get_ptz_preset()).await)?;
+	let cache = cam.status_cache();
+	let _held = cache.lock_written(Setting::Presets).await;
 	cam.store_presets(answer).await;
 	Ok(())
 }
@@ -524,6 +530,11 @@ mod tests {
 		mqtt: &SharedMqttClient,
 	) {
 		dispatch_control(request(topic, payload), cameras, mqtt, "bairelay").await;
+	}
+
+	/// Whether the answer to a question of `asked` is too old for the command.
+	async fn is_dropped(cam: &CameraHandle, what: Setting, asked: Instant) -> bool {
+		cam.status_cache().lock_read(what, asked).await.is_none()
 	}
 
 	fn test_cameras(name: &str) -> HashMap<String, Arc<CameraHandle>> {
@@ -950,6 +961,7 @@ mod tests {
 			let cameras = HashMap::from([("cam".to_string(), Arc::clone(&cam))]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let topic = "bairelay/cam/control/floodlight_tasks";
+			let asked = Instant::now();
 			send(topic, "off", &cameras, &mqtt).await;
 
 			let got = mock.on("bairelay/cam/status/floodlight_tasks");
@@ -957,6 +969,8 @@ mod tests {
 			assert_eq!(got, Vec::from_iter(want), "{row}");
 			let cached = cam.status_cache().floodlight_tasks();
 			assert_eq!(cached, published.map(|state| state == "on"), "{row}");
+			let older = is_dropped(&cam, Setting::FloodlightTasks, asked).await;
+			assert_eq!(older, enabled, "{row}");
 			let got = mock.on(topic);
 			assert_eq!(got, [(reply.as_bytes().to_vec(), false)], "{row}");
 		}
@@ -991,6 +1005,7 @@ mod tests {
 			let (cameras, fake) = test_cameras_with_fake("cam", fake.build());
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let payload = if state { "on" } else { "off" };
+			let asked = Instant::now();
 			send("bairelay/cam/control/pir", payload, &cameras, &mqtt).await;
 
 			assert_eq!(*fake.calls().pir_set.lock().unwrap(), [state], "{row}");
@@ -998,6 +1013,7 @@ mod tests {
 			assert_eq!(got, [(published.as_bytes().to_vec(), true)], "{row}");
 			let got = cameras["cam"].status_cache().pir();
 			assert_eq!(got, Some(published == "on"), "{row}");
+			assert!(is_dropped(&cameras["cam"], Setting::Pir, asked).await);
 			let got = mock.on("bairelay/cam/control/pir");
 			assert_eq!(got, [(reply.as_bytes().to_vec(), false)], "{row}");
 		}
@@ -1123,7 +1139,9 @@ mod tests {
 		with_led_hardware(&cameras["cam-led"]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
+		let asked = Instant::now();
 		send("bairelay/cam-led/control/led", "on", &cameras, &mqtt).await;
+		assert!(is_dropped(&cameras["cam-led"], Setting::Led, asked).await);
 
 		assert_eq!(*fake.calls().led_light_set.lock().unwrap(), vec![true]);
 		assert_eq!(
@@ -1158,7 +1176,9 @@ mod tests {
 			with_led_hardware(&cameras["cam-ir"]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let payload = mode.as_payload();
+			let asked = Instant::now();
 			send("bairelay/cam-ir/control/ir", payload, &cameras, &mqtt).await;
+			assert!(is_dropped(&cameras["cam-ir"], Setting::Ir, asked).await);
 			let calls = fake.calls().irled_light_set.lock().unwrap().clone();
 			assert_eq!(calls.len(), 1, "one irled_light_set call per dispatch");
 			assert_eq!(calls[0], expected);
@@ -1426,6 +1446,8 @@ mod tests {
 			assert_eq!(calls, list(saved.as_slice()), "{row}");
 			let want = if answers { &new } else { &old };
 			assert_eq!(cam.preset_cache().as_ref(), Some(want), "{row}");
+			let older = is_dropped(cam, Setting::Presets, start).await;
+			assert_eq!(older, answers, "{row}");
 			let got = mock.on("bairelay/cam/status/ptz/preset");
 			let want = Vec::from_iter(status.map(|name| (name.as_bytes().to_vec(), true)));
 			assert_eq!(got, want, "{row}");

@@ -24,7 +24,7 @@ use crate::config::{CameraConfig, Power};
 use crate::grace_period::GracePeriod;
 use crate::locks::{MutexPoisonRecover as _, RwLockPoisonRecover as _};
 use crate::preview_state::PreviewState;
-use crate::status_cache::StatusCache;
+use crate::status_cache::{Setting, StatusCache};
 use crate::stream_source::{SourceTuning, StallBudget, StallGuard, StreamSource};
 use crate::wake_lock::{Linger, WakeLockCounter};
 use crate::webhook_listener::WebhookTarget;
@@ -1241,7 +1241,9 @@ impl CameraHandle {
 		let request = || driver.get_ptz_preset();
 		let name = &self.config.name;
 		let answer = camera_tasks::ask_until_answered(name, "PTZ preset", session, request).await;
-		if let Some(answer) = answer {
+		if let Some((answer, asked)) = answer
+			&& let Some(_held) = self.status_cache.lock_read(Setting::Presets, asked).await
+		{
 			self.store_presets(answer).await;
 		}
 	}
@@ -2653,6 +2655,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_new_list_clears_the_published_preset_unless_it_is_still_there() {
 		use bairelay_neolink_core::bc::xml::{Preset, PresetList, PtzPreset};
+		use futures::FutureExt;
 		let answer = |names: &[&str]| {
 			let preset = |(id, name): (u8, &&str)| Preset {
 				id,
@@ -2705,6 +2708,17 @@ mod tests {
 			assert_eq!(shown.as_deref(), Some(if cleared { "" } else { "Home" }));
 			handle.status_cache().set_ptz_preset("Home");
 		}
+
+		// The fake saves a preset while the question of the session is on its way.
+		let cache = handle.status_cache();
+		let fake = FakeCameraBuilder::new().with_ptz_preset(move || {
+			drop(cache.lock_written(Setting::Presets).now_or_never());
+			Ok(answer(&["Home"]))
+		});
+		let known = handle.preset_cache();
+		let session = CancellationToken::new();
+		handle.read_presets(&*fake.build(), &session).await;
+		assert_eq!(handle.preset_cache(), known);
 	}
 
 	#[tokio::test]

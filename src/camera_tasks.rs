@@ -22,7 +22,7 @@ use crate::capabilities::CameraCapabilities;
 use crate::capabilities::Presence;
 use crate::locks::MutexPoisonRecover as _;
 use crate::preview_state::PreviewState;
-use crate::status_cache::{SentPreview, StatusCache};
+use crate::status_cache::{SentPreview, Setting, StatusCache};
 use crate::wake_lock::{Linger, WakeLockCounter, WakeLockGuard};
 
 fn mqtt_ai_object(object: CoreAiObject) -> AiObject {
@@ -587,6 +587,7 @@ pub async fn floodlight_poller(
 		tokio::select! {
 			_ = cancel.cancelled() => break,
 			_ = timer.tick() => {
+				let asked = tokio::time::Instant::now();
 				let request = bc_camera.is_floodlight_tasks_enabled();
 				let Some(result) = cancel.run_until_cancelled(request).await else {
 					break;
@@ -595,6 +596,8 @@ pub async fn floodlight_poller(
 				match result {
 					Ok(enabled) => {
 						tracing::debug!(camera = %camera_name, enabled, "Floodlight tasks");
+						let reading = status_cache.lock_read(Setting::FloodlightTasks, asked);
+						let Some(_held) = reading.await else { continue };
 						status_cache.set_floodlight_tasks(enabled);
 						let _ = publisher.publish_floodlight_tasks_enabled(enabled).await;
 					}
@@ -655,31 +658,36 @@ pub async fn publish_pir_state(
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let request = || bc_camera.get_pirstate();
-	let Some(pir_state) = ask_until_answered(&camera_name, "PIR state", &cancel, request).await
+	let Some((pir_state, asked)) =
+		ask_until_answered(&camera_name, "PIR state", &cancel, request).await
 	else {
 		return;
 	};
 	let enabled = pir_state.enable == 1;
 	tracing::debug!(camera = %camera_name, enabled, "PIR state");
+	let Some(_held) = status_cache.lock_read(Setting::Pir, asked).await else {
+		return;
+	};
 	status_cache.set_pir(enabled);
 	let _ = publisher.publish_pir(enabled).await;
 }
 
-/// Asks at once, 5, 10, 20, 40 s ... later and at last every 10 min. `None` when `cancel` fires or
-/// the ability report of the login rules the request out.
+/// The answer, and when it was asked for. Asks at once, 5, 10, 20, 40 s ... later and at last every
+/// 10 min. `None` when `cancel` fires or the ability report of the login rules the request out.
 pub(crate) async fn ask_until_answered<T, Fut>(
 	camera: &str,
 	what: &str,
 	cancel: &CancellationToken,
 	mut request: impl FnMut() -> Fut,
-) -> Option<T>
+) -> Option<(T, tokio::time::Instant)>
 where
 	Fut: std::future::Future<Output = Result<T, CoreError>>,
 {
 	let started = tokio::time::Instant::now();
 	loop {
+		let asked = tokio::time::Instant::now();
 		match cancel.run_until_cancelled(request()).await? {
-			Ok(answer) => return Some(answer),
+			Ok(answer) => return Some((answer, asked)),
 			Err(e) => {
 				tracing::debug!(camera = %camera, error = %e, "{what} query failed");
 				if matches!(e, CoreError::MissingAbility { .. }) {
@@ -989,6 +997,7 @@ pub(crate) async fn publish_after_led_write(
 				.as_ref()
 				.and_then(|led| ir_mode_from_camera(&led.state))
 				.unwrap_or(requested);
+			let _held = status_cache.lock_written(Setting::Ir).await;
 			publish_ir(publisher, status_cache, mode).await;
 			mode == requested
 		}
@@ -997,6 +1006,7 @@ pub(crate) async fn publish_after_led_write(
 				.as_ref()
 				.and_then(|led| led_on_from_camera(&led.light_state))
 				.unwrap_or(requested);
+			let _held = status_cache.lock_written(Setting::Led).await;
 			publish_status_led(publisher, status_cache, on).await;
 			on == requested
 		}
@@ -1015,7 +1025,8 @@ pub async fn publish_led_state(
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let request = || bc_camera.get_ledstate();
-	let Some(led) = ask_until_answered(&camera_name, "LED state", &cancel, request).await else {
+	let Some((led, asked)) = ask_until_answered(&camera_name, "LED state", &cancel, request).await
+	else {
 		return;
 	};
 	tracing::debug!(
@@ -1023,10 +1034,13 @@ pub async fn publish_led_state(
 		ir_leds = ?caps.ir_leds, status_led_hw = ?caps.status_led,
 		"LED state"
 	);
-	if let Some(mode) = ir_mode_from_camera(&led.state).filter(|_| caps.ir_leds.is_present()) {
+	if let Some(mode) = ir_mode_from_camera(&led.state).filter(|_| caps.ir_leds.is_present())
+		&& let Some(_held) = status_cache.lock_read(Setting::Ir, asked).await
+	{
 		publish_ir(&publisher, &status_cache, mode).await;
 	}
 	if let Some(on) = led_on_from_camera(&led.light_state).filter(|_| caps.status_led.is_present())
+		&& let Some(_held) = status_cache.lock_read(Setting::Led, asked).await
 	{
 		publish_status_led(&publisher, &status_cache, on).await;
 	}
@@ -2418,6 +2432,84 @@ mod tests {
 			}
 			assert_eq!((cache.ir(), cache.led()), cached, "{reply:?}");
 		}
+	}
+
+	/// The fake runs a command while the question is on its way, and then answers with the old state.
+	#[tokio::test(start_paused = true)]
+	async fn an_answer_from_before_a_command_is_dropped() {
+		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
+		use futures::FutureExt;
+
+		for (written, published) in [
+			(Setting::Led, ["floodlight_tasks", "ir", "pir"]),
+			(Setting::Ir, ["floodlight_tasks", "led", "pir"]),
+			(Setting::Pir, ["floodlight_tasks", "ir", "led"]),
+			(Setting::FloodlightTasks, ["ir", "led", "pir"]),
+		] {
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cache = empty_cache();
+			let command = || {
+				let cache = Arc::clone(&cache);
+				move || drop(cache.lock_written(written).now_or_never().expect("free"))
+			};
+			let (led, pir, tasks) = (command(), command(), command());
+			let fake: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+				.with_ledstate(move || {
+					led();
+					Ok(led_state("auto", "open"))
+				})
+				.with_pirstate(move || {
+					pir();
+					Ok(RfAlarmCfg::default())
+				})
+				.with_is_floodlight_tasks_enabled(move || {
+					tasks();
+					Ok(true)
+				})
+				.build();
+			let name = || "cam1".to_string();
+			let prefix = || "bairelay".to_string();
+			let (state, stop) = (|| Arc::clone(&cache), CancellationToken::new);
+			let led = publish_led_state(
+				name(),
+				Arc::clone(&fake),
+				mqtt.clone(),
+				prefix(),
+				state(),
+				caps(true, true),
+				stop(),
+			);
+			led.await;
+			let driver = Arc::clone(&fake);
+			publish_pir_state(name(), driver, mqtt.clone(), prefix(), state(), stop()).await;
+			// Its second poll comes after 2 s.
+			let tasks = floodlight_poller(name(), fake, mqtt, prefix(), 1000, stop(), state());
+			let polled = tokio::time::timeout(Duration::from_millis(1500), tasks).await;
+			polled.expect_err("the poller goes on");
+
+			let mut topics = mock.published_topics();
+			topics.sort();
+			let want = published.map(|state| format!("bairelay/cam1/status/{state}"));
+			assert_eq!(topics, want, "{written:?}");
+		}
+
+		// The camera refuses the first try, and the command comes before the second one.
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let cache = empty_cache();
+		let commanded = Arc::clone(&cache);
+		let fake = FakeCameraBuilder::new().with_ledstate(move || {
+			if commanded.led().is_some() {
+				return Ok(led_state("auto", "open"));
+			}
+			commanded.set_led(false);
+			drop(commanded.lock_written(Setting::Led).now_or_never());
+			Err(battery_refused())
+		});
+		let (name, prefix) = ("cam1".to_string(), "bairelay".to_string());
+		let (caps, stop) = (caps(true, false), CancellationToken::new());
+		publish_led_state(name, fake.build(), mqtt, prefix, cache, caps, stop).await;
+		let got = mock.on("bairelay/cam1/status/led");
+		assert_eq!(got, [(b"on".to_vec(), true)], "asked after the command");
 	}
 
 	fn ha_cfg_sample() -> bairelay_neolink_core::bc::xml::HaCfg {

@@ -31,6 +31,16 @@ pub struct SentPreview {
 	pub payload: Bytes,
 }
 
+/// What a command can write while a task reads it.
+#[derive(Debug, Clone, Copy)]
+pub enum Setting {
+	FloodlightTasks,
+	Pir,
+	Ir,
+	Led,
+	Presets,
+}
+
 #[derive(Debug, Default)]
 pub struct StatusCache {
 	battery_level: RwLock<Option<u8>>,
@@ -40,6 +50,8 @@ pub struct StatusCache {
 	pir: RwLock<Option<bool>>,
 	ir: RwLock<Option<IrMode>>,
 	led: RwLock<Option<bool>>,
+	/// When a command last wrote each [`Setting`].
+	written: [tokio::sync::Mutex<Option<tokio::time::Instant>>; 5],
 	/// Of the last move or save: the camera never tells it. Empty after a pan, and when a new list
 	/// does not have it there.
 	ptz_preset: RwLock<Option<String>>,
@@ -107,6 +119,19 @@ impl StatusCache {
 	}
 	pub fn clear_led(&self) {
 		*self.led.write_recover() = None;
+	}
+
+	/// Held over the publish of a value that a command has written.
+	pub async fn lock_written(&self, what: Setting) -> impl Drop {
+		let mut written = self.written[what as usize].lock().await;
+		*written = Some(tokio::time::Instant::now());
+		written
+	}
+	/// Held over the publish of a value that was asked for at `asked`. `None` when a command has
+	/// written it since: the answer can be from before that.
+	pub async fn lock_read(&self, what: Setting, asked: tokio::time::Instant) -> Option<impl Drop> {
+		let written = self.written[what as usize].lock().await;
+		(*written < Some(asked)).then_some(written)
 	}
 
 	pub fn set_ptz_preset(&self, name: &str) {
