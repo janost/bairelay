@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -71,51 +71,27 @@ impl StreamProvider for MockProvider {
 	}
 }
 
-/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
 pub async fn spawn_server_with(
 	provider: Arc<dyn StreamProvider>,
 	users: Vec<UserCred>,
 ) -> (SocketAddr, CancellationToken) {
-	const MAX_ATTEMPTS: u32 = 5;
-	const READY_POLLS: u32 = 10;
-	const READY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-	for attempt in 0..MAX_ATTEMPTS {
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		drop(listener);
-
-		let config = ServerConfig {
-			bind: addr,
-			realm: "bairelay-test".to_string(),
-			users: users.clone(),
-			tls: None,
-			max_connections: None,
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let provider_for_server = Arc::clone(&provider);
-		let server_task = tokio::spawn(async move {
-			let _ = RtspServer::serve(config, provider_for_server, cancel_for_server).await;
-		});
-
-		let mut ready = false;
-		for _ in 0..READY_POLLS {
-			tokio::time::sleep(READY_POLL_INTERVAL).await;
-			if TcpStream::connect(addr).await.is_ok() {
-				ready = true;
-				break;
-			}
-		}
-		if ready {
-			return (addr, cancel);
-		}
-
-		cancel.cancel();
-		let _ = server_task.await;
-		eprintln!("spawn_server_with: attempt {attempt} could not reach {addr}, retrying");
-	}
-	panic!("spawn_server_with failed after {MAX_ATTEMPTS} attempts");
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let config = ServerConfig {
+		bind: addr,
+		realm: "bairelay-test".to_string(),
+		users,
+		tls: None,
+		max_connections: None,
+	};
+	let cancel = CancellationToken::new();
+	tokio::spawn(RtspServer::serve_with_listener(
+		listener,
+		config,
+		provider,
+		cancel.clone(),
+	));
+	(addr, cancel)
 }
 
 /// (SPS, PPS, IDR): valid NAL headers, no decodable picture.

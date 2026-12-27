@@ -100,50 +100,26 @@ impl StreamProvider for EmittingMockProvider {
 	}
 }
 
-/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
 async fn spawn_server_with_emitting_provider()
 -> (SocketAddr, CancellationToken, Arc<EmittingMockProvider>) {
-	const MAX_ATTEMPTS: u32 = 5;
-	const READY_POLLS: u32 = 10;
-	const READY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-	for attempt in 0..MAX_ATTEMPTS {
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		drop(listener);
-
-		let config = ServerConfig {
-			bind: addr,
-			realm: "bairelay-test".to_string(),
-			users: vec![],
-			tls: None,
-			max_connections: None,
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let provider = Arc::new(EmittingMockProvider::new());
-		let provider_for_server: Arc<dyn StreamProvider> = provider.clone();
-		let server_task = tokio::spawn(async move {
-			let _ = RtspServer::serve(config, provider_for_server, cancel_for_server).await;
-		});
-
-		let mut ready = false;
-		for _ in 0..READY_POLLS {
-			tokio::time::sleep(READY_POLL_INTERVAL).await;
-			if TcpStream::connect(addr).await.is_ok() {
-				ready = true;
-				break;
-			}
-		}
-		if ready {
-			return (addr, cancel, provider);
-		}
-
-		cancel.cancel();
-		let _ = server_task.await;
-		eprintln!("spawn_server: attempt {attempt} could not reach {addr}, retrying");
-	}
-	panic!("spawn_server failed after {MAX_ATTEMPTS} attempts");
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let config = ServerConfig {
+		bind: addr,
+		realm: "bairelay-test".to_string(),
+		users: vec![],
+		tls: None,
+		max_connections: None,
+	};
+	let cancel = CancellationToken::new();
+	let provider = Arc::new(EmittingMockProvider::new());
+	tokio::spawn(RtspServer::serve_with_listener(
+		listener,
+		config,
+		provider.clone(),
+		cancel.clone(),
+	));
+	(addr, cancel, provider)
 }
 
 /// The first RTP packet on each channel, `None` where none came before the deadline.
