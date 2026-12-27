@@ -57,15 +57,15 @@ async fn handle(
 			return;
 		}
 	};
-	let advertise = advertise_ip(cfg.bind, src).to_string();
 	let reg_port = register_addr.port();
 	match payload {
 		UdpXml::C2mQ(q) => {
-			debug!(%src, uid = %q.uid, advertise = %advertise, "C2M_Q");
 			if cfg.configured_uid(&q.uid).is_none() {
 				debug!(%src, uid = %q.uid, "C2M_Q for unconfigured UID; dropping packet");
 				return;
 			}
+			let advertise = advertise_ip(cfg.bind, src).to_string();
+			debug!(%src, uid = %q.uid, advertise = %advertise, "C2M_Q");
 			let reply = UdpXml::M2cQr(M2cQr {
 				reg: Some(IpPort {
 					ip: advertise.clone(),
@@ -96,11 +96,12 @@ async fn handle(
 			}
 		}
 		UdpXml::D2mQ(q) => {
-			debug!(%src, uid = %q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
 			let Some(uid) = cfg.configured_uid(&q.uid) else {
 				debug!(%src, uid = %q.uid, "D2M_Q for unconfigured UID; dropping packet");
 				return;
 			};
+			let advertise = advertise_ip(cfg.bind, src).to_string();
+			debug!(%src, uid = %q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
 			// The fields match a capture of Reolink's cloud, which also makes a new token and
 			// `ac` for each query. The register loop echoes the `ac`.
 			let token = rand::random::<u64>();
