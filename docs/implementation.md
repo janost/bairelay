@@ -26,7 +26,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 | `get_pirstate()`                      | Returns `RfAlarmCfg`. One-shot query, NOT a stream.       |
 | `pir_set(bool)`                       | Toggle PIR sensor.                                        |
 | `get_ha_cfg()`                        | Returns `Option<HaCfg>` (cmd 806). `None` = empty 200 body or no `<HaCfg>`; an error reply code is an `Err`. Only a successful read proves support (`Support.webhook` does not advertise it). The binary's `camera_tasks::ha_cfg_support` wraps it: it retries the wake-time 400 (`retry_while_waking`, shared with the snapshot path) and maps a persistent error reply to "unsupported" with its code (`HaCfgSupport::ErrorReply(code)`, beside `EmptyReply` and `Supported`); transport errors and timeouts stay errors. |
-| `set_ha_cfg(&HaCfg)`                  | Writes `<HaCfg>` (cmd 807), then reads back via `get_ha_cfg()` and returns the stored value. |
+| `set_ha_cfg(&HaCfg)`                  | Reads `<HaCfg>`, changes `enable`, `url` and `verify_cert` in it and writes it (cmd 807), then reads back via `get_ha_cfg()` and returns the stored value. |
 | `camera_ip()`                         | The camera's own IP (canonical form) when the session reaches it directly: TCP or local discovery. `None` through remote, map or relay discovery. `CameraHandle::camera_ip()` keeps the last such IP across sessions. |
 | `send_ptz(Direction, f32)`            | Always pair with `Direction::Stop` (see Control commands). |
 | `set_floodlight_manual(bool, u16)`    | Second arg is duration **seconds**. Use 30.               |
@@ -86,7 +86,7 @@ An XML parse failure does not end the connection. `bc::de` consumes the frame, l
 
 Inbound deserialisation tolerates absent fields; outbound serialisation still writes the field with its current value, so there's no wire-level regression for messages we send.
 
-A SET replaces a whole settings block on the camera. So the blocks that a command reads, changes and writes back (`FloodlightTask`, `LedState`, `rfAlarmCfg`, `SystemGeneral` and the service ports) are not rebuilt from a struct. `BcXml` holds them as `Settings` (`crates/core/src/bc/settings.rs`), a tree of the elements that the camera sent. The command changes single elements in it and sends the others back in the same order, known to bairelay or not. Its `Debug` prints element names only.
+A SET replaces a whole settings block on the camera. So the blocks that a command reads, changes and writes back (`FloodlightTask`, `LedState`, `HaCfg`, `rfAlarmCfg`, `SystemGeneral` and the service ports) are not rebuilt from a struct. `BcXml` holds them as `Settings` (`crates/core/src/bc/settings.rs`), a tree of the elements that the camera sent. The command changes single elements in it and sends the others back in the same order, known to bairelay or not. Its `Debug` prints element names only.
 
 ### Error variants of note
 

@@ -227,7 +227,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - docs: `docs/architecture.md` lists every MQTT topic with its payload and reply; until now most of them could only be read from the code
 - docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
 - nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
-- changing the floodlight schedule, a LED, the IR light, the PIR sensor, a service port or the clock sends the camera's other settings back as they were; settings that bairelay does not know were lost, and floodlight settings that the camera had left out went back as 0
+- changing the floodlight schedule, a LED, the IR light, the PIR sensor, a service port, the clock or the webhook of a doorbell sends the camera's other settings back as they were; settings that bairelay does not know were lost, and floodlight settings that the camera had left out went back as 0
 - wake server only serves configured UIDs, matches exactly (or plus the 4-character firmware suffix) and runs one wake burst per camera
 - push listener matches cameras by address without the wake server (upstream #9); backs off on accept errors; handles v4-mapped peers
 - webhook alarm takes the wake hold before publishing

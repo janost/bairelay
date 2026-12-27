@@ -67,7 +67,7 @@ pub struct BcXml {
 	pub led_state: Option<Settings>,
 	/// The camera's HTTP webhook (`MSG_ID_GET_HA_CFG`, `MSG_ID_SET_HA_CFG`)
 	#[serde(default, rename = "HaCfg", skip_serializing_if = "Option::is_none")]
-	pub ha_cfg: Option<HaCfg>,
+	pub ha_cfg: Option<Settings>,
 	/// Sent as part of the TalkConfig to prepare the camera for audio talk-back
 	#[serde(
 		default,
@@ -626,12 +626,9 @@ pub struct LedState {
 	pub light_state: String,
 }
 
-/// HaCfg xml: the camera's HTTP webhook target
-#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+/// What we read and change of the HaCfg xml: the camera's HTTP webhook target
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize)]
 pub struct HaCfg {
-	/// XML Version, observed value is "1.1"
-	#[serde(default, rename = "@version")]
-	pub version: String,
 	/// Webhook enabled (0=off, 1=on)
 	#[serde(default)]
 	pub enable: u8,

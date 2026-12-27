@@ -3111,7 +3111,6 @@ mod tests {
 			handle.webhook_token().unwrap()
 		);
 		let want = HaCfg {
-			version: "1.1".into(),
 			enable: 1,
 			url,
 			verify_cert: 0,

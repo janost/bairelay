@@ -71,7 +71,7 @@ pub trait CameraDriver: Send + Sync {
 	/// Read the HTTP webhook configuration. `None` when the 200 reply carries no `<HaCfg>`.
 	async fn get_ha_cfg(&self) -> Result<Option<HaCfg>>;
 
-	/// Write the HTTP webhook configuration, then read it back. `None`
+	/// Write `cfg` into the HTTP webhook configuration of the camera, then read it back. `None`
 	/// when the read-back finds no `<HaCfg>`.
 	async fn set_ha_cfg(&self, cfg: &HaCfg) -> Result<Option<HaCfg>>;
 
@@ -384,7 +384,7 @@ mod tests {
 		("talk_ability", &[], MSG_ID_TALKABILITY, "two_way_audio_ro", Reply, Some(Reply)),
 		("talk", &[], MSG_ID_TALKCONFIG, "", Reply, None),
 		("get_ha_cfg", &[], MSG_ID_GET_HA_CFG, "", Code, None),
-		("set_ha_cfg", &[], MSG_ID_SET_HA_CFG, "", Code, None),
+		("set_ha_cfg", &[MSG_ID_GET_HA_CFG], MSG_ID_SET_HA_CFG, "", Code, None),
 		("version", &[], MSG_ID_VERSION, "version_ro", Code, Some(Reply)),
 		("set_time", SET_TIME_READS, MSG_ID_SET_GENERAL, "general_rw", Reply, Some(Reply)),
 		("get_users", &[], USERS, "user_ro", Code, Some(Reply)),
@@ -468,6 +468,7 @@ mod tests {
 			floodlight_task: Some(Settings::default()),
 			ptz_zoom_focus: Some(PtzZoomFocus::default()),
 			led_state: Some(Settings::default()),
+			ha_cfg: Some(Settings::default()),
 			dst: Some(Dst::default()),
 			system_general: Some(Settings::default()),
 			user_list: Some(UserList {

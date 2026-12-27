@@ -48,7 +48,6 @@ mod tests {
 			(
 				|| {
 					Ok(Some(HaCfg {
-						version: "1.1".into(),
 						enable: 1,
 						url: "http://192.0.2.10/h".into(),
 						verify_cert: 0,

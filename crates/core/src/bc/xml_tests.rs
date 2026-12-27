@@ -86,7 +86,7 @@ const BLOCKS: &[Block] = &[
 		r#"<HaCfg version="1.1"><enable>1</enable><url>http://192.0.2.10:8080/hook/cam1</url>
 		<verify_cert>0</verify_cert></HaCfg>"#,
 		|x| {
-			let h = x.ha_cfg.as_ref().unwrap();
+			let h: HaCfg = x.ha_cfg.as_ref().unwrap().read().unwrap();
 			(h.enable, h.verify_cert) == (1, 0) && h.url == "http://192.0.2.10:8080/hook/cam1"
 		},
 	),
@@ -366,6 +366,7 @@ fn read_settings(xml: &BcXml) -> Result<(), crate::Error> {
 		block.as_ref().map_or(Ok(()), |b| b.read::<T>().map(drop))
 	}
 	read::<LedState>(&xml.led_state)?;
+	read::<HaCfg>(&xml.ha_cfg)?;
 	read::<RfAlarmCfg>(&xml.rf_alarm_cfg)?;
 	read::<ServerPort>(&xml.server_port)?;
 	read::<HttpPort>(&xml.http_port)?;

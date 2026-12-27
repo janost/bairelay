@@ -843,7 +843,7 @@ fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Dis
 pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const BATTERY_INFO_TIMEOUT: Duration = Duration::from_secs(10);
 const HA_CFG_TIMEOUT: Duration = Duration::from_secs(5);
-/// Covers the write and the read-back.
+/// Covers a read, the write and the read-back.
 const HA_CFG_SET_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after the first attempt a retry may still start.
 const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
@@ -1010,8 +1010,6 @@ impl ArmMemo {
 	}
 }
 
-/// `version` attribute written when the camera's own read has none.
-const HA_CFG_VERSION: &str = "1.1";
 /// The limit of a DNS name.
 const MAX_LOGGED_HOST: usize = 253;
 
@@ -1063,11 +1061,6 @@ pub(crate) async fn arm_webhook(
 		);
 	}
 	let want = HaCfg {
-		version: if stored.version.is_empty() {
-			HA_CFG_VERSION.to_string()
-		} else {
-			stored.version
-		},
 		enable: 1,
 		url: url.to_string(),
 		verify_cert: 0,
@@ -2826,7 +2819,6 @@ mod tests {
 
 	fn ha_cfg_sample() -> bairelay_neolink_core::bc::xml::HaCfg {
 		bairelay_neolink_core::bc::xml::HaCfg {
-			version: "1.1".into(),
 			enable: 1,
 			url: "http://192.0.2.10/h".into(),
 			verify_cert: 0,
@@ -2915,7 +2907,6 @@ mod tests {
 
 	fn ha_cfg(enable: u8, url: &str, verify_cert: u8) -> bairelay_neolink_core::bc::xml::HaCfg {
 		bairelay_neolink_core::bc::xml::HaCfg {
-			version: "1.1".into(),
 			enable,
 			url: url.into(),
 			verify_cert,
@@ -3029,9 +3020,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn arm_writes_an_empty_or_disabled_config_without_a_foreign_warning() {
-		let mut unversioned = ha_cfg(0, "", 1);
-		unversioned.version.clear();
-		for stored in [unversioned, ha_cfg(0, ARM_URL, 0)] {
+		for stored in [ha_cfg(0, "", 1), ha_cfg(0, ARM_URL, 0)] {
 			let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 			let fake = ha_cfg_camera(stored.clone(), Some(armed_cfg()));
 			assert_eq!(arm(&fake).await, ArmOutcome::Armed, "{stored:?}");
