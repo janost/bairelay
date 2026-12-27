@@ -161,6 +161,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a camera that refuses a UDP session no longer counts as found; the log has the refusal, and the search goes on
 - a sleeping camera with `address` and `uid` is woken up to 3 s earlier: an address that does not answer over TCP is given up after 1 s, not 4 s
 - an `address` with a port uses only that port; bairelay also tried 9000 on the same host, which behind one router can be another camera. A wrong port that worked this way has to be corrected in the config
+- the logout at the end of a session or of a one-shot reaches the camera; about half of them were lost, and the camera then holds the session until its own timeout, which can keep a battery camera awake
+- a preview snapshot in flight no longer keeps the connection open after the end of a session, for up to 22 s
+- the main and the sub stream of a camera that no longer answers stop together, in 5 s instead of 10 s, before bairelay connects again
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag

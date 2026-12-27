@@ -32,6 +32,8 @@ pub struct BcConnection {
 	poll_commander: Sender<PollCommand>,
 	rx_thread: RwLock<JoinSet<Result<()>>>,
 	cancel: CancellationToken,
+	/// Done once the end of the connection is logged, or needs no log line.
+	lost: Arc<Once>,
 }
 
 impl BcConnection {
@@ -89,13 +91,14 @@ impl BcConnection {
 		};
 		rx_thread.spawn(write.in_current_span());
 
+		let route_lost = Arc::clone(&lost);
 		let thread_cancel = cancel.clone();
 		let route = async move {
 			tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = poller.run() => {
 					trace!("Polling has ended");
-					log_lost(&lost, &thread_cancel, &v);
+					log_lost(&route_lost, &thread_cancel, &v);
 					v
 				}
 			}
@@ -107,6 +110,7 @@ impl BcConnection {
 			poll_commander,
 			rx_thread: RwLock::new(rx_thread),
 			cancel,
+			lost,
 		})
 	}
 
@@ -145,6 +149,11 @@ impl BcConnection {
 			.send(PollCommand::AddSubscriber(msg_id, None, tx))
 			.await?;
 		Ok(BcSubscription::new(rx, None, self))
+	}
+
+	/// The camera may hang up from now on: that is no lost connection.
+	pub(crate) fn expect_hang_up(&self) {
+		self.lost.call_once(|| {});
 	}
 
 	pub async fn shutdown(&self) -> Result<()> {

@@ -8,7 +8,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 
 ## `bairelay_neolink_core` API surface
 
-`BcCamera` is the production type. `CameraDriver` is the dyn-compatible trait the binary holds — production code mostly takes `Arc<dyn CameraDriver>`. `CameraHandle` keeps a parallel private `bc_camera_concrete: Arc<BcCamera>` for the two operations that aren't on the trait (`logout()` during shutdown; `StreamSource::start` for video pull loops).
+`BcCamera` is the production type. `CameraDriver` is the dyn-compatible trait the binary holds — production code mostly takes `Arc<dyn CameraDriver>`. `CameraHandle` keeps a parallel private `bc_camera_concrete: Arc<BcCamera>` for what isn't on the trait (`logout()` and `shutdown()` at the end of a session; `StreamSource::start` for video pull loops).
 
 ### Methods we rely on in production
 
@@ -16,7 +16,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 |---------------------------------------|-----------------------------------------------------------|
 | `BcCamera::new(&BcCameraOpt)`         | Connects via discovery. Local/direct: 2–15 s. Remote/relay registration retries 5 times w/ backoff, up to ~80 s for an asleep cam. |
 | `login_with_maxenc(MaxEncryption)`    | MD5 challenge-response auth.                              |
-| `logout()`                            | Concrete-only (not on `CameraDriver`); call with 5 s timeout. |
+| `logout()`                            | Concrete-only (not on `CameraDriver`). Waits up to 1 s for the answer, because closing the connection drops what is still queued. |
 | `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |
 | `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated every 30 s during the session. Cache result. |
 | `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. `bairelay battery` and `query/battery` retry the `400` of a waking Argus through `camera_tasks::battery_info_with_retry`, which works as `snapshot_with_retry` below. A mains camera answers `400` too, so they take 12 s to fail there. |
@@ -53,7 +53,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Talk `TalkAbility` query | 5 s (falls back to defaults) |
 | Talk WAV load     | 10 s     |
 | Talk playback     | clip length + 30 s |
-| Logout            | 5 s      |
+| Logout            | 1 s, inside `logout()` |
 
 ### Calls that spawn internal tasks
 
@@ -61,13 +61,13 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 
 **Shutdown sequence (per session, inside `CameraHandle::teardown_session_tasks`):**
 
-`run_connected_session` is the per-session lifecycle coordinator: it installs a session token (a child of the camera token, cancelled by `request_disconnect`), fetches `<Support>` and detects the power source before setting `Connected`, sets up via `spawn_session_tasks`, runs the keepalive loop, then on connection loss / shutdown clears the token, leaves `Connected`, cancels the session and hands off to `teardown_session_tasks`, which performs:
+`run_connected_session` is the per-session lifecycle coordinator: it installs a session token (a child of the camera token, cancelled by `request_disconnect`), fetches `<Support>` and detects the power source before setting `Connected`, sets up via `spawn_session_tasks`, runs the keepalive loop, then on connection loss / shutdown clears the token, leaves `Connected`, clears `bc_camera` + `bc_camera_concrete` so that a late command waits for the next session, cancels the session and hands off to `teardown_session_tasks`, which performs:
 
 1. Wait up to **2 seconds** for `JoinSet` tasks (motion / battery / floodlight / PIR) to exit gracefully.
 2. After the deadline, call `abort_all()` on the `JoinSet`.
-3. `stop_all_stream_sources().await` — fires cancel + awaits each reader task with a 7 s budget. Reader tasks hold their own `Arc<BcCamera>` clones outside the `JoinSet`; without this await the next session's `start_video` can race a still-running previous reader.
-4. `logout()` with a 5 s timeout (`LOGOUT_TIMEOUT`). Uses the local `concrete: Option<Arc<BcCamera>>` parameter — the trait surface intentionally omits `logout()`.
-5. Clear `bc_camera` + `bc_camera_concrete`, drop the local `concrete` Arc, publish `disconnected`.
+3. `stop_all_stream_sources().await` — fires cancel on all reader tasks and awaits them together with a 7 s budget. Reader tasks hold their own `Arc<BcCamera>` clones outside the `JoinSet`; without this await the next session's `start_video` can race a still-running previous reader.
+4. `logout()`, then `shutdown()`, which closes the connection also when something else still holds the camera, such as a preview snapshot in flight. Uses the local `concrete: Option<Arc<BcCamera>>` parameter — the trait surface intentionally omits both.
+5. Publish `disconnected`.
 
 Without the abort deadline, shutdown hangs because internal tasks hold references that prevent cleanup. Without step 3's await, a detached reader keeps `Arc<BcCamera>` alive for up to its own `STOP_VIDEO_TIMEOUT` (5 s), which bairelay_neolink_core can't reliably handle when the next `BcCamera::new` is already in flight.
 
@@ -177,7 +177,7 @@ A command waits for a sleeping camera until 30 s (15 s on mains) after it came i
 
 - **Camera not connected in time:** the command gets `FAIL`, and each one behind it does when its own time is over. A command whose time ran out in the queue does not wake the camera. It still runs if the camera is connected.
 - **Queue full:** the new command gets `FAIL` at once, with a warning.
-- **Shutdown:** the waiting commands get `FAIL` and do not run. A running PTZ move sends its `Stop` at once. Any other running command goes on until the event loop ends; if it is not done by then, it and those behind it get no reply.
+- **Shutdown:** the waiting commands get `FAIL` and do not run. A running PTZ move sends its `Stop` at once. Any other running command goes on until the connection of its camera closes, and fails then.
 
 ConnAck handling (subscribe, discovery republish, cached-status replay) runs on its own task too (`mqtt_loop::ConnAckTask`). Its publishes wait (up to 10 s each, see below) on slots in the 256-slot rumqttc request channel, and only the event loop's `poll()` drains that channel: run inline, a channel filled during a broker outage would wedge the loop, and a replay waiting on `StatusCache::lock_ai_publish` behind a motion listener blocked on that channel would deadlock. A newer ConnAck aborts the previous run; the event loop's exit aborts one still in flight. `run_event_loop` also takes a shutdown token (`connack_stop` in `main.rs`, a child of the global token that the shutdown handler cancels before its fan-out): once it fires, a run in flight ends and a new ConnAck starts none, so a reconnect can't republish discovery or status after the fan-out's final `disconnected`, while the loop keeps polling until its own cancel.
 
@@ -562,7 +562,7 @@ Per-file targets:
 Files at < 85 % with a documented reason:
 
 - `src/main.rs` — `#[tokio::main]` body, signal handlers, real socket binds. Fundamentally untestable at unit level.
-- `src/oneshot/runner.rs` — wraps `BcCamera::new + login_with_maxenc + logout`. Real socket required.
+- `src/oneshot/runner.rs` — wraps `BcCamera::new + login_with_maxenc + logout + shutdown`. Real socket required.
 - `src/cli.rs` — `clap` derive macro output.
 - `crates/core/src/bc_protocol/connection/{discovery,udpsource}.rs` — UDP socket internals; the trait-level `CameraDiscoverer` fallback chain is fully covered, the per-method UDP frame parsing covered partially.
 

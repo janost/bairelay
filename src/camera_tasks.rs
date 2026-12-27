@@ -634,6 +634,8 @@ pub async fn preview_poller(
 					fresh = true;
 					camera.set_preview_jpeg(bytes::Bytes::from(bytes));
 				}
+				// The end of the session broke it off.
+				_ if !camera.state().is_connected() => {}
 				Ok(Err(e)) => log_preview_failure(&mut failing, &camera_name, &e),
 				Err(_) => log_preview_failure(&mut failing, &camera_name, &"timed out"),
 			}
@@ -2629,6 +2631,40 @@ mod tests {
 		assert_eq!(led_on_from_camera("open"), Some(true));
 		assert_eq!(led_on_from_camera("CLOSE"), Some(false));
 		assert_eq!(led_on_from_camera("blink"), None);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_snapshot_warns_unless_the_end_of_the_session_broke_it_off() {
+		use crate::camera::{CameraHandle, CameraState};
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc_protocol::Error;
+
+		for (after, warnings) in [(CameraState::Connected, 1), (CameraState::Disconnected, 0)] {
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			let cancel = CancellationToken::new();
+			let config = minimal_camera_config("cam");
+			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			let session = Arc::downgrade(&handle);
+			let camera = FakeCameraBuilder::new().with_snapshot(move || {
+				session.upgrade().unwrap().set_state_for_test(after);
+				Err(Error::DroppedConnection)
+			});
+			handle.set_driver_for_test(camera.build());
+			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+			let poller = tokio::spawn(preview_poller(
+				"cam".to_string(),
+				Arc::clone(&handle),
+				mqtt,
+				"bairelay".to_string(),
+				false,
+				cancel.clone(),
+			));
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			cancel.cancel();
+			poller.await.unwrap();
+			let logs = logs.text();
+			assert_eq!(logs.matches("WARN").count(), warnings, "{after:?}: {logs}");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -498,7 +498,6 @@ impl CameraHandle {
 				connected.ok()?.ok()?;
 			}
 		}
-		// Says nothing by itself: the teardown clears it some seconds after `Connected` has ended.
 		self.bc_camera()
 	}
 
@@ -681,20 +680,23 @@ impl CameraHandle {
 			}
 			!expired
 		});
-		for (kind, source) in pruned {
-			self.await_stream_source_stop(kind, &source).await;
-		}
+		self.stop_together(pruned).await;
 	}
 
 	/// Waits for the readers: a detached one keeps its `Arc<BcCamera>` and races the next session.
 	async fn stop_all_stream_sources(&self) {
 		// Keeps a SETUP that is past its state check from inserting a source after the drain.
 		let _create_guard = self.stream_source_create_lock.lock().await;
-		let drained: Vec<(RtspStreamKind, Arc<StreamSource>)> =
-			self.stream_sources.write_recover().drain().collect();
-		for (kind, source) in drained {
-			self.await_stream_source_stop(kind, &source).await;
-		}
+		let drained = self.stream_sources.write_recover().drain().collect();
+		self.stop_together(drained).await;
+	}
+
+	/// Not one after the other: a silent camera takes 5 s for each.
+	async fn stop_together(&self, sources: Vec<(RtspStreamKind, Arc<StreamSource>)>) {
+		let stops = sources
+			.iter()
+			.map(|(kind, source)| self.await_stream_source_stop(*kind, source));
+		futures::future::join_all(stops).await;
 	}
 
 	/// The string is the device type from the login reply.
@@ -770,15 +772,14 @@ impl CameraHandle {
 	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 	/// Must stay below the interval. An Argus usually answers `get_linktype` within 200 ms.
 	pub(crate) const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-	const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 	/// More than the reader's own `STOP_VIDEO_TIMEOUT` of 5 s.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 	const SETUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 	const SUPPORT_RETRY: Duration = Duration::from_secs(30);
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
 
-	/// `concrete` is `None` in tests: no streams and no logout. `device_type` comes from the login
-	/// and helps to detect a doorbell.
+	/// Only tests leave `concrete` out: then there are no streams and no logout. `device_type` comes
+	/// from the login and helps to detect a doorbell.
 	async fn run_connected_session(
 		self: &Arc<Self>,
 		driver: Arc<dyn CameraDriver>,
@@ -853,6 +854,8 @@ impl CameraHandle {
 		// Before the teardown, which can take seconds: the watchdog and new SETUPs look at this.
 		*self.session_cancel.lock_recover() = None;
 		self.set_state(CameraState::Disconnected);
+		*self.bc_camera.write_recover() = None;
+		*self.bc_camera_concrete.write_recover() = None;
 
 		session.cancel();
 		self.teardown_session_tasks(tasks, concrete).await;
@@ -1201,20 +1204,16 @@ impl CameraHandle {
 		// While the camera is still there: the readers send `stop_video`.
 		self.stop_all_stream_sources().await;
 
-		if let Some(ref cam) = concrete {
-			match tokio::time::timeout(Self::LOGOUT_TIMEOUT, cam.logout()).await {
-				Ok(Ok(())) => tracing::debug!(camera = %self.config.name, "Logged out"),
-				Ok(Err(e)) => {
+		if let Some(cam) = concrete {
+			match cam.logout().await {
+				Ok(()) => tracing::debug!(camera = %self.config.name, "Logged out"),
+				Err(e) => {
 					tracing::debug!(camera = %self.config.name, error = %e, "Logout failed")
 				}
-				Err(_) => tracing::debug!(camera = %self.config.name, "Logout timed out, dropping"),
 			}
+			// Others can still hold the camera, such as a snapshot in flight.
+			let _ = cam.shutdown().await;
 		}
-
-		*self.bc_camera.write_recover() = None;
-		*self.bc_camera_concrete.write_recover() = None;
-
-		drop(concrete);
 
 		tracing::info!(camera = %self.config.name, "Disconnected");
 
@@ -1970,6 +1969,58 @@ mod tests {
 			.err()
 			.expect("cancelled → Unavailable");
 		assert!(matches!(err, StreamError::Unavailable(_)));
+	}
+
+	/// It answers neither the two `stop_video`, which wait 5 s, nor the logout, which waits 1 s.
+	#[tokio::test(start_paused = true)]
+	async fn the_end_of_a_session_with_a_silent_camera_closes_the_connection() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::model::*;
+		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
+
+		let mut mock = MockConnection::new();
+		for msg_id in [
+			MSG_ID_VIDEO,
+			MSG_ID_VIDEO,
+			MSG_ID_VIDEO_STOP,
+			MSG_ID_VIDEO_STOP,
+			MSG_ID_LOGOUT,
+			MSG_ID_PING,
+		] {
+			mock = mock.expect_msg(msg_id).reply_none();
+		}
+		let camera = Arc::new(BcCamera::from_mock_connection(mock.build().await).await);
+		let driver = FakeCameraBuilder::new()
+			.with_support(|| Ok(Default::default()))
+			.with_linktype(|| Ok(Default::default()))
+			.build();
+		let config = minimal_camera_config("cam");
+		let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+		let session = {
+			let (handle, camera) = (Arc::clone(&handle), Arc::clone(&camera));
+			tokio::spawn(async move {
+				handle
+					.run_connected_session(driver, Some(camera), None)
+					.await
+			})
+		};
+		for kind in [RtspStreamKind::Main, RtspStreamKind::Sub] {
+			handle.stream_source(kind).await.expect("a stream");
+		}
+		tokio::time::sleep(Duration::from_secs(1)).await;
+
+		let end = tokio::time::Instant::now();
+		handle.request_disconnect();
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert_eq!(handle.state(), CameraState::Disconnected);
+		assert!(handle.bc_camera().is_none(), "a late command must wait");
+		session.await.unwrap();
+		assert_eq!(end.elapsed().as_secs(), 5 + 1);
+
+		// This test still holds the camera, as a snapshot in flight does.
+		let late = tokio::time::timeout(Duration::from_secs(1), camera.get_linktype());
+		assert!(late.await.expect("the connection is open").is_err());
 	}
 
 	#[tokio::test]

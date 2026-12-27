@@ -15,7 +15,6 @@ use crate::oneshot::errors::InterruptedError;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const OP_TIMEOUT: Duration = Duration::from_secs(30);
-const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A signal skips the logout: once the connection drops, the camera parks by itself.
 pub async fn run<F, T>(cfg: &CameraConfig, cancel: CancellationToken, op: F) -> Result<T>
@@ -58,7 +57,8 @@ where
 				// Keep the `Elapsed` so it classifies as EXIT_CONNECTION.
 				Err(elapsed) => Err(anyhow::Error::new(elapsed).context("operation timed out")),
 			};
-			let _ = timeout(LOGOUT_TIMEOUT, camera.logout()).await;
+			let _ = camera.logout().await;
+			let _ = camera.shutdown().await;
 			op_result
 		} => res,
 	}
