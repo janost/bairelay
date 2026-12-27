@@ -385,7 +385,7 @@ Default filter: `info` for bairelay, `warn` for `rumqttc`. Override with `RUST_L
 
 Camera UIDs in info / warn lines go through `bairelay_neolink_core::redact::UidTail` — `*` padding plus the last 6 characters, length preserved so short-form and firmware-suffixed long-form UIDs stay distinguishable. The full UID is logged at debug alongside. Info logs get pasted into bug reports; debug is the diagnostic level. Any new info / warn UID log uses the same wrapper.
 
-All MQTT publishes log their values at debug level. All control commands log dispatch and OK / FAIL result.
+Each MQTT publish is one debug line: topic, retain flag, length, the first 64 bytes, and `deferred=true` when it waits for the broker to come back. All control commands log dispatch and OK / FAIL result.
 
 `-v` / `-vv` / `-vvv` on the CLI maps to `info` / `debug` / `trace` via `cli_convert::verbosity_env_filter`.
 

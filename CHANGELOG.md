@@ -40,6 +40,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: clearing a retained `control/reboot` or `query/...` message with an empty one no longer runs the command
 - mqtt: a command whose payload cannot be read gets the reply `FAIL` and a warning; it used to vanish
 - mqtt: a broker that refuses the subscriptions is named in the log, with the topics to allow
+- mqtt: the debug log (`-v`) shows each message that bairelay sends
 - mqtt: a broker that accepts the connection and then drops it is tried after 1, 2, 4 ... 30 s; it used to get an attempt and a warning every second
 - mqtt: commands to one camera run one after another, in the order in which they came in; `on` and `off` sent to a sleeping camera could run in reverse and leave the light on, and two quick pan commands cut each other short
 - mqtt: every command is answered; `control/wakeup` and a command to a camera that does not connect got no reply, and a failed `query/pir` or `query/ptz/preset` replied `OK`. More than 32 waiting commands per camera are refused with `FAIL`

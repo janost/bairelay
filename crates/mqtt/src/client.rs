@@ -148,6 +148,14 @@ impl SharedMqttClient {
 		{
 			// One lock for check and insert: a ConnAck in between would leave this entry behind.
 			let mut link = lock_link(&self.link);
+			tracing::debug!(
+				topic,
+				retain,
+				len = payload.len(),
+				payload = ?String::from_utf8_lossy(&payload[..payload.len().min(64)]),
+				deferred = retain && !link.connected,
+				"MQTT publish"
+			);
 			if !link.connected {
 				if !retain {
 					return self

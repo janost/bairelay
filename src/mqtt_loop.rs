@@ -487,6 +487,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn publish_shutdown_fanout_publishes_one_disconnect_per_camera_name() {
+		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		publish_shutdown_fanout(
 			&["cam-a".to_string(), "cam-b".to_string()],
@@ -502,6 +503,9 @@ mod tests {
 			)
 		};
 		assert_eq!(mock.published(), [gone("cam-a"), gone("cam-b")]);
+		// The mock has no broker, so a retained publish waits.
+		let shown = r#"topic="bairelay/cam-b/status" retain=true len=12 payload="disconnected" deferred=true"#;
+		assert!(logs.text().contains(shown), "{}", logs.text());
 	}
 
 	#[tokio::test]
