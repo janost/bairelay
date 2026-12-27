@@ -1815,58 +1815,33 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn keepalive_cadence_drives_one_probe_per_interval() {
-		let mut interval = tokio::time::interval(CameraHandle::KEEPALIVE_INTERVAL);
-		let t0 = tokio::time::Instant::now();
-		interval.tick().await;
-		let t1 = tokio::time::Instant::now();
-		tokio::time::advance(CameraHandle::KEEPALIVE_INTERVAL).await;
-		interval.tick().await;
-		let t2 = tokio::time::Instant::now();
-		assert_eq!(t1.duration_since(t0), Duration::ZERO);
-		assert_eq!(t2.duration_since(t1), CameraHandle::KEEPALIVE_INTERVAL);
-	}
+	#[tokio::test(start_paused = true)]
+	async fn keepalive_loop_ends_after_five_failures_in_a_row_or_a_dead_link() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::xml::LinkType;
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn keepalive_counter_breaks_after_max_consecutive_failures() {
-		let mut failures: u32 = 0;
-		let mut broke_on: Option<u32> = None;
-		for i in 1..=(CameraHandle::KEEPALIVE_MAX_FAILURES + 2) {
-			let (next, should_break) = advance_keepalive_counter(
-				failures,
-				KeepaliveTickOutcome::Failed,
-				CameraHandle::KEEPALIVE_MAX_FAILURES,
+		for (dead_link, intervals) in [(false, 9), (true, 0)] {
+			let probes = std::sync::atomic::AtomicU32::new(0);
+			let fake = FakeCameraBuilder::new()
+				.with_linktype(move || match probes.fetch_add(1, Ordering::Relaxed) {
+					_ if dead_link => Err(Error::DroppedConnection),
+					4 => Ok(LinkType::default()),
+					_ => Err(Error::Other("no answer")),
+				})
+				.build();
+			let handle =
+				CameraHandle::new(minimal_camera_config("cam"), CancellationToken::new(), None);
+			let started = tokio::time::Instant::now();
+			let end = handle
+				.keepalive_loop(&*fake, &CancellationToken::new())
+				.await;
+			assert_eq!(end, SessionEnd::Lost);
+			assert_eq!(
+				started.elapsed(),
+				intervals * CameraHandle::KEEPALIVE_INTERVAL
 			);
-			failures = next;
-			if should_break {
-				broke_on = Some(i);
-				break;
-			}
 		}
-		assert_eq!(broke_on, Some(CameraHandle::KEEPALIVE_MAX_FAILURES));
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn keepalive_counter_resets_after_single_ok_tick() {
-		let mut failures: u32 = 0;
-		for _ in 0..4 {
-			let (next, should_break) = advance_keepalive_counter(
-				failures,
-				KeepaliveTickOutcome::Failed,
-				CameraHandle::KEEPALIVE_MAX_FAILURES,
-			);
-			assert!(!should_break);
-			failures = next;
-		}
-		assert_eq!(failures, 4);
-		let (next, should_break) = advance_keepalive_counter(
-			failures,
-			KeepaliveTickOutcome::Ok,
-			CameraHandle::KEEPALIVE_MAX_FAILURES,
-		);
-		assert_eq!(next, 0);
-		assert!(!should_break);
 	}
 
 	#[test]
@@ -2052,43 +2027,37 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn run_parks_in_sleeping_when_idle_disconnect_and_no_wake_lock() {
+	#[tokio::test(start_paused = true)]
+	async fn run_parks_until_the_wake_lock_is_taken() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use crate::preview_state::PreviewState;
-		use tokio_util::sync::CancellationToken;
 
 		let mut config = minimal_camera_config("cam-park");
 		config.idle_disconnect = Some(true);
-		// Loopback, in case the loop does not park.
 		config.address = Some("127.0.0.1:1".to_string());
-
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-		let mut rx = handle.preview_state_rx();
+		// `Sleeping` is also the initial state.
+		handle.set_preview_state(PreviewState::Live);
+		let mut preview = handle.preview_state_rx();
+		let run = tokio::spawn({
+			let handle = Arc::clone(&handle);
+			async move { handle.run().await }
+		});
 
-		let run_handle = {
-			let h = Arc::clone(&handle);
-			tokio::spawn(async move { h.run().await })
-		};
+		tokio::time::sleep(Duration::from_secs(600)).await;
+		assert_eq!(*preview.borrow_and_update(), PreviewState::Sleeping);
+		assert_eq!(handle.state(), CameraState::Disconnected);
 
-		let saw_sleeping = tokio::time::timeout(Duration::from_secs(2), async {
-			loop {
-				if *rx.borrow_and_update() == PreviewState::Sleeping {
-					return true;
-				}
-				if rx.changed().await.is_err() {
-					return false;
-				}
-			}
-		})
+		let _lock = handle.wake_lock().acquire();
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			preview.wait_for(|s| *s == PreviewState::Connecting),
+		)
 		.await
-		.unwrap_or(false);
-
+		.expect("a wake lock must start a connect")
+		.unwrap();
 		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
-
-		assert!(saw_sleeping, "idle_disconnect loop must flip to Sleeping");
+		run.await.unwrap();
 	}
 
 	#[tokio::test]
@@ -2132,57 +2101,56 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn run_backoffs_after_connect_failure_then_exits_on_cancel() {
+	async fn run_waits_after_a_failed_connect_and_exits_on_cancel() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
 
+		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 		let mut config = minimal_camera_config("cam-fail");
 		config.idle_disconnect = Some(false);
 		config.address = Some("127.0.0.1:1".to_string());
-
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-
-		let run_handle = {
-			let h = Arc::clone(&handle);
-			tokio::spawn(async move { h.run().await })
-		};
+		let run = tokio::spawn({
+			let handle = Arc::clone(&handle);
+			async move { handle.run().await }
+		});
 
 		// The refused connect is over by now, and the loop sleeps its 2 s.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		cancel.cancel();
-		let join_outcome = tokio::time::timeout(Duration::from_secs(10), run_handle).await;
-		let join_result = join_outcome.expect("run() did not exit within 10 s after cancel");
-		join_result.expect("run() task panicked");
+		tokio::time::timeout(Duration::from_secs(1), run)
+			.await
+			.expect("cancel must end the wait")
+			.unwrap();
 		assert_eq!(handle.state(), CameraState::Disconnected);
+		let text = logs.text();
+		assert_eq!(text.matches("Connecting...").count(), 1, "{text}");
+		assert_eq!(text.matches("Connection failed").count(), 1, "{text}");
 	}
 
 	#[tokio::test]
 	async fn run_cancelled_mid_connect_still_ends_disconnected() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
 
+		let camera = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let mut config = minimal_camera_config("cam-midconnect");
 		config.idle_disconnect = Some(false);
-		// TEST-NET-1 drops packets, so that the connect stays in flight.
-		config.address = Some("192.0.2.1:9000".to_string());
-
+		config.address = Some(camera.local_addr().unwrap().to_string());
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+		let run = tokio::spawn({
+			let handle = Arc::clone(&handle);
+			async move { handle.run().await }
+		});
 
-		let run_handle = {
-			let h = Arc::clone(&handle);
-			tokio::spawn(async move { h.run().await })
-		};
-
-		tokio::time::sleep(Duration::from_millis(200)).await;
+		// Never answered, so that the login stays in flight.
+		let _socket = camera.accept().await.unwrap();
+		assert_eq!(handle.state(), CameraState::Connecting);
 		cancel.cancel();
-
-		tokio::time::timeout(Duration::from_secs(10), run_handle)
+		tokio::time::timeout(Duration::from_secs(1), run)
 			.await
-			.expect("cancel must break an in-flight connect, not wait for CONNECT_TIMEOUT")
-			.expect("run() task panicked");
-
+			.expect("cancel must break an in-flight connect")
+			.unwrap();
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 
@@ -2617,55 +2585,37 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn battery_poller_not_respawned_once_camera_is_known_batteryless() {
+	#[tokio::test(start_paused = true)]
+	async fn a_camera_known_to_have_no_battery_is_not_polled_again() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
 		let mut config = minimal_camera_config("cam-nobat");
 		config.mqtt.enable_battery = true;
 		config.mqtt.battery_update = 10;
-
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
+		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+		let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
 		let fake = FakeCameraBuilder::new()
-			// battery_info deliberately unset — a spawned poller panics.
+			.with_battery_info({
+				let polls = Arc::clone(&polls);
+				move || {
+					polls.fetch_add(1, Ordering::Relaxed);
+					Err(camera_tasks::battery_refused())
+				}
+			})
 			.with_support(|| Ok(bairelay_neolink_core::bc::xml::Support::default()))
 			.with_ledstate(|| Ok(bairelay_neolink_core::bc::xml::LedState::default()))
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"scripted link fail",
-				))
-			})
+			.with_linktype(|| Err(Error::Other("scripted link fail")))
 			.build();
-		let driver: Arc<dyn CameraDriver> = fake.clone();
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::with_bcmedia_dump_and_prefix(
+		let handle = Arc::new(CameraHandle::new(
 			config,
-			cancel,
+			CancellationToken::new(),
 			Some(mqtt),
-			"bairelay".to_string(),
-			None,
 		));
-
 		handle.battery_unsupported.store(true, Ordering::Release);
-		assert!(handle.battery_unsupported());
 
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("session must exit; a respawned battery poller would have panicked");
-
-		assert!(
-			!mock
-				.published_topics()
-				.iter()
-				.any(|t| t.contains("battery_level")),
-			"a camera known to have no battery must never publish a level"
-		);
+		handle.run_connected_session_for_test(fake, None).await;
+		assert_eq!(polls.load(Ordering::Relaxed), 0);
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -3074,37 +3024,28 @@ mod tests {
 		assert_eq!(run(None).await, Presence::Absent);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn run_connected_session_idle_disconnect_grace_path() {
+	#[tokio::test(start_paused = true)]
+	async fn an_idle_session_ends_after_the_grace_period_without_a_wake_lock() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::Support;
+		use bairelay_neolink_core::bc::xml::{LinkType, Support};
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-		let mut config = minimal_camera_config("cam-idle");
-		config.idle_disconnect = Some(true);
-		config.idle_disconnect_timeout_secs = Some(1.0);
-
-		let fake = FakeCameraBuilder::new()
-			.with_support(|| Ok(Support::default()))
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"link fail",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel, None));
-
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("grace period path must exit");
-
-		assert_eq!(handle.state(), CameraState::Disconnected);
+		for (lock_held, ends) in [(false, true), (true, false)] {
+			let mut config = minimal_camera_config("cam-idle");
+			config.idle_disconnect = Some(true);
+			config.idle_disconnect_timeout_secs = Some(1.0);
+			let fake = FakeCameraBuilder::new()
+				.with_support(|| Ok(Support::default()))
+				.with_linktype(|| Ok(LinkType::default()))
+				.build();
+			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let _lock = lock_held.then(|| handle.wake_lock().acquire());
+			let session = tokio::time::timeout(
+				Duration::from_secs(120),
+				handle.run_connected_session_for_test(fake, None),
+			);
+			assert_eq!(session.await.is_ok(), ends, "wake lock held: {lock_held}");
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
