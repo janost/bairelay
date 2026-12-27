@@ -69,11 +69,9 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 /// its 15 s socket timeout.
 const REGISTRATION_ROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-#[derive(Clone, Copy)]
 enum ReadKind {
 	ReadOnly,
 	ReadWrite,
-	None,
 }
 
 /// A session with one camera
@@ -550,21 +548,14 @@ impl BcCamera {
 		&self.credentials
 	}
 
-	async fn has_ability<T: Into<String>>(&self, name: T) -> ReadKind {
-		let abilities = self.abilities.read().await;
-		if let Some(kind) = abilities.get(&name.into()).copied() {
-			kind
-		} else {
-			ReadKind::None
-		}
-	}
 	/// Whether the login-time `abilityInfo` lists `name`; `None` when none arrived (account cameras
 	/// answer msg 151 with 421). Reads a cache, no camera round trip.
 	pub async fn ability_advertised(&self, name: &str) -> Option<bool> {
-		if self.abilities.read().await.is_empty() {
+		let abilities = self.abilities.read().await;
+		if abilities.is_empty() {
 			return None;
 		}
-		Some(!matches!(self.has_ability(name).await, ReadKind::None))
+		Some(abilities.contains_key(name))
 	}
 
 	/// Whether any login-time ability contains `needle`, ignoring case; `None` as in
@@ -582,40 +573,31 @@ impl BcCamera {
 		)
 	}
 
-	async fn has_ability_ro<T: Into<String>>(&self, name: T) -> Result<()> {
-		let s: String = name.into();
-		if self.abilities.read().await.is_empty() {
-			// Unknown (see `ability_advertised`): let the camera answer.
-			return Ok(());
-		}
-		match self.has_ability(&s).await {
-			ReadKind::ReadWrite | ReadKind::ReadOnly => Ok(()),
-			ReadKind::None => Err(Error::MissingAbility {
-				name: s.clone(),
-				requested: "read".to_string(),
-				actual: "none".to_string(),
-			}),
-		}
+	async fn has_ability_ro(&self, name: &str) -> Result<()> {
+		self.check_ability(name, false).await
 	}
-	async fn has_ability_rw<T: Into<String>>(&self, name: T) -> Result<()> {
-		let s: String = name.into();
-		if self.abilities.read().await.is_empty() {
+
+	async fn has_ability_rw(&self, name: &str) -> Result<()> {
+		self.check_ability(name, true).await
+	}
+
+	async fn check_ability(&self, name: &str, write: bool) -> Result<()> {
+		let abilities = self.abilities.read().await;
+		if abilities.is_empty() {
 			// Unknown (see `ability_advertised`): let the camera answer.
 			return Ok(());
 		}
-		match self.has_ability(&s).await {
-			ReadKind::ReadWrite => Ok(()),
-			ReadKind::ReadOnly => Err(Error::MissingAbility {
-				name: s.clone(),
-				requested: "write".to_string(),
-				actual: "read".to_string(),
-			}),
-			ReadKind::None => Err(Error::MissingAbility {
-				name: s.clone(),
-				requested: "write".to_string(),
-				actual: "none".to_string(),
-			}),
-		}
+		let actual = match abilities.get(name) {
+			Some(ReadKind::ReadWrite) => return Ok(()),
+			Some(ReadKind::ReadOnly) if !write => return Ok(()),
+			Some(ReadKind::ReadOnly) => "read",
+			None => "none",
+		};
+		Err(Error::MissingAbility {
+			name: name.to_string(),
+			requested: if write { "write" } else { "read" },
+			actual,
+		})
 	}
 
 	/// Stops the connection's tasks and waits for them
@@ -679,7 +661,7 @@ impl BcCamera {
 		self.abilities
 			.write()
 			.await
-			.insert(String::new(), ReadKind::None);
+			.insert(String::new(), ReadKind::ReadOnly);
 	}
 }
 
@@ -729,16 +711,6 @@ mod bccamera_helpers_tests {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		assert_eq!(cam.camera_ip(), None);
-	}
-
-	#[tokio::test]
-	async fn default_ability_lookup_returns_none_kind() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert!(matches!(
-			cam.has_ability("unknownFeature").await,
-			ReadKind::None
-		));
 	}
 
 	/// Account cameras never send a report (they answer 421).

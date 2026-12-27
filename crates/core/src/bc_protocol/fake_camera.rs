@@ -849,8 +849,8 @@ impl CameraDriver for FakeCamera {
 		if self.ability_advertised("two_way_audio").await == Some(false) {
 			return Err(Error::MissingAbility {
 				name: "two_way_audio".to_string(),
-				requested: "read".to_string(),
-				actual: "none".to_string(),
+				requested: "read",
+				actual: "none",
 			});
 		}
 		match self.inner.talk_ability.as_ref() {

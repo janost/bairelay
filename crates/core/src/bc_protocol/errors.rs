@@ -192,9 +192,9 @@ pub enum Error {
 		/// Name of the ability
 		name: String,
 		/// Requested permission (read/write)
-		requested: String,
+		requested: &'static str,
 		/// Actual permission (read/write/none)
-		actual: String,
+		actual: &'static str,
 	},
 
 	/// Raised when a thread panics
@@ -337,8 +337,8 @@ mod tests {
 	fn missing_ability_display_is_operator_friendly() {
 		let err = Error::MissingAbility {
 			name: "ledState".into(),
-			requested: "read".into(),
-			actual: "none".into(),
+			requested: "read",
+			actual: "none",
 		};
 		assert_eq!(
 			format!("{err}"),

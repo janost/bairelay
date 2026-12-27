@@ -286,8 +286,8 @@ pub async fn play(
 			// A bare core error keeps its own exit code.
 			return Err(BcError::MissingAbility {
 				name: "two_way_audio".to_string(),
-				requested: "write".to_string(),
-				actual: "none".to_string(),
+				requested: "write",
+				actual: "none",
 			}
 			.into());
 		}

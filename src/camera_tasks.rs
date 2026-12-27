@@ -1383,8 +1383,8 @@ mod tests {
 		let missing: TickResult<BatteryInfo> = Ok(Err(
 			bairelay_neolink_core::bc_protocol::Error::MissingAbility {
 				name: "battery".into(),
-				requested: "read".into(),
-				actual: "none".into(),
+				requested: "read",
+				actual: "none",
 			},
 		));
 		assert_eq!(
@@ -2930,8 +2930,8 @@ mod tests {
 			.with_motion_stream_error(|| {
 				bairelay_neolink_core::bc_protocol::Error::MissingAbility {
 					name: "alarm".into(),
-					requested: "read".into(),
-					actual: "none".into(),
+					requested: "read",
+					actual: "none",
 				}
 			})
 			.build();

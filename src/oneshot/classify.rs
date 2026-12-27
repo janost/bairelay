@@ -152,8 +152,8 @@ mod tests {
 	fn classify_missing_ability_is_unsupported() {
 		let e: anyhow::Error = CoreError::MissingAbility {
 			name: "ledState".into(),
-			requested: "read".into(),
-			actual: "none".into(),
+			requested: "read",
+			actual: "none",
 		}
 		.into();
 		assert_eq!(classify(&e), EXIT_UNSUPPORTED);

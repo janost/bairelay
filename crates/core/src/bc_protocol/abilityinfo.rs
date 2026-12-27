@@ -57,7 +57,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Fetch the abilities and store them for the `has_ability` checks.
+	/// Fetch the abilities and store them for `check_ability`.
 	pub async fn populate_abilities(&self) -> Result<()> {
 		let info = self.get_abilityinfo().await?;
 		if let Ok(info_str) = quick_xml::se::to_string(&info) {
