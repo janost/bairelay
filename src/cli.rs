@@ -120,7 +120,6 @@ pub enum PtzCommand {
 	Zoom { amount: f32 },
 }
 
-/// Port 0 parses here and is refused at dispatch.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ServiceAction {
 	/// Print current state.
@@ -130,9 +129,16 @@ pub enum ServiceAction {
 	/// Disable the service without changing the port.
 	Off,
 	/// Change the port; leave enable flag untouched.
-	Port { port: u16 },
+	Port {
+		#[arg(value_parser = clap::value_parser!(u16).range(1..))]
+		port: u16,
+	},
 	/// Set port and enable flag together.
-	Set { port: u16, enabled: OnOff },
+	Set {
+		#[arg(value_parser = clap::value_parser!(u16).range(1..))]
+		port: u16,
+		enabled: OnOff,
+	},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -204,8 +210,8 @@ pub enum Command {
 	Snapshot {
 		#[command(flatten)]
 		common: OneShotArgs,
-		/// Write the output here instead of stdout. `--file-path` is a
-		/// neolink-compat alias.
+		/// Write the output here instead of stdout. Needed with `--json` and
+		/// when stdout is a terminal. `--file-path` is a neolink-compat alias.
 		#[arg(short = 'f', long = "output", visible_alias = "file-path")]
 		output: Option<PathBuf>,
 		/// Neolink-compat no-op. In neolink, `--use-stream` decodes the
@@ -686,6 +692,12 @@ mod tests {
 		};
 		assert_eq!(*port, 554);
 		assert!(matches!(enabled, OnOff::On));
+
+		for action in [&["port", "0"][..], &["set", "0", "on"]] {
+			let args = [&["bairelay", "services", "driveway", "http"], action].concat();
+			let err = Cli::try_parse_from(args).unwrap_err();
+			assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{err}");
+		}
 	}
 
 	#[test]

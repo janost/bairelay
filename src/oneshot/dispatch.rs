@@ -13,15 +13,43 @@ use crate::oneshot::{
 	services, set_time, siren, snapshot, status_light, users, version, webhook,
 };
 
-/// The JSON status line would corrupt the JPEG on stdout. Checked before connecting.
-pub fn snapshot_json_preflight(json_mode: bool, cmd: &Command) -> Result<()> {
-	if json_mode && let Command::Snapshot { output: None, .. } = cmd {
-		return Err(UsageError::new(
-			"snapshot --json requires --output <path> (can't mix JSON and bytes on stdout)",
-		)
-		.into());
+/// Finds before the camera wakes that its picture could not be written.
+pub fn snapshot_preflight(json_mode: bool, stdout_is_terminal: bool, cmd: &Command) -> Result<()> {
+	let Command::Snapshot { output, .. } = cmd else {
+		return Ok(());
+	};
+	let refusal = match output {
+		None if json_mode => {
+			"snapshot --json requires --output <path> (can't mix JSON and bytes on stdout)".into()
+		}
+		None if stdout_is_terminal => {
+			"snapshot writes the picture to stdout; pass -f <file> or redirect it".into()
+		}
+		None => return Ok(()),
+		Some(path) => match check_output(path) {
+			Ok(()) => return Ok(()),
+			Err(e) => format!("cannot write {}: {e}", path.display()),
+		},
+	};
+	Err(UsageError::new(refusal).into())
+}
+
+/// Refuses a missing directory, a directory and a read-only file. Creates no probe file: removing it
+/// could delete a picture that another program has just put there.
+fn check_output(path: &Path) -> std::io::Result<()> {
+	match path.symlink_metadata() {
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => match path.parent() {
+			Some(dir) if !dir.as_os_str().is_empty() => dir.metadata().map(drop),
+			_ => Ok(()),
+		},
+		Err(e) => Err(e),
+		Ok(found) if found.is_file() || found.is_dir() => std::fs::OpenOptions::new()
+			.append(true)
+			.open(path)
+			.map(drop),
+		// The reader of a pipe takes an open and close for the end, and a link can lead to a pipe.
+		Ok(_) => Ok(()),
 	}
-	Ok(())
 }
 
 /// An unknown name is a typo: `UsageError` (exit 2), not a config error (exit 3).
@@ -40,11 +68,7 @@ pub fn find_camera_config(
 		})
 }
 
-pub async fn dispatch_oneshot(
-	cam: &dyn CameraDriver,
-	cmd: &Command,
-	json: bool,
-) -> Result<Outcome> {
+pub async fn dispatch_oneshot(cam: &dyn CameraDriver, cmd: &Command) -> Result<Outcome> {
 	match cmd {
 		Command::Reboot(_) => reboot::run(cam).await,
 		Command::Battery(_) => battery::run(cam).await,
@@ -55,10 +79,13 @@ pub async fn dispatch_oneshot(
 		Command::Presets(_) => presets::run(cam).await,
 		Command::SetTime(_) => set_time::run(cam).await,
 		Command::Snapshot {
-			output,
-			use_stream,
-			use_stream_raw,
+			use_stream_raw: true,
 			..
+		} => Err(anyhow::anyhow!(
+			"internal: raw snapshot routed through generic camera dispatch"
+		)),
+		Command::Snapshot {
+			output, use_stream, ..
 		} => {
 			if *use_stream {
 				tracing::info!(
@@ -66,8 +93,7 @@ pub async fn dispatch_oneshot(
 					delegating to get_snapshot. Use --use-stream-raw if you want NAL bytes."
 				);
 			}
-			let path: Option<&Path> = output.as_deref();
-			snapshot::run_via_driver(cam, path, json, *use_stream_raw).await
+			snapshot::via_snap(cam, output.as_deref()).await
 		}
 		Command::Floodlight { state, .. } => {
 			let set = state.as_ref().map(|s| matches!(s, FloodlightState::On));
@@ -228,7 +254,7 @@ mod tests {
 		use clap::Parser;
 		let args = std::iter::once("bairelay").chain(line.split(' '));
 		let cli = crate::cli::Cli::try_parse_from(args).unwrap();
-		dispatch_oneshot(cam, &cli.command, false).await.unwrap()
+		dispatch_oneshot(cam, &cli.command).await.unwrap()
 	}
 
 	#[tokio::test]
@@ -338,7 +364,7 @@ mod tests {
 			use_stream: false,
 			use_stream_raw: false,
 		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
+		let out = dispatch_oneshot(&*fake, &cmd).await.unwrap();
 		match out {
 			Outcome::Snapshot { bytes, format, .. } => {
 				assert_eq!(bytes, 4);
@@ -348,39 +374,49 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_snapshot_use_stream_raw_rejected_via_driver() {
-		let fake = FakeCameraBuilder::new().build();
-		let cmd = Command::Snapshot {
-			common: args(),
-			output: None,
-			use_stream: false,
-			use_stream_raw: true, // driver-only harness rejects this
-		};
-		let err = dispatch_oneshot(&*fake, &cmd, false).await.unwrap_err();
-		assert!(format!("{err:#}").contains("use-stream-raw requires a concrete BcCamera"));
-	}
-
 	#[test]
-	fn snapshot_json_preflight_allows_snapshot_with_output() {
-		let cmd = Command::Snapshot {
-			common: args(),
-			output: Some(std::path::PathBuf::from("/tmp/x.jpg")),
-			use_stream: false,
-			use_stream_raw: false,
-		};
-		snapshot_json_preflight(true, &cmd).unwrap();
-	}
-
-	#[test]
-	fn snapshot_json_preflight_allows_snapshot_without_json_mode() {
-		let cmd = Command::Snapshot {
-			common: args(),
-			output: None,
-			use_stream: false,
-			use_stream_raw: false,
-		};
-		snapshot_json_preflight(false, &cmd).unwrap();
+	fn snapshot_preflight_refuses_what_cannot_be_written() {
+		use clap::Parser;
+		let dir = tempfile::tempdir().unwrap();
+		let in_dir = |name: &str| dir.path().join(name).display().to_string();
+		std::fs::write(in_dir("old.jpg"), "old").unwrap();
+		for (json, terminal, flags, says) in [
+			(false, false, &[][..], None),
+			(false, false, &["--use-stream-raw"], None),
+			(true, false, &[], Some("--output")),
+			(false, true, &[], Some("-f <file>")),
+			(false, true, &["--use-stream-raw"], Some("-f <file>")),
+			(true, true, &["-f", &in_dir("new.jpg")], None),
+			(false, false, &["-f", &in_dir("old.jpg")], None),
+			(false, false, &["-f", "in-the-current-dir.jpg"], None),
+			(false, false, &["-f", &in_dir("no/x.jpg")], Some("no/x.jpg")),
+			(
+				false,
+				false,
+				&["-f", &in_dir("old.jpg/x")],
+				Some("old.jpg/x"),
+			),
+			(false, false, &["-f", &in_dir("")], Some("cannot write")),
+		] {
+			let args = [&["bairelay", "snapshot", "cam1"], flags].concat();
+			let command = crate::cli::Cli::try_parse_from(args).unwrap().command;
+			let refusal = snapshot_preflight(json, terminal, &command).err();
+			assert_eq!(refusal.is_some(), says.is_some(), "{flags:?}: {refusal:?}");
+			if let (Some(refusal), Some(says)) = (refusal, says) {
+				assert!(refusal.is::<UsageError>(), "{refusal:#}");
+				assert!(refusal.to_string().contains(says), "{refusal:#}");
+			}
+		}
+		let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+		assert_eq!(files.len(), 1, "{files:?}");
+		assert_eq!(std::fs::read(in_dir("old.jpg")).unwrap(), b"old");
+		#[cfg(unix)]
+		{
+			let link = dir.path().join("link");
+			std::os::unix::fs::symlink("absent", &link).unwrap();
+			check_output(&link).unwrap();
+			assert!(link.is_symlink());
+		}
 	}
 
 	#[test]
@@ -395,10 +431,16 @@ mod tests {
 	async fn dispatch_service_variants_classify_as_unexpected() {
 		use crate::oneshot::classify::{EXIT_UNEXPECTED, EXIT_USAGE, classify};
 
-		let cases = [Command::Mqtt, Command::CheckConfig];
+		let raw_snapshot = Command::Snapshot {
+			common: args(),
+			output: None,
+			use_stream: false,
+			use_stream_raw: true,
+		};
+		let cases = [Command::Mqtt, Command::CheckConfig, raw_snapshot];
 		for cmd in &cases {
 			let fake = FakeCameraBuilder::new().build();
-			let err = dispatch_oneshot(&*fake, cmd, false).await.unwrap_err();
+			let err = dispatch_oneshot(&*fake, cmd).await.unwrap_err();
 			let code = classify(&err);
 			assert_eq!(
 				code, EXIT_UNEXPECTED,

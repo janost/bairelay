@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
-use super::errors::UsageError;
 use super::output::{Outcome, ServiceEntry};
 
 #[derive(Debug, Clone, Copy)]
@@ -97,9 +96,6 @@ async fn apply_toggle(
 	set_on: Option<bool>,
 	set_port: Option<u16>,
 ) -> Result<()> {
-	if matches!(set_port, Some(0)) {
-		return Err(UsageError::new(format!("port 0 is not valid for {}", service.label())).into());
-	}
 	let set_port = set_port.map(u32::from);
 	match service {
 		Service::Baichuan => cam
@@ -340,19 +336,5 @@ mod tests {
 		assert_eq!(services[4].name, "rtsp");
 		assert_eq!(services[4].port, 554);
 		assert!(services[4].enabled.is_none());
-	}
-
-	#[tokio::test]
-	async fn run_port_zero_is_usage_error() {
-		let set = Action::Set {
-			port: 0,
-			enabled: true,
-		};
-		for action in [Action::Port(0), set] {
-			let fake = all_enabled_fake();
-			let err = run(&*fake, Service::Http, action).await.unwrap_err();
-			assert!(err.is::<UsageError>(), "{err:#}");
-			assert!(fake.calls().set_http.lock().unwrap().is_empty());
-		}
 	}
 }

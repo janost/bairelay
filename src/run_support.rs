@@ -10,7 +10,7 @@ use crate::cli::{Cli, Command};
 use crate::config::{Config, parse_config, validate_config};
 use crate::mqtt_loop::build_broker_config;
 use crate::oneshot::classify;
-use crate::oneshot::dispatch::{dispatch_oneshot, find_camera_config, snapshot_json_preflight};
+use crate::oneshot::dispatch::{dispatch_oneshot, find_camera_config, snapshot_preflight};
 use crate::oneshot::output::{Mode, Outcome, format_failure, format_success};
 use crate::oneshot::{runner, snapshot};
 use crate::tls_load::{LoadedTls, load_rtsp_tls};
@@ -274,7 +274,8 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		return crate::oneshot::cloud_authorise::run(path, &config, &method).await;
 	}
 
-	if let Err(e) = snapshot_json_preflight(cli.json, &cli.command) {
+	let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+	if let Err(e) = snapshot_preflight(cli.json, on_terminal, &cli.command) {
 		emit_failure_to(mode, &e, "usage", stdout, stderr);
 		return classify::EXIT_USAGE;
 	}
@@ -317,34 +318,24 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		// Raw capture needs the concrete `BcCamera`, so it does not go through `dispatch_oneshot`.
 		if let Command::Snapshot {
 			output: out,
-			use_stream,
 			use_stream_raw: true,
 			..
 		} = &cli.command
 		{
-			if *use_stream {
-				tracing::info!(
-					"--use-stream is a neolink-compat no-op on bairelay (battery cams all support `snap`); \
-					delegating to get_snapshot. Use --use-stream-raw if you want NAL bytes."
-				);
-			}
 			let out = out.clone();
-			let json = cli.json;
 			return runner::run(&cam_cfg, cancel, move |cam| {
-				async move { snapshot::run(cam, out.as_deref(), json, true).await }.boxed()
+				async move { snapshot::via_stream(cam, out.as_deref()).await }.boxed()
 			})
 			.await;
 		}
 		let mut cmd = cli.command.clone();
 		// Prompt before connecting: the op timeout runs from connect.
 		crate::oneshot::password_source::resolve_command(&mut cmd)?;
-		let json = cli.json;
 		runner::run(&cam_cfg, cancel, move |cam| {
 			async move {
 				dispatch_oneshot(
 					cam as &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
 					&cmd,
-					json,
 				)
 				.await
 			}
@@ -539,23 +530,31 @@ discovery = "cloud"
 	}
 
 	#[tokio::test]
-	async fn run_oneshot_resolves_the_users_password_before_connecting() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
-[[cameras]]
-name = "cam0"
-address = "127.0.0.1:65502"
-username = "u"
-password = ""
-discovery = "local"
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let p = f.path().display().to_string();
-		let cli = cli_from(&["bairelay", "users", "cam0", "password", "bob", "", "-c", &p]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_eq!(code, classify::EXIT_USAGE);
+	async fn usage_errors_come_before_the_connect() {
+		// Bound without listening: a connect is refused and ends with exit code 4.
+		let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+		refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+		let address = refusing.local_addr().unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let config = format!(
+			"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{address}'"
+		);
+		let config = write_config(dir.path(), &config).display().to_string();
+		let in_dir = |name: &str| dir.path().join(name).display().to_string();
+		let wav = crate::talk::wav::tests::make_wav(16_000, 1, &[0; 4]);
+		std::fs::write(in_dir("clip.wav"), wav).unwrap();
+
+		for args in [
+			&["users", "cam0", "password", "bob", ""][..],
+			&["--json", "snapshot", "cam0"],
+			&["snapshot", "cam0", "-f", &in_dir("missing/x.jpg")],
+			&["talk", "cam0", "-f", &in_dir("missing.wav")],
+			&["talk", "cam0", "-f", &in_dir("clip.wav"), "--volume", "nan"],
+		] {
+			let cli = cli_from(&[&["bairelay", "-c", &config], args].concat());
+			let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
+			assert_eq!(code, classify::EXIT_USAGE, "{args:?}");
+		}
 	}
 
 	#[test]
