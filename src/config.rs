@@ -827,6 +827,8 @@ const TOP_LEVEL_SCALAR_KEYS: &[&str] = &[
 	"tls_client_ca",
 	"tokio_console",
 	"stream_prune_grace_secs",
+	"cloud_account",
+	"cloud_password",
 	"talk_dir",
 ];
 
@@ -840,12 +842,13 @@ pub fn validate_top_level_key_placement(root: &toml::Table) -> Result<(), String
 		return Ok(());
 	}
 	let mut msg = String::from(
-		"config: misplaced top-level keys (TOML scopes scalars to the most-recently-opened table; \
+		"misplaced top-level keys (TOML scopes scalars to the most-recently-opened table; \
 		 these belong at the document root, before any [section] header):\n",
 	);
 	for (path, key) in &misplaced {
+		let rename = if key == "bind_addr" { " as `bind`" } else { "" };
 		msg.push_str(&format!(
-			"  - `{key}` is inside `[{path}]`. Move it to the document root, before the first [section] header.\n",
+			"  - `{key}` is inside `[{path}]`. Move it to the document root{rename}, before the first [section] header.\n",
 		));
 	}
 	Err(msg)
@@ -885,17 +888,40 @@ fn walk_for_misplaced(path: &str, value: &toml::Value, out: &mut Vec<(String, St
 	}
 }
 
-/// Deserialises from the text, not from the scanned table: only the text has line and column.
 #[expect(
 	clippy::disallowed_methods,
-	reason = "the error text still quotes the source line"
+	reason = "toml_error drops the source line"
 )]
+pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(src: &str) -> Result<T, String> {
+	toml::from_str(src).map_err(|e| toml_error(&e, src))
+}
+
+/// Without the source line and the value it found: both can hold a password.
+pub(crate) fn toml_error(error: &toml::de::Error, src: &str) -> String {
+	let quotes_value = ["invalid type:", "invalid value:", "unknown variant "];
+	let problem = match error.message().rsplit_once(", expected ") {
+		Some((found, expected)) if quotes_value.iter().any(|q| found.starts_with(q)) => {
+			format!("expected {expected}")
+		}
+		_ => error.message().to_string(),
+	};
+	if let Some(span) = error.span() {
+		let before = &src[..span.start];
+		let line = before.matches('\n').count() + 1;
+		let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+		return format!("line {line}, column {column}: {problem}");
+	}
+	// An error without a span ends with the path of the key, and only there.
+	match error.to_string().rsplit_once("\nin ") {
+		Some((_, key)) => format!("in {}: {problem}", key.trim_end()),
+		None => problem,
+	}
+}
+
+/// Deserialises from the text, not from the scanned table: only the text has line and column.
 pub fn parse_config(toml_str: &str) -> Result<Config, String> {
-	let table: toml::Table =
-		toml::from_str(toml_str).map_err(|e| format!("Failed to parse config: {e}"))?;
-	validate_top_level_key_placement(&table)?;
-	let mut config: Config =
-		toml::from_str(toml_str).map_err(|e| format!("Failed to parse config: {e}"))?;
+	validate_top_level_key_placement(&parse_toml(toml_str)?)?;
+	let mut config: Config = parse_toml(toml_str)?;
 	for cam in &mut config.cameras {
 		cam.cloud_account = config.cloud_account.clone();
 		cam.cloud_password = config.cloud_password.clone();
@@ -1510,9 +1536,38 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn parse_config_field_errors_name_the_line() {
-		let err = parse_config("cameras = []\nbind_port = \"high\"\n").unwrap_err();
-		assert!(err.contains("line 2"), "{err}");
+	fn parse_errors_name_the_place_and_never_the_value() {
+		for (line, says) in [
+			(
+				"password = 48151623",
+				"line 4, column 12: expected a string",
+			),
+			(
+				"password = \"48151623",
+				"line 4, column 21: invalid basic string",
+			),
+			(
+				"pasword = \"48151623\"",
+				"line 4, column 1: unknown field `pasword`",
+			),
+			(
+				"channel_id = \"x, expected 48151623\"",
+				"line 4, column 14: expected u8",
+			),
+			(
+				"stream_latency_ms = -48151623",
+				"line 4, column 21: expected u32",
+			),
+			(
+				"stream = \"48151623\"",
+				"line 4, column 10: expected one of `none`, `all`",
+			),
+		] {
+			let src = format!("[[cameras]]\nname = \"front\"\nusername = \"admin\"\n{line}\n");
+			let err = parse_config(&src).unwrap_err();
+			assert!(err.starts_with(says), "{line}: {err}");
+			assert!(!err.contains("48151623"), "{line}: {err}");
+		}
 	}
 
 	fn advertising(enable: bool, advertise: &str) -> Config {

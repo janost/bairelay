@@ -3,5 +3,5 @@ disallowed-methods = [
 	{ path = "bairelay_neolink_core::bc_protocol::CameraDriver::battery_info", reason = "a waking Argus answers 400: use camera_tasks::battery_info_with_retry" },
 	{ path = "tokio::net::TcpListener::accept", reason = "a failed accept returns at once and fails again, so wait before the next one" },
 	{ path = "std::time::Instant::now", reason = "use tokio::time::Instant, paused tests cannot move the std clock" },
-	{ path = "toml::from_str", reason = "its error text quotes the source line, which can hold a password" },
+	{ path = "toml::from_str", reason = "its error text quotes the source line, which can hold a password: use config::parse_toml" },
 ]

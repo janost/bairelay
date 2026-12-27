@@ -495,18 +495,6 @@ fn accept_camera_with_uid_no_address() {
 }
 
 #[test]
-fn parse_config_error_on_invalid_toml() {
-	let result = parse_config("this is not valid toml [[[");
-	assert!(result.is_err());
-	let err = result.unwrap_err();
-	assert!(
-		err.contains("Failed to parse config"),
-		"error should contain 'Failed to parse config', got: {}",
-		err
-	);
-}
-
-#[test]
 fn mqtt_config_default_values() {
 	let mqtt = MqttConfig::default();
 	assert!(mqtt.enable_motion);
@@ -1300,11 +1288,15 @@ fn placement_scan_flags_multiple_misplaced_keys() {
 		certificate = "/etc/ssl/cert.pem"
 		tls_bind_port = 8555
 		tls_client_auth = "require"
+		cloud_account = "me@example.com"
+		cloud_password = "secret"
 	"#;
 	let err = parse_config(toml_str).expect_err("must error");
 	assert!(err.contains("`certificate`"), "msg: {err}");
 	assert!(err.contains("`tls_bind_port`"), "msg: {err}");
 	assert!(err.contains("`tls_client_auth`"), "msg: {err}");
+	assert!(err.contains("`cloud_account`"), "msg: {err}");
+	assert!(err.contains("`cloud_password`"), "msg: {err}");
 }
 
 #[test]
@@ -1358,8 +1350,12 @@ fn placement_scan_still_flags_bind_addr_inside_push_listener() {
 	"#;
 	let err = parse_config(toml_str).expect_err("must error");
 	assert!(err.contains("misplaced top-level keys"), "msg: {err}");
-	assert!(err.contains("`bind_addr`"), "msg: {err}");
-	assert!(err.contains("[push_listener]"), "msg: {err}");
+	assert!(
+		err.contains(
+			"`bind_addr` is inside `[push_listener]`. Move it to the document root as `bind`"
+		),
+		"msg: {err}"
+	);
 }
 
 #[test]

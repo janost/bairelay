@@ -35,7 +35,8 @@ pub fn run(
 	{
 		let src = std::fs::read_to_string(p)
 			.map_err(|e| anyhow::anyhow!("read overlay at {}: {e}", p.display()))?;
-		let overlay_cfg = merge::parse_overlay(&src).map_err(|e| anyhow::anyhow!("{e}"))?;
+		let overlay_cfg = merge::parse_overlay(&src)
+			.map_err(|e| anyhow::anyhow!("parse overlay at {}: {e}", p.display()))?;
 		cfg = merge::merge(cfg, overlay_cfg);
 	}
 

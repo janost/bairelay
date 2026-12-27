@@ -398,7 +398,7 @@ Camera UIDs in info / warn lines go through `bairelay_neolink_core::redact::UidT
 
 All MQTT publishes log their values at debug level. All control commands log dispatch and OK / FAIL result.
 
-`-v` / `-vv` / `-vvv` on the CLI maps to `info` / `debug` / `trace` via `run_support::cli_output_mode`.
+`-v` / `-vv` / `-vvv` on the CLI maps to `info` / `debug` / `trace` via `cli_convert::verbosity_env_filter`.
 
 Per-camera `debug = true` (`verbose` is the neolink alias) sets `BcCameraOpt::debug`, which unlocks the Baichuan codec's trace-level dumps of decrypted control payloads (`Payload Txt:` / `Extension Txt:` in `crates/core/src/bc/de.rs`) — combine with `RUST_LOG=info,bairelay_neolink_core::bc::de=trace`. The leading `info,` is load-bearing: a bare `RUST_LOG=bairelay_neolink_core::bc::de=trace` is a single-target allowlist that disables the default `info` baseline, so every normal line (Connecting, discovery, the `response_code` warn) vanishes and the console looks empty — and if `debug = true` is unset on top of that, even the `bc::de` target emits nothing, so the console is genuinely silent. Keep a baseline level before the comma; `-vvv`'s global `trace` also works (it enables everything). The dumps include credential hashes and camera UIDs; `warn_wire_debug_enabled` reminds the operator at startup. Use for wire-level diagnosis (login rejections on new firmware, unmodelled XML), then turn it back off.
 

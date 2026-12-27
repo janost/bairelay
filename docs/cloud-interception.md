@@ -468,7 +468,7 @@ To make the listener fire on real motion, three things must be in place:
 
 1. **DNS hijack of `pushx.reolink.com`.** Same mechanism as Part I (§I.7) — operator's LAN resolver overrides the hostname to the bairelay box's IP. Pi-hole / AdGuard / unbound / dnsmasq all support this. Verify with `dig +short pushx.reolink.com` from another LAN host.
 2. **DNS hijack of `p2p*.reolink.com`** (Part I prerequisite). The push_listener relies on the wake server's registry, which is populated by `D2R_HB` heartbeats. Without the heartbeats hitting our wake server, the registry stays empty, peer-IP lookups all miss, and every motion connect logs "push from unknown IP — no registry match" and bails. Both DNS overrides are required together.
-3. **`[push_listener] enable = true`** in `config.toml`. Defaults are sensible for the common case (bind inherits the wake-server bind, port 443, 30 s wake-hold). Override `push_listener_port` only when the bairelay host already runs another HTTPS service. Override `push_listener_addr` only on multi-homed hosts. See `sample_config.toml`.
+3. **`[push_listener] enable = true`** in `config.toml`. Defaults are sensible for the common case (the top-level `bind`, port 443, 30 s wake-hold). Override `push_listener_port` only when the bairelay host already runs another HTTPS service. Override `push_listener_addr` only on multi-homed hosts. See `sample_config.toml`.
 
 Bind-permission caveat: port 443 needs root on Linux/macOS (or `CAP_NET_BIND_SERVICE` on Linux). Operators running bairelay as a non-root systemd unit either grant the capability via `AmbientCapabilities=CAP_NET_BIND_SERVICE` or override the port to something un-privileged plus a redirecting iptables / pf rule.
 

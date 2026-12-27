@@ -1,14 +1,13 @@
-use crate::config::{CameraConfig, Config, MqttServerConfig};
+use crate::config::{
+	CameraConfig, Config, MqttServerConfig, parse_toml, toml_error,
+	validate_top_level_key_placement,
+};
 
-#[expect(
-	clippy::disallowed_methods,
-	reason = "the error text still quotes the source line"
-)]
 pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
 	// An overlay may leave out `cameras` and a camera's `username`, which `Config` requires: inject
 	// empty ones. The edited table has no spans, so field errors name only the key.
-	let mut table: toml::Table =
-		toml::from_str(toml_src).map_err(|e| format!("overlay parse error: {e}"))?;
+	let mut table: toml::Table = parse_toml(toml_src)?;
+	validate_top_level_key_placement(&table)?;
 	table
 		.entry("cameras")
 		.or_insert_with(|| toml::Value::Array(Vec::new()));
@@ -20,8 +19,7 @@ pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
 			}
 		}
 	}
-	<Config as serde::Deserialize>::deserialize(table)
-		.map_err(|e| format!("overlay parse error: {e}"))
+	<Config as serde::Deserialize>::deserialize(table).map_err(|e| toml_error(&e, toml_src))
 }
 
 macro_rules! overlay_field {
@@ -194,9 +192,25 @@ mod tests {
 	}
 
 	#[test]
-	fn rejects_malformed_toml() {
-		let src = "not = valid =";
-		assert!(parse_overlay(src).is_err());
+	fn overlay_errors_name_the_place_and_never_the_value() {
+		for (src, says) in [
+			(
+				"[[cameras]]\nname = \"front\"\npassword = \"48151623\n",
+				"line 3, column 21: invalid basic string",
+			),
+			(
+				"[[cameras]]\nname = \"front\"\npassword = 48151623\n",
+				"in `cameras.password`: expected a string",
+			),
+			(
+				"[wake_server]\ncloud_password = \"48151623\"\n",
+				"misplaced top-level keys",
+			),
+		] {
+			let err = parse_overlay(src).unwrap_err();
+			assert!(err.starts_with(says), "{src}: {err}");
+			assert!(!err.contains("48151623"), "{src}: {err}");
+		}
 	}
 
 	#[test]
