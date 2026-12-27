@@ -36,6 +36,6 @@ mod tests {
 		}];
 		assert!(crate::rtsp::auth::verify_basic("Basicé", &users).is_err());
 		assert!(crate::rtsp::auth::parse_digest_params("Digesté").is_err());
-		assert!(crate::rtsp::transport::parse("RTP/AVP/TCP;interleavedé0-1").is_err());
+		assert!(crate::rtsp::transport::parse("RTP/AVP/TCP;interleavedé0-1", false).is_err());
 	}
 }

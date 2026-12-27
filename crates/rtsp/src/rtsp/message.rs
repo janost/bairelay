@@ -91,10 +91,11 @@ pub fn parse_request(buf: &[u8]) -> Result<ParsedRequest, MessageError> {
 			cseq,
 		}
 	})?;
-	let uri = req
-		.request_uri()
-		.ok_or(MessageError::Malformed)?
-		.to_string();
+	let uri = match req.request_uri() {
+		Some(uri) => uri.to_string(),
+		None if method == RtspMethod::Options => "*".to_string(),
+		None => return Err(MessageError::Malformed),
+	};
 
 	let header_str = |name: &str| -> Option<String> {
 		req.headers()
@@ -126,9 +127,11 @@ pub fn build_response(
 	let cseq_name = HeaderName::try_from("CSeq").expect("CSeq is ASCII");
 	let server_name = HeaderName::try_from("Server").expect("Server is ASCII");
 
+	let server = concat!("bairelay/", env!("CARGO_PKG_VERSION"));
+
 	let mut resp = Response::builder(Version::V1_0, status)
 		.header(cseq_name, HeaderValue::from(cseq.to_string()))
-		.header(server_name, HeaderValue::from("bairelay/0.1.0"));
+		.header(server_name, HeaderValue::from(server));
 	for (k, v) in extra_headers {
 		let name = HeaderName::try_from(*k).expect("extra header name must be ASCII");
 		resp = resp.header(name, HeaderValue::from(v.clone()));
@@ -216,9 +219,12 @@ mod tests {
 	}
 
 	#[test]
-	fn non_request_message_is_malformed() {
-		let raw = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
-		assert!(matches!(parse_request(raw), Err(MessageError::Malformed)));
+	fn a_reply_and_a_describe_without_uri_are_malformed() {
+		for line in ["RTSP/1.0 200 OK", "DESCRIBE * RTSP/1.0"] {
+			let raw = format!("{line}\r\nCSeq: 1\r\n\r\n");
+			let result = parse_request(raw.as_bytes());
+			assert!(matches!(result, Err(MessageError::Malformed)), "{line}");
+		}
 	}
 
 	#[test]

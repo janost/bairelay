@@ -22,58 +22,61 @@ pub enum TransportError {
 	Malformed(String),
 }
 
-pub fn parse(value: &str) -> Result<TransportSpec, TransportError> {
-	let trimmed = value.trim();
-	let mut parts = trimmed.split(';').map(str::trim);
-	let profile = parts
-		.next()
-		.ok_or_else(|| TransportError::Malformed("empty".into()))?;
+/// Takes the first offer of the list that we support.
+pub fn parse(value: &str, is_tls: bool) -> Result<TransportSpec, TransportError> {
+	let mut quoted = false;
+	value
+		.split(|c| {
+			quoted ^= c == '"';
+			c == ',' && !quoted
+		})
+		.map(|offer| parse_offer(offer, is_tls))
+		.reduce(Result::or)
+		.expect("split yields at least one part")
+}
+
+fn parse_offer(offer: &str, is_tls: bool) -> Result<TransportSpec, TransportError> {
+	let mut parts = offer.split(';').map(str::trim);
+	let profile = parts.next().unwrap_or_default();
 	let is_tcp = profile.eq_ignore_ascii_case("RTP/AVP/TCP");
 	let is_udp =
 		profile.eq_ignore_ascii_case("RTP/AVP") || profile.eq_ignore_ascii_case("RTP/AVP/UDP");
 	if !is_tcp && !is_udp {
 		return Err(TransportError::Unsupported(profile.to_string()));
 	}
+	// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
+	if is_udp && is_tls {
+		return Err(TransportError::Unsupported("UDP on the TLS port".into()));
+	}
 
-	let mut cast = None;
 	let mut interleaved: Option<(u8, u8)> = None;
 	let mut client_port: Option<(u16, u16)> = None;
 
 	for part in parts {
-		if part.eq_ignore_ascii_case("unicast") {
-			cast = Some("unicast");
-		} else if part.eq_ignore_ascii_case("multicast") {
+		if part.eq_ignore_ascii_case("multicast") {
 			return Err(TransportError::Unsupported("multicast".into()));
 		} else if let Some(rest) = strip_prefix_ignore_case(part, "interleaved=") {
-			let (a, b) = parse_range_u8(rest)?;
-			interleaved = Some((a, b));
+			interleaved = Some(parse_range_u8(rest)?);
 		} else if let Some(rest) = strip_prefix_ignore_case(part, "client_port=") {
-			let (a, b) = parse_range_u16(rest)?;
-			client_port = Some((a, b));
+			client_port = Some(parse_range_u16(rest)?);
 		}
 		// ignore ssrc, mode, etc.
 	}
 
 	if is_tcp {
-		let (rtp, rtcp) = interleaved
+		let (channel_rtp, channel_rtcp) = interleaved
 			.ok_or_else(|| TransportError::Malformed("TCP without interleaved".into()))?;
 		return Ok(TransportSpec::TcpInterleaved {
-			channel_rtp: rtp,
-			channel_rtcp: rtcp,
+			channel_rtp,
+			channel_rtcp,
 		});
 	}
-	if is_udp {
-		let (rtp, rtcp) = client_port
-			.ok_or_else(|| TransportError::Malformed("UDP without client_port".into()))?;
-		if cast != Some("unicast") {
-			// assume unicast if not specified
-		}
-		return Ok(TransportSpec::UdpUnicast {
-			client_rtp_port: rtp,
-			client_rtcp_port: rtcp,
-		});
-	}
-	unreachable!()
+	let (client_rtp_port, client_rtcp_port) =
+		client_port.ok_or_else(|| TransportError::Malformed("UDP without client_port".into()))?;
+	Ok(TransportSpec::UdpUnicast {
+		client_rtp_port,
+		client_rtcp_port,
+	})
 }
 
 /// ffmpeg and other strict clients rely on the `ssrc` (RFC 2326 §12.39).
@@ -138,13 +141,36 @@ mod tests {
 			client_rtp_port: 5000,
 			client_rtcp_port: 5001,
 		};
-		for (header, spec) in [
-			("RTP/AVP/TCP;unicast;interleaved=0-1", tcp(0, 1)),
-			("RTP/AVP/TCP;unicast;interleaved=2-3;ssrc=ABCDEF", tcp(2, 3)),
-			("RTP/AVP;unicast;client_port=5000-5001", udp.clone()),
-			("RTP/AVP/UDP;unicast;client_port=5000-5001", udp),
+		let udp_or_tcp =
+			"RTP/AVP;unicast;client_port=5000-5001,RTP/AVP/TCP;unicast;interleaved=0-1";
+		for (header, is_tls, spec) in [
+			("RTP/AVP/TCP;unicast;interleaved=0-1", false, tcp(0, 1)),
+			(
+				"RTP/AVP/TCP;unicast;interleaved=2-3;ssrc=ABCDEF",
+				false,
+				tcp(2, 3),
+			),
+			(
+				"RTP/AVP/TCP;unicast;mode=\"PLAY,RECORD\";interleaved=0-1",
+				false,
+				tcp(0, 1),
+			),
+			("RTP/AVP;unicast;client_port=5000-5001", false, udp.clone()),
+			(
+				"RTP/AVP/UDP;unicast;client_port=5000-5001",
+				false,
+				udp.clone(),
+			),
+			// The example of RFC 2326 §12.39 with our port numbers.
+			(
+				"RTP/AVP;multicast;ttl=127;mode=\"PLAY\", RTP/AVP;unicast;client_port=5000-5001;mode=\"PLAY\"",
+				false,
+				udp.clone(),
+			),
+			(udp_or_tcp, false, udp),
+			(udp_or_tcp, true, tcp(0, 1)),
 		] {
-			assert_eq!(parse(header).unwrap(), spec, "{header}");
+			assert_eq!(parse(header, is_tls).unwrap(), spec, "{header}");
 		}
 	}
 
@@ -156,7 +182,7 @@ mod tests {
 			"RTP/AVP/TCP;unicast",
 			"RTP/AVP;unicast",
 		] {
-			assert!(parse(header).is_err(), "{header}");
+			assert!(parse(header, false).is_err(), "{header}");
 		}
 	}
 

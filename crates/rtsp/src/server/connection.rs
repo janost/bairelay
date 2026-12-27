@@ -212,6 +212,10 @@ fn try_consume(buf: &mut Vec<u8>) -> Result<Option<Inbound>, String> {
 		buf.drain(..total);
 		return Ok(Some(Inbound::Interleaved));
 	}
+	// The first byte of a TLS handshake.
+	if buf.first() == Some(&0x16) {
+		return Err("not RTSP; a TLS client on the plain port?".into());
+	}
 	try_consume_request(buf).map(|r| r.map(Inbound::Request))
 }
 
@@ -537,7 +541,6 @@ async fn handle_setup(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	use crate::rtsp::session::random_hex_id;
-	use crate::rtsp::transport::TransportSpec;
 	use crate::server::registry::{SessionEntry, TrackEntry, TrackKind};
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
@@ -565,19 +568,13 @@ async fn handle_setup(
 	let Some(transport_header) = parsed.transport.as_deref() else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let transport_spec = match crate::rtsp::transport::parse(transport_header) {
+	let transport_spec = match crate::rtsp::transport::parse(transport_header, state.is_tls) {
 		Ok(t) => t,
 		Err(e) => {
 			tracing::info!(reason = ?clip(&e.to_string()), "transport not supported");
 			return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
 		}
 	};
-
-	// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
-	if state.is_tls && matches!(transport_spec, TransportSpec::UdpUnicast { .. }) {
-		tracing::info!(reason = "UDP on the TLS port", "transport not supported");
-		return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
-	}
 
 	// Every refusal comes before `build_transport`, so that it binds no UDP port.
 	let no_sound = || {
@@ -1082,7 +1079,8 @@ mod tests {
 	async fn silence_without_a_session_closes_the_connection() {
 		use tokio::io::AsyncWriteExt;
 		let options = "OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-		for (after_15_s, closes_after) in [("", 15), (options, 30)] {
+		let client_hello = "\x16\x03\x01\x02\x00\x01";
+		for (after_15_s, closes_after) in [("", 15), (options, 30), (client_hello, 0)] {
 			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 			tokio::time::sleep(std::time::Duration::from_secs(15)).await;
 			client.write_all(after_15_s.as_bytes()).await.unwrap();
@@ -1428,14 +1426,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_options_returns_200_with_public_header() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("Public:"));
-		assert!(head.contains("OPTIONS"));
+		for uri in ["rtsp://x/cam1", "*"] {
+			let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
+			let req = format!("OPTIONS {uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200, "{uri}");
+			assert!(head.contains("Public: OPTIONS"), "{head}");
+		}
 	}
 
 	#[tokio::test]
