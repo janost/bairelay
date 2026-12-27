@@ -6,7 +6,7 @@ use nom::AsBytes;
 use tokio_util::codec::{Decoder, Encoder};
 
 pub(crate) struct BcCodex {
-	context: BcContext,
+	pub(crate) context: BcContext,
 	/// sigV3 only: `(msg_num, key, iv)` of the signed login. A `200` reply to that `msg_num` switches
 	/// the session to FullAes; any other reply to it clears this.
 	pending_session_aes: Option<(u16, [u8; 16], [u8; 16])>,
@@ -151,14 +151,14 @@ impl Decoder for BcCodex {
 				0x02 => self.context.set_encrypted(EncryptionProtocol::aes(
 					self.context.credentials.make_aeskey(nonce),
 				)),
-				0x12 => self.context.set_encrypted(EncryptionProtocol::full_aes(
+				0x03 | 0x12 => self.context.set_encrypted(EncryptionProtocol::full_aes(
 					self.context.credentials.make_aeskey(nonce),
 				)),
 				_ => {
 					return Err(Error::UnknownEncryption(encryption_protocol_byte));
 				}
 			}
-			self.password_keyed = matches!(encryption_protocol_byte, 0x02 | 0x12);
+			self.password_keyed = matches!(encryption_protocol_byte, 0x02 | 0x03 | 0x12);
 		}
 
 		if let BcBody::ModernMsg(ModernMsg {
@@ -246,17 +246,23 @@ mod tests {
 	fn login_reply_negotiates_the_session_cipher() {
 		let credentials = Credentials::new("admin", Some("secret"));
 		let key = credentials.make_aeskey("AB");
+		let argus2_key = credentials.make_aeskey("0-AhnEZyUg6eKrJFIWgXPF");
 		for (code, session) in [
 			(0xdd00, EncryptionProtocol::Unencrypted),
 			(0xdd01, EncryptionProtocol::BCEncrypt),
 			(0xdd02, EncryptionProtocol::aes(key)),
+			(0xdd03, EncryptionProtocol::full_aes(argus2_key)),
 			(0xdd12, EncryptionProtocol::full_aes(key)),
 		] {
+			let mut reply = match code {
+				0xdd03 => BytesMut::from(&include_bytes!("samples/battery_enc.bin")[..]),
+				_ => encryption_reply(code),
+			};
 			let mut codex = BcCodex::new(credentials.clone());
 			codex
 				.context
 				.set_encrypted(EncryptionProtocol::aes([7u8; 16]));
-			codex.decode(&mut encryption_reply(code)).expect("decode");
+			codex.decode(&mut reply).expect("decode");
 			let wire = push(None).serialize(vec![], &session).unwrap();
 			let got = codex.decode(&mut BytesMut::from(wire.as_slice()));
 			assert_eq!(got.unwrap(), Some(push(None)), "{code:#x}");
@@ -352,6 +358,32 @@ mod tests {
 		assert!(!is_binary(&mut codex, None), "after binaryData=0");
 	}
 
+	#[test]
+	fn a_new_request_ends_binary_mode_in_a_capture_too() {
+		use crate::pcap_decode_api::{Direction, Session};
+
+		let mut session = Session::new(empty_creds());
+		let binary = Extension {
+			binary_data: Some(1),
+			..Default::default()
+		};
+		let mut got = vec![];
+		for (direction, message) in [
+			(Direction::CameraToClient, push(Some(binary))),
+			// A request with the id and the number of the push.
+			(Direction::ClientToCamera, push(None)),
+			(Direction::CameraToClient, push(None)),
+		] {
+			let wire = message
+				.serialize(vec![], &EncryptionProtocol::Unencrypted)
+				.unwrap();
+			session
+				.feed_tcp_payload(direction, &wire, |message| got.push(message.bc))
+				.expect("decode ok");
+		}
+		assert_eq!(got.last(), Some(&push(None)));
+	}
+
 	fn signed_login(msg_num: u16, key: [u8; 16], iv: [u8; 16]) -> Bc {
 		Bc::new_from_xml(
 			BcMeta {
@@ -437,6 +469,8 @@ mod tests {
 			(&[0xdd01][..], ""),
 			(&[0xdd02, 0xdd01], ""),
 			(&[0xdd02], "secret"),
+			(&[0xdd03], "secret"),
+			(&[0xdd12], "secret"),
 		] {
 			let mut codex = BcCodex::new(Credentials::new("admin", Some("secret")));
 			for code in replies {
@@ -467,10 +501,12 @@ mod tests {
 		// Nothing stops the other side from sending this before its 200.
 		codex.decode(&mut encryption_reply(0xdd02)).expect("decode");
 		let _ = codex.decode(&mut login_reply(42, 200)).expect("decode");
-		assert!(matches!(
-			codex.context.get_encrypted(),
-			EncryptionProtocol::FullAes(_)
-		));
+		let session = EncryptionProtocol::full_aes_with_iv(key, iv);
+		let wire = push(None).serialize(vec![], &session).unwrap();
+		let got = codex.decode(&mut BytesMut::from(wire.as_slice()));
+		assert_eq!(got.unwrap(), Some(push(None)));
+		let got = codex.context.get_encrypted();
+		assert!(matches!(got, EncryptionProtocol::FullAes(_)), "{got:?}");
 		assert!(codex.pending_session_aes.is_none());
 		assert_eq!(logout_password(&mut codex), "");
 	}

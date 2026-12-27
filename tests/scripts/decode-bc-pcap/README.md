@@ -67,9 +67,8 @@ The "raw decrypted, before serde parse" view is load-bearing: it includes XML el
 The tool pipes `tshark`'s extracted UDP payloads (one packet per line, hex-encoded `udp.payload` field) into `bairelay_neolink_core::pcap_decode_api::Session`. The session:
 
 1. Per direction, reassembles `BcUdp::Data` packets in `packet_id` order.
-2. Drives `Bc::deserialize` on the assembled stream — production parser, production decryption.
-3. Tracks encryption-protocol negotiation across login (`msg_id=1`, `response_code >> 8 == 0xdd`) — same logic the live `BcCodex` runs.
-4. Calls a per-message callback so the tool can grab `log::trace!("Payload Txt: ...")` output between successive decodes (the trace channel is a global; collecting all decodes first and draining later attributes the last message's trace to the first).
+2. Decodes the assembled stream with `BcCodex`, the codec of the live connection: it picks the cipher from the login reply and keeps track of binary mode.
+3. Calls a per-message callback so the tool can grab `log::trace!("Payload Txt: ...")` output between successive decodes (the trace channel is a global; collecting all decodes first and draining later attributes the last message's trace to the first).
 
 `bairelay_neolink_core` exposes the minimum surface needed via the `pcap-decode-api` Cargo feature — `Session`, `Direction`, `DecodedMessage`, `Credentials`, `Error`. None of those compile into release builds.
 

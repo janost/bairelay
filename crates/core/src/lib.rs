@@ -120,14 +120,16 @@ pub mod fuzz_api {
 
 /// Offline decoder for BcUdp sessions captured with tcpdump, used by
 /// `tests/scripts/decode-bc-pcap`.
-#[cfg(feature = "pcap-decode-api")]
+#[cfg(any(test, feature = "pcap-decode-api"))]
 pub mod pcap_decode_api {
 	use bytes::BytesMut;
 	use std::collections::BTreeMap;
+	use tokio_util::codec::Decoder;
 
+	use crate::bc::codex::BcCodex;
 	use crate::bc::crypto::EncryptionProtocol;
-	use crate::bc::model::{Bc, BcBody, BcContext, BcMeta, ModernMsg};
-	use crate::bc::xml::{BcPayloads, BcXml, Encryption};
+	use crate::bc::model::{BcBody, ModernMsg};
+	use crate::bc::xml::BcPayloads;
 	use crate::bcudp::model::BcUdp;
 
 	pub use crate::Error;
@@ -178,7 +180,7 @@ pub mod pcap_decode_api {
 
 	/// One captured BcUdp session; both directions share the encryption state.
 	pub struct Session {
-		ctx: BcContext,
+		codex: BcCodex,
 		c2d: DirState,
 		d2c: DirState,
 	}
@@ -198,11 +200,9 @@ pub mod pcap_decode_api {
 	impl Session {
 		/// A session decoder with the camera's credentials, from which the AES key is derived.
 		pub fn new(creds: Credentials) -> Self {
-			let mut ctx = BcContext::new(creds);
-			// Trace prints of the raw XML are the only view of fields that `BcXml` drops on parse.
-			ctx.debug_on();
 			Self {
-				ctx,
+				// Trace prints of the raw XML are the only view of fields that `BcXml` drops on parse.
+				codex: BcCodex::new_with_debug(creds),
 				c2d: DirState::new(),
 				d2c: DirState::new(),
 			}
@@ -239,7 +239,6 @@ pub mod pcap_decode_api {
 			Ok(())
 		}
 
-		/// Repeats the login negotiation and the binary mode bookkeeping of `BcCodex`.
 		fn drain<F>(&mut self, direction: Direction, mut on_msg: F) -> Result<(), Error>
 		where
 			F: FnMut(DecodedMessage),
@@ -248,85 +247,27 @@ pub mod pcap_decode_api {
 				Direction::ClientToCamera => &mut self.c2d,
 				Direction::CameraToClient => &mut self.d2c,
 			};
-			loop {
-				match Bc::deserialize(&self.ctx, &mut dir_state.bc_buf) {
-					Ok(bc) => {
-						if let Bc {
-							meta:
-								BcMeta {
-									msg_id: 1,
-									response_code,
-									..
-								},
-							body:
-								BcBody::ModernMsg(ModernMsg {
-									payload:
-										Some(BcPayloads::BcXml(BcXml {
-											encryption: Some(Encryption { ref nonce, .. }),
-											..
-										})),
-									..
-								}),
-						} = bc
-							&& response_code >> 8 == 0xdd
-						{
-							let kind = (response_code & 0xff) as u8;
-							let new_proto = match kind {
-								0x00 => EncryptionProtocol::Unencrypted,
-								0x01 => EncryptionProtocol::BCEncrypt,
-								0x02 => {
-									EncryptionProtocol::aes(self.ctx.credentials.make_aeskey(nonce))
-								}
-								0x12 => EncryptionProtocol::full_aes(
-									self.ctx.credentials.make_aeskey(nonce),
-								),
-								other => {
-									return Err(Error::UnknownEncryption(other as usize));
-								}
-							};
-							self.ctx.set_encrypted(new_proto);
-						}
-
-						if let BcBody::ModernMsg(ModernMsg {
-							extension:
-								Some(crate::bc::xml::Extension {
-									binary_data: Some(on_off),
-									..
-								}),
-							..
-						}) = bc.body
-						{
-							if on_off == 0 {
-								self.ctx.binary_off(bc.meta.msg_id, bc.meta.msg_num);
-							} else {
-								self.ctx.binary_on(bc.meta.msg_id, bc.meta.msg_num);
-							}
-						}
-
-						let manually_decrypted_binary =
-							match (&self.ctx.encryption_protocol, &bc.body) {
-								(
-									EncryptionProtocol::FullAes(_),
-									BcBody::ModernMsg(ModernMsg {
-										payload: Some(BcPayloads::Binary(bytes)),
-										..
-									}),
-								) => Some(
-									self.ctx
-										.encryption_protocol
-										.decrypt(bc.meta.channel_id as u32, bytes.as_slice()),
-								),
-								_ => None,
-							};
-						on_msg(DecodedMessage {
-							direction,
-							bc,
-							manually_decrypted_binary,
-						});
-					}
-					Err(Error::NomIncomplete(_)) => break,
-					Err(e) => return Err(e),
+			while let Some(bc) = self.codex.decode(&mut dir_state.bc_buf)? {
+				let context = &mut self.codex.context;
+				if direction == Direction::ClientToCamera {
+					context.binary_off(bc.meta.msg_id, bc.meta.msg_num);
 				}
+				let cipher = context.get_encrypted();
+				let manually_decrypted_binary = match (cipher, &bc.body) {
+					(
+						EncryptionProtocol::FullAes(_),
+						BcBody::ModernMsg(ModernMsg {
+							payload: Some(BcPayloads::Binary(bytes)),
+							..
+						}),
+					) => Some(cipher.decrypt(bc.meta.channel_id as u32, bytes)),
+					_ => None,
+				};
+				on_msg(DecodedMessage {
+					direction,
+					bc,
+					manually_decrypted_binary,
+				});
 			}
 			Ok(())
 		}
