@@ -1,12 +1,12 @@
-//! Draws the camera state onto the MQTT preview JPEG. A frame that cannot be decoded or encoded
-//! passes unchanged.
+//! Draws the camera state onto the MQTT preview JPEG. A frame that is too large or cannot be decoded
+//! or encoded passes unchanged.
 
 use std::io::Cursor;
 use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use bytes::Bytes;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgba};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, Rgba};
 
 use crate::preview_state::PreviewState;
 
@@ -20,11 +20,23 @@ fn font() -> &'static FontRef<'static> {
 	FONT.get_or_init(|| FontRef::try_from_slice(FONT_BYTES).expect("embedded DejaVuSans TTF valid"))
 }
 
+/// Larger than any Reolink sensor.
+const MAX_SIDE: u32 = 8192;
+
+/// 44 megapixels in RGB; the RGBA copy for the caption comes on top.
+const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+
 pub fn render(jpeg: &Bytes, state: PreviewState) -> Bytes {
 	let Some(caption) = state.caption() else {
 		return jpeg.clone();
 	};
-	let img = match image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg) {
+	let mut limits = Limits::default();
+	limits.max_image_width = Some(MAX_SIDE);
+	limits.max_image_height = Some(MAX_SIDE);
+	limits.max_alloc = Some(MAX_DECODED_BYTES);
+	let mut reader = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg);
+	reader.limits(limits);
+	let img = match reader.decode() {
 		Ok(i) => i,
 		Err(_) => return jpeg.clone(),
 	};
@@ -42,6 +54,9 @@ pub fn render(jpeg: &Bytes, state: PreviewState) -> Bytes {
 /// Of the image height; readable on a 640x360 sub stream.
 const TEXT_HEIGHT_FRAC: f32 = 0.10;
 
+/// Pixels, as on a 4K picture: the time for the outline grows with the fourth power of the height.
+const MAX_TEXT_HEIGHT: f32 = 216.0;
+
 /// Of the text height.
 const OUTLINE_FRAC: f32 = 0.06;
 
@@ -56,7 +71,7 @@ fn draw_caption(img: DynamicImage, caption: &str) -> DynamicImage {
 	let mut rgba = img.to_rgba8();
 	let font = font();
 	let h_f = h as f32;
-	let scale = PxScale::from(h_f * TEXT_HEIGHT_FRAC);
+	let scale = PxScale::from((h_f * TEXT_HEIGHT_FRAC).min(MAX_TEXT_HEIGHT));
 	let scaled = font.as_scaled(scale);
 	let descent = scaled.descent(); // typically negative
 	let outline_r = (scale.y * OUTLINE_FRAC).round().max(2.0) as i32;
@@ -233,7 +248,11 @@ mod tests {
 	use super::*;
 
 	fn sample_jpeg() -> Bytes {
-		let img = image::RgbImage::from_pixel(64, 64, image::Rgb([127, 127, 127]));
+		gray_jpeg(64, 64)
+	}
+
+	fn gray_jpeg(width: u32, height: u32) -> Bytes {
+		let img = image::RgbImage::from_pixel(width, height, image::Rgb([127, 127, 127]));
 		let mut out = Vec::new();
 		image::DynamicImage::ImageRgb8(img)
 			.write_to(
@@ -267,10 +286,24 @@ mod tests {
 	}
 
 	#[test]
-	fn render_fallback_on_invalid_jpeg_returns_input() {
+	fn render_returns_an_invalid_or_oversized_jpeg_unchanged() {
 		let bogus = Bytes::from_static(b"not a jpeg");
-		let out = render(&bogus, PreviewState::Sleeping);
-		assert_eq!(out, bogus);
+		assert_eq!(render(&bogus, PreviewState::Sleeping), bogus);
+		// Wide enough that the caption would show.
+		for (width, height) in [(8193, 16), (240, 8193)] {
+			let src = gray_jpeg(width, height);
+			let unchanged = render(&src, PreviewState::Sleeping) == src;
+			assert!(unchanged, "{width} x {height}");
+		}
+	}
+
+	#[test]
+	fn the_caption_is_no_taller_than_on_a_4k_picture() {
+		let out = render(&gray_jpeg(200, 4320), PreviewState::Connecting);
+		let img = image::load_from_memory(&out).unwrap().to_luma8();
+		let is_dark = |p: &image::Luma<u8>| p[0] < 40;
+		let rows = img.rows().filter(|row| row.clone().any(is_dark)).count();
+		assert!((150..=242).contains(&rows), "outline over {rows} rows");
 	}
 
 	#[test]
@@ -307,15 +340,7 @@ mod tests {
 		// A 16 x 16 image is smaller than the caption's typical glyph
 		// bounding box at 10 % text-height → exercises the "pixel out of
 		// bounds, skip" branches in both the outline and fill passes.
-		let img = image::RgbImage::from_pixel(16, 16, image::Rgb([127, 127, 127]));
-		let mut out = Vec::new();
-		image::DynamicImage::ImageRgb8(img)
-			.write_to(
-				&mut std::io::Cursor::new(&mut out),
-				image::ImageFormat::Jpeg,
-			)
-			.unwrap();
-		let src = Bytes::from(out);
+		let src = gray_jpeg(16, 16);
 		let rendered = render(&src, PreviewState::Connecting);
 		assert!(rendered.starts_with(&[0xFF, 0xD8, 0xFF]));
 	}

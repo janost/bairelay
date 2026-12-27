@@ -105,6 +105,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts
 - publishes never block on a dead broker; retained control messages are ignored
 - entity names carry only the feature; HA adds the device name (upstream #13)
+- a preview picture with a side over 8192 pixels goes out without the CONNECTING / SLEEPING caption, and the caption is never larger than on a 4K picture; drawing it could take gigabytes of memory and minutes of CPU
 - wake server only serves configured UIDs, matches exactly (or plus the 4-character firmware suffix) and runs one wake burst per camera
 - push listener matches cameras by address without the wake server (upstream #9); backs off on accept errors; handles v4-mapped peers
 - webhook alarm takes the wake hold before publishing
