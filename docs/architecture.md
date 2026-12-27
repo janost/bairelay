@@ -216,9 +216,9 @@ The watchdog is a safety net, not the primary lifecycle mechanism.
 
 ### End of a stream
 
-The reader of a `StreamSource` ends itself when the stream has had no subscriber for `stream_prune_grace_secs`; its 200 ms ticker checks that. Whoever waits for a stream holds a subscription: a SETUP that waits for the first keyframe, and the startup wake. The end of a session stops all its streams, and a stream without video ends as described under [Placeholder streams during gaps](#placeholder-streams-during-gaps).
+The reader of a `StreamSource` ends itself when the stream has had no subscriber for `stream_prune_grace_secs`; its 200 ms ticker checks that. Whoever waits for a stream holds a subscription: a SETUP that waits for the first keyframe, and the startup wake. The end of a session stops all its streams, and a stream without video ends after 30 or 60 s, as described under [Placeholder streams during gaps](#placeholder-streams-during-gaps).
 
-A source whose reader exits (no subscriber, `start_video` failed or timed out, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging. The new source starts only after the old reader has finished its `stop_video`, else that would stop the new stream.
+A source whose reader exits (no subscriber, no video, `start_video` failed, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging. The new source starts only after the old reader has stopped the stream on the camera, else that stop would end the new stream.
 
 ### Power source
 
@@ -261,7 +261,7 @@ A replayed keyframe resets the decoder, so after a replay the source stays in `B
 
 Audio timestamps count the samples of the received packets, also of the dropped ones. When the camera's clock moves on by more than 1 s from one video frame to the next, media is missing, and the audio clock advances by that step less the audio received in it. There is no limit on the difference between the two clocks: an Argus sends its audio in bursts up to 2 s apart.
 
-With `bridge_gaps` off (mains by default) there are no replay frames, so the same ticker ends a reader that has had no video frame for 30 s (`MEDIA_STALL_TIMEOUT`). The source turns dead, subscribers see the channel close and reconnect, and the next SETUP starts a fresh `start_video`. A per-camera `StallBudget` allows 3 such restarts in any 60 s; a stall past the cap holds the reader until the oldest restart leaves the window.
+The same ticker ends a reader that has had no video frame for 60 s, or for 30 s with `bridge_gaps` off (mains by default), where no replays keep the clients fed. A camera that never answers the start counts too. The source turns dead, subscribers see the channel close and reconnect, and the next SETUP starts a fresh `start_video`. When none comes, the wake lock is free and a battery camera sleeps. A per-camera `StallBudget` allows 3 such restarts in any 60 s; a stall past the cap holds the reader until the oldest restart leaves the window.
 
 A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }`), so that HA dashboards distinguish it from a live one. The caption follows the picture, not the streams: a picture that the preview poller has just taken has none, one from before gets `SLEEPING` or `CONNECTING`. The poller asks for one at the start of each session and then every `preview_update`; a refused first one is repeated like the other polls (`PollTimer`). It publishes only when the picture or its caption changes; `StatusCache::lock_preview` holds what is on the topic and is sent again after each ConnAck.
 

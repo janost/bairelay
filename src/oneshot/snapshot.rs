@@ -23,11 +23,11 @@ pub async fn via_snap(cam: &dyn CameraDriver, output_path: Option<&Path>) -> Res
 
 pub async fn via_stream(cam: &BcCamera, output_path: Option<&Path>) -> Result<Outcome> {
 	let mut stream = cam
-		.start_video(StreamKind::Main, 100)
+		.start_video(StreamKind::Main)
 		.await
 		.context("start_video failed")?;
 	let result = drain_first_iframe(&mut stream, FIRST_IFRAME_TIMEOUT).await;
-	let _ = cam.stop_video(StreamKind::Main).await;
+	let _ = stream.shutdown().await;
 	finish_stream_capture(result, output_path)
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn finish_stream_capture(
 	})
 }
 
-/// The caller sends `stop_video`, also after an error.
+/// The caller stops the stream, also after an error.
 pub(crate) async fn drain_first_iframe(
 	stream: &mut dyn VideoStream,
 	window: Duration,

@@ -26,8 +26,6 @@ use crate::bcmedia_dump::{BcMediaDumpConfig, FrameDumper};
 /// queue would only hide a slow client.
 const BROADCAST_CAPACITY: usize = 64;
 
-const STOP_VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
-
 const SDP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The most that `Bridging` can lag behind the silence.
@@ -39,22 +37,18 @@ const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 /// A longer step of the camera's clock from one video frame to the next is lost media.
 const MEDIA_HOLE: Duration = Duration::from_secs(1);
 
-/// Silence after which a [`StallGuard`] ends the reader.
-pub const MEDIA_STALL_TIMEOUT: Duration = Duration::from_secs(30);
-
 pub struct SourceTuning {
 	/// `Duration::MAX` turns bridging off. Never add it to an `Instant`: that panics.
 	pub gap_threshold: Duration,
 	/// Pacer startup buffer; zero disables pacing.
 	pub stream_latency: Duration,
-	pub start_video_timeout: Duration,
 	/// Time without a subscriber after which the reader ends itself.
 	pub idle_grace: Duration,
-	pub stall: Option<StallGuard>,
+	pub stall: StallGuard,
 }
 
-/// Ends a reader without video for `timeout`: subscribers see the channel close, and the next
-/// SETUP calls `start_video` again. With bridging the replays keep the clients fed instead.
+/// Ends a reader without video for `timeout`, also when the camera never answered the start:
+/// subscribers see the channel close, and the next SETUP calls `start_video` again.
 #[derive(Clone)]
 pub struct StallGuard {
 	pub timeout: Duration,
@@ -63,7 +57,7 @@ pub struct StallGuard {
 }
 
 /// Per-camera cap on stall restarts. Past it a stalled reader keeps running, so that a camera
-/// whose streams keep wedging is not flooded with `start_video` / `stop_video`.
+/// whose streams keep wedging is not flooded with starts and stops.
 #[derive(Debug, Default)]
 pub struct StallBudget {
 	restarts: Mutex<std::collections::VecDeque<tokio::time::Instant>>,
@@ -144,8 +138,8 @@ pub struct StreamSource {
 	/// The first `await_audio` sets it, right after the first keyframe.
 	audio_deadline: std::sync::OnceLock<tokio::time::Instant>,
 	cancel: CancellationToken,
-	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's
-	// `stop_video`. `Drop` only cancels.
+	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's stop.
+	// `Drop` only cancels.
 	task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -216,9 +210,8 @@ struct ReaderTaskArgs {
 	last_live_frame_at: Arc<Mutex<tokio::time::Instant>>,
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
 	last_emit_wallclock_at: Arc<Mutex<Option<tokio::time::Instant>>>,
-	start_video_timeout: Duration,
 	idle_grace: Duration,
-	stall: Option<StallGuard>,
+	stall: StallGuard,
 }
 
 /// `detected_codec` is the first I-frame's tag until a parameter set says otherwise; `aac_aot`
@@ -334,7 +327,6 @@ impl StreamSource {
 		let SourceTuning {
 			gap_threshold,
 			stream_latency,
-			start_video_timeout,
 			idle_grace,
 			stall,
 		} = tuning;
@@ -362,7 +354,6 @@ impl StreamSource {
 			last_live_frame_at: Arc::clone(&parts.last_live_frame_at),
 			last_emitted_pts_90khz: Arc::clone(&parts.last_emitted_pts_90khz),
 			last_emit_wallclock_at: Arc::clone(&parts.last_emit_wallclock_at),
-			start_video_timeout,
 			idle_grace,
 			stall,
 		};
@@ -403,7 +394,10 @@ impl StreamSource {
 			last_emitted_pts_90khz: Arc::clone(&parts.last_emitted_pts_90khz),
 			last_emit_wallclock_at: Arc::clone(&parts.last_emit_wallclock_at),
 			idle_grace: Duration::MAX,
-			stall: None,
+			stall: StallGuard {
+				timeout: Duration::MAX,
+				budget: Arc::default(),
+			},
 		};
 		let stop_on_exit = parts.cancel.clone().drop_guard();
 		let task = tokio::spawn(async move {
@@ -472,13 +466,13 @@ impl StreamSource {
 		Arc::clone(&self.last_frame)
 	}
 
-	/// The reader still sends `stop_video` before it exits.
+	/// The reader still stops the camera's stream before it exits.
 	pub fn stop(&self) {
 		self.cancel.cancel();
 	}
 
-	/// Waits until the reader has sent `stop_video` and dropped its `Arc<BcCamera>`; otherwise it
-	/// races the next session's `start_video`. After `Err` the reader runs on, detached.
+	/// Waits until the reader has stopped the camera's stream and dropped its `Arc<BcCamera>`;
+	/// otherwise it races the next `start_video`. After `Err` the reader runs on, detached.
 	pub async fn stop_and_wait(
 		&self,
 		timeout: Duration,
@@ -840,32 +834,17 @@ async fn reader_task(args: ReaderTaskArgs) {
 		last_live_frame_at,
 		last_emitted_pts_90khz,
 		last_emit_wallclock_at,
-		start_video_timeout,
 		idle_grace,
 		stall,
 	} = args;
 	// Marks the source dead on every exit, so that `CameraHandle::stream_source` replaces it.
-	let _stop_on_exit = cancel.clone().drop_guard();
-	let start_video_future =
-		tokio::time::timeout(start_video_timeout, camera.start_video(core_kind, 0));
-	let stream_data = tokio::select! {
-		_ = cancel.cancelled() => {
-			tracing::debug!("stream reader cancelled before start_video completed");
+	let alive = cancel.clone().drop_guard();
+	let mut source = match camera.start_video(core_kind).await {
+		Ok(stream) => StreamDataSource(stream),
+		Err(e) => {
+			tracing::error!(error = %e, "start_video failed");
 			return;
 		}
-		result = start_video_future => match result {
-			Ok(Ok(s)) => s,
-			Ok(Err(e)) => {
-				tracing::error!(error = %e, "start_video failed");
-				return;
-			}
-			Err(_) => {
-				// The camera may be streaming all the same, and without a `StreamData` nothing here
-				// can stop it. Only the end of the session does.
-				tracing::error!("start_video timed out; camera-side preview may still be active (battery drain risk)");
-				return;
-			}
-		},
 	};
 
 	let translator = TranslatorLoopArgs {
@@ -876,7 +855,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 		video_pace_tx,
 		last_frame,
 		sdp_params,
-		cancel: cancel.clone(),
+		cancel,
 		bcmedia_dump,
 		audio_presence,
 		translator_state,
@@ -888,36 +867,10 @@ async fn reader_task(args: ReaderTaskArgs) {
 		idle_grace,
 		stall,
 	};
-	// Own task, so that a panic in the translator still reaches `stop_video` below.
-	let translate = async move {
-		let mut source = StreamDataSource(stream_data);
-		drive_translator_loop(translator, &mut source).await;
-	};
-	let translator_handle = tokio::spawn(translate.in_current_span());
-	match translator_handle.await {
-		Ok(()) => {}
-		Err(e) if e.is_panic() => {
-			tracing::error!(
-				"translator task panicked; calling stop_video to release camera battery path"
-			);
-		}
-		Err(e) => {
-			tracing::warn!(error = %e, "translator task ended unexpectedly");
-		}
-	}
-	// Now rather than after `stop_video`, which can take 5 s.
-	cancel.cancel();
-
-	// No cancel arm: `cancel` has fired by now and would skip `stop_video`.
-	match tokio::time::timeout(STOP_VIDEO_TIMEOUT, camera.stop_video(core_kind)).await {
-		Ok(Ok(())) => {}
-		Ok(Err(e)) => {
-			tracing::debug!(error = %e, "stop_video returned error (camera may already be off)");
-		}
-		Err(_) => {
-			tracing::warn!("stop_video timed out");
-		}
-	}
+	drive_translator_loop(translator, &mut source).await;
+	// Now rather than after the stop, which can take 2 s.
+	drop(alive);
+	let _ = source.0.shutdown().await;
 }
 
 struct TranslatorLoopArgs {
@@ -938,7 +891,7 @@ struct TranslatorLoopArgs {
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
 	last_emit_wallclock_at: Arc<Mutex<Option<tokio::time::Instant>>>,
 	idle_grace: Duration,
-	stall: Option<StallGuard>,
+	stall: StallGuard,
 }
 
 /// Lets tests script the packets.
@@ -992,8 +945,6 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 	let mut dumper_init_failed = false;
 	let mut gap_ticker = tokio::time::interval(GAP_DETECTION_TICK);
 	gap_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// Not from source creation: `start_video` may have taken most of its timeout.
-	let loop_started = tokio::time::Instant::now();
 	let mut stall_cap_logged = false;
 	let mut idle_since = None;
 
@@ -1024,26 +975,24 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 						&last_emit_wallclock_at,
 					);
 				}
-				if let Some(stall) = &stall {
-					let video_at = (*lock_recover(&last_live_frame_at)).max(loop_started);
-					let now = tokio::time::Instant::now();
-					if now.saturating_duration_since(video_at) >= stall.timeout {
-						if stall.budget.try_take(now) {
-							tracing::warn!(
-								"no video frame for {}s; ending the stream so clients reconnect to a fresh one",
-								stall.timeout.as_secs()
-							);
-							break;
-						}
-						if !stall_cap_logged {
-							stall_cap_logged = true;
-							tracing::warn!(
-								"no video frame for {}s, but this camera already had {} stall restarts in the last {}s; holding the stream until the limit frees up",
-								stall.timeout.as_secs(),
-								StallBudget::MAX,
-								StallBudget::WINDOW.as_secs()
-							);
-						}
+				let now = tokio::time::Instant::now();
+				let video_at = *lock_recover(&last_live_frame_at);
+				if now.saturating_duration_since(video_at) >= stall.timeout {
+					if stall.budget.try_take(now) {
+						tracing::warn!(
+							"no video frame for {}s; ending the stream so clients reconnect to a fresh one",
+							stall.timeout.as_secs()
+						);
+						break;
+					}
+					if !stall_cap_logged {
+						stall_cap_logged = true;
+						tracing::warn!(
+							"no video frame for {}s, but this camera already had {} stall restarts in the last {}s; holding the stream until the limit frees up",
+							stall.timeout.as_secs(),
+							StallBudget::MAX,
+							StallBudget::WINDOW.as_secs()
+						);
 					}
 				}
 			}
@@ -2697,7 +2646,10 @@ mod tests {
 			last_emitted_pts_90khz: Arc::new(Mutex::new(None)),
 			last_emit_wallclock_at: Arc::new(Mutex::new(None)),
 			idle_grace: Duration::MAX,
-			stall: None,
+			stall: StallGuard {
+				timeout: Duration::MAX,
+				budget: Arc::default(),
+			},
 		}
 	}
 
@@ -2759,38 +2711,36 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn drive_translator_loop_ends_on_media_stall_within_budget() {
+		const STALL: Duration = Duration::from_secs(30);
 		let budget = Arc::new(StallBudget::default());
-		let spawn_loop = |budget: &Arc<StallBudget>| {
-			let (tx, _rx) = broadcast::channel::<Frame>(4);
-			let mut args = translator_args(
-				tx,
-				Arc::new(LastFrameBuffer::new()),
-				Duration::MAX,
-				CancellationToken::new(),
-			);
-			args.stall = Some(StallGuard {
-				timeout: MEDIA_STALL_TIMEOUT,
-				budget: Arc::clone(budget),
-			});
-			tokio::spawn(async move {
-				let mut source = ScriptedSource {
-					queue: std::collections::VecDeque::new(),
-				};
+		let spawn_loop = |gap_threshold| {
+			let (mut args, rx) = translator();
+			args.gap_threshold = gap_threshold;
+			args.stall = StallGuard {
+				timeout: STALL,
+				budget: Arc::clone(&budget),
+			};
+			let queue = [Ok(Ok(h264_iframe(0)))].into();
+			let mut source = ScriptedSource { queue };
+			let reader = tokio::spawn(async move {
 				drive_translator_loop(args, &mut source).await;
-			})
+			});
+			(reader, rx)
 		};
 
-		let first = spawn_loop(&budget);
-		tokio::time::sleep(MEDIA_STALL_TIMEOUT - Duration::from_secs(1)).await;
+		// The repeated pictures do not count as video.
+		let (first, rx) = spawn_loop(Duration::from_secs(20));
+		tokio::time::sleep(STALL - Duration::from_secs(1)).await;
 		assert!(!first.is_finished(), "no restart before the timeout");
+		assert!(rx.len() > 5, "{rx:?}");
 		tokio::time::sleep(Duration::from_secs(2)).await;
 		assert!(first.is_finished(), "stall ends the reader");
 
 		// Spend the rest of the cap, then stall a fourth source.
 		assert!(budget.try_take(tokio::time::Instant::now()));
 		assert!(budget.try_take(tokio::time::Instant::now()));
-		let capped = spawn_loop(&budget);
-		tokio::time::sleep(MEDIA_STALL_TIMEOUT + Duration::from_secs(5)).await;
+		let (capped, _rx) = spawn_loop(Duration::MAX);
+		tokio::time::sleep(STALL + Duration::from_secs(5)).await;
 		assert!(!capped.is_finished(), "past the cap the reader is held");
 		// The first restart, ~30 s in, leaves the window at ~90 s.
 		tokio::time::sleep(StallBudget::WINDOW).await;

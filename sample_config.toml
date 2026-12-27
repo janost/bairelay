@@ -140,8 +140,8 @@ uid = "ABCDEF1234567890"
 # [cameras.pause]
 # Fill gaps from the camera (wake / reconnect / stall) with the last
 # frame so RTSP clients don't see a spinner. Power-based: false for
-# mains, else true. With it off, a stream with no video for 30 s is
-# ended so clients reconnect (at most 3 times a minute per camera).
+# mains, else true. A stream with no video for 60 s (30 s with it off)
+# is ended so clients reconnect, at most 3 times a minute per camera.
 # bridge_gaps = true
 # Seconds without a live frame before a gap starts. Raise for
 # sub streams with naturally low fps. Keep it above

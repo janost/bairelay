@@ -32,20 +32,20 @@ Day-to-day implementation knowledge: API gotchas, design decisions and their rea
 | `zoom_to(u32)`                        | Pre-multiply by 1000 (`ptz::zoom_position`).              |
 | `set_ptz_preset(u8, String)`          | Preset ID + name.                                         |
 | `talk_ability()` / `talk(adpcm, cfg)` | Two-way audio. `talk` sends `TalkConfig` (msg 201), the ADPCM blocks (msg 202, paced at real time) and talk-stop (msg 11). Only `talk_ability` is gated on `two_way_audio` (neolink parity); `talk::play` refuses a camera that reports abilities without it, unless it has `[cameras.talk_config]`. Battery doorbells never answer `TalkAbility` (msg 10). |
-| `start_video(kind, buffer_size)` / `stop_video(kind)` | Returns `StreamData`; covered by `VideoStream` trait. |
+| `start_video(kind)`                   | Returns `StreamData` before the camera has answered; a refused start is the first error of `get_data`. `StreamData::shutdown` stops the stream and waits up to 2 s for the reply, `Drop` stops it in the background; covered by `VideoStream` trait. |
 | `get_snapshot()`                      | JPEG; each call wakes battery cameras — use sparingly. An Argus answers msg 109 with `400` (`CameraServiceUnavailable`) for several seconds after connect (6 s or more). So `retry_while_waking` (`bc_protocol/request.rs`) asks again 2 s after each refusal that comes within 12 s of the first attempt, so the last attempt starts at most 14 s after the first; an attempt fails when the camera sends nothing for 10 s, not when a large picture takes longer. The PIR state, `<HaCfg>` and the service ports are read the same way. `get_support()` is not: the session waits for it before it turns `Connected`, and repeats it by itself. |
 
 ### Calls that can hang
 
-A command sends its requests through `BcCamera::request` (`bc_protocol/request.rs`), which gives up after 10 s without a reply (`Timeout`). `request_set` counts 500 ms without a reply as accepted, because some firmwares stay silent after a changed setting. The login, `start_video` and `stop_video` have no limit of their own: they hang indefinitely when the camera drops the TCP connection without sending RST. A command can also send several requests, so its caller has a limit too. A task of the session needs none, it only drops its request when the session ends:
+A command sends its requests through `BcCamera::request` (`bc_protocol/request.rs`), which gives up after 10 s without a reply (`Timeout`). `request_set` counts 500 ms without a reply as accepted, because some firmwares stay silent after a changed setting. The login has no limit of its own: it hangs indefinitely when the camera drops the TCP connection without sending RST. A command can also send several requests, so its caller has a limit too. A task of the session needs none, it only drops its request when the session ends:
 
 | Operation         | Deadline |
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`). The question for the abilities comes after these 30 s and ends by itself after 24 s at most, so it cannot undo a login |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
-| `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |
-| Media stall       | 30 s without video ends the reader when gap bridging is off |
+| Media stall       | 60 s without video ends the reader, 30 s when gap bridging is off; also when the camera does not answer `start_video` |
+| Stop of a stream  | 2 s for the reply, inside `StreamData` |
 | Control commands  | 30 s; the wait for `Connected` before it 30 s, 15 s for mains, 120 s for `control/wakeup` |
 | Talk `TalkAbility` query | 5 s (falls back to defaults) |
 | Talk WAV load     | 10 s     |
@@ -67,7 +67,7 @@ A command sends its requests through `BcCamera::request` (`bc_protocol/request.r
 4. `logout()`, then `shutdown()`, which closes the connection also when something else still holds the camera, such as a preview snapshot in flight. Uses the local `concrete: Option<Arc<BcCamera>>` parameter — the trait surface intentionally omits both.
 5. Publish `disconnected`.
 
-Without the abort deadline, shutdown hangs because internal tasks hold references that prevent cleanup. Without step 3's await, a detached reader keeps `Arc<BcCamera>` alive for up to its own `STOP_VIDEO_TIMEOUT` (5 s), which bairelay_neolink_core can't reliably handle when the next `BcCamera::new` is already in flight.
+Without the abort deadline, shutdown hangs because internal tasks hold references that prevent cleanup. Without step 3's await, a detached reader keeps `Arc<BcCamera>` alive until its stop is answered (up to 2 s), which bairelay_neolink_core can't reliably handle when the next `BcCamera::new` is already in flight.
 
 ### XML parsing brittleness
 
@@ -320,7 +320,7 @@ Three mechanisms keep the wire stream usable, addressing different scales of ups
 
 - **Audio + video pacers (above)** absorb sub-second bursty delivery (Argus's normal "GOP burst then 1.1 s idle" pattern). The video pacer's 1.5 s pre-buffer means a typical idle period is invisible to the receiver.
 - **Gap-bridging** (`GapState::Bridging`, `emit_replay_frame_if_bridging`, the 200 ms ticker in the translator loop) handles **multi-second upstream silences** — camera reconnects, wifi hiccups, motion-pause flapping. When `last_live_frame_at` exceeds `gap_threshold_secs` (default 3 s) the source flips to `Bridging` and drops live audio. Once no frame waits in the video pacer, it re-broadcasts the cached `VideoBurst::iframe_nals` once a second with a synthesised PTS. How the timestamps go on after it: architecture.md, "Placeholder streams during gaps". Bridging writes to `broadcast::Sender` directly, bypassing the pacer: a replay between frames that still wait would move the time back.
-- **Stall restart** (`StallGuard`, same ticker) replaces bridging when `bridge_gaps` is off, the mains default: 30 s without a video frame ends the reader, so the source turns dead and clients reconnect to a fresh `start_video`. `StallBudget` caps it at 3 per camera in any 60 s; a stall past the cap is held until a restart leaves the window. The clock starts when the translator loop does, not at source creation, so a slow `start_video` doesn't count.
+- **Stall restart** (`StallGuard`, same ticker) handles a camera whose video does not come back: 60 s without a video frame, or 30 s when `bridge_gaps` is off (the mains default), end the reader, so the source turns dead and clients reconnect to a fresh `start_video`. `StallBudget` caps it at 3 per camera in any 60 s; a stall past the cap is held until a restart leaves the window. The clock starts with the source, so a camera that never answers `start_video` counts too.
 
 The 3 s threshold sits above the pacer's 1.5 s buffer — a normal inter-burst gap drains the pacer before bridging fires, but the pacer covers it; only a true camera-side silence reaches bridging. With the pacer in place, bridging rarely fires day-to-day; it's still load-bearing for the "show the last frame instead of a buffering spinner" experience during real silences. A changed threshold must stay above `stream_latency_ms`: below it, live audio is dropped while frames still wait in the video pacer.
 

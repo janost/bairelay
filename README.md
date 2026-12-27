@@ -231,7 +231,8 @@ Several defaults follow the camera's power source (`power`, detected or configur
 | `[cameras.pause] bridge_gaps` | `true` | `false` | `true` |
 | `[cameras.mqtt] preview_update` | `30000` | `2000` | `30000` |
 | `stream_prune_grace_secs` (top level, one value for all cameras) | `10` | `30` | `10` |
-| `start_video` / SETUP wait for connect / first SDP | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
+| end of a stream without video | 60 s | 30 s | 60 s |
+| SETUP wait for connect / first SDP | 30 / 15 s | 10 / 5 s | 30 / 15 s |
 | battery poller + HA battery entity | yes | no (entity retracted) | no (an entity from before is left alone) |
 | UID discovery when `address` is set | fallback | fallback, on the local network only (none with `discovery = "cloud"`) | fallback |
 
@@ -242,7 +243,7 @@ Several defaults follow the camera's power source (`power`, detected or configur
 - **`idle_disconnect_timeout_secs = 45`** — how long the camera stays awake after the last RTSP client disconnects. Lower means faster sleep but more wake-up latency on the next connect; higher is the opposite. 30–60 s is the practical band. Other uses need less: 15 s after an MQTT command, a query or a talk clip, and 5 s after motion, a push, a webhook or `control/wakeup`, once their own hold has ended. A value below that shortens these too.
 - **`stream_prune_grace_secs`** — how long the camera goes on streaming after the last viewer has left. A viewer who comes back in this time needs no new stream start; each second costs a battery camera one more second of video.
 - **`stream_latency_ms`** — how long the pacers buffer before a stream starts playing, and so the latency bairelay adds. Battery cams send video in bursts with ~1.1 s gaps and need 1500; mains cams stream steadily and default to 200. `0` turns pacing off; at most 5000. Audio uses the same value capped at 500 ms.
-- **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains: instead, a stream with no video for 30 s is ended so clients reconnect to a fresh one, at most 3 times a minute per camera.
+- **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains. A stream with no video for 60 s, or 30 s with this off, is ended so clients reconnect to a fresh one, at most 3 times a minute per camera. When nobody reconnects, a battery camera goes to sleep.
 - **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams. Keep it above `stream_latency_ms`, or the sound stops while the picture still moves.
 - **`[mqtt.discovery] features`** — unset, Home Assistant gets every entity that `[cameras.mqtt]` turns on (`enable_floodlight` and `enable_pir` are off by default). Bairelay publishes them once the camera has said what hardware it has, and leaves out those for hardware that is absent. Where the answer leaves that open, the status LED, IR, person, vehicle, animal and doorbell entities are there, and the PTZ, battery, face and package ones are not. Set the list only to restrict them, to any of `floodlight`, `camera`, `motion`, `led`, `ir`, `reboot`, `pt`, `pt_preset`, `battery`, `siren`, `pir`, `ai` and `doorbell`. The entities of a feature that you drop disappear at the next connect of the camera.
 

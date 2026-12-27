@@ -26,10 +26,10 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - `idle_disconnect` (now unset by default): on for battery, off for mains and unknown. A battery camera is detected in its startup-wake session and parks from the next one.
 - `stream_latency_ms`: 200 for mains, else 1500. `[cameras.pause] bridge_gaps`: off for mains, else on.
 - `[cameras.mqtt] preview_update`: 2000 for mains, else 30000 after a first picture early in each session. One motion event made a battery camera send about 37 pictures of 1 to 2 MB for one still in Home Assistant, now it sends 3
-- mains: `start_video` timeout 10 s (was 30), SETUP wait for `Connected` 10 s (was 30), first SDP 5 s (was 15).
+- mains: SETUP wait for `Connected` 10 s (was 30), first SDP 5 s (was 15).
 - mains: no battery poller; the HA battery entity is not published, and one published earlier is retracted.
 - mains with an `address`: after TCP, the `uid` is searched on the local network only, and a camera found there is asked over TCP again. So a camera with a new IP address is found, and a down PoE camera never lands on the Reolink relay; a `cloud` camera uses TCP only. Before the first detection only an explicit `power = "mains"` counts; a session over UDP or the relay that finds the camera on mains then asks the `address`. If it answers, the session ends and the next one uses TCP; if not, the session stays until the connection drops, and a warning says so.
-- without gap bridging, a stream with no video for 30 s is ended so clients reconnect, at most 3 times a minute per camera.
+- a stream with no video for 60 s, or for 30 s without gap bridging, is ended so clients reconnect, at most 3 times a minute per camera. A battery camera whose video stopped showed the same picture for ever and never slept
 - a battery camera without a `uid` cannot be woken once it sleeps: the `Connection failed` line says so, and so do the README and the sample config
 - the camera stops streaming 10 s after the last viewer has left, or 30 s on mains power; it went on for 30 to 60 s. `stream_prune_grace_secs` sets another time, which is now exact
 - the `Connected` log line carries `power`, `power_from`, the Support `battery` value or why detection found nothing, `device_type` and the session `path`.
@@ -118,6 +118,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
 - stream: when the connection to the camera breaks, the log gives its reason with `stream finished unexpectedly`; it used to blame a `decode error`
+- stream: a camera that never answers the start of a stream no longer keeps its TCP connection open for ever, and a refused start is logged with the camera's code
 - rtsp: a player that stays connected for 30 s without a session is no longer logged as `slow-loris`
 - stream: after a gap that was filled with the last picture, timestamps only move forward and the video starts with a keyframe; they jumped back by seconds and the picture was smeared
 - stream: sound and picture stay together when media is lost on the way from the camera; the sound was ahead by the length of each hole until the player reconnected

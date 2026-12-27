@@ -1,9 +1,10 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Error, Result, request::accepted};
 use crate::{
 	bc::{model::*, xml::*},
 	bcmedia::model::*,
 };
 use futures::stream::StreamExt;
+use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, channel};
 use tokio::task::{self, JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,8 @@ use tracing::Instrument;
 use crate::bc_protocol::connection::mock::{
 	MockConnection, inspect_xml, reply_200_empty, reply_err_code,
 };
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The streams of a camera
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -103,16 +106,12 @@ impl VideoStream for StreamData {
 }
 
 impl BcCamera {
-	/// Start a video stream that holds up to `buffer_size` packets (0 means 100).
+	/// Start a video stream. [`StreamData::get_data`] reports a start that the camera refuses.
 	#[expect(
 		clippy::disallowed_methods,
-		reason = "media comes for as long as the stream runs"
+		reason = "the media follows the reply on its subscription, and a stop names the stream in its header"
 	)]
-	pub async fn start_video(
-		&self,
-		stream: StreamKind,
-		mut buffer_size: usize,
-	) -> Result<StreamData> {
+	pub async fn start_video(&self, stream: StreamKind) -> Result<StreamData> {
 		if let Err(e) = self.has_ability_rw("preview").await
 			&& self.has_ability_ro("streamTable").await.is_err()
 		{
@@ -120,158 +119,81 @@ impl BcCamera {
 		}
 
 		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
+		let channel_id = self.channel_id;
+		let start_num = self.new_message_num();
+		// The camera is only known to answer a stop that has a number of its own.
+		let stop_num = self.new_message_num();
 
 		let abort_handle = CancellationToken::new();
 		let abort_handle_thread = abort_handle.clone();
+		let (tx, rx) = channel(100);
 
-		if buffer_size == 0 {
-			buffer_size = 100;
-		}
-		let (tx, rx) = channel(buffer_size);
-		let channel_id = self.channel_id;
+		// E1 and Swann cameras: main 0, sub 1, no extern. A B800: always 0.
+		let stream_type = match stream {
+			StreamKind::Main => 0,
+			StreamKind::Sub => 1,
+			StreamKind::Extern => 0,
+		};
+		// Numbers of the official client on a B800. E1 and Swann cameras use 0 and 1.
+		let handle = match stream {
+			StreamKind::Main => 0,
+			StreamKind::Sub => 256,
+			StreamKind::Extern => 1024,
+		};
+		let message = move |msg_id, msg_num, stream_name| {
+			Bc::new_from_xml(
+				BcMeta {
+					msg_id,
+					channel_id,
+					msg_num,
+					stream_type,
+					response_code: 0,
+					class: 0x6414, // IDK why
+				},
+				BcXml {
+					preview: Some(Preview {
+						version: xml_ver(),
+						channel_id,
+						handle,
+						stream_type: stream_name,
+					}),
+					..Default::default()
+				},
+			)
+		};
 
 		let streaming = async move {
-			let mut sub_video = connection.subscribe(MSG_ID_VIDEO, msg_num).await?;
+			let stream_result = tokio::select! {
+				_ = abort_handle_thread.cancelled() => Ok(()),
+				v = async {
+					let mut sub_video = connection.subscribe(MSG_ID_VIDEO, start_num).await?;
+					let start = message(MSG_ID_VIDEO, start_num, Some(stream.to_string()));
+					sub_video.send(start).await?;
+					accepted(sub_video.recv().await?)?;
 
-			// E1 and Swann cameras: main 0, sub 1, no extern. A B800: always 0.
-			let stream_code = match stream {
-				StreamKind::Main => 0,
-				StreamKind::Sub => 1,
-				StreamKind::Extern => 0,
-			};
-
-			// Numbers of the official client on a B800. E1 and Swann cameras use 0 and 1.
-			let handle = match stream {
-				StreamKind::Main => 0,
-				StreamKind::Sub => 256,
-				StreamKind::Extern => 1024,
-			};
-
-			let stream_name = match stream {
-				StreamKind::Main => "mainStream",
-				StreamKind::Sub => "subStream",
-				StreamKind::Extern => "externStream",
-			}
-			.to_string();
-
-			let start_video = Bc::new_from_xml(
-				BcMeta {
-					msg_id: MSG_ID_VIDEO,
-					channel_id,
-					msg_num,
-					stream_type: stream_code,
-					response_code: 0,
-					class: 0x6414, // IDK why
-				},
-				BcXml {
-					preview: Some(Preview {
-						version: xml_ver(),
-						channel_id,
-						handle,
-						stream_type: Some(stream_name),
-					}),
-					..Default::default()
-				},
-			);
-
-			sub_video.send(start_video).await?;
-
-			// The camera may be streaming from here on. Every way out must send a stop, or a battery
-			// camera streams on for minutes.
-			let stream_result: Result<()> = async {
-				let msg = sub_video.recv().await?;
-				if !matches!(
-					msg.meta,
-					BcMeta {
-						response_code: 200,
-						..
+					let mut media_sub = sub_video.bcmedia_stream();
+					while let Some(bc_media) = media_sub.next().await {
+						// The consumer is gone.
+						if tx.send(bc_media).await.is_err() {
+							break;
+						}
 					}
-				) {
-					return Err(Error::UnintelligibleReply {
-						reply: std::sync::Arc::new(msg),
-						why: "The camera did not accept the stream start command.",
-					});
-				}
+					Ok(())
+				} => v,
+			};
 
-				let mut media_sub = sub_video.bcmedia_stream();
-				tokio::select! {
-					_ = abort_handle_thread.cancelled() => {},
-					_ = async {
-						while let Some(bc_media) = media_sub.next().await {
-							// The consumer is gone.
-							if tx.send(bc_media).await.is_err() {
-								break;
-							}
-						}
-					} => {}
-				}
-				Ok(())
-			}
-			.await;
-
-			let stop_video = Bc::new_from_xml(
-				BcMeta {
-					msg_id: MSG_ID_VIDEO_STOP,
-					channel_id,
-					msg_num,
-					stream_type: stream_code,
-					response_code: 0,
-					class: 0x6414, // IDK why
-				},
-				BcXml {
-					preview: Some(Preview {
-						version: xml_ver(),
-						channel_id,
-						handle,
-						stream_type: None,
-					}),
-					..Default::default()
-				},
-			);
-
-			// A failed stop is only logged: the caller needs the error of the stream.
-			let stop_outcome: Result<()> = async {
-				let mut sub_stop = connection.subscribe(MSG_ID_VIDEO_STOP, msg_num).await?;
-				sub_stop.send(stop_video).await?;
-				tokio::select! {
-					v = async {
-						loop {
-							let msg = sub_stop.recv().await?;
-							if let BcMeta {
-								response_code: 200,
-								msg_id: MSG_ID_VIDEO_STOP,
-								..
-							} = msg.meta {
-								return Ok(());
-							}
-							else if let BcMeta {
-								msg_id: MSG_ID_VIDEO_STOP,
-								..
-							}   = msg.meta {
-								return Err(Error::CameraServiceUnavailable{
-									id: msg.meta.msg_id,
-									code: msg.meta.response_code,
-								});
-							}
-						}
-					} => v,
-					_ = abort_handle_thread.cancelled() => Ok(()),
-					_ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {Ok(())},
-				}
-			}
-			.await;
-
-			match (&stream_result, &stop_outcome) {
-				(Ok(()), Err(stop_err)) => {
-					log::warn!("stop_video failed after clean stream: {stop_err}");
-				}
-				(Err(stream_err), Err(stop_err)) => {
-					log::warn!(
-						"stop_video failed after stream error stream={stream_err} stop={stop_err}"
-					);
-				}
-				_ => {}
+			// In every case, also after a refused start: some battery cameras stream all the same, and
+			// go on for minutes.
+			let stop = async {
+				let mut sub_stop = connection.subscribe(MSG_ID_VIDEO_STOP, stop_num).await?;
+				sub_stop
+					.send(message(MSG_ID_VIDEO_STOP, stop_num, None))
+					.await?;
+				accepted(sub_stop.recv().await?)
+			};
+			let stopped = tokio::time::timeout(STOP_TIMEOUT, stop).await;
+			if let Err(e) = stopped.unwrap_or_else(|elapsed| Err(elapsed.into())) {
+				log::warn!("The camera did not confirm the stop of its {stream}: {e}");
 			}
 
 			stream_result
@@ -285,66 +207,6 @@ impl BcCamera {
 			rt_handle: tokio::runtime::Handle::current(),
 		})
 	}
-
-	/// Stop a camera from sending more stream data.
-	#[expect(
-		clippy::disallowed_methods,
-		reason = "its message names the stream; the callers limit it"
-	)]
-	pub async fn stop_video(&self, stream: StreamKind) -> Result<()> {
-		if let Err(e) = self.has_ability_rw("preview").await
-			&& self.has_ability_ro("streamTable").await.is_err()
-		{
-			return Err(e);
-		}
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_video = connection.subscribe(MSG_ID_VIDEO_STOP, msg_num).await?;
-
-		let stream_code = match stream {
-			StreamKind::Main => 0,
-			StreamKind::Sub => 1,
-			StreamKind::Extern => 0,
-		};
-
-		let handle = match stream {
-			StreamKind::Main => 0,
-			StreamKind::Sub => 256,
-			StreamKind::Extern => 1024,
-		};
-
-		let stop_video = Bc::new_from_xml(
-			BcMeta {
-				msg_id: MSG_ID_VIDEO_STOP,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: stream_code,
-				response_code: 0,
-				class: 0x6414, // IDK why
-			},
-			BcXml {
-				preview: Some(Preview {
-					version: xml_ver(),
-					channel_id: self.channel_id,
-					handle,
-					stream_type: None,
-				}),
-				..Default::default()
-			},
-		);
-
-		sub_video.send(stop_video).await?;
-
-		let reply = sub_video.recv().await?;
-		if reply.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: reply.meta.msg_id,
-				code: reply.meta.response_code,
-			});
-		}
-
-		Ok(())
-	}
 }
 
 #[cfg(test)]
@@ -352,159 +214,75 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn stop_video_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let err = cam
-			.stop_video(StreamKind::Main)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn stop_video_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.stop_video(StreamKind::Main)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn stop_video_streamtable_fallback_succeeds() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("streamTable", false).await;
-		cam.stop_video(StreamKind::Main).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn stop_video_works_for_each_stream_kind() {
-		// Values of a B800.
-		for (k, expected_handle) in [
-			(StreamKind::Main, 0u32),
-			(StreamKind::Sub, 256u32),
-			(StreamKind::Extern, 1024u32),
-		] {
-			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_VIDEO_STOP)
-				.reply_with_xml(move |req, xml| {
-					let p = xml.preview.as_ref().expect("preview on stop_video request");
-					assert_eq!(
-						p.handle, expected_handle,
-						"StreamKind::{:?} must wire handle={}",
-						k, expected_handle,
-					);
-					// The msg_id tells a stop from a start.
-					assert_eq!(p.stream_type, None);
-					reply_200_empty(req)
-				})
-				.build()
-				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("preview", true).await;
-			cam.stop_video(k).await.expect("ok");
-		}
-	}
-
-	#[tokio::test]
 	async fn start_video_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		cam.test_abilities_reported().await;
-		let result = cam.start_video(StreamKind::Main, 0).await;
+		let result = cam.start_video(StreamKind::Main).await;
 		match result {
 			Ok(_) => panic!("should fail"),
 			Err(e) => assert!(matches!(e, Error::MissingAbility { .. })),
 		}
+		cam.test_set_ability("streamTable", false).await;
+		assert!(cam.start_video(StreamKind::Main).await.is_ok());
 	}
 
-	#[tokio::test]
-	async fn start_video_default_buffer_size_when_zero() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let sd = cam.start_video(StreamKind::Sub, 0).await.expect("ok");
-		drop(sd);
-	}
-
+	/// A stream that is not stopped keeps a battery camera awake until its session times out.
 	#[tokio::test(start_paused = true)]
-	async fn start_video_sends_the_codes_of_the_stream_and_stops_it() {
+	async fn every_stream_is_stopped_with_its_own_codes() {
 		// Values of a B800.
 		for (kind, stream_type, handle, name) in [
 			(StreamKind::Main, 0, 0, "mainStream"),
 			(StreamKind::Sub, 1, 256, "subStream"),
 			(StreamKind::Extern, 0, 1024, "externStream"),
 		] {
-			let mut mock = MockConnection::new()
-				.expect_msg(MSG_ID_VIDEO)
-				.reply_with(reply_200_empty)
-				.expect_msg(MSG_ID_VIDEO_STOP)
-				.reply_with(reply_200_empty)
-				.build()
-				.await;
-			let script = mock.script();
-			let cam = BcCamera::from_mock_connection(mock).await;
-			let mut stream = cam.start_video(kind, 4).await.expect("ok");
-			stream.shutdown().await.expect("shutdown");
-			let sent = script.finished().await;
-			for (request, name) in sent.iter().zip([Some(name), None]) {
-				let p = inspect_xml(request).preview.as_ref().expect("preview");
-				let got = (request.meta.stream_type, p.handle, p.stream_type.as_deref());
-				assert_eq!(got, (stream_type, handle, name));
+			for (reply, dropped) in [
+				(Some(200), false),
+				(Some(200), true),
+				(None, false),
+				(None, true),
+				(Some(500), false),
+			] {
+				let row = format!("{kind:?}, reply {reply:?}, dropped: {dropped}");
+				let mut mock = MockConnection::new()
+					.expect_msg(MSG_ID_VIDEO)
+					.reply_with_many(move |req| {
+						reply
+							.map(|code| reply_err_code(req, code))
+							.into_iter()
+							.collect()
+					})
+					.expect_msg(MSG_ID_VIDEO_STOP)
+					.reply_with(reply_200_empty)
+					.build()
+					.await;
+				let script = mock.script();
+				let cam = BcCamera::from_mock_connection(mock).await;
+				let mut stream = cam.start_video(kind).await.expect("ok");
+				let waited = tokio::time::timeout(Duration::from_secs(60), stream.get_data()).await;
+				match reply {
+					Some(500) => assert!(
+						matches!(
+							waited,
+							Ok(Err(Error::CameraServiceUnavailable { id: 3, code: 500 }))
+						),
+						"{row}: {waited:?}"
+					),
+					_ => assert!(waited.is_err(), "{row}: {waited:?}"),
+				}
+				if dropped {
+					drop(stream);
+				} else {
+					stream.shutdown().await.expect("shutdown");
+				}
+				let sent = script.finished().await;
+				for (request, name) in sent.iter().zip([Some(name), None]) {
+					let p = inspect_xml(request).preview.as_ref().expect("preview");
+					let got = (request.meta.stream_type, p.handle, p.stream_type.as_deref());
+					assert_eq!(got, (stream_type, handle, name), "{row}");
+				}
+				assert_ne!(sent[0].meta.msg_num, sent[1].meta.msg_num, "{row}");
 			}
 		}
-	}
-
-	/// A rejected start must still send `stop_video`: a battery camera that briefly began streaming
-	/// keeps on until its session times out.
-	#[tokio::test]
-	async fn start_video_handshake_failure_still_sends_stop_video() {
-		let mut mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let script = mock.script();
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4)
-			.await
-			.expect("start_video task spawn ok");
-		let err = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
-			loop {
-				if let Err(e) = sd.get_data().await {
-					return e;
-				}
-			}
-		})
-		.await
-		.expect("task should finish after both scripted exchanges");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }), "{err:?}");
-		script.finished().await;
 	}
 
 	#[tokio::test]
@@ -513,7 +291,7 @@ mod tests {
 			let data = vec![0xFF, 0xF1, 0x60, 0x40, 0x01, 0x3F, 0xFC, 0x21];
 			BcMedia::Aac(BcMediaAac { data })
 		};
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_VIDEO)
 			.reply_with_many(move |req| {
 				let binary = Extension {
@@ -528,26 +306,23 @@ mod tests {
 				});
 				vec![reply_200_empty(req), media]
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let mut stream = cam.start_video(StreamKind::Main, 4).await.expect("ok");
+		let mut stream = cam.start_video(StreamKind::Main).await.expect("ok");
 		let got = tokio::time::timeout(tokio::time::Duration::from_secs(5), stream.get_data());
 		assert_eq!(got.await.expect("in time").unwrap().unwrap(), frame());
 	}
 
 	#[tokio::test]
 	async fn stream_data_get_after_shutdown_returns_finished() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_VIDEO)
 			.reply_with(reply_200_empty)
 			.expect_msg(MSG_ID_VIDEO_STOP)
 			.reply_with(reply_200_empty)
-			.build()
+			.camera(&["preview"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main).await.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
 			.await
 			.expect("did not hang")

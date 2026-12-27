@@ -615,7 +615,7 @@ impl CameraHandle {
 			return Ok(source);
 		}
 
-		// Wait for the dead reader: its `stop_video` must not overlap the new `start_video`.
+		// Wait for the dead reader: its stop must not overlap the new `start_video`.
 		let dead = self.stream_sources.write_recover().remove(&kind);
 		if let Some(dead) = dead {
 			tracing::debug!(camera = %self.config.name, stream = ?kind, "Replacing a stream source whose reader exited");
@@ -641,24 +641,23 @@ impl CameraHandle {
 				))
 			})?;
 
-		// Without replays a silent camera would leave clients hanging, hence the stall restart.
 		let power = self.power();
-		let bridge_gaps = self.config.effective_bridge_gaps(power);
+		let (gap_threshold, stall_timeout) = if self.config.effective_bridge_gaps(power) {
+			let gap_threshold = Duration::from_secs_f64(self.config.pause.gap_threshold_secs);
+			(gap_threshold, Duration::from_secs(60))
+		} else {
+			(Duration::MAX, Duration::from_secs(30))
+		};
 		let tuning = SourceTuning {
-			gap_threshold: if bridge_gaps {
-				Duration::from_secs_f64(self.config.pause.gap_threshold_secs)
-			} else {
-				Duration::MAX
-			},
+			gap_threshold,
 			stream_latency: Duration::from_millis(
 				self.config.effective_stream_latency_ms(power).into(),
 			),
-			start_video_timeout: power.timeouts().start_video,
 			idle_grace: self.stream_prune_grace(),
-			stall: (!bridge_gaps).then(|| StallGuard {
-				timeout: crate::stream_source::MEDIA_STALL_TIMEOUT,
+			stall: StallGuard {
+				timeout: stall_timeout,
 				budget: Arc::clone(&self.stall_budget),
-			}),
+			},
 		};
 		let source = StreamSource::start(
 			camera,
@@ -700,7 +699,7 @@ impl CameraHandle {
 		// Keeps a SETUP that is past its state check from inserting a source after the drain.
 		let _create_guard = self.stream_source_create_lock.lock().await;
 		let drained: Vec<_> = self.stream_sources.write_recover().drain().collect();
-		// Not one after the other: a silent camera takes 5 s for each.
+		// Not one after the other: a silent camera takes 2 s for each.
 		let stops = drained
 			.iter()
 			.map(|(kind, source)| self.await_stream_source_stop(*kind, source));
@@ -788,7 +787,7 @@ impl CameraHandle {
 	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 	/// Must stay below the interval. An Argus usually answers `get_linktype` within 200 ms.
 	pub(crate) const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-	/// More than the reader's own `STOP_VIDEO_TIMEOUT` of 5 s.
+	/// More than the 2 s that a stream waits for the reply to its stop.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 	const SUPPORT_RETRY: Duration = Duration::from_secs(30);
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
@@ -1318,7 +1317,7 @@ impl CameraHandle {
 			}
 		}
 
-		// While the camera is still there: the readers send `stop_video`.
+		// While the camera is still there: the readers stop its streams.
 		self.stop_all_stream_sources().await;
 
 		if let Some(cam) = concrete {
@@ -2730,7 +2729,7 @@ mod tests {
 		assert!(matches!(err, StreamError::Unavailable(_)));
 	}
 
-	/// It answers neither the two `stop_video`, which wait 5 s, nor the logout, which waits 1 s.
+	/// It answers neither the two stops, which wait 2 s, nor the logout, which waits 1 s.
 	#[tokio::test(start_paused = true)]
 	async fn the_end_of_a_session_with_a_silent_camera_closes_the_connection() {
 		use bairelay_neolink_core::bc::model::*;
@@ -2772,7 +2771,7 @@ mod tests {
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert!(handle.bc_camera().is_none(), "a late command must wait");
 		session.await.unwrap();
-		assert_eq!(end.elapsed().as_secs(), 5 + 1);
+		assert_eq!(end.elapsed().as_secs(), 2 + 1);
 
 		// This test still holds the camera, as a snapshot in flight does.
 		let late = tokio::time::timeout(Duration::from_secs(1), camera.get_linktype());
@@ -2820,6 +2819,67 @@ mod tests {
 			end.unwrap().contains("camera{name=cam stream=Main}"),
 			"{logs}"
 		);
+	}
+
+	/// The camera is stopped once, and starts again for the next viewer. The viewers do not wait for
+	/// its reply to the stop.
+	#[tokio::test(start_paused = true)]
+	async fn a_stream_without_video_ends_and_can_start_again() {
+		use bairelay_neolink_core::bc::model::{MSG_ID_VIDEO, MSG_ID_VIDEO_STOP};
+		use bairelay_neolink_core::bc_protocol::connection::mock::{
+			MockConnection, reply_err_code,
+		};
+		use tokio::sync::broadcast::error::RecvError;
+
+		for (power, bridge_gaps, start_reply, link_lost_after, ends_after) in [
+			(Battery, None, Some(200), None, 60),
+			(Battery, None, None, None, 60),
+			(Battery, Some(false), None, None, 30),
+			// A battery camera that is still waking up. The refusal is passed on after the stop.
+			(Battery, None, Some(400), None, 2),
+			(PowerSource::Auto, None, Some(200), None, 60),
+			(Mains, None, Some(200), None, 30),
+			(Mains, Some(true), Some(200), None, 60),
+			(Mains, None, Some(200), Some(5), 5),
+		] {
+			let row = format!("{power:?}, {bridge_gaps:?}, {start_reply:?}, {link_lost_after:?}");
+			let handle = test_camera(None, |config| {
+				config.power = Some(power);
+				config.pause.bridge_gaps = bridge_gaps;
+			});
+			let mut connection = MockConnection::new()
+				.expect_msg(MSG_ID_VIDEO)
+				.reply_with_many(move |req| {
+					let reply = start_reply.map(|code| reply_err_code(req, code));
+					reply.into_iter().collect()
+				});
+			if link_lost_after.is_none() {
+				connection = connection
+					.expect_msg(MSG_ID_VIDEO_STOP)
+					.reply_none()
+					.expect_msg(MSG_ID_VIDEO)
+					.reply_none();
+			}
+			let mut connection = connection.build().await;
+			let script = connection.script();
+			let camera = Arc::new(BcCamera::from_mock_connection(connection).await);
+			*handle.bc_camera_concrete.write_recover() = Some(Arc::clone(&camera));
+			handle.set_driver_for_test(Arc::clone(&camera) as _);
+
+			let source = handle.stream_source(RtspStreamKind::Main).await.unwrap();
+			let mut viewer = source.subscribe();
+			let started = tokio::time::Instant::now();
+			if let Some(secs) = link_lost_after {
+				tokio::time::sleep(Duration::from_secs(secs)).await;
+				// The mock closes the connection at a request that it does not expect.
+				let _ = camera.get_linktype().await;
+			}
+			let end = tokio::time::timeout(Duration::from_secs(100), viewer.recv()).await;
+			assert_eq!(end.unwrap().unwrap_err(), RecvError::Closed, "{row}");
+			assert_eq!(started.elapsed().as_secs(), ends_after, "{row}");
+			handle.stream_source(RtspStreamKind::Main).await.unwrap();
+			script.finished().await;
+		}
 	}
 
 	/// The call fails only because the fake has no concrete `BcCamera`.

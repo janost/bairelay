@@ -122,7 +122,7 @@ where
 	}
 }
 
-fn accepted(reply: Bc) -> Result<Bc> {
+pub(super) fn accepted(reply: Bc) -> Result<Bc> {
 	match reply.meta.response_code {
 		200 => Ok(reply),
 		code => Err(Error::CameraServiceUnavailable {

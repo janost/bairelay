@@ -589,13 +589,11 @@ impl Power {
 	pub fn timeouts(self) -> PowerTimeouts {
 		match self {
 			Power::Mains => PowerTimeouts {
-				start_video: std::time::Duration::from_secs(10),
 				wait_connected: std::time::Duration::from_secs(10),
 				sdp_ready: std::time::Duration::from_secs(5),
 				prune_grace: std::time::Duration::from_secs(30),
 			},
 			Power::Battery | Power::Unknown => PowerTimeouts {
-				start_video: std::time::Duration::from_secs(30),
 				wait_connected: std::time::Duration::from_secs(30),
 				sdp_ready: std::time::Duration::from_secs(15),
 				prune_grace: std::time::Duration::from_secs(10),
@@ -606,7 +604,6 @@ impl Power {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerTimeouts {
-	pub start_video: std::time::Duration,
 	/// A SETUP waits this long for the session to reach `Connected`.
 	pub wait_connected: std::time::Duration,
 	/// A SETUP waits this long for the SDP parameters of the first keyframe.

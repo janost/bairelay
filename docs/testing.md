@@ -106,7 +106,7 @@ Captures with ADPCM sound that come from an old bairelay stop at the first sound
 
 **Empty `.bcmedia` file.**
 - Camera never came online during the startup-wake window. Check bairelay's log for warnings; the capture starts when an RTSP client opens the stream.
-- Camera never responded to `start_video`. Check for `start_video failed` / `start_video timed out` warnings.
+- Camera never responded to `start_video`. Check for `start_video failed`, `stream finished unexpectedly` or `no video frame for`.
 
 ---
 
