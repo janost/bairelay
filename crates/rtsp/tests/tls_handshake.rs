@@ -1,15 +1,3 @@
-//! TLS handshake integration tests.
-//!
-//! Spins up `RtspServer::serve` with `tls = Some(...)` and drives a real
-//! `tokio_rustls::TlsConnector` from the same process. Each test mints
-//! its own CA + server leaf + (optionally) client leaf via `rcgen`, so
-//! `cargo test` is fully hermetic — no openssl on the host required.
-//!
-//! These tests stop at the TLS handshake. Verifying the RTSP layer over
-//! TLS is left to the existing rtsp_integration_test.rs / fixture_replay.rs
-//! shapes once more thorough live coverage exists; this file provides
-//! handshake correctness for all three `ClientAuthMode` modes.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +14,6 @@ use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::server::{ClientAuthMode, RtspServer, ServerConfig, TlsConfig};
 use bairelay_rtsp::url::StreamKind;
 
-/// Empty provider — handshake tests stop before any RTSP request is sent.
 struct EmptyProvider;
 
 #[async_trait]
@@ -85,9 +72,7 @@ fn make_pki() -> Pki {
 }
 
 async fn spawn_tls_server(tls: TlsConfig) -> (SocketAddr, CancellationToken) {
-	// Pick a free loopback port via probe, drop, rebind. The window is
-	// small enough that on practical CI it works first try; fixture-replay
-	// uses the same pattern.
+	// Another process could take the port before `serve` binds it again.
 	let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = probe.local_addr().unwrap();
 	drop(probe);
@@ -106,7 +91,6 @@ async fn spawn_tls_server(tls: TlsConfig) -> (SocketAddr, CancellationToken) {
 		let _ = RtspServer::serve(cfg, provider, server_cancel).await;
 	});
 
-	// Poll until the listener accepts a TCP connection.
 	for _ in 0..20 {
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		if TcpStream::connect(addr).await.is_ok() {
@@ -183,10 +167,7 @@ async fn require_mode_rejects_client_without_cert() {
 	let connector = TlsConnector::from(make_client_config(&pki.ca_root_store));
 	let tcp = TcpStream::connect(addr).await.unwrap();
 	let server_name = ServerName::try_from("localhost").unwrap();
-	// Under TLS 1.3 the server's "client cert required" alert can arrive
-	// either during the handshake or on the first write/read, depending
-	// on rustls internals. Accept either: handshake fails OR a write+read
-	// roundtrip can't move bytes.
+	// Under TLS 1.3 the client may learn of the refusal only on its first read or write.
 	match connector.connect(server_name, tcp).await {
 		Err(_) => {} // Handshake-time rejection — expected.
 		Ok(mut tls_stream) => {
@@ -232,8 +213,6 @@ async fn request_mode_accepts_client_without_cert() {
 	cancel.cancel();
 }
 
-/// Mint an independent CA + client cert so we can drive a Require-mode
-/// handshake with a client cert signed by the *wrong* CA.
 fn make_wrong_ca_client_chain() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
 	use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
 
@@ -272,9 +251,6 @@ async fn require_mode_rejects_client_cert_signed_by_wrong_ca() {
 	.expect("build TlsConfig");
 	let (addr, cancel) = spawn_tls_server(tls).await;
 
-	// Client cert signed by an unrelated CA (not in the server's roots).
-	// The realistic deployment scenario this defends: a stolen cert from a
-	// sibling deployment whose CA we don't trust.
 	let (wrong_chain, wrong_key) = make_wrong_ca_client_chain();
 	let connector = TlsConnector::from(make_client_config_with_cert(
 		&pki.ca_root_store,
@@ -283,7 +259,7 @@ async fn require_mode_rejects_client_cert_signed_by_wrong_ca() {
 	));
 	let tcp = TcpStream::connect(addr).await.unwrap();
 	let server_name = ServerName::try_from("localhost").unwrap();
-	// Same TLS-1.3 alert-timing tolerance as the no-cert case.
+	// Under TLS 1.3 the client may learn of the refusal only on its first read or write.
 	match connector.connect(server_name, tcp).await {
 		Err(_) => {} // Handshake-time rejection.
 		Ok(mut tls_stream) => {
@@ -318,13 +294,6 @@ async fn request_mode_rejects_client_cert_signed_by_wrong_ca() {
 	.expect("build TlsConfig");
 	let (addr, cancel) = spawn_tls_server(tls).await;
 
-	// Mirror of the Require-mode wrong-CA test: Request mode must
-	// also reject a presented cert that fails to verify. The
-	// difference between Request and Require is "is the cert
-	// optional?" — neither mode is supposed to accept an INVALID
-	// presented cert. Without this regression test, a future
-	// `WebPkiClientVerifier` switch that silently swallows verify
-	// failures in Request mode would go undetected.
 	let (wrong_chain, wrong_key) = make_wrong_ca_client_chain();
 	let connector = TlsConnector::from(make_client_config_with_cert(
 		&pki.ca_root_store,

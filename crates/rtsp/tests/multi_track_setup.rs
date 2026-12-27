@@ -1,15 +1,3 @@
-//! Second SETUP on an existing Session ID appends the audio track
-//! rather than returning 455.
-//!
-//! Exercises the Task 11 append path: a client issues SETUP for the
-//! video track, then a second SETUP for the audio track on the same
-//! session ID. The server MUST answer the second SETUP with 200 OK
-//! (plus a Transport header echoing the new interleaved channel pair)
-//! rather than the historical 455 MethodNotValidInThisState.
-//!
-//! Dispatch to the new audio track is Task 12's job; this test stops
-//! at the SETUP handshake.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -29,8 +17,6 @@ use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
 use bairelay_rtsp::server::{RtspServer, ServerConfig};
 use bairelay_rtsp::url::StreamKind;
 
-/// Provider that exposes a single camera `cam` with both a video and an
-/// audio track so the generated SDP carries `m=video` and `m=audio`.
 struct TwoTrackMockProvider;
 
 #[async_trait]
@@ -70,13 +56,7 @@ impl StreamProvider for TwoTrackMockProvider {
 	}
 }
 
-/// Bind the server on a free loopback port and return `(addr, cancel)`.
-///
-/// Mirrors the retry loop used by `rtsp_integration_test.rs::spawn_server_with`
-/// — grabbing `127.0.0.1:0` in one listener, dropping it, then having
-/// `RtspServer::serve` rebind the same port is inherently race-prone on
-/// loaded CI. Poll for readiness and retry on a fresh port if the bind
-/// didn't win.
+/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
 async fn spawn_server() -> (SocketAddr, CancellationToken) {
 	const MAX_ATTEMPTS: u32 = 5;
 	const READY_POLLS: u32 = 10;
@@ -120,10 +100,7 @@ async fn spawn_server() -> (SocketAddr, CancellationToken) {
 	panic!("spawn_server failed after {MAX_ATTEMPTS} attempts");
 }
 
-/// Drain bytes from `stream` until we see the end-of-headers marker
-/// `\r\n\r\n`. Returns the raw response head (headers only) as a string.
-/// Transparently skips any leading TCP-interleaved RTP frames (`$`) that
-/// may arrive before the response — a safeguard copied from the /// harness, defensive against spurious frames on SETUP.
+/// Skips interleaved frames that arrive before the response.
 async fn read_response_head(stream: &mut TcpStream) -> String {
 	let mut buf: Vec<u8> = Vec::new();
 	let mut tmp = [0u8; 4096];
@@ -162,15 +139,10 @@ async fn second_setup_on_existing_session_appends_track() {
 
 	let mut client = TcpStream::connect(addr).await.unwrap();
 
-	// DESCRIBE — confirm the mock provider returns an SDP with both
-	// video and audio, so the subsequent SETUPs are meaningful.
 	let req = format!(
 		"DESCRIBE rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
 	);
 	client.write_all(req.as_bytes()).await.unwrap();
-	// Read full response including SDP body. For DESCRIBE we need more
-	// than just the head because Content-Length is set; grab a generous
-	// buffer and inspect it.
 	let mut buf = [0u8; 4096];
 	let n = client.read(&mut buf).await.unwrap();
 	let resp = std::str::from_utf8(&buf[..n]).unwrap();
@@ -178,7 +150,6 @@ async fn second_setup_on_existing_session_appends_track() {
 	assert!(resp.contains("m=video"), "missing video SDP: {resp}");
 	assert!(resp.contains("m=audio"), "missing audio SDP: {resp}");
 
-	// SETUP video (trackID=0).
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
 	);
@@ -193,7 +164,6 @@ async fn second_setup_on_existing_session_appends_track() {
 		.expect("Session header in first SETUP")
 		.to_string();
 
-	// SETUP audio (trackID=1) on the SAME session — must return 200, not 455.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session_id}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
 	);
@@ -215,19 +185,13 @@ async fn second_setup_on_existing_session_appends_track() {
 	cancel.cancel();
 }
 
-/// Provider that retains its broadcast sender so the test can inject
-/// frames after SETUP+PLAY. Unlike `TwoTrackMockProvider` (which drops
-/// the tx immediately), this one keeps `video_tx` alive for the
-/// lifetime of the provider.
+/// Keeps its sender, so that the test can emit frames after PLAY.
 struct EmittingMockProvider {
 	tx: broadcast::Sender<Frame>,
 }
 
 impl EmittingMockProvider {
 	fn new() -> Self {
-		// Capacity 32 is comfortably above the burst of frames the
-		// test emits (two). The session send loop subscribes once per
-		// SETUP; a small buffer is enough.
 		let (tx, _rx) = broadcast::channel::<Frame>(32);
 		Self { tx }
 	}
@@ -269,9 +233,6 @@ impl StreamProvider for EmittingMockProvider {
 	}
 }
 
-/// Bind and spawn the RTSP server, returning `(addr, cancel, provider)`.
-/// The `provider` is kept alive on the test side so the test can emit
-/// frames on its broadcast sender after PLAY.
 async fn spawn_server_with_emitting_provider()
 -> (SocketAddr, CancellationToken, Arc<EmittingMockProvider>) {
 	const MAX_ATTEMPTS: u32 = 5;
@@ -317,16 +278,7 @@ async fn spawn_server_with_emitting_provider()
 	panic!("spawn_server failed after {MAX_ATTEMPTS} attempts");
 }
 
-/// Read interleaved RTP frames from the TCP stream until we've seen at
-/// least one on each of the two channels `video_ch` and `audio_ch`, or
-/// the deadline expires. Returns `(video_pkt, audio_pkt)` — the raw
-/// RTP payload (excluding the 4-byte interleaved header) of the FIRST
-/// packet observed on each channel, or `None` if the deadline expired
-/// before a packet arrived on that channel.
-///
-/// Any leading bytes that are not an interleaved frame header (`$`)
-/// are discarded — Task 12 only cares about the dispatch landing on
-/// the right channel.
+/// The first RTP packet on each channel, `None` where none came before the deadline.
 async fn read_channels_until_both(
 	stream: &mut TcpStream,
 	video_ch: u8,
@@ -349,14 +301,12 @@ async fn read_channels_until_both(
 			Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
 			Ok(Err(_)) | Err(_) => break,
 		}
-		// Consume as many complete interleaved frames as we have.
 		loop {
 			if buf.is_empty() {
 				break;
 			}
 			if buf[0] != 0x24 {
-				// Non-interleaved byte (maybe a lingering RTSP line).
-				// Skip one byte and try again.
+				// Not a `$` frame: skip one byte.
 				buf.drain(..1);
 				continue;
 			}
@@ -386,7 +336,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 
 	let mut client = TcpStream::connect(addr).await.unwrap();
 
-	// DESCRIBE — advertise both tracks.
 	let req = format!(
 		"DESCRIBE rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
 	);
@@ -396,7 +345,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	let resp = std::str::from_utf8(&buf[..n]).unwrap();
 	assert!(resp.starts_with("RTSP/1.0 200"), "DESCRIBE failed: {resp}");
 
-	// SETUP video on channels 0-1.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
 	);
@@ -410,7 +358,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 		.expect("Session header")
 		.to_string();
 
-	// SETUP audio on channels 2-3, same session.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session_id}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
 	);
@@ -418,25 +365,15 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "audio SETUP: {resp}");
 
-	// PLAY.
 	let req =
 		format!("PLAY rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 4\r\nSession: {session_id}\r\n\r\n");
 	client.write_all(req.as_bytes()).await.unwrap();
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "PLAY: {resp}");
 
-	// Give the session task a beat to pick up the audio track. The session
-	// task was spawned on the first (video) SETUP and entered its loop with
-	// a video-only runtime; the audio SETUP that just completed appended the
-	// track, and the audio dispatch loop resolves it lazily on its next
-	// audio frame — audio frames dispatch on channel 2 from there. See
-	// `late_audio_setup_is_picked_up_by_running_session` for the
-	// isolated regression test.
+	// The audio loop subscribes only after PLAY; audio sent before that is lost.
 	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-	// Emit one Frame::Video and one Frame::Audio. The test's
-	// provider `tx` is the shared broadcast sender every
-	// SubscriptionHandle was fanned out from.
 	let video = Frame::Video {
 		codec: VideoCodec::H264,
 		nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB, 0xCC])],
@@ -446,10 +383,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	};
 	provider.tx.send(video).expect("broadcast video");
 
-	// Small gap so the video frame is fully dispatched before the
-	// audio frame arrives — otherwise on a fast machine both may be
-	// bunched into one select! iteration and processed serially,
-	// which still works but is harder to reason about in the test.
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
 	let audio = Frame::Audio {
@@ -462,23 +395,14 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	};
 	provider.tx.send(audio).expect("broadcast audio");
 
-	// Read for up to 2 s, asserting both channels land their frames.
 	let (video_pkt, audio_pkt) =
 		read_channels_until_both(&mut client, 0, 2, std::time::Duration::from_secs(2)).await;
 	let video_pkt = video_pkt.expect("expected at least one RTP frame on video channel 0");
 	let audio_pkt = audio_pkt.expect("expected at least one RTP frame on audio channel 2");
 
-	// Tighten the regression surface — routing-by-channel is necessary
-	// but not sufficient. Also verify the packets carry the right
-	// payload type, distinct SSRCs (handle_setup generates them via
-	// independent rand::random() calls), and non-zero sequence numbers
-	// (uninitialised counters would show as 0/0).
 	assert!(video_pkt.len() >= 12, "video RTP header too short");
 	assert!(audio_pkt.len() >= 12, "audio RTP header too short");
 
-	// RTP header byte layout: byte 0 = V/P/X/CC, byte 1 = M/PT. The
-	// marker bit occupies the MSB of byte 1; mask it off to get the
-	// 7-bit payload type.
 	let video_pt = video_pkt[1] & 0x7F;
 	let audio_pt = audio_pkt[1] & 0x7F;
 	assert_eq!(video_pt, 96, "video PT must be 96 (H.264), got {video_pt}");
@@ -501,13 +425,7 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	cancel.cancel();
 }
 
-/// Read interleaved RTP frames from `stream` until we've seen at least
-/// one on `channel`, or the deadline expires. Returns the raw RTP
-/// payload (excluding the 4-byte interleaved header) of the FIRST
-/// matching packet, or `None` if the deadline expired first.
-///
-/// A lean twin of `read_channels_until_both` used by B4's tight-deadline
-/// audio dispatch assertion.
+/// The first RTP packet on `channel`, or `None` at the deadline.
 async fn read_channel_first_packet(
 	stream: &mut TcpStream,
 	channel: u8,
@@ -553,26 +471,12 @@ async fn read_channel_first_packet(
 	None
 }
 
-/// A track appended after PLAY is picked up by the already-running
-/// session task.
-///
-/// The sibling test `play_dispatches_video_and_audio_to_separate_channels`
-/// appends audio before PLAY. This one pins the late-append case: ONE
-/// audio frame, sent after the audio SETUP, must reach channel 2 via the
-/// audio loop's lazy track lookup.
-///
-/// Parked-proof: before the audio SETUP, we SETUP video → PLAY → drive
-/// video frames through the loop so the session task is demonstrably
-/// parked on `frames.recv()` with a video-only runtime. Only then do we
-/// issue the audio SETUP (which calls `SessionEntry::append_track`) and
-/// emit the single audio frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_audio_setup_is_picked_up_by_running_session() {
 	let (addr, cancel, provider) = spawn_server_with_emitting_provider().await;
 
 	let mut client = TcpStream::connect(addr).await.unwrap();
 
-	// DESCRIBE — advertise both tracks so SETUP audio is meaningful.
 	let req = format!(
 		"DESCRIBE rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
 	);
@@ -582,8 +486,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 	let resp = std::str::from_utf8(&buf[..n]).unwrap();
 	assert!(resp.starts_with("RTSP/1.0 200"), "DESCRIBE failed: {resp}");
 
-	// SETUP video (trackID=0) on channels 0-1. This spawns the session
-	// task with a video-only runtime track list.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
 	);
@@ -597,17 +499,13 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 		.expect("Session header")
 		.to_string();
 
-	// PLAY — session task enters its loop with video-only in
-	// `session_tracks`.
 	let req =
 		format!("PLAY rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 3\r\nSession: {session_id}\r\n\r\n");
 	client.write_all(req.as_bytes()).await.unwrap();
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "PLAY: {resp}");
 
-	// Drive a video frame through the loop so we *know* the session task
-	// has entered its select! and parked on `frames.recv()`. Reading back
-	// an RTP packet on channel 0 proves the task is actively dispatching.
+	// A packet on channel 0 proves that the send loop is running.
 	let video = Frame::Video {
 		codec: VideoCodec::H264,
 		nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB, 0xCC])],
@@ -621,9 +519,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 		.expect("session task must dispatch initial video frame on channel 0");
 	assert!(video_pkt.len() >= 12, "video RTP header too short");
 
-	// Now the session task is provably parked on `frames.recv()` with a
-	// video-only runtime. A second SETUP for audio appends the track via
-	// `SessionEntry::append_track`.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam/trackID=1 RTSP/1.0\r\nCSeq: 4\r\nSession: {session_id}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
 	);
@@ -634,11 +529,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 		"second SETUP (audio) must be 200 OK: {resp}"
 	);
 
-	// Emit ONE audio frame. Without the notify arm, the session task
-	// would drop this (and the next two) as `no_track_drops` ticks up to
-	// the threshold of 4; only the 4th frame would trigger the defensive
-	// rebuild and only the 5th would dispatch. One-shot therefore proves
-	// the notify path, not the threshold path, picked up the new track.
 	let audio = Frame::Audio {
 		payload: AudioPayload::Aac {
 			au_data: Bytes::from_static(&[0xAA; 20]),
@@ -649,11 +539,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 	};
 	provider.tx.send(audio).expect("broadcast audio");
 
-	// Tight deadline: 50 ms is well under the threshold path's minimum
-	// (~4 × frame-time at 30 Hz ≈ 133 ms), but comfortably above a
-	// scheduler round-trip even on loaded CI. If this times out, the
-	// notify arm is broken or the connection handler stopped passing the
-	// notify to `session_task::run`.
 	let audio_pkt = tokio::time::timeout(
 		std::time::Duration::from_millis(50),
 		read_channel_first_packet(&mut client, 2, std::time::Duration::from_millis(50)),

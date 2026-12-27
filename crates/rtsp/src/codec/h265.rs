@@ -1,27 +1,13 @@
-//! H.265 RTP packetization per RFC 7798.
-//!
-//! H.265 NAL headers are 2 bytes (vs H.264's 1), type is bits 1–6 of
-//! byte 0. Packetization modes:
-//! - Single NAL (types 0–47)
-//! - FU (49): fragmentation
-//!
-//! Aggregation Packets (AP, type 48) are intentionally unused: outbound
-//! `Frame::Video` strips VPS/SPS/PPS at the translator boundary
-//! (`stream_source::handle_iframe`) and the SDP `sprop-vps/sps/pps`
-//! fmtp attribute carries them out-of-band. Emitting AP would re-aggregate
-//! through HA's `ffmpeg:` re-publish wrapper and exit go2rtc's frame.jpeg
-//! transcoder with status 183.
+//! No aggregation packets (AP, type 48): parameter sets travel in the SDP, and an AP made go2rtc's
+//! frame.jpeg transcoder exit with status 183.
 
 use crate::rtp::{RtpCounters, build_packet};
 
-/// Dynamic RTP payload type used by bairelay for H.265.
 pub const H265_PAYLOAD_TYPE: u8 = 96;
-/// RTP timestamp clock rate for H.265: 90 kHz (shared with H.264 / MPEG-TS).
 pub const H265_CLOCK_HZ: u32 = 90_000;
 
 const FU_TYPE: u8 = 49;
 
-/// Packetize a single H.265 NAL unit into one RTP packet.
 pub fn packetize_single(
 	nal: &[u8],
 	counters: &mut RtpCounters,
@@ -39,12 +25,7 @@ pub fn packetize_single(
 	)
 }
 
-/// FU (fragmentation unit) packetizer for H.265.
-///
-/// Packet structure:
-/// - Replacement 2-byte NAL header with type=49
-/// - 1-byte FU header: S(1) | E(1) | FuType(6) — FuType copies original NAL type
-/// - Fragment payload
+/// RFC 7798 §4.4.3. `marker_on_last` says that this NAL ends the access unit.
 pub fn packetize_fu(
 	nal: &[u8],
 	counters: &mut RtpCounters,
@@ -52,15 +33,7 @@ pub fn packetize_fu(
 	marker_on_last: bool,
 	mtu: usize,
 ) -> Vec<Vec<u8>> {
-	// `nal.len() >= 2` is a hard precondition (2-byte H.265 header):
-	// no graceful path — callers must filter empty NALs upstream.
 	assert!(nal.len() >= 2, "H.265 NAL must have 2-byte header");
-	// MTU smaller than RTP (12) + NAL (2) + FU (1) = 15 bytes can't
-	// emit a valid fragment. Earlier code panicked here; now we
-	// surface the misconfiguration via a one-shot error log + empty
-	// output. Production callers pass a fixed `DEFAULT_MTU = 1400`,
-	// so this is purely defensive against a future refactor that
-	// pipes operator-supplied MTU values into the function.
 	if mtu <= 15 {
 		tracing::error!(
 			"packetize_fu: mtu={mtu} too small for RTP+NAL+FU headers (need >15); emitting nothing"
@@ -69,8 +42,7 @@ pub fn packetize_fu(
 	}
 
 	let orig_type = (nal[0] >> 1) & 0x3F;
-	// H.265 NAL header: byte 0 = F | type<<1 | layer_id_msb; byte 1 = layer_id_lsb<<3 | tid_plus1.
-	// For FU we swap only the type, keeping F and layer/TID identical to the original.
+	// Only the type changes: F, layer and temporal id stay.
 	let fu_payload_header_byte0 = (nal[0] & 0x81) | (FU_TYPE << 1);
 	let fu_payload_header_byte1 = nal[1];
 
@@ -120,7 +92,7 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_emits_exact_count_at_mtu_boundary() {
-		// max_fragment_payload = mtu - 12 (RTP) - 2 (NAL) - 1 (FU) = mtu - 15.
+		// 12 bytes of RTP header, 2 of NAL header and 1 of FU header.
 		let mtu = 64usize;
 		let max_payload = mtu - 15;
 		let mut c = RtpCounters { ssrc: 1, seq: 0 };
@@ -151,10 +123,6 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_zero_body_emits_no_packets() {
-		// 2-byte H.265 NAL = header only, body = 0 bytes. The inner
-		// `while offset < total` loop runs zero times, so no fragments
-		// are emitted and the seq counter stays put. Documents the
-		// silent-no-op contract for callers that pass header-only NALs.
 		let mut c = RtpCounters { ssrc: 1, seq: 999 };
 		let nal = &[0x26u8, 0x01]; // header only
 		let pkts = packetize_fu(nal, &mut c, 0, true, 1400);
@@ -164,8 +132,6 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_with_too_small_mtu_emits_nothing() {
-		// Used to panic via assert!(mtu > 15, ...). Now logs and
-		// returns empty Vec; counter must remain unadvanced.
 		let mut c = RtpCounters { ssrc: 1, seq: 50 };
 		let nal = &[0x26, 0x01, 0xaa, 0xbb];
 		let pkts = packetize_fu(nal, &mut c, 0, true, 15);
@@ -208,7 +174,6 @@ mod tests {
 		nal.extend(vec![0xcc; 5000]);
 		let pkts = packetize_fu(&nal, &mut c, 0, false, 1400);
 		assert!(pkts.len() >= 3, "expected at least 3 fragments");
-		// Middle fragments: S=0, E=0
 		for pkt in &pkts[1..pkts.len() - 1] {
 			assert_eq!(
 				pkt[14] & 0x80,

@@ -1,18 +1,8 @@
-//! Frame → RTP dispatch for session send loops.
-
 use crate::codec::{DEFAULT_MTU, VideoCodec, h264, h265};
 use crate::provider::{AudioPayload, Frame};
 use crate::rtp::RtpCounters;
 
-/// Dispatch one access unit to a vector of RTP packets.
-///
-/// The caller picks the right counter before calling — video frames go
-/// through the video track's counter; audio frames through the audio
-/// track's.
-///
-/// For video, emits one or more packets (FU when needed, marker on last).
-/// For audio, emits one packet per frame (AAC via RFC 3640, G.711 as
-/// raw µ-law payload in an RTP packet with static PT 0).
+/// `counters` must be the counters of the frame's own track.
 pub fn dispatch(frame: &Frame, counters: &mut RtpCounters) -> Vec<Vec<u8>> {
 	match frame {
 		Frame::Video {
@@ -26,10 +16,8 @@ pub fn dispatch(frame: &Frame, counters: &mut RtpCounters) -> Vec<Vec<u8>> {
 	}
 }
 
-/// Packetize one access unit's NALs: single-NAL packets when they fit in
-/// [`DEFAULT_MTU`], FU fragments otherwise. The marker bit lands on the
-/// last packet of the last NAL when `access_unit_end` is set (RFC 3550
-/// §5.1); without it ffmpeg never flushes the frame to its muxer.
+/// The marker bit goes on the last packet when `access_unit_end` is set (RFC 3550 §5.1). Without it
+/// ffmpeg never passes the frame on.
 pub(crate) fn packetize_video<N: AsRef<[u8]>>(
 	codec: VideoCodec,
 	nals: &[N],
@@ -88,10 +76,8 @@ fn dispatch_audio(payload: &AudioPayload, pts: u32, counters: &mut RtpCounters) 
 			)]
 		}
 		AudioPayload::G711Ulaw { samples } => {
-			// RFC 3551 §4.1: for audio the marker flags the first packet
-			// of a talkspurt. The camera stream is continuous (no silence
-			// suppression), so it is never set. AAC keeps M=1 because RFC
-			// 3640 §3.2.1 uses it to mark the end of an access unit.
+			// For PCM the marker means the start of a talkspurt (RFC 3551 §4.1), and this stream
+			// has no silence. For AAC it means the end of an access unit (RFC 3640 §3.2.1).
 			let seq = counters.next_seq();
 			vec![build_packet(
 				G711_PAYLOAD_TYPE,
@@ -122,7 +108,6 @@ mod tests {
 		};
 		let packets = dispatch(&frame, &mut counters);
 		assert_eq!(packets.len(), 1);
-		// Marker bit on single NAL that ends the access unit
 		assert_eq!(packets[0][1] & 0x80, 0x80);
 	}
 
@@ -140,9 +125,7 @@ mod tests {
 		};
 		let packets = dispatch(&frame, &mut counters);
 		assert!(packets.len() >= 2);
-		// Last fragment has marker
 		assert_eq!(packets.last().unwrap()[1] & 0x80, 0x80);
-		// Earlier fragments do not
 		assert_eq!(packets[0][1] & 0x80, 0);
 	}
 
@@ -157,7 +140,7 @@ mod tests {
 		};
 		let packets = dispatch(&frame, &mut counters);
 		assert_eq!(packets.len(), 1);
-		// PT=0 (PCMU) and no marker on a continuous stream.
+		// PT 0 (PCMU), marker clear.
 		assert_eq!(packets[0][1], 0);
 	}
 
@@ -174,7 +157,7 @@ mod tests {
 		};
 		let packets = dispatch(&frame, &mut counters);
 		assert_eq!(packets.len(), 1);
-		// AU-headers-length = 16 bits at offset 12 after RTP header
+		// AU-headers-length: 16 bits.
 		assert_eq!(packets[0][12..14], [0x00, 0x10]);
 	}
 
@@ -195,7 +178,6 @@ mod tests {
 
 	#[test]
 	fn dispatch_h265_large_nal_fragments_via_fu() {
-		// Larger than DEFAULT_MTU forces the h265::packetize_fu branch.
 		let mut nal = vec![0x26, 0x01]; // IDR_W_RADL header
 		nal.extend(std::iter::repeat_n(0xAB, DEFAULT_MTU * 2));
 		let mut counters = RtpCounters { ssrc: 3, seq: 0 };
@@ -212,7 +194,6 @@ mod tests {
 			"large H.265 NAL must fragment, got {}",
 			packets.len()
 		);
-		// Only the last packet has the marker bit set (access_unit_end=true).
 		let last = packets.last().unwrap();
 		assert_eq!(last[1] & 0x80, 0x80, "final FU packet carries the marker");
 		assert_eq!(

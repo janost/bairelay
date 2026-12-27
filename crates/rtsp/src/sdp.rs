@@ -1,66 +1,43 @@
-//! SDP body generation per RFC 4566 for bairelay's codec combinations.
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::codec::{AudioCodec, VideoCodec};
 
-/// Parameters needed to render the SDP body. Populated from the
-/// `StreamSource` once codec detection completes.
 #[derive(Clone)]
 pub struct SdpParams {
-	/// Server IP that will be advertised in the `o=` origin line.
 	pub server_ip: String,
-	/// Numeric session identifier for the `o=` line.
+	/// Numeric (RFC 4566), not the RTSP session ID.
 	pub session_id: String,
-	/// Human-readable session name for the `s=` line.
 	pub session_name: String,
-	/// Optional video media description.
 	pub video: Option<VideoParams>,
-	/// Optional audio media description.
 	pub audio: Option<AudioParams>,
 }
 
-/// Video media parameters used to build an `m=video` section.
 #[derive(Clone)]
 pub struct VideoParams {
-	/// Codec identifier (H.264 or H.265).
 	pub codec: VideoCodec,
-	/// Dynamic RTP payload type (typically 96).
 	pub payload_type: u8,
-	/// Sequence Parameter Set (raw NAL payload without start code).
+	/// Without start code, like `pps` and `vps`.
 	pub sps: Vec<u8>,
-	/// Picture Parameter Set (raw NAL payload without start code).
 	pub pps: Vec<u8>,
-	/// Video Parameter Set — H.265 only.
+	/// H.265 only.
 	pub vps: Option<Vec<u8>>,
-	/// H.264 profile/level triplet rendered as a hex string in fmtp.
+	/// H.264 only.
 	pub profile_level_id: [u8; 3],
 }
 
-/// Audio media parameters used to build an `m=audio` section.
 #[derive(Clone)]
 pub struct AudioParams {
-	/// Codec identifier (AAC or G.711 µ-law).
 	pub codec: AudioCodec,
-	/// RTP payload type (dynamic for AAC, static 0 for G.711 µ-law).
 	pub payload_type: u8,
-	/// Sample rate in Hz.
 	pub sample_rate: u32,
-	/// Channel count.
 	pub channels: u8,
-	/// AudioSpecificConfig as a hex string — AAC only.
+	/// AudioSpecificConfig, AAC only.
 	pub asc_hex: Option<String>,
 }
 
-/// Render the full SDP body for the given parameters.
-///
-/// Produces an RFC 4566-compatible description with session-level lines,
-/// followed by optional video and audio media sections. Track IDs are
-/// assigned sequentially starting at 0 in the order `video`, `audio`.
+/// Track IDs count from 0 in the order video, audio.
 pub fn build(params: &SdpParams) -> String {
-	// RFC 4566 addrtype must match the address; anything that isn't an
-	// IPv6 literal (IPv4, or an unparseable placeholder) stays IP4.
 	let addrtype = match params.server_ip.parse::<std::net::IpAddr>() {
 		Ok(std::net::IpAddr::V6(_)) => "IP6",
 		_ => "IP4",
@@ -139,7 +116,7 @@ fn append_audio(s: &mut String, a: &AudioParams, track_id: u32) {
 			));
 		}
 		AudioCodec::G711Ulaw => {
-			// Use static PT 0, rtpmap optional but provided for clarity.
+			// Optional for the static payload type 0.
 			s.push_str(&format!("a=rtpmap:{} PCMU/8000\r\n", a.payload_type));
 		}
 	}

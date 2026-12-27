@@ -1,9 +1,3 @@
-//! TLS configuration for the RTSP server.
-//!
-//! Wraps an `Arc<rustls::ServerConfig>` so it builds once at config-load
-//! time and clones cheaply into the listener task. The listener wraps each
-//! accepted TCP socket via `tokio_rustls::TlsAcceptor`.
-
 use std::sync::Arc;
 
 use rustls::RootCertStore;
@@ -22,12 +16,7 @@ pub enum TlsConfigError {
 	VerifierBuild(#[from] rustls::server::VerifierBuilderError),
 }
 
-/// Client-certificate authentication mode.
-///
-/// `None` accepts any TLS-capable client; `Request` lets unauthenticated
-/// clients in but verifies any cert that is presented; `Require` rejects
-/// the handshake unless the client presents a cert chain that validates
-/// against `roots`.
+/// `Request` lets a client without a certificate in, but verifies one that is presented.
 #[derive(Clone)]
 pub enum ClientAuthMode {
 	None,
@@ -49,10 +38,6 @@ impl std::fmt::Debug for TlsConfig {
 }
 
 impl TlsConfig {
-	/// Build a `TlsConfig` from already-parsed cert chain + key.
-	///
-	/// Performs the full rustls build at call time so misconfiguration
-	/// surfaces at config-load rather than on the first connection.
 	pub fn build(
 		cert_chain: Vec<CertificateDer<'static>>,
 		key: PrivateKeyDer<'static>,
@@ -99,16 +84,12 @@ impl TlsConfig {
 	}
 }
 
-/// Install aws-lc-rs as rustls's process-wide crypto provider, for TLS
-/// clients that build their config without naming one, such as rumqttc.
-/// Idempotent. [`TlsConfig::build`] does not need it.
+/// For TLS clients that build their config without naming a provider, such as rumqttc.
 pub fn install_crypto_provider() {
 	use std::sync::OnceLock;
 	static INIT: OnceLock<()> = OnceLock::new();
 	INIT.get_or_init(|| {
-		// install_default returns Err if a provider is already
-		// installed — fine in repeated test runs sharing a process,
-		// or if some upstream initialiser ran first.
+		// Fails only when a provider is already installed.
 		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 	});
 }

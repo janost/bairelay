@@ -1,9 +1,3 @@
-//! Throughput benchmarks for the H.264 / H.265 RTP packetisers.
-//!
-//! Pins per-frame packetisation cost so a future change to the
-//! fragmentation / start-code-scanning loop can't double the cost
-//! silently. Run with `cargo bench -p bairelay_rtsp`.
-
 use bairelay_rtsp::codec::{h264, h265};
 use bairelay_rtsp::rtp::RtpCounters;
 use std::hint::black_box;
@@ -13,8 +7,6 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 const MTU: usize = 1400;
 
 fn h264_single_packetize(c: &mut Criterion) {
-	// Small NAL that fits in one packet — hits the `packetize_single`
-	// fast path. Representative of a typical SEI / AUD / SPS.
 	let nal = vec![0x67u8; 32];
 	let mut group = c.benchmark_group("h264_packetize_single");
 	group.throughput(Throughput::Bytes(nal.len() as u64));

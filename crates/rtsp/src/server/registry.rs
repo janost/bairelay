@@ -1,10 +1,3 @@
-//! Per-connection session registry.
-//!
-//! An RTSP connection may host zero or more concurrent sessions (rare in
-//! practice — ffmpeg uses one session per DESCRIBE/PLAY/TEARDOWN sequence).
-//! The registry lets handlers find the session targeted by an RTSP
-//! request's `Session:` header.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,10 +9,8 @@ use tokio_util::sync::CancellationToken;
 use crate::buffer::VideoBurst;
 use crate::server::transport::Transport;
 
-/// Releases a session's send loop on PLAY (RFC 2326 §10.5: no media
-/// before PLAY; HA's go2rtc `ffmpeg:` wrap broke its RECORD pipe when RTP
-/// arrived between its two SETUPs) and hands it the keyframe burst the
-/// PLAY response's `RTP-Info` already describes.
+/// Holds the send loop back until PLAY (RFC 2326 §10.5) and hands it the burst that `RTP-Info`
+/// describes. RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
 pub struct PlayGate {
 	open: AtomicBool,
 	notify: Notify,
@@ -27,7 +18,6 @@ pub struct PlayGate {
 }
 
 impl PlayGate {
-	/// A closed gate.
 	pub fn new() -> Self {
 		Self {
 			open: AtomicBool::new(false),
@@ -36,13 +26,11 @@ impl PlayGate {
 		}
 	}
 
-	/// Has PLAY already released this session?
 	pub fn is_open(&self) -> bool {
 		self.open.load(Ordering::SeqCst)
 	}
 
-	/// Release the send loop, which replays `replay` first. Only the first
-	/// call has an effect; a repeated PLAY must not re-arm a replay.
+	/// Only the first call has an effect: a repeated PLAY must not replay again.
 	pub fn open(&self, replay: Option<VideoBurst>) {
 		{
 			let mut slot = self.replay.lock().expect("replay lock poisoned");
@@ -55,7 +43,6 @@ impl PlayGate {
 		self.notify.notify_waiters();
 	}
 
-	/// Wait for [`open`](Self::open), then take the replay burst.
 	pub async fn wait(&self) -> Option<VideoBurst> {
 		// `notified()` registers for `notify_waiters` on creation, so an
 		// `open` between this line and the flag check is not lost.
@@ -73,70 +60,35 @@ impl Default for PlayGate {
 	}
 }
 
-/// Kind of media carried by a [`TrackEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
-	/// Video track (H.264 / H.265).
 	Video,
-	/// Audio track (AAC / G.711).
 	Audio,
 }
 
-/// A single track within a session. A session holds one entry per SETUP
-/// call that succeeded. A session may host multiple RTP tracks — at
-/// least video, plus optional audio — with additional tracks appended
-/// after the first SETUP and picked up by the session send loop without
-/// needing to restart it.
 pub struct TrackEntry {
-	/// Which media kind this track carries.
 	pub kind: TrackKind,
-	/// Write-side transport for this track's RTP packets.
 	pub transport: Arc<dyn Transport>,
-	/// SSRC echoed in the SETUP Transport response and used by the session
-	/// send loop when framing RTP packets for this track.
 	pub ssrc: u32,
-	/// Sequence number of the track's first RTP packet (random per RFC
-	/// 3550), chosen at SETUP so PLAY can report it in `RTP-Info` before
-	/// any packet is sent.
+	/// Chosen at SETUP, because PLAY reports it in `RTP-Info` before any packet is sent.
 	pub initial_seq: u16,
-	/// The SETUP request URI. Echoed as `url=` in `RTP-Info`; clients
-	/// match it against the track's control URL.
+	/// The SETUP request URI, echoed as `url=` in `RTP-Info`.
 	pub control_uri: String,
 }
 
-/// Per-session state tracked by the registry.
 pub struct SessionEntry {
-	/// Cancellation token for the session send loop — cancelled on TEARDOWN
-	/// or connection drop.
 	pub cancel: CancellationToken,
-	/// The opaque SDP-negotiated session controller (hands off the
-	/// `SubscriptionHandle` so its Drop can release the wake lock).
+	/// Holds the camera's wake lock until the entry is dropped.
 	pub subscription: crate::provider::SubscriptionHandle,
-	/// Camera + stream the first SETUP resolved to (as requested, before
-	/// any Extern→Sub fallback). A later SETUP on this session must name
-	/// the same presentation.
+	/// What the first SETUP asked for, before any fallback from `Extern` to `Sub`.
 	pub path: crate::url::ResolvedPath,
-	/// Timestamp of the most recent request that referenced this session.
-	/// Used by [`SessionRegistry::sweep_expired`] to drop idle sessions so
-	/// the wake lock is released when a client disappears without sending
-	/// TEARDOWN.
 	pub last_activity: Mutex<Instant>,
-	/// Tracks attached to this session via one or more SETUP calls. One
-	/// track per SETUP. Wrapped in `Arc<Mutex<_>>` so the session send
-	/// loop (which holds its own `Arc` clone) observes appends made by a
-	/// second SETUP on the next loop iteration, without having to
-	/// restart the task.
+	/// Shared with the send loop, which sees the tracks that a later SETUP appends.
 	pub tracks: Arc<Mutex<Vec<TrackEntry>>>,
-	/// Opened by the PLAY handler after it has written the PLAY response.
 	pub play: Arc<PlayGate>,
 }
 
 impl SessionEntry {
-	/// Construct a new entry with a fresh `last_activity` and a closed
-	/// [`PlayGate`]. `tracks` holds whatever initial
-	/// tracks the caller has already negotiated (normally exactly one
-	/// Video track from the first SETUP; an audio track may be appended
-	/// later via [`append_track`](Self::append_track)).
 	pub fn new(
 		cancel: CancellationToken,
 		subscription: crate::provider::SubscriptionHandle,
@@ -153,10 +105,6 @@ impl SessionEntry {
 		}
 	}
 
-	/// Append a track to this session's track list. Called by the SETUP
-	/// handler when a client issues a second SETUP against an existing
-	/// session ID to attach its audio track. The per-kind dispatch loops
-	/// look the track up lazily on their next frame of that kind.
 	pub fn append_track(&self, track: TrackEntry) {
 		self.tracks
 			.lock()
@@ -167,28 +115,21 @@ impl SessionEntry {
 
 impl Drop for SessionEntry {
 	fn drop(&mut self) {
-		// Belt-and-suspenders: any code path that drops a SessionEntry
-		// without going through remove/clear/sweep_expired still cancels
-		// the send loop. Idempotent with the explicit cancel() calls on
-		// those paths.
 		self.cancel.cancel();
 	}
 }
 
-/// Concurrent session map keyed by RTSP Session ID.
 pub struct SessionRegistry {
 	entries: Mutex<HashMap<String, SessionEntry>>,
 }
 
 impl SessionRegistry {
-	/// Create an empty registry.
 	pub fn new() -> Self {
 		Self {
 			entries: Mutex::new(HashMap::new()),
 		}
 	}
 
-	/// Insert a new session.
 	pub fn insert(&self, id: String, entry: SessionEntry) {
 		self.entries
 			.lock()
@@ -196,7 +137,6 @@ impl SessionRegistry {
 			.insert(id, entry);
 	}
 
-	/// Cancel and remove a session by ID. Returns the removed entry if any.
 	pub fn remove(&self, id: &str) -> Option<SessionEntry> {
 		let entry = self
 			.entries
@@ -207,7 +147,6 @@ impl SessionRegistry {
 		Some(entry)
 	}
 
-	/// Drop all sessions (cancels all) — called on connection close.
 	pub fn clear(&self) {
 		let entries: HashMap<String, SessionEntry> =
 			std::mem::take(&mut self.entries.lock().expect("registry lock poisoned"));
@@ -216,7 +155,6 @@ impl SessionRegistry {
 		}
 	}
 
-	/// Does a session with this ID exist?
 	pub fn contains(&self, id: &str) -> bool {
 		self.entries
 			.lock()
@@ -224,11 +162,6 @@ impl SessionRegistry {
 			.contains_key(id)
 	}
 
-	/// True when no sessions are currently registered. Drives the
-	/// connection-level slow-loris timer: once at least one session
-	/// exists, the keepalive watchdog handles idle reaping; before
-	/// that, the connection-level deadline is the only protection
-	/// against a slot-hogging client.
 	pub fn is_empty(&self) -> bool {
 		self.entries
 			.lock()
@@ -236,33 +169,23 @@ impl SessionRegistry {
 			.is_empty()
 	}
 
-	/// The presentation a session was set up for, or `None` if the session
-	/// is not registered.
 	pub fn path(&self, id: &str) -> Option<crate::url::ResolvedPath> {
 		let entries = self.entries.lock().expect("registry lock poisoned");
 		entries.get(id).map(|e| e.path.clone())
 	}
 
-	/// Run `f` against the session's entry under the registry lock.
-	/// Returns `None` if the session is not registered.
+	/// Runs `f` under the registry lock, so `f` must not call the registry.
 	pub fn with_entry<R>(&self, id: &str, f: impl FnOnce(&SessionEntry) -> R) -> Option<R> {
 		let entries = self.entries.lock().expect("registry lock poisoned");
 		entries.get(id).map(f)
 	}
 
-	/// Clone the `Arc` holding the track list for the given session, if
-	/// it exists. Returns `None` if the session is not registered. Used
-	/// by the session send-loop spawn so that tracks appended later by
-	/// [`append_track`](Self::append_track) become visible to the loop
-	/// on its next iteration.
 	pub fn tracks_arc(&self, id: &str) -> Option<Arc<Mutex<Vec<TrackEntry>>>> {
 		let entries = self.entries.lock().expect("registry lock poisoned");
 		entries.get(id).map(|e| Arc::clone(&e.tracks))
 	}
 
-	/// Append a track to an existing session. No-op if the session ID is
-	/// unknown — callers should verify via [`contains`](Self::contains)
-	/// first when that matters.
+	/// Does nothing when the session is unknown.
 	pub fn append_track(&self, id: &str, track: TrackEntry) {
 		let entries = self.entries.lock().expect("registry lock poisoned");
 		if let Some(entry) = entries.get(id) {
@@ -270,11 +193,6 @@ impl SessionRegistry {
 		}
 	}
 
-	/// Mark the session identified by `id` as freshly active.
-	///
-	/// Called by the connection loop whenever an RTSP request carrying a
-	/// matching `Session:` header is dispatched. If the session is not
-	/// registered (e.g. already torn down) the call is a no-op.
 	pub fn touch(&self, id: &str) {
 		let entries = self.entries.lock().expect("registry lock poisoned");
 		if let Some(entry) = entries.get(id) {
@@ -285,9 +203,6 @@ impl SessionRegistry {
 		}
 	}
 
-	/// Mark every session as freshly active. Called when the client sends
-	/// interleaved data (RTCP receiver reports), which carries no Session
-	/// header.
 	pub fn touch_all(&self) {
 		let now = Instant::now();
 		let entries = self.entries.lock().expect("registry lock poisoned");
@@ -299,17 +214,8 @@ impl SessionRegistry {
 		}
 	}
 
-	/// Remove every session whose most recent activity is older than
-	/// `max_idle`. Returns the IDs that were removed so the caller can log
-	/// them. Each removed session has its cancellation token fired and its
-	/// [`SubscriptionHandle`] dropped (releasing the wake lock).
-	///
-	/// The registry lock is held only long enough to drain the expired
-	/// entries into a local `Vec`; token cancellation and the subsequent
-	/// `Drop` side effects run with the lock released to avoid re-entrancy
-	/// risks.
-	///
-	/// [`SubscriptionHandle`]: crate::provider::SubscriptionHandle
+	/// Returns the IDs of the removed sessions. Their entries are dropped after the lock is
+	/// released, because that drop also releases the wake lock.
 	pub fn sweep_expired(&self, max_idle: Duration) -> Vec<String> {
 		let expired: Vec<(String, SessionEntry)> = {
 			let mut entries = self.entries.lock().expect("registry lock poisoned");
@@ -353,8 +259,6 @@ mod tests {
 	use std::sync::Arc;
 	use tokio_util::sync::CancellationToken;
 
-	/// Minimal [`SubscriptionHandle`] stub for registry tests. The receiver
-	/// is never driven; it just needs to exist and drop cleanly.
 	fn stub_path() -> crate::url::ResolvedPath {
 		crate::url::ResolvedPath {
 			camera: "cam".into(),
@@ -430,8 +334,6 @@ mod tests {
 		assert_eq!(tracks[1].kind, TrackKind::Audio);
 	}
 
-	// ── Registry: insert / sweep / default ───────────────────────────
-
 	fn track() -> TrackEntry {
 		TrackEntry {
 			kind: TrackKind::Video,
@@ -454,8 +356,6 @@ mod tests {
 		);
 		registry.insert("sess-1".to_string(), entry);
 
-		// A zero-duration threshold means "anything at all is too old",
-		// so the freshly-inserted entry is immediately expired.
 		let removed = registry.sweep_expired(Duration::from_nanos(0));
 		assert_eq!(removed, vec!["sess-1".to_string()]);
 		assert!(cancel.is_cancelled(), "expired entry's cancel token fires");
@@ -492,7 +392,6 @@ mod tests {
 		);
 		registry.insert("sess-recent".to_string(), entry);
 
-		// Threshold far larger than any elapsed time → nothing removed.
 		let removed = registry.sweep_expired(Duration::from_secs(3600));
 		assert!(removed.is_empty());
 		assert!(!cancel.is_cancelled());
@@ -501,15 +400,11 @@ mod tests {
 	#[test]
 	fn registry_default_matches_new() {
 		let r: SessionRegistry = Default::default();
-		// Empty registry returns no removals on a zero-threshold sweep.
 		assert!(r.sweep_expired(Duration::from_secs(0)).is_empty());
 	}
 
 	#[test]
 	fn clear_drops_all_entries_and_fires_each_cancel_token() {
-		// `clear()` is the load-bearing wake-lock release path on TCP
-		// connection drop: every session's cancel token must fire so its
-		// task tree exits and drops the wake-lock guard.
 		let registry = SessionRegistry::new();
 		let cancel_a = CancellationToken::new();
 		let cancel_b = CancellationToken::new();

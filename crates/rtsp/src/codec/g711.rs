@@ -1,19 +1,10 @@
-//! G.711 µ-law (PCMU) encoding and decoding per ITU-T G.711.
-//!
-//! Used for the ADPCM → G.711 transcoding path. RTP payload type 0
-//! (static), sample rate 8 kHz, mono.
-
-/// Static RTP payload type for G.711 µ-law (PCMU), per RFC 3551.
 pub const G711_PAYLOAD_TYPE: u8 = 0;
-/// RTP timestamp clock rate for G.711: 8 kHz.
 pub const G711_CLOCK_HZ: u32 = 8_000;
-/// Number of samples per 20 ms G.711 RTP frame at 8 kHz.
 pub const G711_SAMPLES_PER_FRAME: usize = 160; // 20 ms at 8 kHz
 
 const BIAS: i16 = 0x84;
 const CLIP: i16 = 32635;
 
-/// Encode a single PCM16 sample to µ-law per ITU-T G.711.
 pub fn encode_sample(pcm: i16) -> u8 {
 	let mut sample = pcm;
 	let sign = if sample < 0 {
@@ -40,7 +31,6 @@ fn log2_exp(biased: u16) -> u8 {
 	exp
 }
 
-/// Decode a µ-law byte to PCM16.
 pub fn decode_sample(ulaw: u8) -> i16 {
 	let u = !ulaw;
 	let sign = u & 0x80;
@@ -52,22 +42,13 @@ pub fn decode_sample(ulaw: u8) -> i16 {
 	if sign != 0 { -s } else { s }
 }
 
-/// Encode a PCM16 slice to µ-law.
-///
-/// Allocates a fresh `Vec<u8>` per call. Hot-path callers should prefer
-/// [`encode_into`] which appends into a caller-managed buffer.
 pub fn encode(pcm: &[i16]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(pcm.len());
 	encode_into(pcm, &mut out);
 	out
 }
 
-/// Encode a PCM16 slice to µ-law, appending into `out`. Reserves the
-/// exact additional capacity required so the call grows the backing
-/// buffer at most once. Caller-managed buffer means a per-frame loop
-/// can reuse a single `Vec` across iterations and drop allocator
-/// pressure to zero — the original `encode` is one such loop's hot
-/// inner step on the ADPCM → G.711 transcode path.
+/// Appends to `out`, so that a loop can reuse one buffer.
 pub fn encode_into(pcm: &[i16], out: &mut Vec<u8>) {
 	out.reserve(pcm.len());
 	for &s in pcm {
@@ -75,18 +56,13 @@ pub fn encode_into(pcm: &[i16], out: &mut Vec<u8>) {
 	}
 }
 
-/// Decode a µ-law slice to PCM16.
-///
-/// Allocates a fresh `Vec<i16>` per call. Hot-path callers should
-/// prefer [`decode_into`].
 pub fn decode(ulaw: &[u8]) -> Vec<i16> {
 	let mut out = Vec::with_capacity(ulaw.len());
 	decode_into(ulaw, &mut out);
 	out
 }
 
-/// Decode a µ-law slice to PCM16, appending into `out`. See
-/// [`encode_into`] for the allocator-pressure rationale.
+/// Appends to `out`.
 pub fn decode_into(ulaw: &[u8], out: &mut Vec<i16>) {
 	out.reserve(ulaw.len());
 	for &b in ulaw {
@@ -119,7 +95,6 @@ mod tests {
 
 	#[test]
 	fn known_ulaw_zero_is_0xff() {
-		// PCM 0 → µ-law 0xFF (per G.711 spec — silence)
 		assert_eq!(encode_sample(0), 0xFF);
 	}
 
@@ -143,7 +118,6 @@ mod tests {
 	fn encode_into_appends_to_existing_buffer() {
 		let mut buf = vec![0xDEu8, 0xAD];
 		encode_into(&[0i16, 1000, -1000], &mut buf);
-		// Sentinel bytes preserved; new encoded bytes appended.
 		assert_eq!(buf.len(), 2 + 3);
 		assert_eq!(buf[0], 0xDE);
 		assert_eq!(buf[1], 0xAD);
@@ -162,9 +136,6 @@ mod tests {
 
 	#[test]
 	fn encode_into_reserves_capacity_in_one_shot() {
-		// Reservation contract: a single `reserve(len)` call before the
-		// inner loop, so a fresh empty Vec ends up with capacity ≥ len
-		// after the call regardless of internal grow strategy.
 		let mut buf = Vec::new();
 		encode_into(&vec![0i16; 1024], &mut buf);
 		assert_eq!(buf.len(), 1024);
@@ -173,10 +144,7 @@ mod tests {
 
 	#[test]
 	fn encode_matches_decode_for_all_ulaw_bytes() {
-		// For every µ-law byte, decoding then re-encoding gives back the same byte.
-		// Exception: per ITU-T G.711, both 0x7F (+0) and 0xFF (-0) decode to PCM 0,
-		// so re-encoding the shared PCM value collapses to the canonical silence
-		// code 0xFF. This is a spec-mandated ambiguity at the zero crossing.
+		// 0x7F (+0) and 0xFF (-0) both decode to 0, which encodes to 0xFF.
 		for ulaw in 0u8..=255 {
 			let pcm = decode_sample(ulaw);
 			let reenc = encode_sample(pcm);

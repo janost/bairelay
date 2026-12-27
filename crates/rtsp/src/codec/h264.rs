@@ -1,25 +1,12 @@
-//! H.264 RTP packetization per RFC 6184.
-//!
-//! Supports:
-//! - Single NAL unit (types 1–23)
-//! - FU-A (type 28): fragment NALs larger than MTU
-//!
-//! Parameter-set aggregation (STAP-A) is intentionally unused: outbound
-//! `Frame::Video` strips SPS/PPS at the translator boundary
-//! (`stream_source::handle_iframe`) and the SDP `sprop-parameter-sets`
-//! fmtp attribute carries them out-of-band.
+//! No STAP-A: SPS and PPS are stripped from the stream and travel in the SDP.
 
 use crate::rtp::{RtpCounters, build_packet};
 
-/// RTP payload type for H.264 (dynamic; we use 96 by convention).
 pub const H264_PAYLOAD_TYPE: u8 = 96;
 
-/// RTP clock rate for H.264 (always 90 kHz).
 pub const H264_CLOCK_HZ: u32 = 90_000;
 
-/// Packetize a single NAL unit smaller than the MTU into one RTP packet.
-///
-/// Returns the serialized RTP packet.
+/// `nal` must fit in the MTU.
 pub fn packetize_single(
 	nal: &[u8],
 	counters: &mut RtpCounters,
@@ -37,19 +24,9 @@ pub fn packetize_single(
 	)
 }
 
-/// FU-A NAL unit type (28).
 const FU_A_TYPE: u8 = 28;
 
-/// Packetize a NAL larger than `mtu` into FU-A fragments per RFC 6184 §5.8.
-///
-/// Each fragment has:
-/// - 1-byte FU indicator: F(1) | NRI(2) | Type=28(5) — F and NRI copied from original NAL header
-/// - 1-byte FU header: S(1) | E(1) | R(1)=0 | Type(5) — S on first, E on last
-/// - Fragment payload
-///
-/// Returns each fragment as a separate RTP packet; marker bit is set on the
-/// last fragment only if `marker_on_last` is true (i.e. this is the last NAL
-/// of an access unit).
+/// RFC 6184 §5.8. `marker_on_last` says that this NAL ends the access unit.
 pub fn packetize_fu_a(
 	nal: &[u8],
 	counters: &mut RtpCounters,
@@ -57,16 +34,7 @@ pub fn packetize_fu_a(
 	marker_on_last: bool,
 	mtu: usize,
 ) -> Vec<Vec<u8>> {
-	// `nal.len() >= 2` (header + ≥1 body byte) is required: a header-only
-	// NAL has nothing to fragment and would silently emit an empty Vec,
-	// violating RFC 6184 §5.8 (every fragmented NAL must produce ≥1
-	// fragment with S=1, E=1). Mirror H.265 `packetize_fu`'s precondition.
 	assert!(nal.len() >= 2, "H.264 NAL must have header + ≥1 body byte");
-	// MTU smaller than RTP (12) + FU (2) = 14 bytes can't emit a
-	// valid fragment. Earlier code panicked; now logged + emit
-	// empty output. Production callers pass `DEFAULT_MTU = 1400`,
-	// so this guards a future refactor (operator-supplied MTU)
-	// rather than any current code path. See sibling H.265 path.
 	if mtu <= 14 {
 		tracing::error!(
 			"packetize_fu_a: mtu={mtu} too small for RTP+FU headers (need >14); emitting nothing"
@@ -138,8 +106,7 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_a_emits_exact_count_at_mtu_boundary() {
-		// max_fragment_payload = mtu - 12 (RTP) - 2 (FU) = mtu - 14.
-		// Pick mtu so two fragments fit exactly: payload size = 2*M.
+		// 12 bytes of RTP header and 2 of FU header.
 		let mtu = 64usize;
 		let max_payload = mtu - 14;
 		let mut c = RtpCounters {
@@ -154,15 +121,11 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_a_sequence_numbers_are_monotonic() {
-		// Multi-fragment NAL must produce strictly +1 sequence numbers
-		// across the emitted RTP packets — gaps or reuse would break
-		// the receiver's reorder/dedup buffer.
 		let mut c = RtpCounters { ssrc: 1, seq: 1000 };
 		let mut nal = vec![0x65u8];
 		nal.extend(vec![0xDD; 5000]);
 		let pkts = packetize_fu_a(&nal, &mut c, 0, true, 1400);
 		assert!(pkts.len() >= 4);
-		// RTP seq sits at bytes 2-3, big-endian.
 		let seqs: Vec<u16> = pkts
 			.iter()
 			.map(|p| u16::from_be_bytes([p[2], p[3]]))
@@ -180,9 +143,6 @@ mod tests {
 
 	#[test]
 	fn packetize_fu_a_with_too_small_mtu_emits_nothing() {
-		// Used to panic via assert!(mtu > 14, ...). Now logs an error
-		// and returns an empty Vec — caller observes no packets, no
-		// crash, no implicit truncated output.
 		let mut c = RtpCounters {
 			ssrc: 0x1234,
 			seq: 100,
@@ -190,8 +150,7 @@ mod tests {
 		let nal = &[0x41, 0xaa, 0xbb, 0xcc];
 		let pkts = packetize_fu_a(nal, &mut c, 9000, true, 14);
 		assert!(pkts.is_empty());
-		// And the seq counter must NOT have been advanced — that would
-		// drift the next valid call's RTP sequence numbering.
+		// A packet that is not sent must not use up a sequence number.
 		assert_eq!(c.seq, 100);
 	}
 
@@ -230,13 +189,11 @@ mod fu_a_tests {
 			ssrc: 0x4242,
 			seq: 0,
 		};
-		// 1-byte header (NRI=3, type=5=IDR) + 2760 bytes body → needs 2 fragments at MTU 1400
 		let mut nal = vec![0x65]; // NRI=3, type=5
 		nal.extend(vec![0xaa; 2760]);
 		let pkts = packetize_fu_a(&nal, &mut c, 9000, true, 1400);
 		assert_eq!(pkts.len(), 2);
 
-		// First fragment: Start bit set, End bit clear, marker clear
 		assert_eq!(pkts[0][12] & 0xE0, 0x60, "NRI preserved");
 		assert_eq!(pkts[0][12] & 0x1F, FU_A_TYPE);
 		assert_eq!(pkts[0][13] & 0x80, 0x80, "Start bit");
@@ -244,7 +201,6 @@ mod fu_a_tests {
 		assert_eq!(pkts[0][13] & 0x1F, 5, "NAL type preserved");
 		assert_eq!(pkts[0][1] & 0x80, 0, "no marker on first");
 
-		// Second fragment: End bit set, marker set
 		assert_eq!(pkts[1][13] & 0x80, 0, "Start clear on last");
 		assert_eq!(pkts[1][13] & 0x40, 0x40, "End bit");
 		assert_eq!(pkts[1][1] & 0x80, 0x80, "marker on last");
@@ -257,7 +213,6 @@ mod fu_a_tests {
 		nal.extend(vec![0xcc; 5000]);
 		let pkts = packetize_fu_a(&nal, &mut c, 9000, false, 1400);
 		assert_eq!(pkts.len(), 4);
-		// Middle fragments: S=0, E=0
 		assert_eq!(pkts[1][13] & 0xC0, 0);
 		assert_eq!(pkts[2][13] & 0xC0, 0);
 	}

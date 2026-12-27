@@ -1,11 +1,3 @@
-//! Bench the LastFrameBuffer read / write paths.
-//!
-//! Pins the cost of (a) replacing the JPEG preview (called by the
-//! preview poller every ~5 s) and (b) snapshotting it for the MQTT
-//! preview publisher / RTSP placeholder. Reads dominate writes ~10:1
-//! in a busy deployment, so a regression in the read path is more
-//! costly than a write-side regression.
-
 use bairelay_rtsp::buffer::{LastFrameBuffer, VideoBurst};
 use bytes::Bytes;
 use std::hint::black_box;
@@ -39,8 +31,6 @@ fn jpeg_set_get(c: &mut Criterion) {
 
 fn video_replace_snapshot(c: &mut Criterion) {
 	let buf = LastFrameBuffer::new();
-	// Representative I-frame: ~64 KiB. Exact NAL count doesn't matter
-	// for the bench; we're measuring the lock + clone cost.
 	let burst = VideoBurst {
 		codec: bairelay_rtsp::codec::VideoCodec::H264,
 		iframe_nals: vec![vec![0x65u8; 16 * 1024]; 4],

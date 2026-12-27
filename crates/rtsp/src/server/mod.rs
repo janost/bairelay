@@ -1,6 +1,3 @@
-//! Server runtime: TCP listener, per-connection tasks, TCP-interleaved
-//! and UDP transports, session registry.
-
 pub mod connection;
 pub mod listener;
 pub mod packetizer;

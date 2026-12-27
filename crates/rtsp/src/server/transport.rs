@@ -1,11 +1,3 @@
-//! Transport abstraction: TCP-interleaved vs UDP-unicast.
-//!
-//! `Transport` is the RTSP server's write-side interface for sending RTP
-//! packets to a subscribed client. The server never emits RTCP. Two concrete implementations:
-//! - `TcpInterleavedTransport` — writes framed packets on the RTSP TCP
-//!   connection (RFC 7826 §14).
-//! - `UdpUnicastTransport` — sends to a client-supplied address.
-
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -16,26 +8,17 @@ use tokio::sync::Mutex;
 
 use crate::server::udp_pool::{UdpPortLease, UdpPortPool};
 
-/// Writes RTP/RTCP packets to a subscribed RTSP client.
-///
-/// Implementations are `Send + Sync` so the server can hand them into
-/// tokio tasks via `Arc`.
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
-	/// Send an RTP packet.
 	async fn send_rtp(&self, packet: &[u8]) -> io::Result<()>;
 }
 
-/// TCP-interleaved transport. Packets are prefixed with `$ ch len` and
-/// written on a shared TCP stream (the same connection that carries RTSP).
 pub struct TcpInterleavedTransport {
 	writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
 	channel_rtp: u8,
 }
 
 impl TcpInterleavedTransport {
-	/// Create a new transport. `writer` is the shared half of the RTSP TCP
-	/// connection's split write half.
 	pub fn new(
 		writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
 		channel_rtp: u8,
@@ -53,11 +36,8 @@ impl TcpInterleavedTransport {
 				"packet too large",
 			));
 		}
-		// One buffer, one locked write: the `$ ch len` header and payload
-		// must stay contiguous on the wire. Concurrent senders (parallel
-		// video + audio dispatch tasks) would otherwise interleave bytes
-		// mid-frame, and RFC 7826 §14 framing has no recovery once the
-		// boundary is lost. The lock is held for at most one ≤ MTU packet.
+		// Header and payload go out in one locked write: video and audio senders run in parallel,
+		// and `$` framing cannot recover from mixed bytes.
 		let mut frame = Vec::with_capacity(4 + packet.len());
 		frame.extend_from_slice(&[b'$', channel]);
 		frame.extend_from_slice(&(packet.len() as u16).to_be_bytes());
@@ -66,16 +46,10 @@ impl TcpInterleavedTransport {
 	}
 }
 
-/// Upper bound on one write to the RTSP TCP stream. A client that stops
-/// reading (zero TCP window) would otherwise park the writer, and with it
-/// the session task and its camera wake lock, forever.
+/// A client that stops reading would otherwise hold the session task and its wake lock forever.
 pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Write and flush `bytes` under the shared writer's lock, failing with
-/// `TimedOut` after [`WRITE_TIMEOUT`]. The timeout starts once the lock is
-/// held: waiting behind another writer is already bounded by that
-/// writer's own timeout, and a slow-but-live client shouldn't fail a
-/// queued writer.
+/// The timeout starts once the lock is held, so a queued writer does not pay for a slow one.
 pub(crate) async fn write_all_bounded(
 	writer: &Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
 	bytes: &[u8],
@@ -96,23 +70,13 @@ impl Transport for TcpInterleavedTransport {
 	}
 }
 
-/// UDP-unicast transport. Sends RTP to `client_rtp_addr` from a
-/// server-side socket on a port held in `UdpPortLease`.
-///
-/// The [`UdpPortLease`] is held as a private field so the port pair is
-/// guaranteed to stay reserved for the transport's lifetime; dropping the
-/// transport drops the lease and returns the ports to the pool.
 pub struct UdpUnicastTransport {
 	rtp_sock: UdpSocket,
 	/// Bound but never read or written: holding the advertised RTCP port
 	/// keeps client receiver reports from drawing ICMP port-unreachable.
 	_rtcp_sock: UdpSocket,
 	client_rtp_addr: SocketAddr,
-	/// Keeps the reserved UDP port pair held for this transport's lifetime.
-	/// Also the source of truth for `server_rtp_port` / `server_rtcp_port`
-	/// (both accessors read directly from the lease rather than calling
-	/// `local_addr()` on the socket, so they're infallible and never
-	/// surface the `0` "any port" sentinel).
+	/// Returns the port pair to the pool on drop.
 	lease: UdpPortLease,
 }
 
@@ -125,23 +89,13 @@ impl Transport for UdpUnicastTransport {
 }
 
 impl UdpUnicastTransport {
-	/// Bind UDP sockets on the server's pooled ports and send RTP to
-	/// `client_rtp_addr`.
-	///
-	/// Returns the transport which holds the port lease until dropped; when
-	/// the transport is dropped the lease is released and the port pair is
-	/// returned to `pool`.
 	pub async fn bind(
 		server_bind_ip: IpAddr,
 		pool: Arc<UdpPortPool>,
 		client_rtp_addr: SocketAddr,
 	) -> io::Result<Self> {
-		// A leased port can still be occupied at the OS level — a
-		// TIME_WAIT socket from a prior session, or an unrelated process
-		// on the same port. Rather than fail the SETUP on the first such
-		// pair, step to the next one. Failed leases are parked (not
-		// dropped) so `acquire` skips them until a pair binds; the parked
-		// leases release when `_parked` drops at end of scope.
+		// Another process, or our other listener, can hold a leased port. Parked leases stay out
+		// of the pool until this returns, so `acquire` moves on to the next pair.
 		let mut _parked = Vec::new();
 		loop {
 			let lease = pool.acquire().map_err(io::Error::other)?;
@@ -156,8 +110,6 @@ impl UdpUnicastTransport {
 					});
 				}
 				Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-					// Pair unusable — park the lease so the next acquire
-					// hands back a different port, and retry.
 					_parked.push(lease);
 				}
 				// A non-conflict error (bad bind IP, host out of sockets)
@@ -167,9 +119,6 @@ impl UdpUnicastTransport {
 		}
 	}
 
-	/// Bind the RTP + RTCP sockets for a single leased pair. Binding the
-	/// RTCP socket only after the RTP socket succeeds means an
-	/// `AddrInUse` on either surfaces as `AddrInUse` to the caller.
 	async fn try_bind_pair(
 		server_bind_ip: IpAddr,
 		lease: &UdpPortLease,
@@ -179,22 +128,15 @@ impl UdpUnicastTransport {
 		Ok((rtp_sock, rtcp_sock))
 	}
 
-	/// Server-assigned RTP port (even). Read directly from the held lease,
-	/// so this is infallible and never returns the `0` "any port" sentinel.
 	pub fn server_rtp_port(&self) -> u16 {
 		self.lease.rtp_port
 	}
 
-	/// Server-assigned RTCP port (odd). Read directly from the held lease,
-	/// so this is infallible and never returns the `0` "any port" sentinel.
 	pub fn server_rtcp_port(&self) -> u16 {
 		self.lease.rtcp_port
 	}
 }
 
-/// No-op [`Transport`] for unit tests that need a concrete `Arc<dyn
-/// Transport>` but don't care about the wire side. `send_rtp` returns
-/// `Ok(())` without touching any socket.
 #[cfg(test)]
 pub(crate) fn noop_transport_for_tests() -> std::sync::Arc<dyn Transport> {
 	struct Noop;
@@ -223,7 +165,6 @@ mod tests {
 		let payload = b"\x80\x60\x00\x01rtp-payload";
 		transport.send_rtp(payload).await.unwrap();
 
-		// Read framed packet: $ (1 byte) + channel (1 byte) + len (2 bytes) + payload.
 		let mut header = [0u8; 4];
 		client_read.read_exact(&mut header).await.unwrap();
 		assert_eq!(header[0], 0x24);
@@ -288,20 +229,14 @@ mod tests {
 		assert_eq!(&buf[..n], b"rtp-data");
 	}
 
-	/// `bind` must step past a leased pair whose ports are already
-	/// occupied at the OS level, rather than fail the SETUP. Occupy the
-	/// pool's first RTP port, then bind and assert the transport landed
-	/// on a later pair.
 	#[tokio::test]
 	async fn udp_bind_skips_occupied_pair() {
 		use crate::server::udp_pool::POOL_START;
 		use std::net::Ipv4Addr;
 
 		let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-		// Squat on the even (RTP) port of the pool's first pair.
 		let squatter = UdpSocket::bind(SocketAddr::new(ip, POOL_START)).await;
-		// If something else already holds POOL_START this test can't set
-		// up its precondition; skip rather than false-fail.
+		// Skipped when another process holds the port.
 		let Ok(_squatter) = squatter else {
 			eprintln!("POOL_START busy; skipping");
 			return;

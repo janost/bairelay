@@ -1,29 +1,5 @@
-//! Session send loop.
-//!
-//! Receives `Frame`s via `broadcast::Receiver`, packetizes them through
-//! the RTP dispatcher, and writes packets to each session track's own
-//! `Transport`. RTCP Sender Reports are intentionally never emitted
-//! (each SR re-anchored mpv/ffmpeg's decode clock and surfaced as an A-V
-//! hitch). Terminates on `cancel`, broadcast closed, or unrecoverable
-//! transport error.
-//!
-//! The session task is a small **coordinator** that, after the PLAY
-//! gate, spawns two independent per-kind dispatch loops —
-//! `video_dispatch_loop` and `audio_dispatch_loop`. Each owns its
-//! own `broadcast::Receiver`, polls `session_tracks` for its kind's
-//! track lazily on track-miss, and writes packets via the track's
-//! transport. The shared `TcpInterleavedTransport` mutex is held only
-//! for one `$-framed` packet at a time, so audio FU fragments
-//! interleave between video FU fragments at packet granularity. This
-//! prevents a 4 K HEVC IDR from monopolising the wire while audio
-//! frames pile up — the unified-loop design that preceded this task
-//! produced audible 0.1–1.4 s audio gaps at the camera's GOP cadence.
-//!
-//! Cancellation is observed between packets, never mid-packet: dropping
-//! a TCP write halfway would leave a torn `$` frame in front of the next
-//! RTSP response (e.g. the TEARDOWN reply). Each packet write is bounded
-//! by the transport's write timeout, so a stalled client still frees the
-//! task within that bound.
+//! No RTCP Sender Reports: each one made mpv and ffmpeg re-anchor their clock, which showed as an
+//! audio-video hitch.
 
 use std::sync::{Arc, Mutex};
 
@@ -36,15 +12,12 @@ use crate::rtp::RtpCounters;
 use crate::server::registry::{PlayGate, SessionRegistry, TrackEntry, TrackKind};
 use crate::server::transport::Transport;
 
-/// Per-track state owned by one per-kind dispatch loop: the track's
-/// transport plus its running RTP sequence counter.
 struct RuntimeTrack {
 	transport: Arc<dyn Transport>,
 	counters: RtpCounters,
 }
 
-/// Send `packets` in order. `Err(())` on cancellation (checked before
-/// each packet) or the first transport error; either ends the session.
+/// Stops only between packets: half a `$` frame would corrupt the next RTSP response.
 async fn send_all(
 	packets: &[Vec<u8>],
 	transport: &Arc<dyn Transport>,
@@ -58,9 +31,6 @@ async fn send_all(
 	Ok(())
 }
 
-/// Dispatch one [`Frame`] to a single [`RuntimeTrack`]. The kind-vs-track
-/// match is the caller's responsibility: each per-kind dispatch loop only
-/// invokes this with frames of its own kind.
 async fn dispatch_one(
 	frame: &Frame,
 	track: &mut RuntimeTrack,
@@ -70,11 +40,7 @@ async fn dispatch_one(
 	send_all(&packets, &track.transport, cancel).await
 }
 
-/// Build a [`RuntimeTrack`] for the requested `kind` from the registry's
-/// shared track list. Returns `None` when no track of that kind has
-/// been appended yet (typical for audio between PLAY and the second
-/// SETUP). The counter starts at the track's SETUP-time `initial_seq`,
-/// which PLAY advertised in `RTP-Info`.
+/// `None` until a SETUP has added a track of this kind; for audio that can be after PLAY.
 fn build_runtime_for_kind(
 	shared: &Arc<Mutex<Vec<TrackEntry>>>,
 	kind: TrackKind,
@@ -90,40 +56,8 @@ fn build_runtime_for_kind(
 	})
 }
 
-/// Run the per-session send loop until cancelled or the upstream broadcast
-/// closes.
-///
-/// **Architecture (2026-05-01):** the session task is a small
-/// **coordinator** that, after the PLAY gate, spawns two independent
-/// per-kind dispatch loops — `video_dispatch_loop` and
-/// `audio_dispatch_loop`. Each loop:
-/// - holds its own `broadcast::Receiver` (via `resubscribe()`), so a
-///   slow video write never queues audio behind it on the consumer side;
-/// - writes packets through its track's `Arc<dyn Transport>`, which
-///   internally locks the shared TCP writer for ONE `$-framed` packet
-///   at a time (≤ MTU, typically 1400 bytes), so audio FU fragments
-///   interleave between video FU fragments at packet granularity;
-/// - polls `session_tracks` lazily on track-miss, so a late audio
-///   SETUP that appends a track is picked up on the next matching
-///   frame.
-///
-/// The video loop first replays the keyframe burst handed over by the
-/// PLAY gate, so a new client can decode before the camera's next IDR.
-/// Audio doesn't wait for replay.
-///
-/// **Why split:** running audio + video through a single `tokio::select!`
-/// arm meant a 4 K HEVC IDR (~200–500 KB / ~150–370 RTP packets)
-/// monopolised the dispatch task while it was being TCP-written. Audio
-/// frames built up in the broadcast queue and drained in a burst once
-/// the video write completed — audible 0.1–1.4 s gaps every ~2 s
-/// (camera GOP cadence).
-///
-/// **Failure model:** any child loop returns on cancel, broadcast
-/// `Lagged`, `Closed`, or unrecoverable transport I/O (including a write
-/// timeout). The coordinator awaits `cancel` and the JoinSet's first
-/// completion — whichever wins, the other child is then cancelled and
-/// joined, and the session removed from the registry (which drops the
-/// `SubscriptionHandle` + its `WakeLockGuard`).
+/// Video and audio have a loop each: in a shared loop every 4K IDR held the audio back for up to
+/// 1.4 s. When one loop ends, the session ends.
 pub async fn run(
 	frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
@@ -132,9 +66,6 @@ pub async fn run(
 	play: Arc<PlayGate>,
 	cancel: CancellationToken,
 ) {
-	// RFC 2326 §10.4/§10.5: no media before PLAY. The PLAY handler opens
-	// the gate only after writing its response, so the replayed IDR can't
-	// overtake the reply (ffmpeg discards `$` data while it waits for it).
 	let replay = tokio::select! {
 		_ = cancel.cancelled() => {
 			let _ = sessions.remove(&session_id);
@@ -143,16 +74,7 @@ pub async fn run(
 		replay = play.wait() => replay,
 	};
 
-	// Spawn per-kind dispatch loops. Each child holds its own
-	// `broadcast::Receiver` — independent positions, no head-of-line
-	// blocking between video and audio.
-	//
-	// Asymmetry by design: the video child takes ownership of the
-	// original `frames` receiver (preserving its read position so
-	// pre-PLAY buffered frames + lag detection both flow through it),
-	// while the audio child gets a fresh `resubscribe()` (starts at
-	// the channel tail). Audio losing a few buffered frames at session
-	// start is benign — receivers expect to start at "now" anyway.
+	// Video keeps the original receiver and with it the frames sent since SETUP; audio starts now.
 	let audio_frames = frames.resubscribe();
 	let mut joinset = tokio::task::JoinSet::new();
 
@@ -171,9 +93,6 @@ pub async fn run(
 		});
 	}
 
-	// Wait for either an external cancel or the first child to exit
-	// (broadcast lag/closed, transport error). Any child exit cascades
-	// to the other via `cancel`.
 	tokio::select! {
 		biased;
 		_ = cancel.cancelled() => {}
@@ -185,9 +104,8 @@ pub async fn run(
 	let _ = sessions.remove(&session_id);
 }
 
-/// Receive the next frame, or `None` when the loop should end (cancel,
-/// broadcast closed, or lagged — a lagged subscriber has lost frames the
-/// decoder needs, so the session is dropped and the client reconnects).
+/// `None` ends the session, also after a lag: the decoder has lost frames that it needs, so the
+/// client must reconnect.
 async fn next_frame(
 	frames: &mut broadcast::Receiver<Frame>,
 	cancel: &CancellationToken,
@@ -207,8 +125,6 @@ async fn next_frame(
 	}
 }
 
-/// Per-session video dispatch loop. Replays `replay` once at startup,
-/// then forwards `Frame::Video` packets via the video track's transport.
 async fn video_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
 	replay: Option<VideoBurst>,
@@ -217,18 +133,13 @@ async fn video_dispatch_loop(
 ) {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Video);
 
-	// Audio dispatch has already started in parallel — replay does not
-	// block audio.
 	let mut awaiting_live_keyframe = false;
 	if let Some(t) = track.as_mut()
 		&& let Some(burst) = replay
 	{
 		match replay_burst(&burst, t, &cancel).await {
 			Ok(sent) => {
-				// Only arm the keyframe gate when replay actually emitted
-				// something. An empty `iframe_nals` burst would otherwise
-				// suppress live P-frames until the camera's next IDR for
-				// nothing in return.
+				// An empty burst must not hold live P-frames back until the next IDR.
 				awaiting_live_keyframe = sent;
 			}
 			Err(()) => return,
@@ -236,14 +147,10 @@ async fn video_dispatch_loop(
 	}
 
 	while let Some(frame) = next_frame(&mut frames, &cancel, "video").await {
-		// Skip non-video frames; the audio loop handles those.
 		if !matches!(frame, Frame::Video { .. }) {
 			continue;
 		}
 
-		// Lazy track resolution. Refreshes after a track-miss in case
-		// the video track was appended late (uncommon — video is
-		// usually the first SETUP).
 		if track.is_none() {
 			track = build_runtime_for_kind(&session_tracks, TrackKind::Video);
 		}
@@ -251,10 +158,7 @@ async fn video_dispatch_loop(
 			continue;
 		};
 
-		// Suppress post-burst live video until a fresh IDR arrives.
-		// Cached IDR was from the previous GOP; live P-frames before
-		// the next live IDR would log `Could not find ref with POC N`
-		// in the receiver's decoder.
+		// The burst is from an earlier GOP: P-frames before the next live IDR lack their reference.
 		if awaiting_live_keyframe {
 			match &frame {
 				Frame::Video { keyframe: true, .. } => awaiting_live_keyframe = false,
@@ -268,8 +172,6 @@ async fn video_dispatch_loop(
 	}
 }
 
-/// Per-session audio dispatch loop. Owns its own broadcast receiver,
-/// forwards `Frame::Audio` via the audio track's transport.
 async fn audio_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
@@ -282,9 +184,6 @@ async fn audio_dispatch_loop(
 			continue;
 		}
 
-		// Lazy track resolution. Audio is frequently SETUP'd late
-		// (after the client has issued its first DESCRIBE → SETUP
-		// pair on video), so this branch fires on real traffic.
 		if track.is_none() {
 			track = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
 		}
@@ -298,18 +197,8 @@ async fn audio_dispatch_loop(
 	}
 }
 
-/// Replay the cached `VideoBurst` on `track`. `Ok(true)` when packets
-/// were sent, `Ok(false)` for an empty `iframe_nals` burst, `Err(())` on
-/// cancellation or a transport error.
-///
-/// Packets carry the camera-side pts captured with the burst so they are
-/// continuous with the live packets that follow; replaying at ts=0 before
-/// a live pts of 60M+ ticks made HA's go2rtc `ffmpeg:` wrap drop the feed.
-///
-/// Only the I-frame NALs are sent. Parameter sets reach the decoder via
-/// SDP `sprop-*`; sending them in-band as single-NAL packets made go2rtc's
-/// `ffmpeg:` re-publish aggregate them into an HEVC AP (type 48) its own
-/// depayloader can't split, crashing its frame.jpeg transcoder.
+/// Keeps the camera's pts: a jump from 0 to the live pts made go2rtc drop the feed. Sends no
+/// parameter sets: go2rtc packed them into an HEVC AP that its own depayloader cannot split.
 async fn replay_burst(
 	burst: &VideoBurst,
 	track: &mut RuntimeTrack,
@@ -365,7 +254,6 @@ mod tests {
 		}
 	}
 
-	/// Everything `run()` needs, with a closed PLAY gate.
 	struct Fixture {
 		tx: broadcast::Sender<Frame>,
 		rx: broadcast::Receiver<Frame>,
@@ -386,8 +274,7 @@ mod tests {
 			}
 		}
 
-		/// Spawn `run()`; returns the sender (keep it alive to hold the
-		/// broadcast open) and the task handle.
+		/// Keep the returned sender alive: dropping it closes the broadcast.
 		fn spawn(self) -> (broadcast::Sender<Frame>, tokio::task::JoinHandle<()>) {
 			let handle = tokio::spawn(run(
 				self.rx,
@@ -414,7 +301,6 @@ mod tests {
 			.unwrap();
 	}
 
-	/// Transport that records every packet it is asked to send.
 	#[derive(Default)]
 	struct Recorder(Mutex<Vec<Vec<u8>>>);
 	#[async_trait::async_trait]
@@ -541,7 +427,6 @@ mod tests {
 		assert!(build_runtime_for_kind(&shared, TrackKind::Audio).is_none());
 	}
 
-	/// Transport that fails every send.
 	struct FailingTransport;
 	#[async_trait::async_trait]
 	impl Transport for FailingTransport {

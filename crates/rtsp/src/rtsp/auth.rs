@@ -1,44 +1,30 @@
-//! RTSP authentication (Basic + Digest).
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use thiserror::Error;
 
 use super::strip_prefix_ignore_case;
 
-/// Errors produced while validating an `Authorization` header.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
-	/// The request did not include an `Authorization` header.
 	#[error("missing Authorization header")]
 	Missing,
-	/// The header could not be parsed (bad base64, bad structure, etc.).
 	#[error("malformed Authorization header")]
 	Malformed,
-	/// The scheme portion of the header is not one we support.
 	#[error("unknown auth scheme")]
 	UnknownScheme,
-	/// The credentials parsed cleanly but did not match any known user.
 	#[error("bad credentials")]
 	BadCredentials,
-	/// The Digest nonce has expired; the client should retry with a fresh one.
 	#[error("stale nonce")]
 	StaleNonce,
 }
 
-/// One user in the credentials store.
 #[derive(Debug, Clone)]
 pub struct UserCred {
-	/// Username the client must present.
 	pub name: String,
-	/// Plaintext password associated with [`UserCred::name`].
 	pub password: String,
 }
 
-/// Verify a `Basic` Authorization header value against a credentials list.
-///
-/// Expects value formatted as `Basic <base64>`. Returns the username on
-/// success.
+/// Returns the user name.
 pub fn verify_basic<'a>(authz: &str, users: &'a [UserCred]) -> Result<&'a str, AuthError> {
 	let rest = strip_prefix_ignore_case(authz, "Basic ").ok_or(AuthError::UnknownScheme)?;
 	let decoded = BASE64
@@ -54,29 +40,23 @@ pub fn verify_basic<'a>(authz: &str, users: &'a [UserCred]) -> Result<&'a str, A
 	Err(AuthError::BadCredentials)
 }
 
-/// Constant-time string equality for secrets, so response timing does not
-/// leak how many leading bytes of a guess were right.
+/// Constant time, so that timing does not show how much of a guess was right.
 fn ct_eq(a: &str, b: &str) -> bool {
 	use subtle::ConstantTimeEq as _;
 	a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-/// Build a Basic challenge header value for a `WWW-Authenticate:` response.
 pub fn build_basic_challenge(realm: &str) -> String {
 	format!("Basic realm=\"{realm}\"")
 }
 
-/// A server-managed nonce with a creation time for staleness checks.
 #[derive(Debug, Clone)]
 pub struct Nonce {
-	/// Hex-encoded random value presented to the client.
 	pub value: String,
-	/// Time at which this nonce was minted.
 	pub created: std::time::Instant,
 }
 
 impl Nonce {
-	/// Mint a fresh nonce from 16 random bytes.
 	pub fn random() -> Self {
 		let bytes: [u8; 16] = rand::random();
 		let value = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -86,17 +66,12 @@ impl Nonce {
 		}
 	}
 
-	/// Return true if this nonce is older than `ttl`.
 	pub fn is_stale(&self, ttl: std::time::Duration) -> bool {
 		self.created.elapsed() >= ttl
 	}
 }
 
-/// Compute the MD5 Digest response per RFC 7616 qop=auth.
-///
-/// `HA1 = MD5(username:realm:password)`
-/// `HA2 = MD5(method:uri)`
-/// `response = MD5(HA1:nonce:nc:cnonce:qop:HA2)`
+/// RFC 7616 with MD5 and `qop=auth`.
 #[allow(clippy::too_many_arguments)]
 pub fn digest_response(
 	username: &str,
@@ -114,11 +89,7 @@ pub fn digest_response(
 	md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}").as_bytes())
 }
 
-/// Compute the MD5 Digest response for a client that sent no `qop`
-/// (RFC 2069 compatibility, RFC 2617 §3.2.2.1). live555-based clients
-/// (VLC, openRTSP) always use this form.
-///
-/// `response = MD5(HA1:nonce:HA2)`
+/// RFC 2069 form, without `qop`. live555 clients (VLC, openRTSP) always use it.
 pub fn digest_response_no_qop(
 	username: &str,
 	realm: &str,
@@ -132,13 +103,11 @@ pub fn digest_response_no_qop(
 	md5_hex(format!("{ha1}:{nonce}:{ha2}").as_bytes())
 }
 
-/// Hex-encode the MD5 digest of `input`.
 fn md5_hex(input: &[u8]) -> String {
 	let digest = md5::compute(input);
 	format!("{digest:x}")
 }
 
-/// Build a Digest challenge header value for a `WWW-Authenticate:` response.
 pub fn build_digest_challenge(realm: &str, nonce: &Nonce, stale: bool) -> String {
 	let stale_str = if stale { ",stale=true" } else { "" };
 	format!(
@@ -147,7 +116,6 @@ pub fn build_digest_challenge(realm: &str, nonce: &Nonce, stale: bool) -> String
 	)
 }
 
-/// Parse a Digest Authorization header into a dictionary of name/value pairs.
 pub fn parse_digest_params(
 	value: &str,
 ) -> Result<std::collections::HashMap<String, String>, AuthError> {
@@ -161,7 +129,6 @@ pub fn parse_digest_params(
 	Ok(map)
 }
 
-/// Split a digest header's key=value list, respecting quoted strings.
 fn split_digest_params(s: &str) -> Vec<String> {
 	let mut out = Vec::new();
 	let mut cur = String::new();
@@ -184,12 +151,7 @@ fn split_digest_params(s: &str) -> Vec<String> {
 	out
 }
 
-/// Extract the path-and-query component of an RTSP URI. Accepts both
-/// the absolute form (`rtsp://host:port/cam/sub?x=1`) and the path-only
-/// form (`/cam/sub?x=1`). The query string is preserved so a client
-/// that signs `/cam?role=admin` cannot replay against `/cam?role=guest`.
-/// Returns the entire input on failure to find a path — defensive
-/// fallback so a malformed URI still produces a stable comparison key.
+/// Path and query. The query stays in, so that a digest for one query is not valid for another.
 pub(crate) fn uri_path(uri: &str) -> &str {
 	if let Some(scheme_end) = uri.find("://") {
 		let after = &uri[scheme_end + 3..];
@@ -202,22 +164,11 @@ pub(crate) fn uri_path(uri: &str) -> &str {
 	}
 }
 
-/// Compare two RTSP URIs for digest-binding equality. Real-world
-/// clients are split between absolute and path-only forms; the path
-/// is the load-bearing component for cross-resource replay defence.
 fn digest_uri_paths_match(a: &str, b: &str) -> bool {
 	uri_path(a) == uri_path(b)
 }
 
-/// Verify a Digest Authorization header.
-///
-/// `request_uri` is the URI from the request line; the function rejects
-/// the digest if the header's embedded `uri=` value differs, defending
-/// against the "replay a digest computed for /cam1 against /cam2" attack.
-/// `nonce_ok` checks both nonce equality and staleness — caller composes
-/// the active-value match with `Nonce::is_stale(ttl)`.
-///
-/// Returns the username on success.
+/// `nonce_ok` must check both the value and the age of the nonce. Returns the user name.
 pub fn verify_digest<'a, F>(
 	authz: &str,
 	method: &str,
@@ -234,7 +185,6 @@ where
 	let nonce = params.get("nonce").ok_or(AuthError::Malformed)?;
 	let uri = params.get("uri").ok_or(AuthError::Malformed)?;
 	let response = params.get("response").ok_or(AuthError::Malformed)?;
-	// We only offer qop="auth"; anything else (auth-int) is unsupported.
 	let qop = params.get("qop").map(String::as_str);
 	if qop.is_some_and(|q| !q.eq_ignore_ascii_case("auth")) {
 		return Err(AuthError::Malformed);
@@ -246,16 +196,8 @@ where
 		return Err(AuthError::StaleNonce);
 	}
 
-	// Bind the digest to the actual request URI — RFC 7616 §3.4 ties HA2
-	// to method:uri, so a client that signed for /cam1 must not be able
-	// to send the same Authorization header against /cam2. We compare the
-	// **path component** (everything after the authority, ignoring query)
-	// because real RTSP clients are split: VLC / ffmpeg sign the absolute
-	// form (`rtsp://host:port/cam`) while many embedded / Android clients
-	// sign the path-only form (`/cam`). A byte-exact comparison would 403
-	// half the deployment matrix. The path is the load-bearing segment of
-	// the cross-resource replay defence — `/cam1` vs `/cam2` differs in
-	// the path regardless of which form either side chose.
+	// The digest covers the URI (RFC 7616 §3.4). Compare path and query only: VLC and ffmpeg sign
+	// the absolute form, many embedded clients only the path.
 	if !digest_uri_paths_match(uri, request_uri) {
 		return Err(AuthError::BadCredentials);
 	}
@@ -386,8 +328,7 @@ mod digest_tests {
 
 	#[test]
 	fn verify_accepts_live555_style_no_qop_digest() {
-		// live555 (VLC, openRTSP) omits qop/nc/cnonce even when the
-		// challenge offers qop="auth". Uppercase hex must also match.
+		// live555 omits `qop`, `nc` and `cnonce` although the challenge offers `qop`.
 		let users = vec![UserCred {
 			name: "alice".into(),
 			password: "wonderland".into(),
@@ -498,10 +439,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_rejects_uri_mismatch() {
-		// RFC 7616 §3.4: HA2 binds method:uri. If the URI in the
-		// `Authorization` header doesn't match the request line, an
-		// attacker could replay a digest computed for /cam1 against
-		// /cam2. Reject before the cryptographic comparison.
 		let users = vec![UserCred {
 			name: "alice".into(),
 			password: "wonderland".into(),
@@ -546,9 +483,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_accepts_path_only_digest_against_absolute_request_uri() {
-		// The interop case: client signed `/cam1`, server saw
-		// `rtsp://host:8554/cam1` on the request line. Both have the
-		// same path component → match.
 		let users = vec![UserCred {
 			name: "alice".into(),
 			password: "wonderland".into(),
@@ -579,7 +513,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_accepts_absolute_digest_against_path_only_request_uri() {
-		// Symmetric case (less common, but RFC-permissible).
 		let users = vec![UserCred {
 			name: "alice".into(),
 			password: "wonderland".into(),
@@ -610,8 +543,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_rejects_path_mismatch_across_forms() {
-		// The replay defence still fires when the paths differ even if
-		// one side is absolute and the other path-only.
 		let users = vec![UserCred {
 			name: "alice".into(),
 			password: "wonderland".into(),
@@ -665,13 +596,9 @@ mod digest_tests {
 		let authz = format!(
 			r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", qop=auth, nc=00000001, cnonce="cn""#
 		);
-		// header uri matches request uri → accept.
 		let got = verify_digest(&authz, method, uri, &users, realm, |n| n == nonce).unwrap();
 		assert_eq!(got, "alice");
 	}
-
-	// Auth-header pathologies — confirm hostile/empty inputs reject
-	// safely without panic.
 
 	fn alice() -> Vec<UserCred> {
 		vec![UserCred {
@@ -690,7 +617,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_basic_rejects_scheme_only() {
-		// "Basic " with no base64 → empty payload → split_once finds no `:` → Malformed
 		assert!(matches!(
 			verify_basic("Basic ", &alice()),
 			Err(AuthError::Malformed)
@@ -699,7 +625,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_basic_rejects_scheme_only_no_space() {
-		// "Basic" without trailing space — strip_prefix_ignore_case("Basic ") fails
 		assert!(matches!(
 			verify_basic("Basic", &alice()),
 			Err(AuthError::UnknownScheme)
@@ -716,8 +641,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_digest_rejects_scheme_only() {
-		// "Digest " with no params → split_once on `=` fails on empty parts
-		// → Malformed (or UnknownScheme, depending on the parser path).
 		let err = verify_digest("Digest ", "OPTIONS", "/", &alice(), "bairelay", |_| true)
 			.expect_err("scheme-only digest must reject");
 		assert!(
@@ -728,11 +651,6 @@ mod digest_tests {
 
 	#[test]
 	fn verify_digest_rejects_concatenated_schemes() {
-		// "Basic <b64> Digest username=..." — strip_prefix matches Basic,
-		// but verify_basic is called in connection.rs only when the
-		// header starts with `basic ` (case-insensitive). At the auth.rs
-		// boundary, verify_digest sees a string starting with `Basic`
-		// and reports UnknownScheme. Either way: no panic, reject.
 		let mixed = r#"Basic YWxpY2U6d29uZGVybGFuZA== Digest username="alice""#;
 		assert!(matches!(
 			verify_digest(mixed, "OPTIONS", "/", &alice(), "bairelay", |_| true),
@@ -742,14 +660,10 @@ mod digest_tests {
 
 	#[test]
 	fn verify_digest_rejects_huge_username_without_panic() {
-		// 16 KiB username inside the digest header. Must parse to a
-		// well-formed map (or reject at the param parser) — never panic.
 		let big = "a".repeat(16 * 1024);
 		let authz = format!(
 			r#"Digest username="{big}", realm="bairelay", nonce="n", uri="/", response="x", qop=auth, nc=00000001, cnonce="c""#
 		);
-		// Either Malformed or BadCredentials is acceptable. The
-		// safety property is "no panic, no infinite loop, returns Err".
 		let err = verify_digest(&authz, "OPTIONS", "/", &alice(), "bairelay", |_| true)
 			.expect_err("must reject");
 		assert!(
@@ -760,24 +674,18 @@ mod digest_tests {
 
 	#[test]
 	fn parse_digest_params_rejects_no_equals_pair() {
-		// `Digest foo` — no `=` in the value list → Malformed.
 		let r = parse_digest_params("Digest foo");
 		assert_eq!(r.err(), Some(AuthError::Malformed));
 	}
 
 	#[test]
 	fn parse_digest_params_handles_empty_quoted_value() {
-		// `Digest username=""` — empty quoted value parses cleanly.
 		let r = parse_digest_params(r#"Digest username="""#).unwrap();
 		assert_eq!(r.get("username").map(String::as_str), Some(""));
 	}
 
 	#[test]
 	fn nonce_is_stale_after_ttl() {
-		// Mint a nonce with a creation time well in the past. The
-		// closure-driven staleness path in `verify_digest` translates
-		// `nonce_ok = false` into `StaleNonce`; the wiring in the
-		// connection layer composes that with `Nonce::is_stale(ttl)`.
 		let stale = Nonce {
 			value: "old".into(),
 			created: std::time::Instant::now()

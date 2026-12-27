@@ -1,19 +1,5 @@
-//! IMA/DVI ADPCM decoder and encoder per IMA Digital Audio specification.
-//!
-//! Reolink cameras emit (and accept for talk) ADPCM in blocks with a
-//! 4-byte predictor header:
-//! - 2 bytes little-endian signed i16: initial predictor
-//! - 1 byte: initial step index (0–88)
-//! - 1 byte: reserved (0)
-//!
-//! Followed by packed 4-bit nibbles. A block of `n` bytes carries
-//! `2 * (n - 4) + 1` samples. The camera sends the high nibble first,
-//! while talk audio goes out low nibble first.
-//!
-//! [`encode_dvi4`] writes the layout of GStreamer
-//! `adpcmenc layout=dvi blockalign=<n>`, which the neolink talk client
-//! used: the predictor restarts from the raw header sample at each
-//! block, and the step index carries over from the previous block.
+//! A block is a predictor (i16 LE), a step index, a zero byte, then nibbles. The camera sends the
+//! high nibble first; talk audio goes out low nibble first.
 
 const STEP_TABLE: [i32; 89] = [
 	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -25,26 +11,12 @@ const STEP_TABLE: [i32; 89] = [
 
 const INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
-/// IMA ADPCM decoder.
-///
-/// Holds the running `predictor` sample and `step_index` across nibble
-/// calls within a single block. [`decode_block`] reseeds both fields
-/// from the 4-byte block header on entry, so the across-block state is
-/// not load-bearing — the production call site at
-/// `src/stream_source.rs::handle_adpcm` constructs a fresh decoder per
-/// packet. [`decode_nibble`] is exposed for incremental decoding within
-/// a block; callers wanting cross-block continuity must avoid
-/// [`decode_block`] (which always resets) and feed nibbles directly.
-///
-/// [`decode_block`]: AdpcmDecoder::decode_block
-/// [`decode_nibble`]: AdpcmDecoder::decode_nibble
 pub struct AdpcmDecoder {
 	predictor: i32,
 	step_index: i32,
 }
 
 impl AdpcmDecoder {
-	/// Create a fresh decoder with zeroed predictor and step index.
 	pub fn new() -> Self {
 		Self {
 			predictor: 0,
@@ -52,31 +24,20 @@ impl AdpcmDecoder {
 		}
 	}
 
-	/// Decode a whole block (4-byte header + ≥ 1 data byte) to PCM16.
-	///
-	/// Returns one PCM16 sample per nibble, plus the initial predictor sample
-	/// from the header (IMA convention: first sample is the header predictor).
+	/// One sample from the header, then two per byte.
 	pub fn decode_block(&mut self, block: &[u8]) -> Result<Vec<i16>, AdpcmError> {
 		let mut out = Vec::new();
 		self.decode_block_into(block, &mut out)?;
 		Ok(out)
 	}
 
-	/// Like [`decode_block`] but writes into a caller-owned `Vec` so a
-	/// reused buffer skips per-packet allocation. Clears `out` on entry,
-	/// reserves enough capacity for the full output, and grows it
-	/// in-place. Returns `Err` without touching `out` only if the header
-	/// validation fails.
-	///
-	/// [`decode_block`]: AdpcmDecoder::decode_block
+	/// Replaces the content of `out`, or leaves it untouched on an error.
 	pub fn decode_block_into(
 		&mut self,
 		block: &[u8],
 		out: &mut Vec<i16>,
 	) -> Result<(), AdpcmError> {
-		// 4 header bytes + at least 1 data byte. A header-only block
-		// would yield a single-sample output of the predictor, which is
-		// valid IMA but useless on the wire and just churns the pipeline.
+		// A header alone would give one useless sample.
 		if block.len() < 5 {
 			return Err(AdpcmError::TooShort);
 		}
@@ -85,7 +46,6 @@ impl AdpcmDecoder {
 		if !(0..=88).contains(&self.step_index) {
 			return Err(AdpcmError::InvalidStepIndex(block[2]));
 		}
-		// Reserved byte block[3] ignored.
 
 		let data = &block[4..];
 		out.clear();
@@ -101,11 +61,6 @@ impl AdpcmDecoder {
 		Ok(())
 	}
 
-	/// Decode a single nibble incrementally, updating internal state.
-	///
-	/// Only the low 4 bits of `nibble` are used; the upper bits are
-	/// masked off to match the IMA wire format and keep
-	/// `INDEX_TABLE[nibble as usize]` in bounds.
 	pub fn decode_nibble(&mut self, nibble: u8) -> i16 {
 		let nibble = nibble & 0x0F;
 		let step = STEP_TABLE[self.step_index as usize];
@@ -134,11 +89,6 @@ impl AdpcmDecoder {
 		self.predictor as i16
 	}
 
-	/// Reset decoder state (use on desync recovery). Test-only —
-	/// production decoders are constructed fresh per packet (see
-	/// `src/stream_source.rs::handle_adpcm`), so reset isn't invoked
-	/// outside the test suite. Promote to `pub(crate)` if a future
-	/// caller wants in-place reuse.
 	#[cfg(test)]
 	pub(crate) fn reset(&mut self) {
 		self.predictor = 0;
@@ -152,17 +102,13 @@ impl Default for AdpcmDecoder {
 	}
 }
 
-/// Size of the mono block header in bytes.
 pub const BLOCK_HEADER_LEN: usize = 4;
 
-/// Number of PCM samples one mono block of `block_align` bytes carries:
-/// the header sample plus two per data byte.
 pub fn samples_per_block(block_align: usize) -> usize {
 	(block_align - BLOCK_HEADER_LEN) * 2 + 1
 }
 
-/// Encode one sample to a 4-bit code, then advance `dec` with that code
-/// exactly as a decoder will, so encoder and decoder stay in step.
+/// Also advances `dec` exactly as the receiving decoder will.
 fn encode_sample(dec: &mut AdpcmDecoder, sample: i16) -> u8 {
 	let step = STEP_TABLE[dec.step_index as usize];
 	let mut diff = i32::from(sample) - dec.predictor;
@@ -185,14 +131,8 @@ fn encode_sample(dec: &mut AdpcmDecoder, sample: i16) -> u8 {
 	code
 }
 
-/// Encode mono 16-bit PCM into DVI4 IMA ADPCM blocks of `block_align`
-/// bytes each. The last block is padded with silence, so the output
-/// length is always a multiple of `block_align`. Empty input gives an
-/// empty output.
-///
-/// # Panics
-///
-/// Panics if `block_align` is not larger than the 4-byte header.
+/// Layout of GStreamer `adpcmenc layout=dvi`: every block restarts from the raw sample, and the
+/// step index carries over. The last block is padded with silence.
 pub fn encode_dvi4(pcm: &[i16], block_align: usize) -> Vec<u8> {
 	assert!(
 		block_align > BLOCK_HEADER_LEN,
@@ -228,13 +168,11 @@ pub fn encode_dvi4(pcm: &[i16], block_align: usize) -> Vec<u8> {
 	out
 }
 
-/// Errors returned by [`AdpcmDecoder::decode_block`].
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum AdpcmError {
-	/// Block is shorter than the mandatory 4-byte header.
+	/// No data behind the 4-byte header.
 	#[error("block too short: must be at least 4 header bytes")]
 	TooShort,
-	/// Header step index is outside the valid 0..=88 range.
 	#[error("invalid step index {0}; must be 0..=88")]
 	InvalidStepIndex(u8),
 }
@@ -246,8 +184,6 @@ mod tests {
 	#[test]
 	fn single_nibble_zero_is_silence_ish() {
 		let mut d = AdpcmDecoder::new();
-		// Starting predictor=0, step_index=0, step=7
-		// Nibble 0: diff = 7>>3=0, no additions. Predictor stays 0.
 		assert_eq!(d.decode_nibble(0), 0);
 	}
 
@@ -265,8 +201,6 @@ mod tests {
 	fn rejects_short_block() {
 		let mut d = AdpcmDecoder::new();
 		assert_eq!(d.decode_block(&[0, 0, 0]), Err(AdpcmError::TooShort));
-		// Header-only (4 bytes, no data) is also rejected — would
-		// otherwise yield a single-sample useless block.
 		assert_eq!(d.decode_block(&[0, 0, 0, 0]), Err(AdpcmError::TooShort));
 	}
 
@@ -283,7 +217,6 @@ mod tests {
 	fn step_index_clamps_at_88() {
 		let mut d = AdpcmDecoder::new();
 		d.step_index = 88;
-		// Nibble 7 adds +8 to index, should clamp to 88
 		d.decode_nibble(7);
 		assert_eq!(d.step_index, 88);
 	}
@@ -292,27 +225,21 @@ mod tests {
 	fn step_index_floors_at_zero() {
 		let mut d = AdpcmDecoder::new();
 		d.step_index = 0;
-		// Nibble 0 adds -1 to index, should floor at 0
 		d.decode_nibble(0);
 		assert_eq!(d.step_index, 0);
 	}
 
 	#[test]
 	fn known_sequence_matches_reference() {
-		// A short ramp-up sequence that a reference IMA decoder also produces.
-		// Block: predictor=0, step_index=0; nibbles: 4, 4, 4 → three ascending samples.
 		let block = &[0, 0, 0, 0, 0x44, 0x40]; // nibbles 4, 4, 4, 0
 		let mut d = AdpcmDecoder::new();
 		let samples = d.decode_block(block).unwrap();
-		// First sample is predictor=0, then three rising, then one more.
 		assert_eq!(samples[0], 0);
 		assert!(samples[1] > 0);
 		assert!(samples[2] > samples[1]);
 		assert!(samples[3] > samples[2]);
 	}
 
-	/// Two consecutive blocks captured from a camera: decoding the first
-	/// must end on the predictor and step index in the second's header.
 	#[test]
 	fn camera_block_decodes_to_the_next_block_header() {
 		let raw = include_bytes!("../../../core/src/bcmedia/samples/adpcm_0.raw");
@@ -325,13 +252,10 @@ mod tests {
 
 	#[test]
 	fn negative_nibble_decreases_predictor() {
-		// The high (sign) bit of a nibble inverts the diff direction.
-		// Start with a non-zero predictor so the decrease is observable.
 		let mut d = AdpcmDecoder::new();
 		d.predictor = 1000;
 		d.step_index = 10;
 		let before = d.predictor;
-		// Nibble 0x0C = sign set + magnitude 4 → predictor -= (step + step>>3)
 		d.decode_nibble(0x0C);
 		assert!(
 			d.predictor < before,
@@ -364,10 +288,8 @@ mod tests {
 		let mut buf = vec![999i16, 999, 999, 999, 999];
 		let mut d = AdpcmDecoder::new();
 		d.decode_block_into(block, &mut buf).unwrap();
-		// Old contents replaced; first sample is the header predictor.
 		assert_eq!(buf[0], 16);
 		assert_eq!(buf.len(), 5);
-		// Reusing the same buffer with a new header overwrites cleanly.
 		let block2 = &[0x20, 0x00, 7, 0, 0x00];
 		d.decode_block_into(block2, &mut buf).unwrap();
 		assert_eq!(buf[0], 32);
@@ -403,9 +325,6 @@ mod tests {
 
 	#[test]
 	fn encode_first_code_is_low_nibble() {
-		// Header sample 0, then a large positive step, then back to 0:
-		// the low nibble holds the max positive code, the high nibble a
-		// negative one.
 		let ba = 8; // 4 header bytes + 4 data bytes = 9 samples
 		let mut pcm = vec![0i16; samples_per_block(ba)];
 		pcm[1] = 30000;
@@ -415,10 +334,6 @@ mod tests {
 		assert_eq!((enc[4] >> 4) & 8, 8);
 	}
 
-	/// Encode a sine, decode it block by block with the production
-	/// decoder: each header holds the raw first sample and the step
-	/// index the previous block ended on, the padded tail decodes to
-	/// near silence, and the signal survives with a small error.
 	#[test]
 	fn encode_round_trips_through_decoder() {
 		let ba = 516;
@@ -470,10 +385,6 @@ mod tests {
 		let _ = encode_dvi4(&[0; 4], 4);
 	}
 
-	// Property tests: decode_block must reject any block that fails
-	// the size / step-index validation, and never panic on arbitrary
-	// input. decode_nibble's contract is "any 4-bit value yields an
-	// i16 sample without panicking".
 	use proptest::prelude::*;
 
 	proptest! {
@@ -482,14 +393,6 @@ mod tests {
 			..ProptestConfig::default()
 		})]
 
-		/// `decode_block` must:
-		/// - never panic on arbitrary bytes (truncated, malformed step);
-		/// - on `Ok`, produce exactly `1 + 2 * (block.len() - 4)` samples
-		///   (header predictor + two nibbles per data byte);
-		/// - on `Ok`, every output sample stays inside `i16` range
-		///   (trivially true since the return type is `i16`, but the
-		///   property pins down the predictor-clamp invariant);
-		/// - be deterministic for a given input.
 		#[test]
 		fn decode_block_property_invariants(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
 			let mut d = AdpcmDecoder::new();
@@ -497,15 +400,11 @@ mod tests {
 			if let Ok(samples) = &result {
 				prop_assert_eq!(samples.len(), 1 + 2 * (bytes.len() - 4));
 			}
-			// Determinism: a second decoder must produce the same output.
 			let mut d2 = AdpcmDecoder::new();
 			let result2 = d2.decode_block(&bytes);
 			prop_assert_eq!(result, result2);
 		}
 
-		/// `decode_nibble` must accept the full 0..=255 byte range
-		/// without panicking; the function masks to 4 bits internally so
-		/// `INDEX_TABLE` and `STEP_TABLE` reads stay in bounds.
 		#[test]
 		fn decode_nibble_accepts_full_byte_range(byte in any::<u8>()) {
 			let mut d = AdpcmDecoder::new();

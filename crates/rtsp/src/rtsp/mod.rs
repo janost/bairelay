@@ -1,13 +1,10 @@
-//! RTSP protocol layer: message handling, auth, transport, and session IDs.
-
 pub mod auth;
 pub mod message;
 pub mod session;
 pub mod transport;
 
-/// ASCII case-insensitive `str::strip_prefix`. Header values are
-/// attacker-controlled, so a multibyte char straddling `prefix.len()`
-/// must yield `None`, never a slice panic.
+/// Header values come from the client: a multibyte character across `prefix.len()` must give
+/// `None`, not a slice panic.
 pub(crate) fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 	s.get(..prefix.len())
 		.is_some_and(|p| p.eq_ignore_ascii_case(prefix))

@@ -1,8 +1,3 @@
-//! RTSP 1.0 message parsing and response construction.
-//!
-//! Thin layer over `rtsp-types`. We only parse methods we support;
-//! everything else maps to 501 Not Implemented in the server layer.
-
 use std::convert::TryFrom;
 
 use rtsp_types::{
@@ -10,53 +5,30 @@ use rtsp_types::{
 };
 use thiserror::Error;
 
-/// Errors that can occur while decoding an incoming RTSP request.
 #[derive(Debug, Error)]
 pub enum MessageError {
-	/// The bytes could not be parsed as an RTSP request, or were a
-	/// response/data message rather than a request.
 	#[error("malformed RTSP message")]
 	Malformed,
-	/// The request used a method we do not accept (e.g. `RECORD`). Carries
-	/// the parsed `CSeq` so the server can answer `501` and keep the
-	/// connection open.
+	/// Carries the `CSeq`, so that the server can answer `501` and keep the connection.
 	#[error("unsupported method: {method}")]
-	UnsupportedMethod {
-		/// Method token as sent by the client.
-		method: String,
-		/// The request's `CSeq`.
-		cseq: u32,
-	},
-	/// The mandatory `CSeq` header was absent or not a valid integer.
+	UnsupportedMethod { method: String, cseq: u32 },
 	#[error("missing CSeq header")]
 	MissingCSeq,
 }
 
-/// RTSP methods the server accepts. Anything else maps to `501 Not Implemented`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspMethod {
-	/// `OPTIONS` — advertise supported methods.
 	Options,
-	/// `DESCRIBE` — request an SDP description.
 	Describe,
-	/// `SETUP` — configure a single media stream transport.
 	Setup,
-	/// `PLAY` — start delivering media.
 	Play,
-	/// `TEARDOWN` — stop delivery and release the session.
 	Teardown,
-	/// `PAUSE` — temporarily halt delivery.
 	Pause,
-	/// `GET_PARAMETER` — keepalive / parameter query.
 	GetParameter,
-	/// `SET_PARAMETER` — some clients send it with an empty body as a
-	/// keepalive.
 	SetParameter,
 }
 
 impl RtspMethod {
-	/// Convert from a `rtsp-types` [`Method`]. Returns `None` for methods we
-	/// do not implement.
 	pub fn from_rtsp_types(m: &Method) -> Option<Self> {
 		Some(match m {
 			Method::Options => RtspMethod::Options,
@@ -71,7 +43,6 @@ impl RtspMethod {
 		})
 	}
 
-	/// Uppercase wire representation, e.g. `OPTIONS`.
 	pub fn as_str(self) -> &'static str {
 		match self {
 			RtspMethod::Options => "OPTIONS",
@@ -86,35 +57,21 @@ impl RtspMethod {
 	}
 }
 
-/// Parsed RTSP request, reduced to the fields the server acts on.
 #[derive(Debug, Clone)]
 pub struct ParsedRequest {
-	/// The accepted method.
 	pub method: RtspMethod,
-	/// Full request-URI as a string.
 	pub uri: String,
-	/// `CSeq` value — required on every request.
 	pub cseq: u32,
-	/// `Session` header, with any `;timeout=N` suffix stripped.
+	/// Without the `;timeout=N` suffix.
 	pub session: Option<String>,
-	/// `Authorization` header, unparsed.
 	pub authorization: Option<String>,
-	/// `User-Agent` header, unparsed.
 	pub user_agent: Option<String>,
-	/// `Transport` header, unparsed. Further parsed by
-	/// [`crate::rtsp::transport`].
 	pub transport: Option<String>,
-	/// `Range` header, unparsed.
 	pub range: Option<String>,
-	/// Whether the request carried a non-empty body.
 	pub has_body: bool,
 }
 
-/// Parse a buffer containing exactly one RTSP request.
-///
-/// Returns an error if the message is malformed, is not a request, lacks
-/// a valid `CSeq` header, or uses an unsupported method (checked after
-/// `CSeq`, so the error can carry it).
+/// `buf` must hold exactly one request.
 pub fn parse_request(buf: &[u8]) -> Result<ParsedRequest, MessageError> {
 	let (msg, _) = Message::<Vec<u8>>::parse(buf).map_err(|_| MessageError::Malformed)?;
 	let req: Request<Vec<u8>> = match msg {
@@ -149,10 +106,8 @@ pub fn parse_request(buf: &[u8]) -> Result<ParsedRequest, MessageError> {
 		method,
 		uri,
 		cseq,
-		session: header_str("Session").map(|s| {
-			// Session header may carry a `;timeout=N` suffix; strip it.
-			s.split(';').next().unwrap_or(&s).trim().to_string()
-		}),
+		session: header_str("Session")
+			.map(|s| s.split(';').next().unwrap_or(&s).trim().to_string()),
 		authorization: header_str("Authorization"),
 		user_agent: header_str("User-Agent"),
 		transport: header_str("Transport"),
@@ -161,12 +116,7 @@ pub fn parse_request(buf: &[u8]) -> Result<ParsedRequest, MessageError> {
 	})
 }
 
-/// Build a minimal RTSP response.
-///
-/// The `CSeq` and `Server` headers are always populated. Any caller-provided
-/// `extra_headers` are appended verbatim. When `body` is `Some` the
-/// `rtsp-types` builder automatically emits a `Content-Length` header
-/// matching the body length.
+/// `CSeq` and `Server` are always set, and a `body` also sets `Content-Length`.
 pub fn build_response(
 	status: StatusCode,
 	cseq: u32,
@@ -259,7 +209,6 @@ mod tests {
 
 	#[test]
 	fn from_rtsp_types_covers_every_supported_method() {
-		// Every supported method must round-trip through `from_rtsp_types`.
 		assert_eq!(
 			RtspMethod::from_rtsp_types(&Method::Options),
 			Some(RtspMethod::Options)
@@ -292,7 +241,6 @@ mod tests {
 
 	#[test]
 	fn from_rtsp_types_rejects_unsupported_method() {
-		// Methods we don't handle (e.g. RECORD, ANNOUNCE) must return None.
 		assert_eq!(RtspMethod::from_rtsp_types(&Method::Record), None);
 		assert_eq!(RtspMethod::from_rtsp_types(&Method::Announce), None);
 	}
@@ -315,8 +263,6 @@ mod tests {
 
 	#[test]
 	fn non_request_message_is_malformed() {
-		// A raw RTSP *response* is a valid parse but not a request — the
-		// parser must reject it with Malformed.
 		let raw = b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
 		assert!(matches!(parse_request(raw), Err(MessageError::Malformed)));
 	}

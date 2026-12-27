@@ -1,11 +1,3 @@
-//! Integration-test harness for RTSP server.
-//!
-//! Tasks 28-32 add actual tests on top of this scaffolding.
-//! Task 27 provides:
-//! - `MockProvider` (implements `StreamProvider`)
-//! - `spawn_server_with` helper
-//! - Synthetic NAL + SdpParams generators
-
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,28 +27,21 @@ impl Drop for Guard {
 	}
 }
 
-/// Test provider that emits whatever frames the test pushes into `frames_tx`.
 pub struct MockProvider {
 	pub frames_tx: broadcast::Sender<Frame>,
 	pub guard_drops: Arc<AtomicU32>,
 	pub last_frame: Arc<LastFrameBuffer>,
 	pub sdp_params: SdpParams,
-	/// Camera names recognised by the mock.
 	known_cameras: HashSet<String>,
-	/// (camera, kind) combos that should fail subscribe with Unavailable —
-	/// for Task 32 extern fallback.
+	/// Subscribing to these fails with `Unavailable`.
 	unavailable: HashSet<(String, StreamKind)>,
 }
 
 impl MockProvider {
-	/// Build a provider that knows about the given camera names. No
-	/// (camera, kind) combos are marked unavailable.
 	pub fn new(cameras: &[&str]) -> Arc<Self> {
 		Self::build(cameras, &[])
 	}
 
-	/// Build a provider that knows about `cameras` and rejects any
-	/// `(camera, kind)` listed in `unavailable` with [`StreamError::Unavailable`].
 	pub fn with_unavailable(cameras: &[&str], unavailable: &[(&str, StreamKind)]) -> Arc<Self> {
 		Self::build(cameras, unavailable)
 	}
@@ -103,18 +88,7 @@ impl StreamProvider for MockProvider {
 	}
 }
 
-/// Spawn the server on a free loopback port; return `(addr, cancel)`.
-///
-/// The returned cancel token stops the server. Tests should call
-/// `cancel.cancel()` at end.
-///
-/// The listener is bound once with `127.0.0.1:0` to claim a free port,
-/// then dropped and rebound inside `RtspServer::serve`. The `0`-to-real
-/// port handshake is race-prone on loaded CI (another process can grab
-/// the port between our drop and the server's rebind, and the server
-/// task doesn't signal readiness back up). We mitigate by polling a TCP
-/// connect against the picked address with a short timeout and retrying
-/// on a fresh port if the server isn't reachable, up to 5 attempts.
+/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
 pub async fn spawn_server_with(
 	provider: Arc<dyn StreamProvider>,
 	users: Vec<UserCred>,
@@ -142,8 +116,6 @@ pub async fn spawn_server_with(
 			let _ = RtspServer::serve(config, provider_for_server, cancel_for_server).await;
 		});
 
-		// Poll until we can actually TCP-connect; that proves the server
-		// bound successfully.
 		let mut ready = false;
 		for _ in 0..READY_POLLS {
 			tokio::time::sleep(READY_POLL_INTERVAL).await;
@@ -156,9 +128,6 @@ pub async fn spawn_server_with(
 			return (addr, cancel);
 		}
 
-		// Port wasn't reachable — someone else likely grabbed it. Cancel
-		// the spawned server, join it so it doesn't leak, then try a new
-		// port on the next iteration.
 		cancel.cancel();
 		let _ = server_task.await;
 		eprintln!("spawn_server_with: attempt {attempt} could not reach {addr}, retrying");
@@ -166,8 +135,7 @@ pub async fn spawn_server_with(
 	panic!("spawn_server_with failed after {MAX_ATTEMPTS} attempts");
 }
 
-/// Synthetic H.264 burst: `(SPS, PPS, IDR)` — structurally valid NAL bytes,
-/// not real-decodable.
+/// (SPS, PPS, IDR): valid NAL headers, no decodable picture.
 pub fn h264_iframe_burst() -> (Bytes, Bytes, Bytes) {
 	let sps = Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F, 0xAC, 0x34, 0xCA, 0x00, 0x00]);
 	let pps = Bytes::from_static(&[0x68, 0xCE, 0x3C, 0x80]);
@@ -177,7 +145,6 @@ pub fn h264_iframe_burst() -> (Bytes, Bytes, Bytes) {
 	(sps, pps, idr)
 }
 
-/// SDP parameters suitable for the mock — video H.264, no audio.
 pub fn sample_sdp_params() -> SdpParams {
 	let (sps, pps, _idr) = h264_iframe_burst();
 	SdpParams {
@@ -196,7 +163,6 @@ pub fn sample_sdp_params() -> SdpParams {
 	}
 }
 
-/// A `Frame::Video` containing `(SPS, PPS, IDR)` as one access unit — for tests.
 pub fn keyframe_access_unit(pts_90khz: u32) -> Frame {
 	let (sps, pps, idr) = h264_iframe_burst();
 	Frame::Video {
@@ -208,17 +174,11 @@ pub fn keyframe_access_unit(pts_90khz: u32) -> Frame {
 	}
 }
 
-// ----------------------------------------------------------------------------
-// Raw-bytes RTSP client helpers used by the integration tests.
-// ----------------------------------------------------------------------------
-
-/// Write an entire RTSP request to `stream`.
 async fn write_request(stream: &mut TcpStream, req: &[u8]) {
 	stream.write_all(req).await.unwrap();
 	stream.flush().await.unwrap();
 }
 
-/// Parsed RTSP response from [`read_rtsp_response`].
 #[derive(Debug)]
 struct RtspResponse {
 	status: u16,
@@ -227,15 +187,12 @@ struct RtspResponse {
 	body: Vec<u8>,
 }
 
-/// Read a single RTSP response from `stream`, transparently skipping any
-/// TCP-interleaved RTP/RTCP frames (`$ ch len payload`) that appear before
-/// the response status line.
+/// Skips interleaved frames that arrive before the response.
 async fn read_rtsp_response(stream: &mut TcpStream) -> RtspResponse {
 	let mut buf: Vec<u8> = Vec::new();
 	let mut tmp = [0u8; 4096];
 
 	loop {
-		// Strip any leading interleaved frames first.
 		while !buf.is_empty() && buf[0] == 0x24 {
 			if buf.len() < 4 {
 				let n = stream.read(&mut tmp).await.unwrap();
@@ -281,9 +238,7 @@ async fn read_rtsp_response(stream: &mut TcpStream) -> RtspResponse {
 					if key == "content-length" {
 						content_length = value.parse().unwrap_or(0);
 					}
-					// Multiple WWW-Authenticate headers are allowed; keep the
-					// first (Digest) since that's what these tests use. A more
-					// general client would fold values into a list.
+					// The first `WWW-Authenticate` is the Digest one, which these tests use.
 					headers.entry(key).or_insert(value);
 				}
 			}
@@ -314,24 +269,17 @@ async fn read_rtsp_response(stream: &mut TcpStream) -> RtspResponse {
 	}
 }
 
-/// Extract the bare session ID from a `Session: SID;timeout=30` header.
 fn session_id_from(headers: &std::collections::HashMap<String, String>) -> String {
 	let raw = headers.get("session").expect("missing Session header");
 	raw.split(';').next().unwrap().trim().to_string()
 }
 
-// This task is harness-only; Tasks 28–32 add real `#[tokio::test]` functions.
-// Add a trivial test here so `cargo test` still runs this test binary.
 #[tokio::test]
 async fn harness_compiles() {
 	let provider = MockProvider::new(&["cam1"]);
 	let (_addr, cancel) = spawn_server_with(provider, vec![]).await;
 	cancel.cancel();
 }
-
-// ----------------------------------------------------------------------------
-// Task 28 — full OPTIONS/DESCRIBE/SETUP/PLAY/TEARDOWN round-trip over TCP.
-// ----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn round_trip_tcp_interleaved() {
@@ -341,7 +289,6 @@ async fn round_trip_tcp_interleaved() {
 
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 
-	// 1) OPTIONS
 	let req = format!("OPTIONS rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;
@@ -357,7 +304,6 @@ async fn round_trip_tcp_interleaved() {
 		);
 	}
 
-	// 2) DESCRIBE
 	let req = format!(
 		"DESCRIBE rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\n\r\n",
 	);
@@ -371,7 +317,6 @@ async fn round_trip_tcp_interleaved() {
 	);
 	assert!(body.contains("m=video"), "SDP body should contain m=video");
 
-	// 3) SETUP
 	let req = format!(
 		"SETUP rtsp://{addr}/cam1/trackID=0 RTSP/1.0\r\n\
 		 CSeq: 3\r\n\
@@ -383,13 +328,11 @@ async fn round_trip_tcp_interleaved() {
 	let session = session_id_from(&resp.headers);
 	assert!(!session.is_empty(), "Session ID should be non-empty");
 
-	// 4) PLAY
 	let req = format!("PLAY rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 4\r\nSession: {session}\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;
 	assert_eq!(resp.status, 200, "PLAY should return 200");
 
-	// 5) TEARDOWN
 	let req =
 		format!("TEARDOWN rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
@@ -398,7 +341,7 @@ async fn round_trip_tcp_interleaved() {
 
 	drop(stream);
 	cancel.cancel();
-	// Allow the connection task to wind down so its `clear()` runs.
+	// Let the connection task end and drop its guard.
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
 	assert!(
@@ -407,11 +350,6 @@ async fn round_trip_tcp_interleaved() {
 	);
 }
 
-// ----------------------------------------------------------------------------
-// Task 29 — UDP transport end-to-end: SETUP/PLAY over RTP/AVP, observe a
-// packet arrive on the client RTP socket, then TEARDOWN.
-// ----------------------------------------------------------------------------
-
 #[tokio::test]
 async fn udp_transport_end_to_end() {
 	let provider = MockProvider::new(&["cam1"]);
@@ -419,7 +357,6 @@ async fn udp_transport_end_to_end() {
 	let guard_drops = Arc::clone(&provider.guard_drops);
 	let (addr, cancel) = spawn_server_with(provider, vec![]).await;
 
-	// Bind two client UDP sockets — RTP / RTCP — on loopback.
 	let client_rtp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let client_rtcp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 	let client_rtp_port = client_rtp.local_addr().unwrap().port();
@@ -427,7 +364,6 @@ async fn udp_transport_end_to_end() {
 
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 
-	// SETUP — UDP unicast, with the actual client ports we bound.
 	let req = format!(
 		"SETUP rtsp://{addr}/cam1/trackID=0 RTSP/1.0\r\n\
 		 CSeq: 1\r\n\
@@ -456,14 +392,12 @@ async fn udp_transport_end_to_end() {
 
 	let session = session_id_from(&resp.headers);
 
-	// PLAY.
 	let req = format!("PLAY rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: {session}\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;
 	assert_eq!(resp.status, 200, "PLAY should return 200");
 
-	// Push a keyframe; expect at least one RTP packet on the client RTP port.
-	// Allow a beat for the session task to actually attach to the broadcast.
+	// Let the session task attach to the broadcast.
 	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	let _ = frames_tx.send(keyframe_access_unit(9000));
 
@@ -481,7 +415,6 @@ async fn udp_transport_end_to_end() {
 		"RTP packet too small: {n} bytes (must include 12-byte header)"
 	);
 
-	// TEARDOWN.
 	let req =
 		format!("TEARDOWN rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session}\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
@@ -490,11 +423,10 @@ async fn udp_transport_end_to_end() {
 
 	drop(stream);
 	cancel.cancel();
-	// Allow the connection task's `clear()` to run.
+	// Let the connection task end and drop its guard.
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-	// Silence the unused-binding warning for client_rtcp — we hold it open so
-	// the port stays reserved during the test.
+	// Held until here, so that the port stays reserved.
 	drop(client_rtcp);
 
 	assert!(
@@ -503,14 +435,6 @@ async fn udp_transport_end_to_end() {
 	);
 }
 
-// ----------------------------------------------------------------------------
-// Task 30 — release guards on TCP disconnect and on session keepalive
-// expiry. The keepalive case is gated behind `#[ignore]` because it has to
-// wait out the >30s sweep window.
-// ----------------------------------------------------------------------------
-
-/// Drive an RTSP session up to PLAY (TCP-interleaved) and return the live
-/// stream + session id so the caller can decide how to terminate it.
 async fn setup_and_play_tcp(addr: SocketAddr) -> (TcpStream, String) {
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 	let req = format!(
@@ -537,12 +461,8 @@ async fn tcp_disconnect_releases_guard() {
 
 	let (stream, _session) = setup_and_play_tcp(addr).await;
 
-	// Drop the TCP socket — this is a hard disconnect; the server's read
-	// loop should observe EOF and call `sessions.clear()`, dropping the
-	// guard.
 	drop(stream);
 
-	// Poll up to ~1s for the guard drop to register.
 	let mut observed = 0;
 	for _ in 0..10 {
 		observed = guard_drops.load(Ordering::SeqCst);
@@ -567,8 +487,7 @@ async fn session_timeout_releases_guard() {
 
 	let (_stream, _session) = setup_and_play_tcp(addr).await;
 
-	// Wait out the 30s idle window plus a bit of slack for the 5s sweep tick
-	// to fire and the cancellation to propagate.
+	// 30 s idle limit plus one 5 s sweep.
 	tokio::time::sleep(std::time::Duration::from_secs(36)).await;
 
 	let observed = guard_drops.load(Ordering::SeqCst);
@@ -579,21 +498,11 @@ async fn session_timeout_releases_guard() {
 	);
 }
 
-// ----------------------------------------------------------------------------
-// Task 31 — Digest authentication: 401 challenge → success with correct
-// response → rejection with a wrong password.
-// ----------------------------------------------------------------------------
-
-/// Hex-encoded MD5 of `input` — matches the server's internal helper.
 fn md5_hex(input: &str) -> String {
 	let digest = md5::compute(input.as_bytes());
 	format!("{digest:x}")
 }
 
-/// Pull a single quoted-or-bare value out of a digest challenge string.
-///
-/// Handles both `key="value"` and `key=value` forms. Returns `None` when
-/// `key=` is absent.
 fn pick_digest_param(challenge: &str, key: &str) -> Option<String> {
 	let needle = format!("{key}=");
 	let start = challenge.find(&needle)? + needle.len();
@@ -618,12 +527,9 @@ async fn digest_auth_flow() {
 
 	let uri = format!("rtsp://{addr}/cam1");
 
-	// The server's nonce is per-connection (see `ConnectionState`), so all
-	// three DESCRIBEs in this test must travel on a single TCP stream — the
-	// challenge nonce wouldn't be valid on a fresh connection.
+	// The nonce belongs to the connection, so all three requests use one.
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 
-	// 1. DESCRIBE without credentials → 401 + WWW-Authenticate: Digest.
 	let req = format!("DESCRIBE {uri} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n",);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;
@@ -640,7 +546,6 @@ async fn digest_auth_flow() {
 	let realm = pick_digest_param(&challenge, "realm").expect("missing realm");
 	let nonce = pick_digest_param(&challenge, "nonce").expect("missing nonce");
 
-	// 2. DESCRIBE with the correct credentials → 200.
 	let nc = "00000001";
 	let cnonce = "bairelay-test-cnonce";
 	let qop = "auth";
@@ -657,7 +562,6 @@ async fn digest_auth_flow() {
 	let resp = read_rtsp_response(&mut stream).await;
 	assert_eq!(resp.status, 200, "DESCRIBE with valid digest should be 200");
 
-	// 3. DESCRIBE with the WRONG password → 401 or 403.
 	let bad_ha1 = md5_hex(&format!("alice:{realm}:not-the-password"));
 	let bad_response = md5_hex(&format!("{bad_ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"));
 	let bad_authz = format!(
@@ -678,13 +582,7 @@ async fn digest_auth_flow() {
 	cancel.cancel();
 }
 
-// ----------------------------------------------------------------------------
-// Task 32 — fanout to multiple concurrent clients, plus extern→sub fallback.
-// ----------------------------------------------------------------------------
-
-/// Read until at least one TCP-interleaved RTP frame (`$ ch len ...`) has
-/// been consumed, or the timeout expires. Returns the channel byte of the
-/// first frame seen.
+/// The channel of the first interleaved frame, or `None` at the timeout.
 async fn await_interleaved_rtp(stream: &mut TcpStream, timeout: std::time::Duration) -> Option<u8> {
 	let mut buf = Vec::new();
 	let mut tmp = [0u8; 4096];
@@ -694,14 +592,12 @@ async fn await_interleaved_rtp(stream: &mut TcpStream, timeout: std::time::Durat
 		if now >= deadline {
 			return None;
 		}
-		// Drain whatever is available within the remaining budget.
 		match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
 			Ok(Ok(0)) => return None,
 			Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
 			Ok(Err(_)) => return None,
 			Err(_) => return None,
 		}
-		// Skip any preceding RTSP-text bytes; we want the first $ frame.
 		if let Some(start) = buf.iter().position(|b| *b == 0x24) {
 			let remaining = &buf[start..];
 			if remaining.len() >= 4 {
@@ -721,14 +617,12 @@ async fn multi_client_fanout() {
 	let guard_drops = Arc::clone(&provider.guard_drops);
 	let (addr, cancel) = spawn_server_with(provider, vec![]).await;
 
-	// Two independent clients, each running its own SETUP/PLAY ramp-up.
 	let (mut s1, _sid1) = setup_and_play_tcp(addr).await;
 	let (mut s2, _sid2) = setup_and_play_tcp(addr).await;
 
-	// Allow both session tasks to attach to the broadcast.
+	// Let both session tasks attach to the broadcast.
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-	// One frame, both clients should observe interleaved RTP.
 	let _ = frames_tx.send(keyframe_access_unit(9000));
 
 	let ch1 = await_interleaved_rtp(&mut s1, std::time::Duration::from_secs(2)).await;
@@ -736,7 +630,6 @@ async fn multi_client_fanout() {
 	assert_eq!(ch1, Some(0), "client 1 should receive RTP on channel 0");
 	assert_eq!(ch2, Some(0), "client 2 should receive RTP on channel 0");
 
-	// Drop client 1 → client 2 must keep receiving.
 	drop(s1);
 	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	let _ = frames_tx.send(keyframe_access_unit(18000));
@@ -760,14 +653,11 @@ async fn multi_client_fanout() {
 
 #[tokio::test]
 async fn extern_fallback_to_sub() {
-	// Provider reports cam1's Extern stream as Unavailable; the server
-	// should silently fall back to Sub on both DESCRIBE and SETUP.
 	let provider = MockProvider::with_unavailable(&["cam1"], &[("cam1", StreamKind::Extern)]);
 	let (addr, cancel) = spawn_server_with(provider, vec![]).await;
 
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 
-	// DESCRIBE /cam1/extern → 200 (server falls back to Sub).
 	let req = format!(
 		"DESCRIBE rtsp://{addr}/cam1/extern RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n",
 	);
@@ -783,7 +673,6 @@ async fn extern_fallback_to_sub() {
 		"fallback SDP should still be valid"
 	);
 
-	// SETUP /cam1/extern → 200 (same fallback path).
 	let req = format!(
 		"SETUP rtsp://{addr}/cam1/extern/trackID=0 RTSP/1.0\r\n\
 		 CSeq: 2\r\n\

@@ -1,12 +1,3 @@
-//! Per-TCP-connection RTSP server task.
-//!
-//! Reads RTSP requests from the peer, dispatches to handlers that
-//! mutate `ConnectionState`, and writes responses back. TCP-interleaved
-//! RTP/RTCP is written on the same stream via the session send loop,
-//! which shares the write half via an `Arc<Mutex<_>>` so the
-//! request-handling side and each track's send path can both frame
-//! packets onto it without tearing the connection.
-
 use std::io;
 use std::sync::Arc;
 
@@ -19,11 +10,6 @@ use crate::rtsp::auth::{Nonce, UserCred};
 use crate::server::registry::SessionRegistry;
 use crate::server::udp_pool::UdpPortPool;
 
-/// Shared per-connection state.
-///
-/// Fields are populated here but most are consumed by handlers wired in
-/// Tasks 10–14; the per-field `#[allow(dead_code)]` attributes suppress the
-/// transient warnings until their task lands.
 pub(crate) struct ConnectionState {
 	pub provider: Arc<dyn StreamProvider>,
 	pub users: Vec<UserCred>,
@@ -32,48 +18,25 @@ pub(crate) struct ConnectionState {
 	pub sessions: Arc<SessionRegistry>,
 	pub udp_pool: Arc<UdpPortPool>,
 	pub server_bind_ip: std::net::IpAddr,
-	/// IP the TCP connection was accepted from. Used as the destination for
-	/// UDP RTP/RTCP when a SETUP picks the UDP transport. Falls back to
-	/// loopback if `peer_addr()` fails on the stream (unusual).
+	/// Destination of UDP media.
 	pub peer_ip: std::net::IpAddr,
-	/// Local IP this connection's TCP socket was accepted on. Used as the
-	/// UDP bind address when `server_bind_ip` is unspecified (wildcard),
-	/// so that RTP packets have a source IP consistent with the RTSP
-	/// TCP connection — strict firewalls on multi-homed hosts otherwise
-	/// drop mismatched-source RTP.
+	/// Source address of UDP media when the listener is bound to a wildcard: firewalls drop RTP
+	/// that does not come from the address of the RTSP connection.
 	pub local_ip: std::net::IpAddr,
-	/// `true` when this connection is wrapped in TLS (`rtsps://`). Drives
-	/// the scheme-mismatch defence in the request dispatcher and lets log
-	/// messages identify the transport.
 	pub is_tls: bool,
 	pub writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
 }
 
-/// Maximum bytes we'll read into the RTSP request buffer.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// Lifetime of a Digest nonce before the server forces a fresh one.
-/// Five minutes balances replay-window vs. challenge-storm: short enough
-/// that a captured `Authorization` is useless after a coffee break,
-/// long enough that a normal RTSP session never trips re-challenge.
+/// Limits how long a captured `Authorization` can be replayed.
 const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Slow-loris cap: a fresh TCP connection (no sessions yet) must
-/// receive a parseable RTSP request within this window — and another
-/// one within the same window after each request — or the handler
-/// closes the socket. Rolling, not one-shot: a client that sends a
-/// single OPTIONS and idles still gets reaped 30 s later. Once at
-/// least one session exists, the deadline is suppressed (the session
-/// keepalive watchdog handles idle reaping with its own 30 s sweep).
+/// Time that a connection without a session has for each next request, so that a silent client does
+/// not hold an accept slot.
 const INITIAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Handle a single connection until EOF, error, or cancellation.
-///
-/// Generic over any `AsyncRead + AsyncWrite` stream so the same handler
-/// serves plain `TcpStream` and `TlsStream<TcpStream>`. The listener
-/// captures `peer_ip` / `local_ip` from the underlying TCP socket *before*
-/// any TLS wrap and passes them in — TLS-wrapped types do not expose
-/// `peer_addr` / `local_addr` directly.
+/// `peer_ip` and `local_ip` come from the bare TCP socket: a TLS stream does not expose them.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, fields(peer = %peer_ip, tls = is_tls))]
 pub async fn handle_connection<S>(
@@ -94,9 +57,8 @@ pub async fn handle_connection<S>(
 	let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
 		Arc::new(Mutex::new(Box::new(write_half)));
 
-	// A dual-stack `[::]` listener reports IPv4 clients as `::ffff:a.b.c.d`.
-	// Canonicalise once so SDP advertises a plain IPv4 address under
-	// `IN IP4`, and UDP binds and sends use one address family.
+	// A dual-stack `[::]` listener reports IPv4 clients as `::ffff:a.b.c.d`. SDP and the UDP
+	// sockets need the plain IPv4 form.
 	let state = Arc::new(ConnectionState {
 		provider,
 		users,
@@ -112,20 +74,8 @@ pub async fn handle_connection<S>(
 	});
 
 	let mut buf = Vec::with_capacity(4096);
-	// Fires every 5 seconds to reap sessions idle for >30 seconds. The
-	// first tick fires immediately, which harmlessly sweeps an empty
-	// registry before the client has even issued SETUP. Use Delay so
-	// a momentarily stalled handler doesn't cause a burst of catch-up
-	// ticks when control returns.
 	let mut keepalive_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
 	keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// Slow-loris guard: a fresh connection that goes silent — either
-	// before its first request, or for an extended period between
-	// requests with no session active — must not pin an accept slot.
-	// Tracks the last activity (handler-entry time, then refreshed on
-	// each successful dispatch). The arm fires only when no sessions
-	// exist; once SETUP creates a session, the keepalive watchdog
-	// handles idle reaping.
 	let mut last_activity = tokio::time::Instant::now();
 	loop {
 		let pre_session = state.sessions.is_empty();
@@ -168,7 +118,7 @@ pub async fn handle_connection<S>(
 		}
 	}
 
-	// Connection closing — tear down any live sessions to release wake locks.
+	// The send loops hold the registry too, so clear it to release the wake locks.
 	state.sessions.clear();
 }
 
@@ -185,9 +135,7 @@ where
 	Ok(n)
 }
 
-/// Consume every complete message in `buf`: a single `read()` can carry
-/// several pipelined requests, or interleaved data followed by a request.
-/// Returns `false` when the connection must close.
+/// One `read()` can carry several pipelined requests. `false` means close the connection.
 async fn process_buffered(
 	state: &Arc<ConnectionState>,
 	buf: &mut Vec<u8>,
@@ -196,11 +144,8 @@ async fn process_buffered(
 	loop {
 		match try_consume(buf) {
 			Ok(Some(Inbound::Interleaved)) => {
-				// RTCP receiver reports are the client's liveness signal
-				// while it streams over TCP (GStreamer and live555 send no
-				// RTSP keepalive). Sessions are per connection, so refresh
-				// them all. The pre-session slow-loris deadline is left
-				// alone: data frames without a session are noise.
+				// RTCP receiver reports are the only keepalive of GStreamer and live555 over TCP.
+				// Frames without a session do not extend the request deadline.
 				state.sessions.touch_all();
 			}
 			Ok(Some(Inbound::Request(req_bytes))) => {
@@ -208,7 +153,6 @@ async fn process_buffered(
 					tracing::warn!(error = %e, "request handler error");
 					return false;
 				}
-				// Rolling slow-loris deadline: activity buys another window.
 				*last_activity = tokio::time::Instant::now();
 			}
 			Ok(None) => {
@@ -235,21 +179,17 @@ async fn process_buffered(
 	}
 }
 
-/// One complete message at the head of the read buffer.
 #[derive(Debug, PartialEq, Eq)]
 enum Inbound {
-	/// A client-to-server `$`-framed packet (RFC 2326 §10.12), already
-	/// drained. Its content (RTCP RR) is not parsed.
+	/// A `$`-framed client packet (RFC 2326 §10.12), drained and not parsed.
 	Interleaved,
 	/// The bytes of one RTSP request, body included.
 	Request(Vec<u8>),
 }
 
-/// Slice the next complete message off the front of `buf`; `Ok(None)` if
-/// more bytes are needed.
+/// `Ok(None)` means more bytes are needed.
 fn try_consume(buf: &mut Vec<u8>) -> Result<Option<Inbound>, String> {
-	// Tolerate stray CRLFs between messages (some clients send them as a
-	// keepalive), as HTTP/1.1 servers do.
+	// Some clients send stray CRLFs between messages as a keepalive.
 	let blank = buf
 		.iter()
 		.take_while(|&&b| b == b'\r' || b == b'\n')
@@ -269,23 +209,11 @@ fn try_consume(buf: &mut Vec<u8>) -> Result<Option<Inbound>, String> {
 	try_consume_request(buf).map(|r| r.map(Inbound::Request))
 }
 
-/// Attempt to slice out exactly one RTSP request from `buf`. Returns:
-/// - `Ok(Some(bytes))` with the request bytes removed from `buf`,
-/// - `Ok(None)` if the buffer doesn't yet contain a complete request,
-/// - `Err(...)` on unrecoverable parse error.
 fn try_consume_request(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, String> {
-	// Minimum viable request ends at the blank CRLF after headers.
-	// Find \r\n\r\n; fall back to rtsp-types which may support partial.
 	if let Some(pos) = find_double_crlf(buf) {
 		let end = pos + 4;
-		// Look for Content-Length header to include body in the slice.
 		let headers = &buf[..end];
 		let body_len = parse_content_length(headers).unwrap_or(0);
-		// Reject oversize / overflowing Content-Length explicitly.
-		// Without this, `end + body_len` overflows in debug builds and
-		// wraps in release, which the buffer-cap check at the call site
-		// would only catch on a re-entry — and only if the wrap landed
-		// above `MAX_REQUEST_BYTES`. Cap defensively here.
 		if body_len > MAX_REQUEST_BYTES {
 			return Err(format!(
 				"Content-Length {body_len} exceeds maximum {MAX_REQUEST_BYTES}"
@@ -324,13 +252,7 @@ fn parse_content_length(headers: &[u8]) -> Option<usize> {
 	None
 }
 
-/// Dispatch a parsed request to the right handler.
-///
-/// Parses `req_bytes` as a single RTSP request, then matches on
-/// [`RtspMethod`] to invoke the per-method handler. An unsupported method
-/// gets `501` and the connection stays up. Any other parse failure gets
-/// `400 Bad Request` with `CSeq: 0` and an error so the connection loop
-/// closes the socket.
+/// An error tells the connection loop to close the socket.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn dispatch_request(
 	state: &Arc<ConnectionState>,
@@ -357,19 +279,14 @@ pub(crate) async fn dispatch_request(
 		}
 	};
 
-	// Reject requests whose URI scheme contradicts the actual transport.
-	// A `rtsps://` URI on a plain TCP listener (or `rtsp://` on a TLS
-	// listener) signals a confused or hostile client routing across the
-	// two parallel listeners; 400 it before any handler fires.
+	// The plain and the TLS listener run side by side. A URI with the other scheme comes from a
+	// confused or hostile client.
 	if !scheme_matches_transport(&parsed.uri, state.is_tls) {
 		tracing::warn!(uri = %parsed.uri, is_tls = state.is_tls, "scheme/transport mismatch");
 		let resp = build_response(rtsp_types::StatusCode::BadRequest, parsed.cseq, &[], None);
 		return write_response(state, &resp).await;
 	}
 
-	// Refresh session idle timer so the keepalive sweep doesn't reap an
-	// active client. GET_PARAMETER is the classic ffmpeg/VLC heartbeat, but
-	// any request carrying a Session header counts as activity.
 	if let Some(sid) = parsed.session.as_deref() {
 		state.sessions.touch(sid);
 	}
@@ -391,7 +308,6 @@ async fn write_response(state: &Arc<ConnectionState>, resp: &[u8]) -> io::Result
 	crate::server::transport::write_all_bounded(&state.writer, resp).await
 }
 
-/// `Public:` header value for OPTIONS and 501 responses.
 const PUBLIC_METHODS: &str =
 	"OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER, PAUSE";
 
@@ -405,9 +321,7 @@ async fn handle_options(state: &Arc<ConnectionState>, cseq: u32) -> io::Result<(
 	write_response(state, &resp).await
 }
 
-/// SET_PARAMETER with an empty body is a keepalive (the session was
-/// already touched by the dispatcher). We have no settable parameters, so
-/// a non-empty body gets 451.
+/// An empty body is a keepalive. We have no settable parameters, so any other body gets 451.
 async fn handle_setparameter(
 	state: &Arc<ConnectionState>,
 	cseq: u32,
@@ -444,7 +358,7 @@ async fn handle_pause(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	// Live stream: PAUSE is a no-op on the send loop; return 200 OK.
+	// A live stream cannot pause.
 	let mut extra = vec![];
 	if let Some(sid) = &parsed.session {
 		extra.push(("Session", sid.clone()));
@@ -458,7 +372,6 @@ async fn handle_describe(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	// Parse URL → (camera, stream kind).
 	let path = extract_path(&parsed.uri);
 	let Some(resolved) = crate::url::resolve(&path) else {
 		let resp =
@@ -466,9 +379,6 @@ async fn handle_describe(
 		return write_response(state, &resp).await;
 	};
 
-	// Auth gate. Empty users list = no auth required.
-	// When auth is required, capture the authenticated username so it
-	// can be forwarded to the provider for per-camera ACL enforcement.
 	let authenticated_user: Option<String> = if state.users.is_empty() {
 		None
 	} else {
@@ -495,8 +405,7 @@ async fn handle_describe(
 		}
 	};
 
-	// Subscribe speculatively to obtain SDP params — then immediately drop the
-	// handle to release the wake lock. The real subscription happens in SETUP.
+	// Only for the SDP parameters; the real subscription happens in SETUP.
 	let sub = match subscribe_with_extern_fallback(
 		state,
 		&resolved.camera,
@@ -527,17 +436,12 @@ async fn handle_describe(
 		}
 	};
 
-	// Rewrite SDP server_ip/session_id at DESCRIBE time: the upstream
-	// StreamSource has no view of the connection's local IP or the
-	// per-session identifier a client should see. Clients would otherwise
-	// see the literal "0.0.0.0" in `o=`/`c=` and the placeholder "0" in
-	// `o=` — both harmful for multicast ACLs, NAT detection, and
-	// session-matching heuristics.
+	// The stream source knows neither this connection's address nor its session.
 	let mut sdp_params = sub.sdp_params.clone();
 	sdp_params.server_ip = advertised_server_ip(state).to_string();
 	sdp_params.session_id = generate_session_id_for_sdp();
 	let sdp = crate::sdp::build(&sdp_params);
-	// Drop sub now; we don't want to hold a wake lock for just DESCRIBE.
+	// Release the wake lock before the write.
 	drop(sub);
 
 	let resp = crate::rtsp::message::build_response(
@@ -547,12 +451,7 @@ async fn handle_describe(
 			("Content-Type", "application/sdp".to_string()),
 			(
 				"Content-Base",
-				// Content-Base must echo the presentation URI so that the
-				// relative track-control URIs in the SDP (`trackID=N`)
-				// resolve to `<DESCRIBE URI>/trackID=N`. Emitting a bare
-				// `rtsp://host:port/` instead drops the camera segment
-				// and ffmpeg/mpv/gstreamer compute SETUP URIs that
-				// resolve to 404.
+				// Clients resolve `trackID=N` against this, so it must keep the camera path.
 				if parsed.uri.ends_with('/') {
 					parsed.uri.clone()
 				} else {
@@ -565,12 +464,6 @@ async fn handle_describe(
 	write_response(state, &resp).await
 }
 
-/// The server IP to advertise to clients.
-///
-/// If the listener was bound to a specific IP, we trust that. If it was
-/// bound to wildcard (0.0.0.0 or ::) we substitute the TCP connection's
-/// local IP — which the kernel resolved for this specific client — so
-/// clients on different networks see sensible values.
 fn advertised_server_ip(state: &Arc<ConnectionState>) -> std::net::IpAddr {
 	if state.server_bind_ip.is_unspecified() {
 		state.local_ip
@@ -579,12 +472,7 @@ fn advertised_server_ip(state: &Arc<ConnectionState>) -> std::net::IpAddr {
 	}
 }
 
-/// Generate a fresh numeric SDP session ID for the `o=` line.
-///
-/// Uses Unix seconds by convention — RFC 4566 just requires "uniqueness
-/// within the originator context" and any monotonically increasing
-/// integer satisfies that for a long-lived server. Falls back to 1 if
-/// the system clock is pre-epoch (won't happen in practice).
+/// RFC 4566 only asks for uniqueness, so Unix seconds will do.
 fn generate_session_id_for_sdp() -> String {
 	use std::time::{SystemTime, UNIX_EPOCH};
 	let secs = SystemTime::now()
@@ -595,7 +483,6 @@ fn generate_session_id_for_sdp() -> String {
 }
 
 fn extract_path(uri: &str) -> String {
-	// URI might be absolute (rtsp://host:port/camera/sub) or relative.
 	if let Some(scheme_end) = uri.find("://") {
 		let after = &uri[scheme_end + 3..];
 		if let Some(path_start) = after.find('/') {
@@ -606,26 +493,19 @@ fn extract_path(uri: &str) -> String {
 	uri.to_string()
 }
 
-/// Returns `true` if the URI's scheme is consistent with `is_tls`. URIs
-/// without a scheme (relative form, used for some session-bound requests)
-/// always pass — clients are allowed to send relative URIs once they have
-/// issued an absolute one.
+/// A URI without a scheme always passes: clients may send relative URIs.
 pub(crate) fn scheme_matches_transport(uri: &str, is_tls: bool) -> bool {
 	if uri.starts_with("rtsp://") {
 		!is_tls
 	} else if uri.starts_with("rtsps://") {
 		is_tls
 	} else {
-		// Relative URI / unknown scheme — accept (downstream handlers can
-		// still 4xx anything semantically wrong).
 		true
 	}
 }
 
 enum AuthOutcome {
-	/// Authenticated username. Forwarded to the provider via
-	/// `subscribe(..., authenticated_user)` so per-camera ACLs
-	/// (`permitted_users`) can be enforced.
+	/// The user name, for the per-camera `permitted_users` check.
 	Ok(String),
 	Challenge(Vec<(&'static str, String)>), // 401 with WWW-Authenticate
 	Forbidden,                              // 403
@@ -640,10 +520,8 @@ async fn authenticate(
 		AuthError, build_basic_challenge, build_digest_challenge, verify_basic, verify_digest,
 	};
 	let nonce = state.current_nonce.lock().await.clone();
-	// Basic sends the password in cleartext, so only offer it when TLS
-	// protects the connection. A client that sends Basic unprompted on
-	// plain TCP is still verified: the password is already on the wire
-	// and refusing it would only break preemptive-Basic clients.
+	// Offer Basic only under TLS. Basic that a client sends unasked over plain TCP is still
+	// checked: the password is already on the wire.
 	let challenge = |nonce: &crate::rtsp::auth::Nonce, stale: bool| {
 		let mut headers = vec![(
 			"WWW-Authenticate",
@@ -693,10 +571,7 @@ async fn handle_setup(
 	use crate::server::registry::{TrackEntry, TrackKind};
 
 	let path = extract_path(&parsed.uri);
-	// SETUP URIs may include a `trackID=N` suffix. Strip it for base-path
-	// resolution AND capture the numeric track index: 0 → Video, !=0 →
-	// Audio, matching the order `sdp::build` assigns (video first).
-	// Absent or non-numeric track suffix falls back to track 0 (video).
+	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
 	let (base_path, track_id_num) = path
 		.rsplit_once('/')
 		.and_then(|(base, last)| {
@@ -711,9 +586,6 @@ async fn handle_setup(
 		return write_response(state, &resp).await;
 	};
 
-	// Authenticate. When auth is required, capture the authenticated
-	// username so it can be forwarded to the provider for per-camera ACL
-	// enforcement (provider decides whether user is permitted).
 	let authenticated_user: Option<String> = if state.users.is_empty() {
 		None
 	} else {
@@ -740,7 +612,6 @@ async fn handle_setup(
 		}
 	};
 
-	// Parse Transport header.
 	let Some(transport_header) = parsed.transport.as_deref() else {
 		let resp = crate::rtsp::message::build_response(
 			rtsp_types::StatusCode::BadRequest,
@@ -763,11 +634,8 @@ async fn handle_setup(
 		}
 	};
 
-	// A Session header must name a live session on this connection
-	// (454 otherwise; we must not mint a session under a client-chosen
-	// ID) set up for the same camera + stream (459: one session carries
-	// one presentation's wake lock and SDP). Checked before
-	// build_transport so a rejected SETUP binds no UDP ports.
+	// 454 for an unknown session: never mint one under an ID the client chose. 459 for another
+	// stream. Checked before `build_transport`, so that a refused SETUP binds no UDP port.
 	let existing_session = match parsed.session.as_deref() {
 		None => None,
 		Some(sid) => {
@@ -786,23 +654,9 @@ async fn handle_setup(
 		}
 	};
 
-	// Per-track SSRC. Echoed in the Transport response (RFC 2326 §12.39)
-	// and threaded into the session task so RTP packets carry the same
-	// value the client was told about. A random SSRC per track keeps
-	// video and audio distinguishable on the wire.
+	// The SETUP response promises this SSRC (RFC 2326 §12.39), so the RTP packets must carry it.
 	let track_ssrc: u32 = rand::random();
 
-	// Build transport & Transport response header.
-	//
-	// Built up-front (before the session-existence check) so the
-	// append path for a second SETUP against an existing session can
-	// construct a TrackEntry without calling
-	// `subscribe_with_extern_fallback` a second time. The
-	// transport_impl build depends only on `state` + `transport_spec` +
-	// `track_ssrc`; it does not need a subscription.
-	//
-	// Note: the UDP port lease is folded into UdpUnicastTransport
-	// itself, so no separate Option<UdpPortLease> is threaded here.
 	let (transport_impl, transport_response) =
 		match build_transport(state, transport_spec, track_ssrc).await {
 			Ok(v) => v,
@@ -819,25 +673,7 @@ async fn handle_setup(
 	};
 
 	if let Some(session_id) = existing_session {
-		// Append path: second (or later) SETUP on an existing session ID.
-		// Per RFC 7826 §13.3 a client may issue multiple SETUPs against
-		// the same session to negotiate additional tracks (video+audio).
-		// We append a TrackEntry to the session's track list and return
-		// 200 OK with the negotiated Transport header.
-		//
-		// We deliberately do NOT call `subscribe_with_extern_fallback`
-		// here: the existing session's SubscriptionHandle already holds
-		// the camera's wake lock, and re-subscribing would acquire a
-		// second guard that'd have to be dropped immediately (wasting
-		// work and risking wake-lock counter leaks if we got it wrong).
-		//
-		// State-awareness caveat: RFC 7826 §13.3 technically forbids
-		// SETUP while the session is already in Playing state. The
-		// current SessionEntry doesn't track Playing-vs-Ready state, so
-		// we accept the late append unconditionally. Real clients (VLC,
-		// ffmpeg, HA's stream) issue all SETUPs before PLAY, which this
-		// path handles cleanly. If tightening is ever needed, add a
-		// deliverable for it to `docs/architecture.md` Phased Build Order.
+		// The session already holds the wake lock, so do not subscribe again.
 		let track = TrackEntry {
 			kind: track_kind,
 			transport: Arc::clone(&transport_impl),
@@ -858,9 +694,6 @@ async fn handle_setup(
 		return write_response(state, &resp).await;
 	}
 
-	// First SETUP: mint the session ID, subscribe to the camera (acquires
-	// wake lock, waits for SDP to be ready) and spawn the session send
-	// loop.
 	let session_id = new_session_id();
 	let subscription = match subscribe_with_extern_fallback(
 		state,
@@ -901,10 +734,7 @@ async fn handle_setup(
 		}
 	};
 
-	// Register the session, then spawn its send loop. The loop shares the
-	// entry's track list (so a later SETUP's `append_track` is visible
-	// without a restart) and parks on its PLAY gate, so no RTP flows
-	// between SETUP and PLAY.
+	// The loop sends nothing until PLAY and sees the tracks that a later SETUP appends.
 	let first_track = TrackEntry {
 		kind: track_kind,
 		transport: Arc::clone(&transport_impl),
@@ -932,7 +762,6 @@ async fn handle_setup(
 		cancel,
 	));
 
-	// Respond 200 OK with Transport and Session headers.
 	let resp = crate::rtsp::message::build_response(
 		rtsp_types::StatusCode::Ok,
 		cseq,
@@ -945,13 +774,6 @@ async fn handle_setup(
 	write_response(state, &resp).await
 }
 
-/// Construct the per-track transport impl and the Transport response
-/// header string the SETUP handler echoes back. Extracted from
-/// `handle_setup` so the caller's control flow stays focused on the
-/// RTSP state machine.
-///
-/// Returns `Err(InternalServerError)` on UDP bind failure — the caller
-/// folds that into a 500 response via `build_response`.
 async fn build_transport(
 	state: &Arc<ConnectionState>,
 	transport_spec: crate::rtsp::transport::TransportSpec,
@@ -974,14 +796,8 @@ async fn build_transport(
 			client_rtp_port,
 			client_rtcp_port,
 		} => {
-			// The client's IP comes from the TCP peer address captured when
-			// the connection was accepted (see `handle_connection`).
 			use std::net::SocketAddr;
 			let client_rtp_addr = SocketAddr::new(state.peer_ip, client_rtp_port);
-			// If the server's listener is bound to wildcard, bind the UDP
-			// sockets to the TCP connection's local IP so RTP source-IP
-			// matches the RTSP 5-tuple on multi-homed hosts. Otherwise use
-			// the explicitly configured bind IP.
 			let udp_bind_ip = if state.server_bind_ip.is_unspecified() {
 				state.local_ip
 			} else {
@@ -1038,13 +854,11 @@ async fn handle_play(
 
 	let mut headers: Vec<(&'static str, String)> =
 		vec![("Session", sid.clone()), ("Range", "npt=now-".to_string())];
-	// A repeated PLAY on a running session: media is already flowing, so
-	// there is no "first packet" left to describe.
+	// A repeated PLAY: media already flows, so there is no first packet to describe.
 	let replay = if play.is_open() {
 		None
 	} else {
-		// Snapshot the burst once: the same value is described in
-		// RTP-Info and handed to the send loop for replay.
+		// `RTP-Info` must describe the same burst that the send loop replays.
 		let replay = last_frame
 			.video_snapshot()
 			.filter(|b| !b.iframe_nals.is_empty());
@@ -1054,17 +868,14 @@ async fn handle_play(
 	let resp =
 		crate::rtsp::message::build_response(rtsp_types::StatusCode::Ok, cseq, &headers, None);
 	write_response(state, &resp).await?;
-	// Only now release media (RFC 2326 §10.5). ffmpeg skips `$` packets
-	// while it waits for the PLAY reply, so a replayed IDR sent earlier
-	// would be thrown away.
+	// Only after the reply (RFC 2326 §10.5): ffmpeg drops `$` packets while it waits for it, and
+	// the replayed IDR would be lost.
 	play.open(replay);
 	Ok(())
 }
 
-/// `RTP-Info` (RFC 2326 §12.33) for a PLAY that is about to start media:
-/// each track's SETUP URI and SETUP-chosen first sequence number, plus
-/// for video the replayed keyframe's timestamp when there is one. Live
-/// first-packet timestamps aren't known yet, so they are omitted.
+/// RFC 2326 §12.33. Only a replayed keyframe gets an `rtptime`: the first live timestamp is not
+/// known yet.
 fn rtp_info(
 	tracks: &std::sync::Mutex<Vec<crate::server::registry::TrackEntry>>,
 	replay: Option<&crate::buffer::VideoBurst>,
@@ -1084,18 +895,7 @@ fn rtp_info(
 		.join(",")
 }
 
-/// Subscribe to a camera stream, transparently falling back from `Extern`
-/// to `Sub` when the provider reports the Extern stream is unavailable.
-///
-/// Reolink cameras advertise an `Extern` "balanced" stream that some
-/// firmware revisions don't actually support. The spec (SPEC §2.3 stream
-/// types) calls for the server to silently degrade to `Sub` rather than
-/// surface a 503 to the RTSP client. Other [`crate::provider::StreamError`]
-/// variants pass through unchanged.
-///
-/// `user` is the authenticated RTSP username (or `None` if the server is
-/// running without auth). Forwarded to the provider so per-camera ACLs
-/// (`permitted_users`) can be enforced.
+/// Some firmwares advertise an `Extern` stream that they do not serve, so fall back to `Sub`.
 async fn subscribe_with_extern_fallback(
 	state: &Arc<ConnectionState>,
 	camera: &str,
@@ -1131,10 +931,6 @@ async fn handle_teardown(
 		return write_response(state, &resp).await;
 	};
 	let removed = state.sessions.remove(sid);
-	// Only echo the Session header when the session was actually torn
-	// down. RFC 7826 §13.1 says the Session header in a response should
-	// refer to an extant session — echoing an unknown session ID on a 454
-	// response is mildly non-compliant (and can confuse strict clients).
 	let (status, extra) = if removed.is_some() {
 		(rtsp_types::StatusCode::Ok, vec![("Session", sid.clone())])
 	} else {
@@ -1182,16 +978,8 @@ mod tests {
 		assert_eq!(parse_content_length(headers), Some(7));
 	}
 
-	// `Content-Length` arithmetic hardening. A hostile Content-Length
-	// large enough to overflow `usize` panics in debug builds; large
-	// enough to wrap-but-stay-positive in release misclassifies the
-	// request boundary. Cap explicitly + use `checked_add`.
-
 	#[test]
 	fn try_consume_request_rejects_oversize_content_length() {
-		// Content-Length larger than MAX_REQUEST_BYTES (64 KiB) — well
-		// within usize range, but bigger than the buffer would ever
-		// accommodate. Reject instead of waiting for bytes that can't fit.
 		let cl = MAX_REQUEST_BYTES + 1;
 		let headers = format!("POST / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {cl}\r\n\r\n");
 		let mut buf = headers.into_bytes();
@@ -1204,8 +992,6 @@ mod tests {
 
 	#[test]
 	fn try_consume_request_rejects_overflow_content_length() {
-		// usize::MAX is parseable but `end + body_len` overflows. Must
-		// surface as a parse error, never panic in debug builds.
 		let cl = usize::MAX;
 		let headers = format!("POST / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {cl}\r\n\r\n");
 		let mut buf = headers.into_bytes();
@@ -1218,8 +1004,6 @@ mod tests {
 
 	#[test]
 	fn try_consume_request_accepts_zero_content_length() {
-		// `Content-Length: 0` is the everyday case for OPTIONS/SETUP/PLAY;
-		// must continue to slice cleanly.
 		let req = b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n";
 		let mut buf = req.to_vec();
 		let consumed = try_consume_request(&mut buf).unwrap().unwrap();
@@ -1228,7 +1012,6 @@ mod tests {
 
 	#[test]
 	fn try_consume_request_accepts_small_body() {
-		// A small body within the cap must round-trip.
 		let body = b"abc";
 		let req = format!(
 			"ANNOUNCE / RTSP/1.0\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
@@ -1240,8 +1023,6 @@ mod tests {
 		assert_eq!(consumed.len(), req.len() + body.len());
 	}
 
-	// ====== Handler coverage tests ======
-
 	use crate::buffer::LastFrameBuffer;
 	use crate::provider::{Frame, StreamError, SubscriptionHandle};
 	use crate::rtsp::auth::Nonce;
@@ -1250,15 +1031,10 @@ mod tests {
 
 	#[derive(Default)]
 	struct MockProv {
-		/// When true, subscribe returns Unavailable on Extern.
 		unavailable_extern: std::sync::atomic::AtomicBool,
-		/// When true, subscribe returns AccessDenied.
 		deny_access: std::sync::atomic::AtomicBool,
-		/// When true, subscribe returns Internal error.
 		internal_error: std::sync::atomic::AtomicBool,
-		/// Names of known cameras.
 		known: std::sync::Mutex<Vec<String>>,
-		/// Keyframe burst seeded into each subscription's last-frame buffer.
 		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
 	}
 
@@ -1363,8 +1139,6 @@ mod tests {
 		(state, client)
 	}
 
-	/// Read bytes from the duplex until `\r\n\r\n` is seen, then return
-	/// headers as string and body bytes. Includes any response body.
 	async fn read_response(client: &mut tokio::io::DuplexStream) -> (String, Vec<u8>) {
 		use tokio::io::AsyncReadExt;
 		let mut buf = Vec::new();
@@ -1377,7 +1151,6 @@ mod tests {
 			buf.extend_from_slice(&tmp[..n]);
 			if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
 				let head = std::str::from_utf8(&buf[..pos + 4]).unwrap().to_string();
-				// Parse Content-Length.
 				let mut cl = 0usize;
 				for line in head.split("\r\n") {
 					if let Some((k, v)) = line.split_once(':')
@@ -1406,10 +1179,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn handle_connection_closes_on_initial_request_timeout() {
-		// Slow-loris defence: a client that opens TCP and never sends a
-		// complete RTSP request must not pin the accept slot
-		// indefinitely. Under paused virtual time, advance past
-		// INITIAL_REQUEST_TIMEOUT and verify the handler returns.
 		use std::net::Ipv4Addr;
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (client, server) = tokio::io::duplex(64 * 1024);
@@ -1430,7 +1199,6 @@ mod tests {
 			.await;
 		});
 
-		// Hold the client side open but send nothing.
 		tokio::task::yield_now().await;
 		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
 
@@ -1444,12 +1212,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn handle_connection_reaps_post_request_idleness_when_no_session() {
-		// New rolling-deadline contract: a client that sends OPTIONS
-		// (no session created) and then idles is reaped one window
-		// after the request, not "never". Replaces the old
-		// "disarms-on-first-dispatch" test which codified an
-		// over-eager design that left fork-bomb-after-OPTIONS clients
-		// holding accept slots indefinitely.
 		use std::net::Ipv4Addr;
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -1471,8 +1233,6 @@ mod tests {
 			.await;
 		});
 
-		// Send a single OPTIONS to establish "request-active" but
-		// without creating any session.
 		use tokio::io::AsyncWriteExt;
 		client
 			.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
@@ -1486,28 +1246,17 @@ mod tests {
 		)
 		.await;
 
-		// Advance past the rolling deadline. With no session active,
-		// the handler must close.
 		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
 		let res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
 		assert!(
 			res.is_ok(),
 			"handler must reap idle pre-session connection past the rolling deadline"
 		);
-		// The cancel token is unused once the handler self-exits via
-		// the deadline arm; keeping it around just so it can be
-		// silently dropped at end-of-scope.
 		let _ = cancel;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn handle_connection_with_active_session_survives_idleness() {
-		// Once SETUP creates a session, the slow-loris arm must go
-		// silent — the keepalive sweep handles idle reaping with its
-		// own (longer, session-scoped) policy. Without this, an
-		// established RTP-over-TCP-interleaved client whose RTSP
-		// control channel goes silent during streaming would be
-		// killed mid-stream.
 		use std::net::Ipv4Addr;
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 		let provider = MockProv::with_cameras(&["cam1"]);
@@ -1530,7 +1279,6 @@ mod tests {
 			.await;
 		});
 
-		// SETUP creates a session — pre-session arm goes inert.
 		client
 			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
 			.await
@@ -1542,8 +1290,6 @@ mod tests {
 		)
 		.await;
 
-		// Advance past the rolling deadline. With a session active,
-		// the handler must stay alive.
 		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(5)).await;
 		assert!(
 			!task.is_finished(),
@@ -1555,8 +1301,6 @@ mod tests {
 		drop(client);
 	}
 
-	/// Run `handle_connection` on one end of a duplex; returns the client
-	/// end, the cancel token and the task.
 	fn spawn_connection(
 		provider: Arc<dyn crate::provider::StreamProvider>,
 	) -> (
@@ -1616,24 +1360,22 @@ mod tests {
 		task.await.unwrap();
 	}
 
-	/// Reads RTSP responses off a client stream, keeping leftover bytes
-	/// between calls and skipping `$`-framed media.
+	/// Keeps leftover bytes between calls and sets `$` frames aside.
 	#[derive(Default)]
 	struct ResponseReader {
 		buf: Vec<u8>,
-		/// `$` frames seen so far, as (channel, payload).
+		/// (channel, payload)
 		frames: Vec<(u8, Vec<u8>)>,
 		/// Body of the last response returned by `next`.
 		body: Vec<u8>,
 	}
 
 	impl ResponseReader {
-		/// Next RTSP response head; `$` frames before it go to `frames`.
 		async fn next(&mut self, client: &mut tokio::io::DuplexStream) -> String {
 			self.read_until(client, false).await.unwrap()
 		}
 
-		/// Next `$` frame; fails if an RTSP response arrives first.
+		/// Fails if an RTSP response arrives first.
 		async fn frame(&mut self, client: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
 			if self.frames.is_empty() {
 				assert!(self.read_until(client, true).await.is_none());
@@ -1710,9 +1452,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn client_interleaved_frames_are_demuxed_not_parsed_as_requests() {
-		// GStreamer/live555 send RTCP RR on the interleaved RTCP channel.
-		// The frame (split across writes, then glued to the next request)
-		// must be drained, not prepended to the request and 400'd.
+		// GStreamer and live555 send receiver reports on the RTCP channel. This one is split across two
+		// writes and glued to the next request.
 		use tokio::io::AsyncWriteExt;
 		let (mut client, cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 		let mut rr = ResponseReader::default();
@@ -1854,7 +1595,6 @@ mod tests {
 	async fn describe_bad_path_returns_404() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
-		// Empty / single-segment path fails url::resolve.
 		let req = b"DESCRIBE rtsp://x/ RTSP/1.0\r\nCSeq: 4\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
@@ -1884,7 +1624,6 @@ mod tests {
 		assert_eq!(status_of(&head), 200);
 		assert!(head.contains("application/sdp"));
 		assert!(head.contains("Content-Base:"));
-		// SDP should include our advertised IP.
 		assert!(!body.is_empty());
 	}
 
@@ -1898,7 +1637,6 @@ mod tests {
 		let req = b"DESCRIBE rtsp://x/cam1/extern RTSP/1.0\r\nCSeq: 4\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
-		// Sub succeeds → 200.
 		assert_eq!(status_of(&head), 200);
 	}
 
@@ -2133,7 +1871,6 @@ mod tests {
 		assert!(scheme_matches_transport("rtsps://h/c", true));
 		assert!(!scheme_matches_transport("rtsp://h/c", true));
 		assert!(!scheme_matches_transport("rtsps://h/c", false));
-		// Relative URIs / unknown schemes accepted (downstream 4xx).
 		assert!(scheme_matches_transport("trackID=0", false));
 		assert!(scheme_matches_transport("trackID=0", true));
 		assert!(scheme_matches_transport("file:///etc/passwd", false));
@@ -2144,10 +1881,8 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
-		// is_tls defaults to false in make_state — that is the test scenario.
 		let req = b"DESCRIBE rtsps://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n";
 		client.write_all(req).await.unwrap();
-		// Drain client write side; dispatch_request handles the bytes.
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 400, "got: {head}");
@@ -2219,13 +1954,11 @@ mod tests {
 	async fn setup_tcp_interleaved_then_teardown_happy_path() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
-		// First SETUP creates session + spawns send task.
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(head.contains("Session:"));
-		// Extract session ID.
 		let sid = head
 			.split("\r\n")
 			.find_map(|l| l.strip_prefix("Session: "))
@@ -2235,7 +1968,6 @@ mod tests {
 			.unwrap()
 			.to_string();
 
-		// TEARDOWN the session.
 		let req = format!("TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 7\r\nSession: {sid}\r\n\r\n");
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
@@ -2246,7 +1978,6 @@ mod tests {
 	async fn setup_append_track_on_existing_session() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
-		// First SETUP (video).
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
@@ -2259,7 +1990,6 @@ mod tests {
 			.unwrap()
 			.to_string();
 
-		// Second SETUP (audio) - append path.
 		let req = format!(
 			"SETUP rtsp://x/cam1/main/trackID=1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
 		);

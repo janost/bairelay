@@ -1,5 +1,3 @@
-//! RTSP server listener: accepts TCP connections and spawns per-connection tasks.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,40 +11,22 @@ use crate::rtsp::auth::UserCred;
 use crate::server::tls::TlsConfig;
 use crate::server::udp_pool::UdpPortPool;
 
-/// Maximum time we wait for a TLS handshake before dropping the
-/// connection. A slow or malicious client otherwise pins an accept
-/// task indefinitely.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Static configuration for the RTSP server.
 #[derive(Clone)]
 pub struct ServerConfig {
-	/// TCP bind address (e.g. `0.0.0.0:8554` or `0.0.0.0:8555`).
 	pub bind: SocketAddr,
-	/// Auth realm advertised in WWW-Authenticate headers.
 	pub realm: String,
 	/// User credentials. Empty list means no authentication.
 	pub users: Vec<UserCred>,
-	/// When `Some`, accepted TCP sockets are wrapped in a TLS handshake
-	/// before any RTSP bytes are read. `None` keeps the listener plain.
 	pub tls: Option<TlsConfig>,
-	/// Maximum number of concurrent client connections. `None` is
-	/// unlimited; the binary sets a finite default so a fork-bomb client
-	/// can't exhaust file descriptors. Connections beyond the cap wait
-	/// in the OS listen backlog until a slot frees.
+	/// `None` means unlimited. Connections beyond the cap wait in the OS listen backlog.
 	pub max_connections: Option<usize>,
 }
 
-/// A running RTSP server.
 pub struct RtspServer;
 
 impl RtspServer {
-	/// Bind the listener and accept connections until `cancel` fires.
-	///
-	/// Returns when the listener exits (on cancel or unrecoverable error).
-	/// Convenience wrapper around [`Self::serve_with_listener`] for callers
-	/// that don't need to pre-bind. The binary uses the pre-bind path so
-	/// listener errors surface synchronously at startup.
 	pub async fn serve(
 		config: ServerConfig,
 		provider: Arc<dyn StreamProvider>,
@@ -56,10 +36,7 @@ impl RtspServer {
 		Self::serve_with_listener(listener, config, provider, cancel).await
 	}
 
-	/// Run the accept loop against an already-bound `TcpListener`. The
-	/// binary binds synchronously in `main.rs` so a bind failure (port in
-	/// use, permission denied) fails the daemon at startup instead of
-	/// being logged inside the spawned task.
+	/// Takes a bound listener, so that a port in use stops the daemon at startup.
 	pub async fn serve_with_listener(
 		listener: TcpListener,
 		config: ServerConfig,
@@ -81,21 +58,13 @@ impl RtspServer {
 		let udp_pool = Arc::new(UdpPortPool::new());
 		let server_bind_ip = config.bind.ip();
 
-		// Concurrent-connection cap. A finite cap blocks the accept loop
-		// on `acquire_owned()` until an in-flight handler drops its
-		// permit; the OS listen backlog absorbs the SYN overflow during
-		// the wait — standard backpressure. `None` uses an effectively-
-		// unbounded semaphore (capacity > 2^62) so the same code path
-		// handles both modes.
 		let conn_capacity = config
 			.max_connections
 			.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS);
 		let conn_sem = Arc::new(tokio::sync::Semaphore::new(conn_capacity));
 
 		loop {
-			// Acquire a connection slot before calling accept(). When the
-			// cap is hit we deliberately stop accepting; new clients sit
-			// in the kernel's listen backlog until a slot frees.
+			// Take the slot before `accept`, so that excess clients stay in the OS backlog.
 			let permit = tokio::select! {
 				_ = cancel.cancelled() => {
 					tracing::info!(scheme, "RTSP server shutting down");
@@ -120,10 +89,7 @@ impl RtspServer {
 						}
 					};
 					let _ = stream.set_nodelay(true);
-					// Capture socket-level facts on the bare TcpStream
-					// before any TLS wrap. Multi-homed hosts behind strict
-					// firewalls otherwise drop UDP RTP whose source IP
-					// doesn't match the RTSP TCP 5-tuple's local IP.
+					// Read these before the TLS wrap, which hides them.
 					let peer_ip = peer.ip();
 					let local_ip = stream
 						.local_addr()
@@ -154,8 +120,6 @@ impl RtspServer {
 									conn_cancel,
 								)
 								.await;
-								// Hold the permit until the connection
-								// task ends; dropping releases the slot.
 								drop(permit);
 							});
 						}
@@ -243,8 +207,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn serve_with_listener_accepts_prebound_socket() {
-		// Pre-bind on an ephemeral port — exactly the pattern the binary
-		// uses to surface bind errors synchronously at startup.
 		let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
 		let addr = listener.local_addr().unwrap();
 		let cfg = ServerConfig {
@@ -265,7 +227,6 @@ mod tests {
 			)
 			.await
 		});
-		// Confirm the listener is actually accepting on the given port.
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 		let _conn = tokio::net::TcpStream::connect(addr)
 			.await
@@ -280,9 +241,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn max_connections_caps_concurrent_handlers() {
-		// max_connections = 1: open two connections; the first
-		// successfully exchanges OPTIONS; the second should sit on the
-		// semaphore and not get a response until the first closes.
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -307,7 +265,6 @@ mod tests {
 		});
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-		// Client 1: full request → response.
 		let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
 		c1.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
 			.await
@@ -319,8 +276,6 @@ mod tests {
 			.unwrap();
 		assert!(n1 > 0, "c1 must receive a response");
 
-		// Client 2: connect + send while c1 holds the only slot — must
-		// not get a server response.
 		let mut c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
 		c2.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
 			.await
@@ -333,7 +288,6 @@ mod tests {
 			"c2 must wait — semaphore at capacity should defer accept"
 		);
 
-		// Drop c1 → server-side handler exits, permit drops, c2 unblocks.
 		drop(c1);
 		let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), c2.read(&mut buf2))
 			.await
