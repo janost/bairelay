@@ -41,3 +41,35 @@ impl GracePeriod {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use tokio::time::{sleep, timeout};
+
+	#[tokio::test(start_paused = true)]
+	async fn grace_period_runs_from_the_last_release() {
+		let grace = Duration::from_secs(10);
+		let limit = Duration::from_secs(60);
+		let start = Instant::now();
+		let never_acquired = GracePeriod::new(WakeLockCounter::new(), grace);
+		timeout(limit, never_acquired.run()).await.expect("fires");
+		assert_eq!(start.elapsed(), grace, "never acquired");
+
+		let wl = WakeLockCounter::new();
+		let held = wl.acquire();
+		let run = tokio::spawn(GracePeriod::new(wl.clone(), grace).run());
+		sleep(Duration::from_secs(3600)).await;
+		assert!(!run.is_finished(), "held");
+		drop(held);
+		let released = Instant::now();
+		sleep(Duration::from_secs(4)).await;
+		drop(wl.acquire());
+		timeout(limit, run).await.expect("fires").unwrap();
+		assert_eq!(
+			released.elapsed(),
+			Duration::from_secs(4) + grace,
+			"the countdown restarts"
+		);
+	}
+}

@@ -60,12 +60,10 @@ tests/
 ├── dispatch_test.rs       # control-command dispatch
 ├── docs_match_the_code.rs # config and command examples of the docs parse
 ├── fixture_replay.rs      # BcMedia fixture replay against real RtspServer
-├── grace_period_test.rs   # wake-lock + grace-period state machine
 ├── integration_test.rs    # orchestrator + camera lifecycle
 ├── orchestrator_test.rs   # per-camera task tree
 ├── sample_config_parses.rs
-├── tree_rules.rs          # rules about the source text
-└── wake_lock_test.rs      # dual-Notify wake lock
+└── tree_rules.rs          # rules about the source text
 ```
 
 ---
