@@ -849,12 +849,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn find_double_crlf_locates_header_end() {
-		let s = b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-		assert_eq!(find_double_crlf(s), Some(s.len() - 4));
-	}
-
-	#[test]
 	fn try_consume_request_returns_none_on_partial() {
 		let mut buf = b"OPTIONS / RTSP/1.0\r\nCSeq: 1\r\n".to_vec();
 		assert_eq!(try_consume_request(&mut buf).unwrap(), None);
@@ -868,12 +862,6 @@ mod tests {
 		let consumed = try_consume_request(&mut buf).unwrap().unwrap();
 		assert_eq!(&consumed, req);
 		assert_eq!(buf, b"LEFTOVER");
-	}
-
-	#[test]
-	fn parse_content_length_returns_value() {
-		let headers = b"POST / RTSP/1.0\r\nContent-Length: 42\r\n\r\n";
-		assert_eq!(parse_content_length(headers), Some(42));
 	}
 
 	#[test]
@@ -1618,7 +1606,7 @@ mod tests {
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 401);
 		assert!(head.contains("WWW-Authenticate: Digest"));
-		assert!(head.contains("Basic realm"), "{head}");
+		assert!(head.contains("Basic realm=\"test-realm\"\r\n"), "{head}");
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1901,36 +1889,6 @@ mod tests {
 		assert_eq!(advertised_server_ip(&state), explicit);
 	}
 
-	#[test]
-	fn advertised_server_ip_uses_local_when_bind_unspecified() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (client, _server) = tokio::io::duplex(4096);
-		let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
-			Arc::new(Mutex::new(Box::new(client)));
-		let local = std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
-		let state = Arc::new(ConnectionState {
-			provider,
-			users: vec![],
-			realm: "t".into(),
-			current_nonce: Mutex::new(Nonce::random()),
-			sessions: Arc::new(SessionRegistry::new()),
-			udp_pool: Arc::new(UdpPortPool::new()),
-			server_bind_ip: std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-			peer_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-			local_ip: local,
-			is_tls: false,
-			writer,
-			closing: CancellationToken::new(),
-		});
-		assert_eq!(advertised_server_ip(&state), local);
-	}
-
-	#[test]
-	fn generate_session_id_returns_numeric_string() {
-		let id = generate_session_id_for_sdp();
-		assert!(id.chars().all(|c| c.is_ascii_digit()));
-	}
-
 	#[tokio::test]
 	async fn setup_tcp_interleaved_then_teardown_happy_path() {
 		let provider = MockProv::with_cameras(&["cam1"]);
@@ -1954,30 +1912,6 @@ mod tests {
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(state.sessions.is_empty());
-	}
-
-	#[tokio::test]
-	async fn setup_append_track_on_existing_session() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		let sid = head
-			.split("\r\n")
-			.find_map(|l| l.strip_prefix("Session: "))
-			.unwrap()
-			.split(';')
-			.next()
-			.unwrap()
-			.to_string();
-
-		let req = format!(
-			"SETUP rtsp://x/cam1/main/trackID=1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
-		);
-		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
 	}
 
 	#[tokio::test]
@@ -2069,28 +2003,6 @@ mod tests {
 		assert_eq!(u32::from_be_bytes([rtp[4], rtp[5], rtp[6], rtp[7]]), 12_345);
 		cancel.cancel();
 		task.await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn play_on_existing_session_returns_200() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		let sid = head
-			.split("\r\n")
-			.find_map(|l| l.strip_prefix("Session: "))
-			.unwrap()
-			.split(';')
-			.next()
-			.unwrap()
-			.to_string();
-
-		let req = format!("PLAY rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\n\r\n");
-		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
 	}
 
 	#[tokio::test]

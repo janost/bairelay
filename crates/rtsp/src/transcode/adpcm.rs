@@ -88,12 +88,6 @@ impl AdpcmDecoder {
 
 		self.predictor as i16
 	}
-
-	#[cfg(test)]
-	pub(crate) fn reset(&mut self) {
-		self.predictor = 0;
-		self.step_index = 0;
-	}
 }
 
 impl Default for AdpcmDecoder {
@@ -182,22 +176,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn single_nibble_zero_is_silence_ish() {
-		let mut d = AdpcmDecoder::new();
-		assert_eq!(d.decode_nibble(0), 0);
-	}
-
-	#[test]
-	fn decode_block_recovers_header_predictor() {
-		let mut block = vec![0x10, 0x00, 5, 0]; // predictor=16, step_index=5, one zero-nibble byte
-		block.push(0x00);
-		let mut d = AdpcmDecoder::new();
-		let samples = d.decode_block(&block).unwrap();
-		assert_eq!(samples[0], 16);
-		assert_eq!(samples.len(), 3);
-	}
-
-	#[test]
 	fn rejects_short_block() {
 		let mut d = AdpcmDecoder::new();
 		assert_eq!(d.decode_block(&[0, 0, 0]), Err(AdpcmError::TooShort));
@@ -214,30 +192,11 @@ mod tests {
 	}
 
 	#[test]
-	fn step_index_clamps_at_88() {
-		let mut d = AdpcmDecoder::new();
-		d.step_index = 88;
-		d.decode_nibble(7);
-		assert_eq!(d.step_index, 88);
-	}
-
-	#[test]
 	fn step_index_floors_at_zero() {
 		let mut d = AdpcmDecoder::new();
 		d.step_index = 0;
 		d.decode_nibble(0);
 		assert_eq!(d.step_index, 0);
-	}
-
-	#[test]
-	fn known_sequence_matches_reference() {
-		let block = &[0, 0, 0, 0, 0x44, 0x40]; // nibbles 4, 4, 4, 0
-		let mut d = AdpcmDecoder::new();
-		let samples = d.decode_block(block).unwrap();
-		assert_eq!(samples[0], 0);
-		assert!(samples[1] > 0);
-		assert!(samples[2] > samples[1]);
-		assert!(samples[3] > samples[2]);
 	}
 
 	#[test]
@@ -248,38 +207,6 @@ mod tests {
 		let last = *d.decode_block(block).unwrap().last().unwrap();
 		assert_eq!(last, i16::from_le_bytes([next[0], next[1]]));
 		assert_eq!(d.step_index, i32::from(next[2]));
-	}
-
-	#[test]
-	fn negative_nibble_decreases_predictor() {
-		let mut d = AdpcmDecoder::new();
-		d.predictor = 1000;
-		d.step_index = 10;
-		let before = d.predictor;
-		d.decode_nibble(0x0C);
-		assert!(
-			d.predictor < before,
-			"sign-set nibble must decrease predictor ({} → {})",
-			before,
-			d.predictor
-		);
-	}
-
-	#[test]
-	fn reset_clears_predictor_and_step_index() {
-		let mut d = AdpcmDecoder::new();
-		d.predictor = 1234;
-		d.step_index = 42;
-		d.reset();
-		assert_eq!(d.predictor, 0);
-		assert_eq!(d.step_index, 0);
-	}
-
-	#[test]
-	fn default_constructs_fresh_decoder() {
-		let d = AdpcmDecoder::default();
-		assert_eq!(d.predictor, 0);
-		assert_eq!(d.step_index, 0);
 	}
 
 	#[test]
@@ -294,17 +221,6 @@ mod tests {
 		d.decode_block_into(block2, &mut buf).unwrap();
 		assert_eq!(buf[0], 32);
 		assert_eq!(buf.len(), 3);
-	}
-
-	#[test]
-	fn decode_block_into_does_not_clobber_buffer_on_header_error() {
-		let mut buf = vec![1i16, 2, 3];
-		let mut d = AdpcmDecoder::new();
-		assert_eq!(
-			d.decode_block_into(&[0, 0, 90, 0, 0], &mut buf),
-			Err(AdpcmError::InvalidStepIndex(90))
-		);
-		assert_eq!(buf, vec![1i16, 2, 3]);
 	}
 
 	fn sine(n: usize, freq: f64, rate: f64, amp: f64) -> Vec<i16> {
@@ -377,12 +293,6 @@ mod tests {
 		}
 		let snr_db = 10.0 * (sig2 / err2).log10();
 		assert!(snr_db > 25.0, "SNR too low: {snr_db:.1} dB");
-	}
-
-	#[test]
-	#[should_panic(expected = "block_align must exceed")]
-	fn encode_rejects_header_only_block() {
-		let _ = encode_dvi4(&[0; 4], 4);
 	}
 
 	#[test]

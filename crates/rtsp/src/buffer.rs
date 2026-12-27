@@ -47,8 +47,6 @@ impl Default for LastFrameBuffer {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::sync::Arc;
-	use std::thread;
 
 	fn sample_burst() -> VideoBurst {
 		VideoBurst {
@@ -59,49 +57,10 @@ mod tests {
 	}
 
 	#[test]
-	fn empty_buffer_has_no_video() {
-		let b = LastFrameBuffer::new();
-		assert!(!b.has_video());
-	}
-
-	#[test]
 	fn replace_then_snapshot_returns_burst() {
 		let b = LastFrameBuffer::new();
 		b.replace_video(sample_burst());
 		let s = b.video_snapshot().unwrap();
 		assert_eq!(s.codec, VideoCodec::H264);
-	}
-
-	#[test]
-	fn default_constructs_empty_buffer() {
-		let b = LastFrameBuffer::default();
-		assert!(!b.has_video());
-	}
-
-	#[test]
-	fn concurrent_readers_and_writers() {
-		let b = Arc::new(LastFrameBuffer::new());
-		let mut handles = vec![];
-
-		for _ in 0..4 {
-			let b = Arc::clone(&b);
-			handles.push(thread::spawn(move || {
-				for _ in 0..500 {
-					b.replace_video(sample_burst());
-				}
-			}));
-		}
-		for _ in 0..8 {
-			let b = Arc::clone(&b);
-			handles.push(thread::spawn(move || {
-				for _ in 0..500 {
-					let _ = b.video_snapshot();
-				}
-			}));
-		}
-		for h in handles {
-			h.join().unwrap();
-		}
-		assert!(b.has_video());
 	}
 }

@@ -19,89 +19,6 @@ use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
 use bairelay_rtsp::server::{RtspServer, ServerConfig};
 use bairelay_rtsp::url::StreamKind;
 
-struct TwoTrackMockProvider;
-
-#[async_trait]
-impl StreamProvider for TwoTrackMockProvider {
-	async fn subscribe(
-		&self,
-		_camera: &str,
-		_kind: StreamKind,
-		_user: Option<&str>,
-	) -> Result<SubscriptionHandle, StreamError> {
-		let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(8);
-		Ok(SubscriptionHandle {
-			frames: rx,
-			sdp_params: SdpParams {
-				server_ip: "127.0.0.1".into(),
-				session_id: "1".into(),
-				session_name: "cam".into(),
-				video: Some(VideoParams {
-					codec: VideoCodec::H264,
-					payload_type: 96,
-					sps: vec![0x67, 0x42, 0, 0x1f],
-					pps: vec![0x68, 0xce, 0x38, 0x80],
-					vps: None,
-					profile_level_id: [0x42, 0, 0x1f],
-				}),
-				audio: Some(AudioParams {
-					codec: AudioCodec::Aac,
-					payload_type: 97,
-					sample_rate: 16000,
-					channels: 1,
-					asc_hex: Some("1408".into()),
-				}),
-			},
-			last_frame: Arc::new(LastFrameBuffer::new()),
-			guard: Box::new(()),
-		})
-	}
-}
-
-/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
-async fn spawn_server() -> (SocketAddr, CancellationToken) {
-	const MAX_ATTEMPTS: u32 = 5;
-	const READY_POLLS: u32 = 10;
-	const READY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-	for attempt in 0..MAX_ATTEMPTS {
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		drop(listener);
-
-		let config = ServerConfig {
-			bind: addr,
-			realm: "bairelay-test".to_string(),
-			users: vec![],
-			tls: None,
-			max_connections: None,
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let provider: Arc<dyn StreamProvider> = Arc::new(TwoTrackMockProvider);
-		let server_task = tokio::spawn(async move {
-			let _ = RtspServer::serve(config, provider, cancel_for_server).await;
-		});
-
-		let mut ready = false;
-		for _ in 0..READY_POLLS {
-			tokio::time::sleep(READY_POLL_INTERVAL).await;
-			if TcpStream::connect(addr).await.is_ok() {
-				ready = true;
-				break;
-			}
-		}
-		if ready {
-			return (addr, cancel);
-		}
-
-		cancel.cancel();
-		let _ = server_task.await;
-		eprintln!("spawn_server: attempt {attempt} could not reach {addr}, retrying");
-	}
-	panic!("spawn_server failed after {MAX_ATTEMPTS} attempts");
-}
-
 /// Skips interleaved frames that arrive before the response.
 async fn read_response_head(stream: &mut TcpStream) -> String {
 	let mut buf: Vec<u8> = Vec::new();
@@ -133,58 +50,6 @@ async fn read_response_head(stream: &mut TcpStream) -> String {
 		assert!(n > 0, "connection closed before RTSP response");
 		buf.extend_from_slice(&tmp[..n]);
 	}
-}
-
-#[tokio::test]
-async fn second_setup_on_existing_session_appends_track() {
-	let (addr, cancel) = spawn_server().await;
-
-	let mut client = TcpStream::connect(addr).await.unwrap();
-
-	let req = format!(
-		"DESCRIBE rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n"
-	);
-	client.write_all(req.as_bytes()).await.unwrap();
-	let mut buf = [0u8; 4096];
-	let n = client.read(&mut buf).await.unwrap();
-	let resp = std::str::from_utf8(&buf[..n]).unwrap();
-	assert!(resp.starts_with("RTSP/1.0 200"), "DESCRIBE failed: {resp}");
-	assert!(resp.contains("m=video"), "missing video SDP: {resp}");
-	assert!(resp.contains("m=audio"), "missing audio SDP: {resp}");
-
-	let req = format!(
-		"SETUP rtsp://{addr}/cam/trackID=0 RTSP/1.0\r\nCSeq: 2\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
-	);
-	client.write_all(req.as_bytes()).await.unwrap();
-	let resp = read_response_head(&mut client).await;
-	assert!(resp.starts_with("RTSP/1.0 200"), "first SETUP: {resp}");
-
-	let session_id = resp
-		.lines()
-		.find_map(|l| l.strip_prefix("Session: "))
-		.and_then(|s| s.split(';').next())
-		.expect("Session header in first SETUP")
-		.to_string();
-
-	let req = format!(
-		"SETUP rtsp://{addr}/cam/trackID=1 RTSP/1.0\r\nCSeq: 3\r\nSession: {session_id}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
-	);
-	client.write_all(req.as_bytes()).await.unwrap();
-	let resp = read_response_head(&mut client).await;
-	assert!(
-		resp.starts_with("RTSP/1.0 200"),
-		"second SETUP must be 200 OK, not 455. Got: {resp}"
-	);
-	assert!(
-		resp.contains(&format!("Session: {session_id}")),
-		"second SETUP response must echo the same Session ID: {resp}"
-	);
-	assert!(
-		resp.contains("interleaved=2-3"),
-		"second SETUP Transport header must echo interleaved=2-3: {resp}"
-	);
-
-	cancel.cancel();
 }
 
 /// Keeps its sender, so that the test can emit frames after PLAY.
@@ -235,6 +100,7 @@ impl StreamProvider for EmittingMockProvider {
 	}
 }
 
+/// `serve` binds the port again after we let go of it, and another process can be faster: retry.
 async fn spawn_server_with_emitting_provider()
 -> (SocketAddr, CancellationToken, Arc<EmittingMockProvider>) {
 	const MAX_ATTEMPTS: u32 = 5;
@@ -366,6 +232,8 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	client.write_all(req.as_bytes()).await.unwrap();
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "audio SETUP: {resp}");
+	assert!(resp.contains(&format!("Session: {session_id};")), "{resp}");
+	assert!(resp.contains("interleaved=2-3"), "{resp}");
 
 	let req =
 		format!("PLAY rtsp://{addr}/cam RTSP/1.0\r\nCSeq: 4\r\nSession: {session_id}\r\n\r\n");

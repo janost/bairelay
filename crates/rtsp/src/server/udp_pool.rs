@@ -117,13 +117,4 @@ mod tests {
 		assert_eq!(l.rtp_port, POOL_START);
 		assert_eq!(l.rtcp_port, POOL_START + 1);
 	}
-
-	#[test]
-	fn default_matches_new() {
-		let a: UdpPortPool = Default::default();
-		let b = UdpPortPool::new();
-		let la = Arc::new(a).acquire().unwrap();
-		let lb = Arc::new(b).acquire().unwrap();
-		assert_eq!(la.rtp_port, lb.rtp_port);
-	}
 }

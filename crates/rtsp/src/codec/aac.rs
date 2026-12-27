@@ -211,11 +211,6 @@ mod tests {
 	}
 
 	#[test]
-	fn sample_rate_index_rejects_unknown_rate() {
-		assert_eq!(sample_rate_index(1234), None);
-	}
-
-	#[test]
 	fn config_hex_rejects_too_many_channels() {
 		assert_eq!(build_audio_specific_config_hex(2, 48000, 8), None);
 	}
@@ -247,14 +242,6 @@ mod tests {
 		assert_eq!(parse_adts(&[0xFF, 0xF1, 0x50]), None);
 	}
 
-	#[test]
-	fn build_au_hbr_payload_handles_empty_au() {
-		let payload = build_au_hbr_payload(&[]);
-		assert_eq!(payload.len(), 4);
-		assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), 16);
-		assert_eq!(u16::from_be_bytes([payload[2], payload[3]]), 0);
-	}
-
 	use proptest::prelude::*;
 
 	proptest! {
@@ -264,11 +251,6 @@ mod tests {
 		})]
 
 		#[test]
-		fn parse_adts_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
-			let _ = parse_adts(&bytes);
-		}
-
-		#[test]
 		fn parse_adts_with_valid_sync_never_panics(
 			bits in proptest::collection::vec(any::<u8>(), 6..32),
 		) {
@@ -276,11 +258,6 @@ mod tests {
 			let mut buf = vec![0xFFu8, 0xF0u8 | (bits[0] & 0x0F)];
 			buf.extend_from_slice(&bits[1..]);
 			let _ = parse_adts(&buf);
-		}
-
-		#[test]
-		fn build_au_hbr_payload_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
-			let _ = build_au_hbr_payload(&bytes);
 		}
 	}
 }

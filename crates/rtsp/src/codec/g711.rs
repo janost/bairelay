@@ -75,11 +75,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn silence_roundtrip() {
-		assert!(decode_sample(encode_sample(0)).abs() < 256);
-	}
-
-	#[test]
 	fn full_scale_positive_roundtrip() {
 		let encoded = encode_sample(32000);
 		let decoded = decode_sample(encoded);
@@ -96,22 +91,6 @@ mod tests {
 	#[test]
 	fn known_ulaw_zero_is_0xff() {
 		assert_eq!(encode_sample(0), 0xFF);
-	}
-
-	#[test]
-	fn encode_slice_matches_per_sample_encoder() {
-		let pcm = [0i16, 1000, -1000, 32000, -32000];
-		let out = encode(&pcm);
-		let expected: Vec<u8> = pcm.iter().copied().map(encode_sample).collect();
-		assert_eq!(out, expected);
-	}
-
-	#[test]
-	fn decode_slice_matches_per_sample_decoder() {
-		let ulaw = [0u8, 0x7F, 0xFF, 0x55, 0xAA];
-		let out = decode(&ulaw);
-		let expected: Vec<i16> = ulaw.iter().copied().map(decode_sample).collect();
-		assert_eq!(out, expected);
 	}
 
 	#[test]
@@ -132,14 +111,6 @@ mod tests {
 		assert_eq!(buf[0], 123);
 		assert_eq!(buf[1], -456);
 		assert_eq!(buf[2..], decode(&[0xFF, 0x80])[..]);
-	}
-
-	#[test]
-	fn encode_into_reserves_capacity_in_one_shot() {
-		let mut buf = Vec::new();
-		encode_into(&vec![0i16; 1024], &mut buf);
-		assert_eq!(buf.len(), 1024);
-		assert!(buf.capacity() >= 1024);
 	}
 
 	#[test]

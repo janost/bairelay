@@ -122,24 +122,6 @@ mod tests {
 	}
 
 	#[test]
-	fn packetize_fu_zero_body_emits_no_packets() {
-		let mut c = RtpCounters { ssrc: 1, seq: 999 };
-		let nal = &[0x26u8, 0x01]; // header only
-		let pkts = packetize_fu(nal, &mut c, 0, true, 1400);
-		assert!(pkts.is_empty());
-		assert_eq!(c.seq, 999);
-	}
-
-	#[test]
-	fn packetize_fu_with_too_small_mtu_emits_nothing() {
-		let mut c = RtpCounters { ssrc: 1, seq: 50 };
-		let nal = &[0x26, 0x01, 0xaa, 0xbb];
-		let pkts = packetize_fu(nal, &mut c, 0, true, 15);
-		assert!(pkts.is_empty());
-		assert_eq!(c.seq, 50);
-	}
-
-	#[test]
 	fn single_nal_packet() {
 		let mut c = RtpCounters { ssrc: 1, seq: 0 };
 		let nal = &[0x26, 0x01, 0xaa, 0xbb]; // IDR

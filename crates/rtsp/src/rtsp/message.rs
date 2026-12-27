@@ -240,12 +240,6 @@ mod tests {
 	}
 
 	#[test]
-	fn from_rtsp_types_rejects_unsupported_method() {
-		assert_eq!(RtspMethod::from_rtsp_types(&Method::Record), None);
-		assert_eq!(RtspMethod::from_rtsp_types(&Method::Announce), None);
-	}
-
-	#[test]
 	fn parses_pause_request() {
 		let raw = b"PAUSE rtsp://host/cam1 RTSP/1.0\r\nCSeq: 4\r\nSession: abc\r\n\r\n";
 		let p = parse_request(raw).unwrap();

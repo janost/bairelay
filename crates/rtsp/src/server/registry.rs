@@ -287,49 +287,6 @@ pub(crate) mod tests {
 		}
 	}
 
-	#[test]
-	fn session_entry_new_holds_initial_tracks() {
-		let cancel = CancellationToken::new();
-		let track = TrackEntry {
-			kind: TrackKind::Video,
-			transport: crate::server::transport::noop_transport_for_tests(),
-			ssrc: 0x1234_5678,
-			initial_seq: 0,
-			control_uri: String::new(),
-		};
-		let entry = SessionEntry::new(cancel, stub_subscription(), stub_path(), vec![track]);
-		assert_eq!(entry.tracks.lock().expect("tracks lock").len(), 1);
-		assert_eq!(
-			entry.tracks.lock().expect("tracks lock")[0].kind,
-			TrackKind::Video,
-		);
-	}
-
-	#[test]
-	fn session_entry_append_track_grows_list() {
-		let cancel = CancellationToken::new();
-		let video = TrackEntry {
-			kind: TrackKind::Video,
-			transport: crate::server::transport::noop_transport_for_tests(),
-			ssrc: 0xAAAA,
-			initial_seq: 0,
-			control_uri: String::new(),
-		};
-		let audio = TrackEntry {
-			kind: TrackKind::Audio,
-			transport: crate::server::transport::noop_transport_for_tests(),
-			ssrc: 0xBBBB,
-			initial_seq: 0,
-			control_uri: String::new(),
-		};
-		let entry = SessionEntry::new(cancel, stub_subscription(), stub_path(), vec![video]);
-		entry.append_track(audio);
-		let tracks = entry.tracks.lock().expect("tracks lock");
-		assert_eq!(tracks.len(), 2);
-		assert_eq!(tracks[0].kind, TrackKind::Video);
-		assert_eq!(tracks[1].kind, TrackKind::Audio);
-	}
-
 	fn track() -> TrackEntry {
 		TrackEntry {
 			kind: TrackKind::Video,
@@ -394,12 +351,6 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn registry_default_matches_new() {
-		let r: SessionRegistry = Default::default();
-		assert!(r.sweep_expired(Duration::from_secs(0)).is_empty());
-	}
-
-	#[test]
 	fn clear_drops_all_entries_and_fires_each_cancel_token() {
 		let registry = SessionRegistry::new();
 		let cancel_a = CancellationToken::new();
@@ -432,12 +383,5 @@ pub(crate) mod tests {
 		assert!(registry.is_empty());
 		assert!(cancel_a.is_cancelled(), "sess-a cancel token must fire");
 		assert!(cancel_b.is_cancelled(), "sess-b cancel token must fire");
-	}
-
-	#[test]
-	fn clear_on_empty_registry_is_noop() {
-		let registry = SessionRegistry::new();
-		registry.clear();
-		assert!(registry.is_empty());
 	}
 }

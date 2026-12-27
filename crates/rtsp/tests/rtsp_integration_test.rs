@@ -274,13 +274,6 @@ fn session_id_from(headers: &std::collections::HashMap<String, String>) -> Strin
 }
 
 #[tokio::test]
-async fn harness_compiles() {
-	let provider = MockProvider::new(&["cam1"]);
-	let (_addr, cancel) = spawn_server_with(provider, vec![]).await;
-	cancel.cancel();
-}
-
-#[tokio::test]
 async fn round_trip_tcp_interleaved() {
 	let provider = MockProvider::new(&["cam1"]);
 	let (addr, cancel) = spawn_server_with(provider, vec![]).await;

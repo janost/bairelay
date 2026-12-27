@@ -202,12 +202,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn noop_transport_returns_ok() {
-		let t = noop_transport_for_tests();
-		t.send_rtp(b"ignored").await.unwrap();
-	}
-
-	#[tokio::test]
 	async fn udp_transport_sends_to_client_addr() {
 		use std::net::Ipv4Addr;
 		let client_rtp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();

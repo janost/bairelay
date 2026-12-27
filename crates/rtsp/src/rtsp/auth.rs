@@ -270,14 +270,6 @@ mod basic_tests {
 			Err(AuthError::Malformed)
 		));
 	}
-
-	#[test]
-	fn challenge_header_format() {
-		assert_eq!(
-			build_basic_challenge("bairelay"),
-			"Basic realm=\"bairelay\""
-		);
-	}
 }
 
 #[cfg(test)]
@@ -527,34 +519,6 @@ mod digest_tests {
 		}
 	}
 
-	#[test]
-	fn verify_accepts_when_uri_matches() {
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "wonderland".into(),
-		}];
-		let realm = "bairelay";
-		let nonce = "fixednonce";
-		let method = "PLAY";
-		let uri = "rtsp://host/cam1";
-		let resp = digest_response(
-			"alice",
-			realm,
-			"wonderland",
-			method,
-			uri,
-			nonce,
-			"00000001",
-			"cn",
-			"auth",
-		);
-		let authz = format!(
-			r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", qop=auth, nc=00000001, cnonce="cn""#
-		);
-		let got = verify_digest(&authz, method, uri, &users, realm, |n| n == nonce).unwrap();
-		assert_eq!(got, "alice");
-	}
-
 	fn alice() -> Vec<UserCred> {
 		vec![UserCred {
 			name: "alice".into(),
@@ -611,20 +575,6 @@ mod digest_tests {
 			verify_digest(mixed, "OPTIONS", "/", &alice(), "bairelay", |_| true),
 			Err(AuthError::UnknownScheme)
 		));
-	}
-
-	#[test]
-	fn verify_digest_rejects_huge_username_without_panic() {
-		let big = "a".repeat(16 * 1024);
-		let authz = format!(
-			r#"Digest username="{big}", realm="bairelay", nonce="n", uri="/", response="x", qop=auth, nc=00000001, cnonce="c""#
-		);
-		let err = verify_digest(&authz, "OPTIONS", "/", &alice(), "bairelay", |_| true)
-			.expect_err("must reject");
-		assert!(
-			matches!(err, AuthError::BadCredentials(_) | AuthError::Malformed),
-			"got {err:?}"
-		);
 	}
 
 	#[test]

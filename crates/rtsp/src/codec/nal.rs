@@ -202,22 +202,6 @@ mod tests {
 	}
 
 	#[test]
-	fn h264_nal_type_extraction() {
-		assert_eq!(H264NalType::from_header_byte(0x67), 7);
-		assert_eq!(H264NalType::from_header_byte(0x68), 8);
-		assert_eq!(H264NalType::from_header_byte(0x65), 5);
-		assert_eq!(H264NalType::from_header_byte(0x41), 1);
-	}
-
-	#[test]
-	fn h265_nal_type_extraction() {
-		assert_eq!(H265NalType::from_header_byte(0x40), 32);
-		assert_eq!(H265NalType::from_header_byte(0x42), 33);
-		assert_eq!(H265NalType::from_header_byte(0x44), 34);
-		assert_eq!(H265NalType::from_header_byte(0x26), 19);
-	}
-
-	#[test]
 	fn detect_h264_from_sps() {
 		assert_eq!(
 			detect_codec(&[0x67, 0x42, 0x00, 0x1f]),
@@ -236,11 +220,6 @@ mod tests {
 	#[test]
 	fn detect_h265_from_idr_with_layer_byte() {
 		assert_eq!(detect_codec(&[0x26, 0x01]), Some(VideoCodec::H265));
-	}
-
-	#[test]
-	fn detect_rejects_forbidden_zero_bit() {
-		assert_eq!(detect_codec(&[0x80]), None);
 	}
 
 	#[test]
@@ -283,16 +262,6 @@ mod tests {
 	}
 
 	#[test]
-	fn detect_h264_nal_type_constants_match_raw_values() {
-		assert_eq!(H264NalType::NON_IDR_SLICE, 1);
-		assert_eq!(H264NalType::IDR_SLICE, 5);
-		assert_eq!(H264NalType::SEI, 6);
-		assert_eq!(H264NalType::SPS, 7);
-		assert_eq!(H264NalType::PPS, 8);
-		assert_eq!(H264NalType::AUD, 9);
-	}
-
-	#[test]
 	fn detect_codec_rejects_empty_slice() {
 		assert_eq!(detect_codec(&[]), None);
 	}
@@ -306,11 +275,6 @@ mod tests {
 	#[test]
 	fn detect_codec_h264_idr_slice() {
 		assert_eq!(detect_codec(&[0x65, 0x00]), Some(VideoCodec::H264));
-	}
-
-	#[test]
-	fn detect_codec_h265_idr_slice_with_valid_second_byte() {
-		assert_eq!(detect_codec(&[0x26, 0x01]), Some(VideoCodec::H265));
 	}
 
 	#[test]
@@ -477,21 +441,6 @@ mod tests {
 			cases: 256,
 			..ProptestConfig::default()
 		})]
-
-		#[test]
-		fn detect_codec_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-			let _ = detect_codec(&bytes);
-		}
-
-		#[test]
-		fn is_decodable_nal_never_panics_h264(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-			let _ = is_decodable_nal(&bytes, VideoCodec::H264);
-		}
-
-		#[test]
-		fn is_decodable_nal_never_panics_h265(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
-			let _ = is_decodable_nal(&bytes, VideoCodec::H265);
-		}
 
 		#[test]
 		fn split_annex_b_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {

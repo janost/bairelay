@@ -80,13 +80,6 @@ mod tests {
 	}
 
 	#[test]
-	fn random_counters_produce_distinct_values() {
-		let a = RtpCounters::random();
-		let b = RtpCounters::random();
-		assert!(a.ssrc != b.ssrc || a.seq != b.seq);
-	}
-
-	#[test]
 	fn build_packet_without_marker_and_empty_payload() {
 		let pkt = build_packet(0, 0, 0, 0, false, &[]);
 		assert_eq!(pkt.len(), 12);

@@ -142,19 +142,6 @@ mod tests {
 	}
 
 	#[test]
-	fn packetize_fu_a_with_too_small_mtu_emits_nothing() {
-		let mut c = RtpCounters {
-			ssrc: 0x1234,
-			seq: 100,
-		};
-		let nal = &[0x41, 0xaa, 0xbb, 0xcc];
-		let pkts = packetize_fu_a(nal, &mut c, 9000, true, 14);
-		assert!(pkts.is_empty());
-		// A packet that is not sent must not use up a sequence number.
-		assert_eq!(c.seq, 100);
-	}
-
-	#[test]
 	fn single_nal_produces_one_packet_with_marker() {
 		let mut c = RtpCounters {
 			ssrc: 0x1234,

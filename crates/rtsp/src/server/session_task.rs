@@ -441,13 +441,6 @@ mod tests {
 		assert!(rec.0.lock().unwrap().is_empty());
 	}
 
-	#[test]
-	fn build_runtime_for_kind_returns_none_when_kind_absent() {
-		let shared: Arc<Mutex<Vec<TrackEntry>>> = Arc::new(Mutex::new(vec![]));
-		assert!(build_runtime_for_kind(&shared, TrackKind::Video).is_none());
-		assert!(build_runtime_for_kind(&shared, TrackKind::Audio).is_none());
-	}
-
 	struct FailingTransport;
 	#[async_trait::async_trait]
 	impl Transport for FailingTransport {
@@ -456,22 +449,31 @@ mod tests {
 		}
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn run_exits_when_a_live_send_fails() {
+		for (kind, frame) in [
+			(TrackKind::Video, video_frame(true, 0)),
+			(TrackKind::Audio, audio_frame(0)),
+		] {
+			let mut failing = track(kind, 1);
+			failing.transport = Arc::new(FailingTransport);
+			let fx = Fixture::new(vec![failing], 32);
+			fx.play.open(None);
+			let connection = fx.connection.clone();
+			let (tx, handle) = fx.spawn();
+			// The audio loop sees only frames sent after the start.
+			yield_many(8).await;
+			tx.send(frame).unwrap();
+			join(handle, &format!("{kind:?} send failed")).await;
+			assert!(connection.is_cancelled(), "{kind:?}");
+		}
+	}
+
 	fn failing_track() -> RuntimeTrack {
 		RuntimeTrack {
 			transport: Arc::new(FailingTransport),
 			counters: RtpCounters { ssrc: 1, seq: 0 },
 		}
-	}
-
-	#[tokio::test]
-	async fn dispatch_one_returns_err_when_transport_send_fails() {
-		let res = dispatch_one(
-			&video_frame(true, 0),
-			&mut failing_track(),
-			&CancellationToken::new(),
-		)
-		.await;
-		assert!(res.is_err());
 	}
 
 	#[tokio::test]

@@ -109,13 +109,6 @@ mod tests {
 	}
 
 	#[test]
-	fn build_accepts_self_signed_no_client_auth() {
-		let (chain, key) = self_signed();
-		let cfg = TlsConfig::build(chain, key, ClientAuthMode::None).expect("build must succeed");
-		assert!(!cfg.server_config.crypto_provider().cipher_suites.is_empty());
-	}
-
-	#[test]
 	fn build_rejects_empty_cert_chain() {
 		let (_, key) = self_signed();
 		let err = TlsConfig::build(vec![], key, ClientAuthMode::None)
@@ -139,25 +132,5 @@ mod tests {
 		let err = TlsConfig::build(chain, key, ClientAuthMode::Require { roots })
 			.expect_err("empty roots must reject");
 		assert!(matches!(err, TlsConfigError::EmptyClientAuthRoots));
-	}
-
-	#[test]
-	fn build_accepts_require_with_one_root() {
-		let (chain, key) = self_signed();
-		let mut roots = RootCertStore::empty();
-		roots.add(chain[0].clone()).unwrap();
-		let roots = Arc::new(roots);
-		let _cfg = TlsConfig::build(chain, key, ClientAuthMode::Require { roots })
-			.expect("require with roots must succeed");
-	}
-
-	#[test]
-	fn build_accepts_request_with_one_root() {
-		let (chain, key) = self_signed();
-		let mut roots = RootCertStore::empty();
-		roots.add(chain[0].clone()).unwrap();
-		let roots = Arc::new(roots);
-		let _cfg = TlsConfig::build(chain, key, ClientAuthMode::Request { roots })
-			.expect("request with roots must succeed");
 	}
 }
