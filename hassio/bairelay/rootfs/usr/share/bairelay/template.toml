@@ -20,8 +20,6 @@ bind = "0.0.0.0"
 # tls_client_ca = "/path/to/ca.pem"   # required when client_auth != none
 
 # Grace window before idle StreamSources are pruned. 0 disables.
-# Keep ≤ each camera's idle_disconnect_timeout_secs so the source
-# can never outlive the Baichuan session it pulls from.
 # stream_prune_grace_secs = 30
 
 

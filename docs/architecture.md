@@ -194,10 +194,10 @@ TalkConfig ◀── [cameras.talk_config] │ TalkAbility (5 s) │ Reolink def
 
 ### Watchdog
 
-A tokio task that runs every 30 seconds. For each camera whose effective `idle_disconnect` is on (see [Power source](#power-source)):
+A tokio task that runs every 30 seconds. For each camera:
 
-1. If connected with zero wake locks held, call `request_disconnect()` to cancel the session.
-2. If there are stream sources with no subscribers older than `stream_prune_grace_secs` (default 30), drop them. The default is intentionally ≤ each camera's `idle_disconnect_timeout_secs` (default 45) so a cached `StreamSource` can never outlive the Baichuan session that feeds it. Sources whose reader has exited are dropped on the same sweep. The sweep holds the per-camera create lock until each dropped reader has finished its `stop_video`, so a new SETUP can't overlap it with `start_video`.
+1. If there are stream sources with no subscribers older than `stream_prune_grace_secs` (default 30), drop them. Sources whose reader has exited are dropped on the same sweep. The sweep holds the per-camera create lock until each dropped reader has finished its `stop_video`, so a new SETUP can't overlap it with `start_video`.
+2. If the effective `idle_disconnect` is on (see [Power source](#power-source)), the camera is connected and the last wake lock was released at least `idle_disconnect_timeout_secs` ago, call `request_disconnect()` to cancel the session. Normally the grace-period task has done that before.
 
 A source whose reader exits (`start_video` failed or timed out, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging.
 

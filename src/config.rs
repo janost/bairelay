@@ -95,7 +95,6 @@ pub struct Config {
 	pub tokio_console: Option<bool>,
 
 	/// Seconds an idle `StreamSource` is kept for a quick reconnect; the watchdog checks every 30 s.
-	/// A camera's idle timeout must not be shorter, see [`resolve_idle_disconnect_timeout`].
 	#[serde(default = "default_prune_grace_secs")]
 	pub stream_prune_grace_secs: u64,
 
@@ -1128,46 +1127,12 @@ pub fn warn_wire_debug_enabled(config: &Config) {
 	}
 }
 
-/// A value below `prune_grace` becomes `prune_grace + 15 s`: a cached `StreamSource` must not outlive
-/// the session that feeds it.
-pub fn resolve_idle_disconnect_timeout(
-	cam: &CameraConfig,
-	prune_grace: std::time::Duration,
-) -> std::time::Duration {
+pub fn resolve_idle_disconnect_timeout(cam: &CameraConfig) -> std::time::Duration {
 	let secs = cam
 		.idle_disconnect_timeout_secs
 		.or(cam.pause.timeout)
 		.unwrap_or(45.0);
-	let configured = std::time::Duration::from_secs_f64(secs);
-	if configured < prune_grace {
-		prune_grace + std::time::Duration::from_secs(15)
-	} else {
-		configured
-	}
-}
-
-pub fn warn_idle_timeout_below_prune_floor(config: &Config) {
-	let prune = std::time::Duration::from_secs(config.stream_prune_grace_secs);
-	let safe_floor = prune + std::time::Duration::from_secs(15);
-	for cam in &config.cameras {
-		let secs = cam
-			.idle_disconnect_timeout_secs
-			.or(cam.pause.timeout)
-			.unwrap_or(45.0);
-		let configured = std::time::Duration::from_secs_f64(secs);
-		if configured < prune {
-			tracing::warn!(
-				camera = %cam.name,
-				"config: idle_disconnect_timeout_secs ({:.1}s) is shorter than stream_prune_grace_secs ({}s); \
-				 clamped at runtime to {}s so the cached StreamSource cannot outlive the Baichuan session. \
-				 Raise idle_disconnect_timeout_secs (recommended >= {}s) or lower stream_prune_grace_secs.",
-				configured.as_secs_f64(),
-				prune.as_secs(),
-				safe_floor.as_secs(),
-				safe_floor.as_secs(),
-			);
-		}
-	}
+	std::time::Duration::from_secs_f64(secs)
 }
 
 pub const DEFAULT_TLS_BIND_PORT: u16 = 8555;
@@ -1644,11 +1609,6 @@ mod tests {
 				"idle_disconnect_timeout_secs = 60\npause.timeout = 45.0",
 				"overridden by idle_disconnect_timeout_secs",
 			),
-			(
-				"",
-				"idle_disconnect_timeout_secs = 5",
-				"stream_prune_grace_secs",
-			),
 			("", "debug = true", "debug"),
 			("", "debug = false", ""),
 		] {
@@ -1660,7 +1620,6 @@ mod tests {
 			warn_deprecated_pause_fields(&cfg);
 			warn_neolink_compat_fields(&cfg);
 			warn_wire_debug_enabled(&cfg);
-			warn_idle_timeout_below_prune_floor(&cfg);
 			let out = logs.text();
 			assert_eq!(
 				out.matches("WARN").count(),

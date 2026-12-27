@@ -36,10 +36,7 @@ impl Watchdog {
 						// Safety net for a failed `GracePeriod` task. Without the grace it would
 						// race a `control/wakeup`.
 						if cam.idle_disconnect() && cam.state().is_connected() {
-							let grace = crate::config::resolve_idle_disconnect_timeout(
-								cam.config(),
-								self.prune_grace,
-							);
+							let grace = crate::config::resolve_idle_disconnect_timeout(cam.config());
 							if let Some(idle_since) = cam.wake_lock().idle_since()
 								&& idle_since.elapsed() >= grace {
 									tracing::warn!(

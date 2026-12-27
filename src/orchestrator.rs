@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::bcmedia_dump::BcMediaDumpConfig;
@@ -44,8 +43,6 @@ impl Orchestrator {
 	) -> Self {
 		let topic_prefix = crate::mqtt_loop::resolve_topic_prefix(&config);
 
-		let prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
-
 		let wake_server_config = config.wake_server.clone();
 		let push_listener_config = config.push_listener.clone();
 		let webhook_config = config.webhook.clone();
@@ -68,8 +65,7 @@ impl Orchestrator {
 					mqtt_client.clone(),
 					topic_prefix.clone(),
 					bcmedia_dump.clone(),
-				)
-				.with_prune_grace(prune_grace);
+				);
 				if let Some(ref target) = webhook_target {
 					handle = handle.with_webhook_target(target.clone());
 				}

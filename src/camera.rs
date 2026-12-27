@@ -172,8 +172,6 @@ pub struct CameraHandle {
 	webhook_token: Option<String>,
 	webhook_target: Option<WebhookTarget>,
 	webhook_memo: camera_tasks::ArmMemo,
-	/// `stream_prune_grace_secs`: the least that the idle disconnect may wait. Zero sets no limit.
-	prune_grace: Duration,
 }
 
 impl CameraHandle {
@@ -243,19 +241,12 @@ impl CameraHandle {
 			webhook_token,
 			webhook_target: None,
 			webhook_memo: camera_tasks::ArmMemo::default(),
-			prune_grace: Duration::ZERO,
 		}
 	}
 
 	#[must_use]
 	pub fn with_webhook_target(mut self, target: WebhookTarget) -> Self {
 		self.webhook_target = Some(target);
-		self
-	}
-
-	#[must_use]
-	pub fn with_prune_grace(mut self, prune_grace: Duration) -> Self {
-		self.prune_grace = prune_grace;
 		self
 	}
 
@@ -1148,7 +1139,7 @@ impl CameraHandle {
 	}
 
 	async fn watch_grace_period(self: Arc<Self>, session: CancellationToken) {
-		let grace = crate::config::resolve_idle_disconnect_timeout(&self.config, self.prune_grace);
+		let grace = crate::config::resolve_idle_disconnect_timeout(&self.config);
 		let gp = GracePeriod::new(self.wake_lock.clone(), grace);
 		grace_period_watch(gp, session, self.config.name.clone()).await;
 	}

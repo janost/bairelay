@@ -153,7 +153,7 @@ Reolink cameras autonomously track DST in a Bc message *separate* from `<SystemG
 
 The number of guards and the time of the last release change in one step of one `watch` channel (`src/wake_lock.rs`), and a waiter reads the current state, so it can neither miss a held lock nor act on an acquire of an earlier session. The watchdog also waits out the grace period after the last release, because the count alone would race a `control/wakeup` that arrives at that moment.
 
-Default grace is 45 s, configurable via `idle_disconnect_timeout_secs`. Keep this strictly above `stream_prune_grace_secs` (default 30 s) so a cached `StreamSource` can't outlive its Baichuan session.
+Default grace is 45 s, configurable via `idle_disconnect_timeout_secs`. It may be shorter than `stream_prune_grace_secs`: the end of a session stops all its streams.
 
 ---
 
@@ -365,7 +365,7 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 
 `PauseConfig` accepts `on_motion` / `on_client` / `on_disconnect` / `motion_timeout` / `mode` as `Option<_>` for drop-in compat. They warn at startup and have no effect.
 
-`pause.timeout` is a soft alias for `idle_disconnect_timeout_secs` (camera-level). Precedence: explicit `idle_disconnect_timeout_secs` wins; otherwise `pause.timeout` (with warn); otherwise default 45 s. Resolution happens once at session entry via `config::resolve_idle_disconnect_timeout`. The default sits 15 s above `stream_prune_grace_secs` (30 s) — see the invariant on `Config::stream_prune_grace_secs`.
+`pause.timeout` is a soft alias for `idle_disconnect_timeout_secs` (camera-level). Precedence: explicit `idle_disconnect_timeout_secs` wins; otherwise `pause.timeout` (with warn); otherwise default 45 s. Resolution happens once at session entry via `config::resolve_idle_disconnect_timeout`.
 
 `#[serde(deny_unknown_fields)]` on all config structs makes typos and truly-unknown keys fail at startup.
 

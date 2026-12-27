@@ -181,7 +181,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
    idle_disconnect_timeout_secs = 45        # grace before sleep (default 45 s)
    ```
 
-   `pause.timeout` is still honoured as a soft alias for `idle_disconnect_timeout_secs` if you'd rather not edit. A value below `stream_prune_grace_secs` (default 30 s) is raised to that grace plus 15 s, with a warning, so a cached RTSP source can't outlive its Baichuan session.
+   `pause.timeout` is still honoured as a soft alias for `idle_disconnect_timeout_secs` if you'd rather not edit.
 
 4. **`update_time` and `print_format` are gone.** Use `bairelay set-time <camera>` and `--dump-bcmedia <dir>` instead. `debug = true` still works per camera: it dumps decrypted protocol payloads at trace level, including credential hashes.
 
@@ -357,7 +357,7 @@ Every camera command takes a camera name (matched against `[[cameras]]` in the c
 
 Add `--json` to any read command for machine-readable output; `-v` / `-vv` / `-vvv` raises `RUST_LOG` (info → debug → trace). `-c` / `--config` is global and accepted before or after the subcommand (`bairelay -c cfg.toml <cmd>` and `bairelay <cmd> -c cfg.toml` are equivalent).
 
-`check-config` parses + validates the TOML, runs the same neolink-compat / `pause.timeout` shadowing / idle-vs-prune-grace warnings the daemon emits at startup, and exits 0 (OK), 2 (file missing), or 3 (parse / validate failure) without ever touching a camera. Use it in CI, Ansible pre-task hooks, or `systemctl` `ExecStartPre` to fail fast on bad configs.
+`check-config` parses + validates the TOML, runs the same neolink-compat / `pause.timeout` shadowing warnings the daemon emits at startup, and exits 0 (OK), 2 (file missing), or 3 (parse / validate failure) without ever touching a camera. Use it in CI, Ansible pre-task hooks, or `systemctl` `ExecStartPre` to fail fast on bad configs.
 
 ### Examples
 

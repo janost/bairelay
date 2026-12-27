@@ -117,6 +117,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag
+- `idle_disconnect_timeout_secs` and its old name `pause.timeout` work as written below 30 s; 10 s was raised to 45 s with a warning
 - grace period requires the full idle window; motion wake hold released 60 s after the last Start; motion/AI cleared on teardown
 
 ### MQTT, HA and services

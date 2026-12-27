@@ -12,8 +12,8 @@ use bairelay::bcmedia_dump::BcMediaDumpConfig;
 use bairelay::cli::{Cli, Command};
 use bairelay::cli_convert::{should_emit_ansi, verbosity_env_filter};
 use bairelay::config::{
-	warn_deprecated_pause_fields, warn_idle_timeout_below_prune_floor,
-	warn_loopback_webhook_advertise, warn_neolink_compat_fields, warn_wire_debug_enabled,
+	warn_deprecated_pause_fields, warn_loopback_webhook_advertise, warn_neolink_compat_fields,
+	warn_wire_debug_enabled,
 };
 use bairelay::local_time::LocalTimer;
 use bairelay::mqtt_loop::{
@@ -102,7 +102,6 @@ async fn async_main() -> Result<()> {
 	warn_neolink_compat_fields(&config);
 	warn_wire_debug_enabled(&config);
 	warn_loopback_webhook_advertise(&config);
-	warn_idle_timeout_below_prune_floor(&config);
 
 	info!(
 		cameras = config.cameras.len(),

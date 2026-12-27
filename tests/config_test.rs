@@ -165,13 +165,11 @@ fn pause_config_truly_unknown_field_rejected() {
 	assert!(err.to_string().contains("unknown field"));
 }
 
-const PRUNE_30: std::time::Duration = std::time::Duration::from_secs(30);
-
 #[test]
 fn resolve_idle_disconnect_timeout_default_is_45s() {
 	let cam = test_helpers::minimal_camera_config("c");
 	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
+		resolve_idle_disconnect_timeout(&cam),
 		std::time::Duration::from_secs(45)
 	);
 }
@@ -179,20 +177,20 @@ fn resolve_idle_disconnect_timeout_default_is_45s() {
 #[test]
 fn resolve_idle_disconnect_timeout_honours_explicit_field() {
 	let mut cam = test_helpers::minimal_camera_config("c");
-	cam.idle_disconnect_timeout_secs = Some(90.0);
+	cam.idle_disconnect_timeout_secs = Some(10.0);
 	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
-		std::time::Duration::from_secs(90)
+		resolve_idle_disconnect_timeout(&cam),
+		std::time::Duration::from_secs(10)
 	);
 }
 
 #[test]
 fn resolve_idle_disconnect_timeout_falls_back_to_pause_timeout() {
 	let mut cam = test_helpers::minimal_camera_config("c");
-	cam.pause.timeout = Some(45.0);
+	cam.pause.timeout = Some(20.0);
 	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
-		std::time::Duration::from_secs(45)
+		resolve_idle_disconnect_timeout(&cam),
+		std::time::Duration::from_secs(20)
 	);
 }
 
@@ -202,47 +200,8 @@ fn resolve_idle_disconnect_timeout_explicit_wins_over_pause_alias() {
 	cam.idle_disconnect_timeout_secs = Some(60.0);
 	cam.pause.timeout = Some(10.0);
 	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
+		resolve_idle_disconnect_timeout(&cam),
 		std::time::Duration::from_secs(60)
-	);
-}
-
-#[test]
-fn resolve_idle_disconnect_floor_clamps_when_shorter_than_prune() {
-	let mut cam = test_helpers::minimal_camera_config("c");
-	cam.idle_disconnect_timeout_secs = Some(10.0);
-	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
-		std::time::Duration::from_secs(45)
-	);
-}
-
-#[test]
-fn resolve_idle_disconnect_floor_does_not_clamp_at_boundary() {
-	let mut cam = test_helpers::minimal_camera_config("c");
-	cam.idle_disconnect_timeout_secs = Some(30.0);
-	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, PRUNE_30),
-		std::time::Duration::from_secs(30)
-	);
-}
-
-#[test]
-fn resolve_idle_disconnect_floor_disabled_when_prune_is_zero() {
-	let mut cam = test_helpers::minimal_camera_config("c");
-	cam.idle_disconnect_timeout_secs = Some(1.0);
-	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, std::time::Duration::ZERO),
-		std::time::Duration::from_secs_f64(1.0)
-	);
-}
-
-#[test]
-fn resolve_idle_disconnect_floor_with_large_prune_picks_safe_floor() {
-	let cam = test_helpers::minimal_camera_config("c");
-	assert_eq!(
-		resolve_idle_disconnect_timeout(&cam, std::time::Duration::from_secs(120)),
-		std::time::Duration::from_secs(135)
 	);
 }
 
