@@ -100,13 +100,11 @@ impl VideoStream for StreamData {
 }
 
 impl BcCamera {
-	/// Start a video stream that holds up to `buffer_size` packets (0 means 100). With `strict`
-	/// unexpected data in the stream is an error.
+	/// Start a video stream that holds up to `buffer_size` packets (0 means 100).
 	pub async fn start_video(
 		&self,
 		stream: StreamKind,
 		mut buffer_size: usize,
-		strict: bool,
 	) -> Result<StreamData> {
 		if let Err(e) = self.has_ability_rw("preview").await
 			&& self.has_ability_ro("streamTable").await.is_err()
@@ -189,7 +187,7 @@ impl BcCamera {
 					});
 				}
 
-				let mut media_sub = sub_video.bcmedia_stream(strict);
+				let mut media_sub = sub_video.bcmedia_stream();
 				tokio::select! {
 					_ = abort_handle_thread.cancelled() => {},
 					_ = async {
@@ -440,7 +438,7 @@ mod tests {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
-		let result = cam.start_video(StreamKind::Main, 0, false).await;
+		let result = cam.start_video(StreamKind::Main, 0).await;
 		match result {
 			Ok(_) => panic!("should fail"),
 			Err(e) => assert!(matches!(e, Error::MissingAbility { .. })),
@@ -464,10 +462,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		drop(sd);
 	}
 
@@ -480,7 +475,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let sd = cam.start_video(StreamKind::Sub, 0, true).await.expect("ok");
+		let sd = cam.start_video(StreamKind::Sub, 0).await.expect("ok");
 		drop(sd);
 	}
 
@@ -495,10 +490,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
 			.await
 			.expect("did not hang")
@@ -526,10 +518,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Extern, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Extern, 4).await.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
 			.await
 			.expect("did not hang")
@@ -557,10 +546,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Sub, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Sub, 4).await.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
 			.await
 			.expect("did not hang")
@@ -578,10 +564,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		let result =
 			tokio::time::timeout(tokio::time::Duration::from_millis(800), sd.shutdown()).await;
 		let _ = result;
@@ -598,10 +581,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		for _ in 0..50 {
 			tokio::task::yield_now().await;
 			if sd.handle.as_ref().is_some_and(|h| h.is_finished()) {
@@ -625,10 +605,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		let _ = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
 			while sd.get_data().await.is_ok() {}
 		})
@@ -649,7 +626,7 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
 		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
+			.start_video(StreamKind::Main, 4)
 			.await
 			.expect("start_video task spawn ok");
 		// The task ends only after the stop exchange, so the stop was sent.
@@ -676,10 +653,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		let _ = tokio::time::timeout(tokio::time::Duration::from_millis(800), async {
 			while sd.get_data().await.is_ok() {}
 		})
@@ -697,10 +671,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		let mut boxed: Box<dyn VideoStream> = Box::new(sd);
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), boxed.shutdown())
 			.await
@@ -723,10 +694,7 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
-		let mut sd = cam
-			.start_video(StreamKind::Main, 4, false)
-			.await
-			.expect("ok");
+		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
 			.await
 			.expect("did not hang")

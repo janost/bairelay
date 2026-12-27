@@ -792,7 +792,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 	// Marks the source dead on every exit, so that `CameraHandle::stream_source` replaces it.
 	let _stop_on_exit = cancel.clone().drop_guard();
 	let start_video_future =
-		tokio::time::timeout(start_video_timeout, camera.start_video(core_kind, 0, false));
+		tokio::time::timeout(start_video_timeout, camera.start_video(core_kind, 0));
 	let stream_data = tokio::select! {
 		_ = cancel.cancelled() => {
 			tracing::debug!(camera = %camera_name, stream = ?core_kind,

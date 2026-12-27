@@ -73,13 +73,13 @@ impl<'a> BcSubscription<'a> {
 		})
 	}
 
-	pub fn bcmedia_stream(&'_ mut self, strict: bool) -> impl Stream<Item = Result<BcMedia>> + '_ {
+	pub fn bcmedia_stream(&'_ mut self) -> impl Stream<Item = Result<BcMedia>> + '_ {
 		let async_read = self
 			.payload_stream()
 			.map(|frame| frame)
 			.into_async_read()
 			.compat();
-		FramedRead::new(async_read, BcMediaCodex::new(strict)).map(|frame| frame)
+		FramedRead::new(async_read, BcMediaCodex).map(|frame| frame)
 	}
 }
 

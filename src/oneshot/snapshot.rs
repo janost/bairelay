@@ -74,7 +74,7 @@ pub(crate) async fn capture_via_snap(
 
 async fn capture_via_stream(cam: &BcCamera, output_path: Option<&Path>) -> Result<Outcome> {
 	let mut stream = cam
-		.start_video(StreamKind::Main, 100, false)
+		.start_video(StreamKind::Main, 100)
 		.await
 		.context("start_video failed")?;
 	let result = drain_first_iframe(&mut stream, FIRST_IFRAME_TIMEOUT).await;

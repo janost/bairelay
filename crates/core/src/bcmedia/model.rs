@@ -118,21 +118,23 @@ pub struct BcMediaIframe {
 
 impl std::fmt::Debug for BcMediaIframe {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_map()
-			.entry(&"video_type", &self.video_type)
-			.entry(&"microseconds", &self.microseconds)
-			.entry(&"time", &self.time)
-			.entry(
-				&"data[0..10]",
-				&self.data[0..std::cmp::min(20, self.data.len())].to_vec(),
-			)
-			.entry(
-				&"data[-10..-1]",
-				&self.data[std::cmp::max(0, self.data.len() - 20)..self.data.len()].to_vec(),
-			)
-			.entry(&"data.len()", &self.data.len())
-			.finish()
+		fmt_frame(f, "Iframe", self.video_type, self.microseconds, &self.data)
 	}
+}
+
+/// Prints the length of the data, which can be MiBs.
+fn fmt_frame(
+	f: &mut std::fmt::Formatter<'_>,
+	name: &str,
+	video_type: VideoType,
+	microseconds: u32,
+	data: &[u8],
+) -> std::fmt::Result {
+	f.debug_struct(name)
+		.field("video_type", &video_type)
+		.field("microseconds", &microseconds)
+		.field("len", &data.len())
+		.finish()
 }
 
 // PFrame magics include the channel number in them
@@ -154,19 +156,7 @@ pub struct BcMediaPframe {
 
 impl std::fmt::Debug for BcMediaPframe {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_map()
-			.entry(&"video_type", &self.video_type)
-			.entry(&"microseconds", &self.microseconds)
-			.entry(
-				&"data[0..20]",
-				&self.data[0..std::cmp::min(20, self.data.len())].to_vec(),
-			)
-			.entry(
-				&"data[-20..-1]",
-				&self.data[std::cmp::max(0, self.data.len() - 20)..self.data.len()].to_vec(),
-			)
-			.entry(&"data.len()", &self.data.len())
-			.finish()
+		fmt_frame(f, "Pframe", self.video_type, self.microseconds, &self.data)
 	}
 }
 
@@ -177,47 +167,6 @@ pub(super) const MAGIC_HEADER_BCMEDIA_AAC: u32 = 0x62773530;
 pub struct BcMediaAac {
 	/// Raw AAC data
 	pub data: Vec<u8>,
-}
-
-impl BcMediaAac {
-	/// Read the ADTS header to learn the duration in micro secs
-	pub fn duration(&self) -> Option<u32> {
-		if self.data.len() < 8 {
-			return None;
-		}
-		if self.data[0] != 0b11111111 {
-			return None;
-		}
-		if (self.data[1] & 0b11110000) != 0b11110000 {
-			return None;
-		}
-		let frequency_index = (self.data[2] & 0b00111100) >> 2;
-		let sample_frequency = match frequency_index {
-			0 => Some(96000u32),
-			1 => Some(88200u32),
-			2 => Some(64000u32),
-			3 => Some(48000u32),
-			4 => Some(44100u32),
-			5 => Some(32000u32),
-			6 => Some(24000u32),
-			7 => Some(22050u32),
-			8 => Some(16000u32),
-			9 => Some(12000u32),
-			10 => Some(11025u32),
-			11 => Some(8000u32),
-			12 => Some(7350u32),
-			_ => None,
-		}?;
-		log::trace!("sample_frequency: {sample_frequency}");
-
-		let frames = (self.data[6] & 0b00000011) + 1;
-		log::trace!("frames: {frames}");
-		let samples = frames as u32 * 1024;
-		log::trace!("samples: {samples}");
-		const MICROSECONDS: u32 = 1000000;
-		let duration = samples * MICROSECONDS / sample_frequency;
-		Some(duration)
-	}
 }
 
 pub(super) const MAGIC_HEADER_BCMEDIA_ADPCM: u32 = 0x62773130;
@@ -278,108 +227,14 @@ mod tests {
 	}
 
 	#[test]
-	fn bc_media_iframe_debug_long_data() {
-		// The Debug impls use `self.data.len() - 20` unchecked, so
-		// callers must supply at least 20 bytes. Production callers
-		// always pass real iframes (many KB); we don't add a
-		// short-data test because it panics on unsigned underflow.
-		let frame = iframe_with_data((0u8..=60).collect());
-		let s = format!("{:?}", frame);
-		assert!(s.contains("data[0..10]"));
-		assert!(s.contains("data[-10..-1]"));
-		assert!(s.contains("video_type"));
-	}
-
-	#[test]
-	fn bc_media_pframe_debug_long_data() {
-		let frame = pframe_with_data((0u8..=60).collect());
-		let s = format!("{:?}", frame);
-		assert!(s.contains("data[0..20]"));
-		assert!(s.contains("data[-20..-1]"));
-	}
-
-	fn adts_header(freq_index: u8, frames_minus_one: u8) -> Vec<u8> {
-		// Byte layout per ADTS: sync=0xFFFX, then freq index bits in
-		// byte[2], then frames-1 in low 2 bits of byte[6].
-		let b0 = 0xFF;
-		let b1 = 0xF1; // sync high nibble + MPEG4 + layer 0 + protection_absent
-		let b2 = (freq_index << 2) & 0b0011_1100;
-		let b3 = 0;
-		let b4 = 0;
-		let b5 = 0;
-		let b6 = frames_minus_one & 0b0000_0011;
-		let b7 = 0;
-		vec![b0, b1, b2, b3, b4, b5, b6, b7]
-	}
-
-	#[test]
-	fn aac_duration_too_short_returns_none() {
-		let aac = BcMediaAac {
-			data: vec![0xFF; 4],
-		};
-		assert_eq!(aac.duration(), None);
-	}
-
-	#[test]
-	fn aac_duration_bad_syncword_byte0_returns_none() {
-		let mut bytes = adts_header(4, 0);
-		bytes[0] = 0x00;
-		let aac = BcMediaAac { data: bytes };
-		assert_eq!(aac.duration(), None);
-	}
-
-	#[test]
-	fn aac_duration_bad_syncword_byte1_returns_none() {
-		let mut bytes = adts_header(4, 0);
-		bytes[1] = 0x00;
-		let aac = BcMediaAac { data: bytes };
-		assert_eq!(aac.duration(), None);
-	}
-
-	#[test]
-	fn aac_duration_every_valid_freq_index() {
-		let expected: [(u8, u32); 13] = [
-			(0, 1_000_000 * 1024 / 96000),
-			(1, 1_000_000 * 1024 / 88200),
-			(2, 1_000_000 * 1024 / 64000),
-			(3, 1_000_000 * 1024 / 48000),
-			(4, 1_000_000 * 1024 / 44100),
-			(5, 1_000_000 * 1024 / 32000),
-			(6, 1_000_000 * 1024 / 24000),
-			(7, 1_000_000 * 1024 / 22050),
-			(8, 1_000_000 * 1024 / 16000),
-			(9, 1_000_000 * 1024 / 12000),
-			(10, 1_000_000 * 1024 / 11025),
-			(11, 1_000_000 * 1024 / 8000),
-			(12, 1_000_000 * 1024 / 7350),
-		];
-		for (idx, want) in expected.iter().copied() {
-			let aac = BcMediaAac {
-				data: adts_header(idx, 0),
-			};
-			assert_eq!(aac.duration(), Some(want), "freq index {idx}");
+	fn debug_prints_the_length_of_a_short_frame() {
+		for frame in [
+			BcMedia::Iframe(iframe_with_data(vec![1; 3])),
+			BcMedia::Pframe(pframe_with_data(vec![1; 3])),
+		] {
+			let s = format!("{frame:?}");
+			assert!(s.contains("len: 3"), "{s}");
 		}
-	}
-
-	#[test]
-	fn aac_duration_invalid_freq_index_returns_none() {
-		// Indexes 13, 14, 15 are reserved / explicit / undefined.
-		for idx in [13u8, 14, 15] {
-			let aac = BcMediaAac {
-				data: adts_header(idx, 0),
-			};
-			assert_eq!(aac.duration(), None, "freq index {idx} should be None");
-		}
-	}
-
-	#[test]
-	fn aac_duration_multi_frame_scales_samples() {
-		// frames = raw+1; with raw=1, samples = 2 * 1024.
-		let aac = BcMediaAac {
-			data: adts_header(4, 1),
-		};
-		let expected = 1_000_000 * 2 * 1024 / 44100;
-		assert_eq!(aac.duration(), Some(expected));
 	}
 
 	#[test]
