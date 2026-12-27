@@ -1,4 +1,4 @@
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
 
 use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
@@ -11,34 +11,22 @@ use crate::bc_protocol::connection::mock::{
 impl BcCamera {
 	/// Receive the floodlight states that the camera pushes
 	pub async fn listen_on_floodlight(&self) -> Result<Receiver<FloodlightStatusList>> {
-		let (tx, rx) = channel(3);
-		let connection = self.get_connection();
-		connection
+		let (tx, rx) = channel(100);
+		self.get_connection()
 			.handle_msg(MSG_ID_FLOODLIGHT_STATUS_LIST, move |bc| {
-				let tx = tx.clone();
-				Box::pin(async move {
-					if let Bc {
-						meta:
-							BcMeta {
-								msg_id: MSG_ID_FLOODLIGHT_STATUS_LIST,
-								..
-							},
-						body:
-							BcBody::ModernMsg(ModernMsg {
-								payload:
-									Some(BcPayloads::BcXml(BcXml {
-										floodlight_status_list: Some(list),
-										..
-									})),
-								..
-							}),
-					} = bc
-					{
-						let send_this: FloodlightStatusList = list.clone();
-						let _ = tx.send(send_this).await;
-					}
-					None
-				})
+				if let BcBody::ModernMsg(ModernMsg {
+					payload:
+						Some(BcPayloads::BcXml(BcXml {
+							floodlight_status_list: Some(list),
+							..
+						})),
+					..
+				}) = &bc.body
+					&& let Err(TrySendError::Full(_)) = tx.try_send(list.clone())
+				{
+					log::warn!("100 floodlight states wait to be read; dropping the new one");
+				}
+				None
 			})
 			.await?;
 
@@ -280,36 +268,36 @@ mod tests {
 		cam.floodlight_tasks_enable(true).await.expect("ok");
 	}
 
-	#[tokio::test]
-	async fn listen_on_floodlight_forwards_the_pushes() {
+	#[tokio::test(flavor = "multi_thread")]
+	async fn floodlight_pushes_arrive_in_the_order_of_the_camera() {
 		let mock = MockConnection::new().build().await;
 		let injector = mock.injector();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let mut rx = cam.listen_on_floodlight().await.expect("register");
 
-		let list = || FloodlightStatusList {
+		let list = |status| FloodlightStatusList {
 			version: "1".into(),
-			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
+			floodlight_status_list: vec![FloodlightStatus { status }],
 		};
-		let push = Bc::new_from_xml(
-			BcMeta {
+		let states = || (0..50).map(|n| n % 2);
+		for status in states() {
+			let push = BcMeta {
 				msg_id: MSG_ID_FLOODLIGHT_STATUS_LIST,
 				channel_id: 0,
 				msg_num: 0,
 				stream_type: 0,
 				response_code: 0,
 				class: 0x6414,
-			},
-			BcXml {
-				floodlight_status_list: Some(list()),
+			};
+			let xml = BcXml {
+				floodlight_status_list: Some(list(status)),
 				..Default::default()
-			},
-		);
-		injector.push(push).await;
-
-		let got = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
-			.await
-			.expect("receives within timeout");
-		assert_eq!(got, Some(list()));
+			};
+			injector.push(Bc::new_from_xml(push, xml)).await;
+		}
+		for (n, status) in states().enumerate() {
+			let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv());
+			assert_eq!(got.await.expect("in time"), Some(list(status)), "push {n}");
+		}
 	}
 }

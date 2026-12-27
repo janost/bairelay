@@ -1,12 +1,10 @@
 use super::BcSubscription;
 use crate::{Error, Result, bc::model::*};
-use futures::future::BoxFuture;
 use futures::sink::{Sink, SinkExt};
 use futures::stream::{Stream, StreamExt};
 use log::*;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::Arc;
 use tokio::sync::mpsc::{Sender, channel, error::TrySendError};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
@@ -14,13 +12,13 @@ use tokio_util::sync::CancellationToken;
 
 use tokio::{sync::RwLock, task::JoinSet};
 
-type MsgHandler = dyn 'static + Send + Sync + for<'a> Fn(&'a Bc) -> BoxFuture<'a, Option<Bc>>;
+type MsgHandler = dyn Fn(&Bc) -> Option<Bc> + Send + Sync;
 
 #[derive(Default)]
 struct Subscriber {
 	/// By message id, then number. `None` becomes the number of the first message that arrives.
 	num: BTreeMap<u32, BTreeMap<Option<u16>, Sender<Result<Bc>>>>,
-	id: BTreeMap<u32, Arc<MsgHandler>>,
+	id: BTreeMap<u32, Box<MsgHandler>>,
 }
 
 pub(crate) type BcConnSink = Box<dyn Sink<Bc, Error = Error> + Send + Sync + Unpin>;
@@ -114,15 +112,16 @@ impl BcConnection {
 		Ok(BcSubscription::new(rx, Some(msg_num as u32), self))
 	}
 
-	/// Install a handler for camera-initiated messages; it may return a reply to send.
+	/// Install a handler for camera-initiated messages; it may return a reply to send. It runs in the
+	/// task that routes every message, one after the other, so it must not block.
 	/// A `msg_id` that has a handler keeps it and gives [`Error::SimultaneousSubscriptionId`].
 	pub async fn handle_msg<T>(&self, msg_id: u32, handler: T) -> Result<()>
 	where
-		T: 'static + Send + Sync + for<'a> Fn(&'a Bc) -> BoxFuture<'a, Option<Bc>>,
+		T: 'static + Send + Sync + Fn(&Bc) -> Option<Bc>,
 	{
 		let (reply, added) = oneshot::channel();
 		self.poll_commander
-			.send(PollCommand::AddHandler(msg_id, Arc::new(handler), reply))
+			.send(PollCommand::AddHandler(msg_id, Box::new(handler), reply))
 			.await?;
 		added.await.map_err(|_| Error::DroppedConnection)?
 	}
@@ -177,7 +176,7 @@ impl Drop for BcConnection {
 
 enum PollCommand {
 	Bc(Box<Result<Bc>>),
-	AddHandler(u32, Arc<MsgHandler>, oneshot::Sender<Result<()>>),
+	AddHandler(u32, Box<MsgHandler>, oneshot::Sender<Result<()>>),
 	AddSubscriber(u32, Option<u16>, Sender<Result<Bc>>),
 	Disconnect,
 }
@@ -201,8 +200,6 @@ struct Poller {
 
 impl Poller {
 	async fn run(&mut self) -> Result<()> {
-		let cancel = CancellationToken::new();
-		let _dropguard = cancel.clone().drop_guard();
 		while let Some(command) = self.receiver.next().await {
 			self.subscribers
 				.num
@@ -232,32 +229,15 @@ impl Poller {
 								self.subscribers.id.get(&msg_id),
 								self.subscribers.num.get_mut(&msg_id), // Both filter first on ID
 							) {
-								(Some(occ), _) => {
-									log::trace!("Calling ID callback");
-									let occ = occ.clone();
-									let sink = self.sink.clone();
-									// The handler may take any time and must not stall the poller.
-									let cancel = cancel.clone();
-									tokio::task::spawn(async move {
-										tokio::select! {
-											_ = cancel.cancelled() => Result::Ok(()),
-											v = occ(&response) => {
-												if let Some(reply) = v {
-													if reply.meta.msg_num != response.meta.msg_num {
-														log::warn!(
-															"reply.msg_num ({}) != response.msg_num ({}); dropping",
-															reply.meta.msg_num,
-															response.meta.msg_num,
-														);
-														return Ok(());
-													}
-													sink.send(Ok(reply)).await?;
-												}
-												Result::Ok(())
-											}
-										}
-									});
-									log::trace!("Called ID callback");
+								(Some(handler), _) => {
+									if let Some(reply) = handler(&response)
+										&& let Err(TrySendError::Full(_)) =
+											self.sink.try_send(Ok(reply))
+									{
+										warn!(
+											"The send queue is full; dropping a reply to msg_id {msg_id}"
+										);
+									}
 								}
 								(None, Some(occ)) => {
 									let sender = if let Some(sender) =

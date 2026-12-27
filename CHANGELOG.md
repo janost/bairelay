@@ -49,6 +49,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to; right after a start it asks the camera for its presets first, where a name got `FAIL` before
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
 - mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
+- mqtt: two floodlight states that the camera sends together are published in their order; the second one was mostly handled first, so Home Assistant kept the old state
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
 - mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored

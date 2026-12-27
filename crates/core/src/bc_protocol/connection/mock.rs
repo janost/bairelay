@@ -459,11 +459,9 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let conn = cam.get_connection();
-		conn.handle_msg(42, |_bc| Box::pin(async { None }))
-			.await
-			.unwrap();
+		conn.handle_msg(42, |_| None).await.unwrap();
 		let err = conn
-			.handle_msg(42, |_bc| Box::pin(async { None }))
+			.handle_msg(42, |_| None)
 			.await
 			.expect_err("second handler for the same msg_id");
 		assert!(matches!(

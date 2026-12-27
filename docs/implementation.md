@@ -57,7 +57,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 
 ### Calls that spawn internal tasks
 
-`listen_on_motion()` and `listen_on_floodlight()` spawn internal tokio tasks inside `bairelay_neolink_core` that hold references to the `BcConnection`. Dropping the outer `BcCamera` (Arc refcount → 0) does not clean them up immediately — they're parked on channel reads.
+`listen_on_motion()` spawns an internal tokio task inside `bairelay_neolink_core` that holds a reference to the `BcConnection`. Dropping the outer `BcCamera` (Arc refcount → 0) does not clean it up immediately: it is parked on a channel read. `listen_on_floodlight()` has no task. The task that routes the messages of the connection runs its handler, so pushes keep their order.
 
 **Shutdown sequence (per session, inside `CameraHandle::teardown_session_tasks`):**
 
