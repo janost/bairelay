@@ -1,5 +1,6 @@
 #![warn(unused_crate_dependencies)]
 #![warn(missing_docs)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! Client library for Reolink cameras; start at [`bc_protocol::BcCamera`].
 
 pub mod bc;

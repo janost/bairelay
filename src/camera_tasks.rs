@@ -802,6 +802,7 @@ where
 }
 
 /// Attempts at 0, 2, ... 12 s; the last one ends within 22 s.
+#[expect(clippy::disallowed_methods, reason = "the one place that retries")]
 pub(crate) async fn snapshot_with_retry(
 	camera: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
 	name: &str,

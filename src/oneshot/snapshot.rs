@@ -5,9 +5,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver, StreamKind, VideoStream};
 use bairelay_neolink_core::bcmedia::model::{BcMedia, VideoType};
+use tokio_util::sync::CancellationToken;
 
 use super::errors::UsageError;
 use super::output::Outcome;
+use crate::camera_tasks::snapshot_with_retry;
 
 // As in neolink's `image --use-stream`.
 const FIRST_IFRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -57,7 +59,11 @@ pub(crate) async fn capture_via_snap(
 	cam: &dyn CameraDriver,
 	output_path: Option<&Path>,
 ) -> Result<Outcome> {
-	let jpeg = cam.get_snapshot().await.context("get_snapshot failed")?;
+	let jpeg = snapshot_with_retry(cam, "oneshot", &CancellationToken::new())
+		.await
+		.context("cancelled")?
+		.context("get_snapshot timed out")?
+		.context("get_snapshot failed")?;
 	let (bytes, path) = write_payload(&jpeg, output_path, "JPEG")?;
 	Ok(Outcome::Snapshot {
 		bytes,
@@ -300,12 +306,18 @@ mod tests {
 		assert!(format!("{:#}", err).contains("drain failed"));
 	}
 
-	#[tokio::test]
-	async fn snap_writes_to_file_when_path_given() {
+	#[tokio::test(start_paused = true)]
+	async fn snap_waits_for_a_waking_camera_and_writes_to_file() {
 		let tmp = tempfile::NamedTempFile::new().unwrap();
 		let path = tmp.path().to_path_buf();
+		let waking = std::sync::atomic::AtomicBool::new(true);
 		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(b"JPEG-bytes".to_vec()))
+			.with_snapshot(move || {
+				if waking.swap(false, std::sync::atomic::Ordering::Relaxed) {
+					return Err(Error::CameraServiceUnavailable { id: 109, code: 400 });
+				}
+				Ok(b"JPEG-bytes".to_vec())
+			})
 			.build();
 		let outcome = capture_via_snap(&*fake, Some(&path)).await.unwrap();
 		let Outcome::Snapshot {

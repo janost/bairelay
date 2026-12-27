@@ -7,10 +7,10 @@ use tokio::time::timeout;
 use bairelay_mqtt::control::{ControlCommand, IrMode, PtzDirection};
 use bairelay_mqtt::{SharedMqttClient, StatusPublisher, topics};
 
-use bairelay_neolink_core::bc_protocol::{Direction, LightState};
+use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction, Error as CoreError, LightState};
 
 use crate::camera::CameraHandle;
-use crate::camera_tasks::{LedWrite, publish_after_led_write};
+use crate::camera_tasks::{LedWrite, publish_after_led_write, snapshot_with_retry};
 
 pub async fn dispatch_control(
 	cmd: ControlCommand,
@@ -226,39 +226,7 @@ pub async fn dispatch_control(
 			}
 			Ok(())
 		}
-		ControlCommand::QueryPreview { ref camera } => {
-			match timeout(CMD_TIMEOUT, bc.get_snapshot()).await {
-				Ok(Ok(jpeg)) => {
-					// CPU work, so off the runtime.
-					let overlay = cam.config().pause.preview_overlay;
-					let state = *cam.preview_state_rx().borrow();
-					let render = tokio::task::spawn_blocking(move || {
-						crate::preview_overlay::rendered_preview(
-							bytes::Bytes::from(jpeg),
-							overlay,
-							state,
-							None,
-						)
-					});
-					let publisher = StatusPublisher::new(mqtt, topic_prefix, camera);
-					match render.await {
-						Ok(payload) => {
-							if let Err(e) = publisher.publish_preview(&payload).await {
-								tracing::warn!(camera = %camera, error = %e, "QueryPreview publish failed");
-							}
-						}
-						Err(e) => {
-							tracing::warn!(camera = %camera, error = %e, "QueryPreview render failed");
-						}
-					}
-				}
-				Ok(Err(e)) => {
-					tracing::warn!(camera = %camera, error = %e, "QueryPreview snapshot failed")
-				}
-				Err(_) => tracing::warn!(camera = %camera, "QueryPreview snapshot timed out"),
-			}
-			Ok(())
-		}
+		ControlCommand::QueryPreview { .. } => query_preview(cam, &*bc, mqtt, topic_prefix).await,
 		ControlCommand::QueryPir { ref camera, .. } => {
 			match timeout(CMD_TIMEOUT, bc.get_pirstate()).await {
 				Ok(Ok(pir_state)) => {
@@ -308,6 +276,39 @@ pub async fn dispatch_control(
 	if let Err(e) = result {
 		tracing::warn!(camera = %camera_name, command = %reply_topic, error = %e, "Control command failed");
 	}
+}
+
+async fn query_preview(
+	cam: &CameraHandle,
+	bc: &dyn CameraDriver,
+	mqtt: &SharedMqttClient,
+	topic_prefix: &str,
+) -> Result<(), CoreError> {
+	let snapshot = snapshot_with_retry(bc, cam.name(), cam.cancel_token())
+		.await
+		.ok_or(CoreError::Other("cancelled"))?;
+	let jpeg = bytes::Bytes::from(timeout_to_result(snapshot)?);
+	// Otherwise the preview poller publishes its older picture over this one.
+	cam.last_frame_main().set_jpeg(jpeg.clone());
+
+	// CPU work, so off the runtime.
+	let overlay = cam.config().pause.preview_overlay;
+	let state = *cam.preview_state_rx().borrow();
+	let payload = tokio::task::spawn_blocking(move || {
+		crate::preview_overlay::rendered_preview(jpeg, overlay, state, None)
+	})
+	.await
+	.map_err(|e| {
+		tracing::warn!(camera = %cam.name(), error = %e, "QueryPreview render failed");
+		CoreError::Other("preview render failed")
+	})?;
+	StatusPublisher::new(mqtt, topic_prefix, cam.name())
+		.publish_preview(&payload)
+		.await
+		.map_err(|e| {
+			tracing::warn!(camera = %cam.name(), error = %e, "QueryPreview publish failed");
+			CoreError::Other("preview publish failed")
+		})
 }
 
 async fn wait_for_bc_camera(
@@ -404,7 +405,7 @@ mod tests {
 	use super::*;
 	use crate::camera::CameraHandle;
 	use crate::config::test_helpers::minimal_camera_config;
-	use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCamera, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::{FakeCamera, FakeCameraBuilder};
 	use std::sync::Arc as StdArc;
 	use tokio_util::sync::CancellationToken;
 
@@ -1239,66 +1240,78 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn dispatch_query_preview_publishes_jpeg() {
-		let jpeg: Vec<u8> = {
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_query_preview_waits_for_a_waking_camera_and_reports_failure() {
+		use bairelay_neolink_core::bc_protocol::Error;
+		let jpeg = {
 			// The overlay renderer needs a JPEG that decodes.
 			let img = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
-			let mut out = Vec::new();
+			let mut out = std::io::Cursor::new(Vec::new());
 			image::DynamicImage::ImageRgb8(img)
-				.write_to(
-					&mut std::io::Cursor::new(&mut out),
-					image::ImageFormat::Jpeg,
-				)
+				.write_to(&mut out, image::ImageFormat::Jpeg)
 				.expect("encode");
-			out
+			out.into_inner()
 		};
-		let jpeg_clone = jpeg.clone();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(jpeg_clone.clone()))
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-qp", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryPreview {
-				camera: "cam-qp".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert!(
-			mock.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qp/status/preview"),
-			"QueryPreview should publish status/preview; observed: {:?}",
-			mock.published_topics()
-		);
-	}
+		let waking = || Error::CameraServiceUnavailable { id: 109, code: 400 };
+		type Row = (&'static str, usize, fn() -> Error, usize, bool);
+		let rows: [Row; 4] = [
+			("ready", 0, waking, 1, true),
+			("still waking", 1, waking, 2, true),
+			("never ready", usize::MAX, waking, 7, false),
+			(
+				"link dropped",
+				usize::MAX,
+				|| Error::DroppedConnection,
+				1,
+				false,
+			),
+		];
+		for (name, failures, error, asked, ok) in rows {
+			let calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+			let count = StdArc::clone(&calls);
+			let picture = jpeg.clone();
+			let fake = FakeCameraBuilder::new()
+				.with_snapshot(move || {
+					if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < failures {
+						return Err(error());
+					}
+					Ok(picture.clone())
+				})
+				.build();
+			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let query = ControlCommand::QueryPreview {
+				camera: "cam".to_string(),
+			};
+			dispatch_control(query, &cameras, &mqtt, "bairelay").await;
 
-	#[tokio::test]
-	async fn dispatch_query_preview_handles_driver_error() {
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Err(bairelay_neolink_core::bc_protocol::Error::Other("no snap")))
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-qpe", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryPreview {
-				camera: "cam-qpe".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qpe/status/preview")
-		);
+			assert_eq!(
+				calls.load(std::sync::atomic::Ordering::Relaxed),
+				asked,
+				"{name}"
+			);
+			let published = mock.published();
+			assert_eq!(
+				published
+					.iter()
+					.any(|(t, _, _)| t == "bairelay/cam/status/preview"),
+				ok,
+				"{name}: status/preview"
+			);
+			let reply: &[u8] = if ok { b"OK" } else { b"FAIL" };
+			assert!(
+				published
+					.iter()
+					.any(|(t, p, _)| t == "bairelay/cam/query/preview" && p == reply),
+				"{name}: {:?}",
+				mock.published_topics()
+			);
+			assert_eq!(
+				cameras["cam"].last_frame_main().jpeg().is_some(),
+				ok,
+				"{name}: the preview poller's picture"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -1615,6 +1628,11 @@ mod tests {
 				.published()
 				.iter()
 				.any(|(t, _, _)| t == "bairelay/cam-qpvt/status/preview")
+		);
+		assert!(
+			mock.published()
+				.iter()
+				.any(|(t, p, _)| t == "bairelay/cam-qpvt/query/preview" && p == b"FAIL")
 		);
 	}
 
