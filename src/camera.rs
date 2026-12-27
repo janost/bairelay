@@ -1403,7 +1403,10 @@ fn is_login_failure(err: &anyhow::Error) -> bool {
 		if let Some(core) = cause.downcast_ref::<CoreError>()
 			&& matches!(
 				core,
-				CoreError::AuthFailed | CoreError::CameraLoginFail | CoreError::CloudRefused(_)
+				CoreError::AuthFailed
+					| CoreError::CameraLoginFail
+					| CoreError::CloudRefused(_)
+					| CoreError::CloudRateLimited(_)
 			) {
 			return true;
 		}
@@ -1880,6 +1883,7 @@ mod tests {
 		for e in [
 			CoreError::CameraLoginFail,
 			CoreError::CloudRefused("8200".into()),
+			CoreError::CloudRateLimited("429".into()),
 		] {
 			assert!(is_login_failure(&e.clone().into()), "{e:?}");
 		}

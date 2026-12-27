@@ -41,6 +41,7 @@ fn classify_core(err: &CoreError) -> i32 {
 		CoreError::CameraLoginFail
 		| CoreError::AuthFailed
 		| CoreError::CloudRefused(_)
+		| CoreError::CloudRateLimited(_)
 		| CoreError::DiscoveryTimeout
 		| CoreError::DiscoveryIgnored
 		| CoreError::NoDmap
@@ -98,6 +99,7 @@ mod tests {
 		for e in [
 			CoreError::CameraLoginFail,
 			CoreError::CloudRefused("8200".into()),
+			CoreError::CloudRateLimited("429".into()),
 		] {
 			assert_eq!(classify(&e.into()), EXIT_CONNECTION);
 		}

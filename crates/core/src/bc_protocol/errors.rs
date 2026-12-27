@@ -253,6 +253,10 @@ pub enum Error {
 	/// Reolink answered the cloud login with a refusal, which a quick retry does not change.
 	#[error("Reolink refused the cloud login: {0}")]
 	CloudRefused(String),
+
+	/// Reolink answered the cloud login with HTTP 429, which says nothing about the credentials.
+	#[error("Reolink limits the cloud logins: {0}")]
+	CloudRateLimited(String),
 }
 
 #[derive(Debug, Clone)]

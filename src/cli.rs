@@ -32,7 +32,7 @@ Camera commands:
 
 Other:
   check-config   Validate the config file and exit (no camera connection)
-  cloud-authorise Clear cloud login verification (MFA) for this host (~30 days)
+  cloud-authorise Clear cloud login verification (MFA) for this host (~90 days)
   help           Print help for the given subcommand
 
 Options:
@@ -324,9 +324,9 @@ pub enum Command {
 	CheckConfig,
 
 	/// Interactively clear Reolink's login verification (MFA) for this host
-	/// and store the ~30-day trust token beside the config, so cloud cameras
+	/// and store a ~90-day credential beside the config, so cloud cameras
 	/// connect headlessly from an IP Reolink would otherwise challenge. Run
-	/// once per host (re-run when the token lapses).
+	/// once per host (re-run when it lapses).
 	#[command(name = "cloud-authorise")]
 	CloudAuthorise {
 		/// Verification method: `email` (a code is emailed), `totp` (read from

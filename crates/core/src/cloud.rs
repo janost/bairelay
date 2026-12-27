@@ -48,13 +48,26 @@ fn cloud<S: Into<String>>(msg: S) -> Error {
 	Error::Cloud(msg.into())
 }
 
-/// The error for an answer without a token. A 5xx is an outage at Reolink and not a refusal.
+/// The error for an answer without the token or id it should hold. A 5xx is an outage at Reolink
+/// and not a refusal.
 fn refused(status: StatusCode, msg: String) -> Error {
-	if status.is_server_error() {
-		Error::Cloud(msg)
-	} else {
-		Error::CloudRefused(msg)
+	let msg = format!("HTTP {status}: {msg}");
+	match status {
+		StatusCode::TOO_MANY_REQUESTS => Error::CloudRateLimited(msg),
+		_ if status.is_server_error() => Error::Cloud(msg),
+		_ => Error::CloudRefused(msg),
 	}
+}
+
+/// `reqwest::Error` prints only the URL. The cause, such as DNS or a certificate, is in its sources.
+fn transport(e: reqwest::Error) -> Error {
+	let mut msg = e.to_string();
+	let mut source = std::error::Error::source(&e);
+	while let Some(cause) = source {
+		msg += &format!(": {cause}");
+		source = cause.source();
+	}
+	Error::Cloud(msg)
 }
 
 /// One client for all mints. Its timeouts stop a slow endpoint from blocking a camera connect.
@@ -68,7 +81,7 @@ fn http() -> Result<&'static reqwest::Client> {
 		.connect_timeout(Duration::from_secs(10))
 		.timeout(Duration::from_secs(20))
 		.build()
-		.map_err(|e| cloud(format!("http client: {e}")))?;
+		.map_err(transport)?;
 	Ok(CLIENT.get_or_init(|| c))
 }
 
@@ -120,60 +133,62 @@ async fn mint_uncached(
 	mfa_trust_token: Option<&str>,
 	refresh_token: Option<&str>,
 ) -> Result<Sigv3Bundle> {
-	let client = http()?;
-
-	// 1. A refresh token. A stored one skips the password grant, and so MFA; a stored trust token lets
-	//    the password grant pass without MFA.
-	let refresh: String = if let Some(rt) = refresh_token {
-		rt.to_owned()
-	} else {
-		let mut form = vec![
-			("client_id", CLIENT_ID),
-			("grant_type", "password"),
-			("username", account),
-			("password", password),
-		];
-		if let Some(token) = mfa_trust_token {
-			form.push(("session_mode", "true"));
-			form.push(("mfa_trusted", "true"));
-			form.push(("mfa_trust_token", token));
-		}
-		let tok = oauth(client, &form).await?;
-		tok.get("refresh_token")
-			.and_then(Value::as_str)
-			.ok_or_else(|| cloud("login returned no refresh_token (bad account/password?)"))?
-			.to_owned()
+	let login =
+		async || session_grant(&password_grant(account, password, mfa_trust_token).await?).await;
+	let bearer = match refresh_token {
+		Some(stored) => match session_grant(stored).await {
+			Err(Error::CloudRefused(_)) => login().await?,
+			granted => granted?,
+		},
+		None => login().await?,
 	};
 
-	// 2. refresh grant with session code -> the device-access bearer.
-	let session = oauth(
-		client,
-		&[
-			("refresh_token", refresh.as_str()),
-			("client_id", CLIENT_ID),
-			("grant_session_code", "true"),
-			("grant_type", "refresh_token"),
-		],
-	)
-	.await?;
-	let bearer = session
-		.get("access_token")
-		.and_then(Value::as_str)
-		.ok_or_else(|| cloud("session grant returned no access_token"))?;
-
-	// 3. access-authorization -> bundle (solving PoW once if challenged).
 	let body = serde_json::json!({ "uid": uid, "protocol": 3, "certChain": true });
-	let (mut status, mut resp) = access_authorization(client, bearer, &body, None).await?;
+	let (mut status, mut resp) = access_authorization(&bearer, &body, None).await?;
 	if let Some(challenge) = pow_challenge(&resp) {
 		// The hashcash loop is pure CPU and the difficulty is cloud-supplied;
 		// keep it off the async worker threads.
 		let header = tokio::task::spawn_blocking(move || solve_pow(&challenge))
 			.await
 			.map_err(|e| cloud(format!("pow task: {e}")))??;
-		(status, resp) = access_authorization(client, bearer, &body, Some(&header)).await?;
+		(status, resp) = access_authorization(&bearer, &body, Some(&header)).await?;
 	}
 
 	parse_bundle(status, &resp)
+}
+
+/// Returns a refresh token. The trust token of `cloud-authorise` gets the login past MFA.
+async fn password_grant(
+	account: &str,
+	password: &str,
+	mfa_trust_token: Option<&str>,
+) -> Result<String> {
+	let mut form = vec![
+		("client_id", CLIENT_ID),
+		("grant_type", "password"),
+		("username", account),
+		("password", password),
+	];
+	if let Some(token) = mfa_trust_token {
+		form.push(("session_mode", "true"));
+		form.push(("mfa_trusted", "true"));
+		form.push(("mfa_trust_token", token));
+	}
+	data_str(&oauth(&form).await?, "refresh_token")
+		.ok_or_else(|| cloud("login returned no refresh_token (bad account/password?)"))
+}
+
+/// Exchanges a refresh token for the bearer of the device-access call.
+async fn session_grant(refresh_token: &str) -> Result<String> {
+	let session = oauth(&[
+		("refresh_token", refresh_token),
+		("client_id", CLIENT_ID),
+		("grant_session_code", "true"),
+		("grant_type", "refresh_token"),
+	])
+	.await?;
+	data_str(&session, "access_token")
+		.ok_or_else(|| cloud("session grant returned no access_token"))
 }
 
 /// The token is at the top level or inside `data`; an error envelope is rejected.
@@ -187,7 +202,7 @@ fn parse_bundle(status: StatusCode, resp: &Value) -> Result<Sigv3Bundle> {
 	let data = resp.get("data").filter(|d| d.is_object()).unwrap_or(resp);
 	let token = data.get("token").filter(|t| t.is_object()).ok_or_else(|| {
 		cloud(format!(
-			"access-authorization had no token: {}",
+			"HTTP {status}: access-authorization had no token: {}",
 			short(resp)
 		))
 	})?;
@@ -211,19 +226,43 @@ fn parse_bundle(status: StatusCode, resp: &Value) -> Result<Sigv3Bundle> {
 	})
 }
 
-fn common(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-	req.header("x-client-id", CLIENT_ID)
+/// Sends the request that `build` completes. Returns the status and the JSON body.
+async fn post(
+	path: &str,
+	build: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Result<(StatusCode, Value)> {
+	let req = http()?
+		.post(format!("{}{path}", base()))
+		.header("x-client-id", CLIENT_ID)
 		.header("x-api-challenge-accept", "pow/1,captcha/1")
-		.header("accept", "*/*")
+		.header("accept", "*/*");
+	let mut resp = build(req).send().await.map_err(transport)?;
+	let status = resp.status();
+	// The declared length is only a claim, so the read below is limited too.
+	if resp
+		.content_length()
+		.is_some_and(|n| n as usize > MAX_RESP_BYTES)
+	{
+		return Err(cloud(format!("HTTP {status}: response too large")));
+	}
+	let mut buf: Vec<u8> = Vec::new();
+	while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+		if buf.len() + chunk.len() > MAX_RESP_BYTES {
+			return Err(cloud(format!("HTTP {status}: response exceeded cap")));
+		}
+		buf.extend_from_slice(&chunk);
+	}
+	let body = serde_json::from_slice(&buf).map_err(|_| {
+		cloud(format!(
+			"HTTP {status}: non-JSON body ({} bytes)",
+			buf.len()
+		))
+	})?;
+	Ok((status, body))
 }
 
-async fn oauth(client: &reqwest::Client, form: &[(&str, &str)]) -> Result<Value> {
-	let resp = common(client.post(format!("{}/v1.0/oauth2/token/", base())))
-		.form(form)
-		.send()
-		.await
-		.map_err(|e| cloud(format!("oauth request: {e}")))?;
-	let (status, v) = json(resp).await?;
+async fn oauth(form: &[(&str, &str)]) -> Result<Value> {
+	let (status, v) = post("/v1.0/oauth2/token/", |r| r.form(form)).await?;
 	// An error envelope can have a `data` key too, so look for the token itself.
 	let has_token = |o: &Value| {
 		o.get("access_token").and_then(Value::as_str).is_some()
@@ -261,52 +300,18 @@ fn oauth_error(status: StatusCode, v: &Value) -> Error {
 }
 
 async fn access_authorization(
-	client: &reqwest::Client,
 	bearer: &str,
 	body: &Value,
 	challenge: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
-	let mut req = common(client.post(format!("{}/v2/devices/access-authorization", base())))
-		.bearer_auth(bearer)
-		.json(body);
-	if let Some(c) = challenge {
-		req = req.header("X-Api-Challenge", c);
-	}
-	let resp = req
-		.send()
-		.await
-		.map_err(|e| cloud(format!("access-authorization request: {e}")))?;
-	json(resp).await
-}
-
-async fn json(resp: reqwest::Response) -> Result<(StatusCode, Value)> {
-	let status = resp.status();
-	// The declared length is only a claim, so the read below is limited too.
-	if resp
-		.content_length()
-		.is_some_and(|n| n as usize > MAX_RESP_BYTES)
-	{
-		return Err(cloud(format!("HTTP {status}: response too large")));
-	}
-	let mut resp = resp;
-	let mut buf: Vec<u8> = Vec::new();
-	while let Some(chunk) = resp
-		.chunk()
-		.await
-		.map_err(|e| cloud(format!("reading response: {e}")))?
-	{
-		if buf.len() + chunk.len() > MAX_RESP_BYTES {
-			return Err(cloud(format!("HTTP {status}: response exceeded cap")));
+	post("/v2/devices/access-authorization", |r| {
+		let r = r.bearer_auth(bearer).json(body);
+		match challenge {
+			Some(c) => r.header("X-Api-Challenge", c),
+			None => r,
 		}
-		buf.extend_from_slice(&chunk);
-	}
-	let body = serde_json::from_slice(&buf).map_err(|_| {
-		cloud(format!(
-			"HTTP {status}: non-JSON body ({} bytes)",
-			buf.len()
-		))
-	})?;
-	Ok((status, body))
+	})
+	.await
 }
 
 /// Cuts on a character boundary: the body comes from outside and can hold multi-byte text.
@@ -320,25 +325,25 @@ fn short(v: &Value) -> String {
 	}
 }
 
-// MFA bootstrap, for a host whose IP Reolink answers with `8208 mfa_required`. The trust token that
-// it returns lasts about 30 days.
+// MFA bootstrap, for a host whose IP Reolink answers with `8208 mfa_required`.
 
 /// Login-verification scenario for the account password login.
 pub const MFA_LOGIN_SCENARIO: &str = "users.login_with_password";
 
 /// Written by `cloud-authorise`, read with the config. Reolink always returns a refresh token, but
-/// no second trust token while one is active. Either one gets a mint past MFA.
+/// no second trust token while one is active. A mint uses the refresh token first; if Reolink
+/// refuses it, the password with the trust token.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CloudAuth {
 	/// The account it belongs to; it is not used for another account
 	pub account: String,
-	/// Sent with the password grant to pass MFA; Reolink does not always issue one
+	/// Lasts about 30 days. Sent with the password grant to pass MFA.
 	#[serde(default)]
 	pub mfa_trust_token: Option<String>,
 	/// Lasts 90 days. A refresh grant skips the password grant, and so MFA.
 	#[serde(default)]
 	pub refresh_token: Option<String>,
-	/// Absolute expiry, unix seconds (of whichever credential is the backstop).
+	/// Absolute expiry, unix seconds, of the token that a mint uses first
 	pub expiry_unix_s: i64,
 }
 
@@ -365,7 +370,6 @@ fn data_str(v: &Value, key: &str) -> Option<String> {
 /// Step 1: request a verify `id`. `email` mails a code; for `totp` and `backup_code` the operator
 /// has one.
 pub async fn mfa_create_code(method: &str, account: &str) -> Result<String> {
-	let client = http()?;
 	let data = if method == "email" {
 		serde_json::json!({ "emailAddress": account })
 	} else {
@@ -377,30 +381,22 @@ pub async fn mfa_create_code(method: &str, account: &str) -> Result<String> {
 		"method": method,
 		"data": data,
 	});
-	let resp = common(client.post(format!("{}/v2/auth/mfa/codes", base())))
-		.json(&body)
-		.send()
-		.await
-		.map_err(|e| cloud(format!("mfa/codes request: {e}")))?;
-	let (_, v) = json(resp).await?;
-	data_str(&v, "id").ok_or_else(|| cloud(format!("mfa/codes returned no id: {}", short(&v))))
+	let (status, v) = post("/v2/auth/mfa/codes", |r| r.json(&body)).await?;
+	data_str(&v, "id")
+		.ok_or_else(|| refused(status, format!("mfa/codes returned no id: {}", short(&v))))
 }
 
 /// Step 2: exchange `id` and `code` for the `(id, code)` of the `x-verify-*` login headers
 pub async fn mfa_create_session(id: &str, code: &str) -> Result<(String, String)> {
-	let client = http()?;
 	let body = serde_json::json!({ "id": id, "code": code });
-	let resp = common(client.post(format!("{}/v2/auth/mfa/sessions", base())))
-		.json(&body)
-		.send()
-		.await
-		.map_err(|e| cloud(format!("mfa/sessions request: {e}")))?;
-	let (_, v) = json(resp).await?;
-	let sid = data_str(&v, "id")
-		.ok_or_else(|| cloud(format!("mfa/sessions returned no id: {}", short(&v))))?;
-	let scode = data_str(&v, "code")
-		.ok_or_else(|| cloud(format!("mfa/sessions returned no code: {}", short(&v))))?;
-	Ok((sid, scode))
+	let (status, v) = post("/v2/auth/mfa/sessions", |r| r.json(&body)).await?;
+	match (data_str(&v, "id"), data_str(&v, "code")) {
+		(Some(sid), Some(scode)) => Ok((sid, scode)),
+		_ => Err(refused(
+			status,
+			format!("mfa/sessions returned no id or no code: {}", short(&v)),
+		)),
+	}
 }
 
 /// Step 3: the verified password login; returns the credential to store
@@ -410,47 +406,44 @@ pub async fn mfa_verified_login(
 	verify_id: &str,
 	verify_code: &str,
 ) -> Result<CloudAuth> {
-	let client = http()?;
-	let resp = common(client.post(format!("{}/v1.0/oauth2/token/", base())))
-		.header("x-verify-scenario", MFA_LOGIN_SCENARIO)
-		.header("x-verify-id", verify_id)
-		.header("x-verify-code", verify_code)
-		.form(&[
-			("client_id", CLIENT_ID),
-			("grant_type", "password"),
-			("username", account),
-			("password", password),
-			("session_mode", "true"),
-			("mfa_trusted", "true"),
-		])
-		.send()
-		.await
-		.map_err(|e| cloud(format!("verified-login request: {e}")))?;
-	let (_, v) = json(resp).await?;
-	let trust = v
-		.get("mfa_trust_token")
-		.and_then(Value::as_str)
-		.map(str::to_owned);
-	let refresh = v
-		.get("refresh_token")
-		.and_then(Value::as_str)
-		.map(str::to_owned);
+	let (status, v) = post("/v1.0/oauth2/token/", |r| {
+		r.header("x-verify-scenario", MFA_LOGIN_SCENARIO)
+			.header("x-verify-id", verify_id)
+			.header("x-verify-code", verify_code)
+			.form(&[
+				("client_id", CLIENT_ID),
+				("grant_type", "password"),
+				("username", account),
+				("password", password),
+				("session_mode", "true"),
+				("mfa_trusted", "true"),
+			])
+	})
+	.await?;
+	let trust = data_str(&v, "mfa_trust_token");
+	let refresh = data_str(&v, "refresh_token");
 	if trust.is_none() && refresh.is_none() {
-		return Err(cloud(format!(
-			"verified login returned neither mfa_trust_token nor refresh_token: {}",
-			short(&v)
-		)));
+		// The answer holds a live access token, so do not quote it.
+		return Err(if data_str(&v, "access_token").is_some() {
+			cloud("the login worked, but Reolink returned no reusable token")
+		} else {
+			oauth_error(status, &v)
+		});
 	}
 	let now = time::OffsetDateTime::now_utc().unix_timestamp();
-	// `mfa_trust_token_expires_in` is an absolute time in ms, `refresh_token_expires_in` a duration in
-	// seconds.
-	let expiry = match v.get("mfa_trust_token_expires_in").and_then(Value::as_i64) {
-		Some(ms) if ms > 1_000_000_000_000 => ms / 1000,
-		_ => match v.get("refresh_token_expires_in").and_then(Value::as_i64) {
-			Some(secs) if secs > 0 => now + secs,
-			_ => now + 29 * 86_400,
-		},
-	};
+	// `refresh_token_expires_in` is a duration in seconds, `mfa_trust_token_expires_in` an absolute
+	// time in ms.
+	let number = |key: &str| v.get(key).and_then(Value::as_i64);
+	let expiry = if refresh.is_some() {
+		number("refresh_token_expires_in")
+			.filter(|secs| *secs > 0)
+			.map(|secs| now + secs)
+	} else {
+		number("mfa_trust_token_expires_in")
+			.filter(|ms| *ms > 1_000_000_000_000)
+			.map(|ms| ms / 1000)
+	}
+	.unwrap_or(now + 29 * 86_400);
 	Ok(CloudAuth {
 		account: account.to_owned(),
 		mfa_trust_token: trust,
@@ -632,15 +625,20 @@ mod tests {
 	#[test]
 	fn an_error_answer_is_a_refusal_unless_the_server_is_down() {
 		let v = serde_json::json!({"error": {"code": 8200}});
-		for (status, refusal) in [(200, true), (401, true), (429, true), (503, false)] {
+		for (status, want) in [
+			(200, Error::CloudRefused(String::new())),
+			(401, Error::CloudRefused(String::new())),
+			(429, Error::CloudRateLimited(String::new())),
+			(503, Error::Cloud(String::new())),
+		] {
 			let status = StatusCode::from_u16(status).unwrap();
 			for err in [
 				oauth_error(status, &v),
 				parse_bundle(status, &v).expect_err("error envelope"),
 			] {
 				assert_eq!(
-					matches!(err, Error::CloudRefused(_)),
-					refusal,
+					std::mem::discriminant(&err),
+					std::mem::discriminant(&want),
 					"{status}: {err:?}"
 				);
 			}
@@ -788,6 +786,7 @@ mod tests {
 				let req = String::from_utf8_lossy(&buf[..total]).to_string();
 				received.lock().unwrap().push(req.clone());
 				// Marker strings in the request select the reply: `TEST_BASE` is global, so there is one mock.
+				let mut status = "200 OK";
 				let body = if req.contains("mfa/codes") {
 					if req.contains("noid@") {
 						"{}".to_string() // missing id -> mfa_create_code error arm
@@ -802,18 +801,33 @@ mod tests {
 						r#"{"data":{"id":"SID","code":"SCODE"}}"#.to_string()
 					}
 				} else if req.contains("oauth2/token") {
-					if req.contains("x-verify-code") || req.contains("session_mode=true") {
+					if req.contains("refresh_token=HANGUP") {
+						continue;
+					} else if req.contains("refresh_token=REFUSED") {
+						status = "400 Bad Request";
+						r#"{"error":{"code":8198,"symbol":"token_expired"}}"#.to_string()
+					} else if req.contains("refresh_token=OUTAGE") {
+						status = "503 Service Unavailable";
+						r#"{"error":{"code":1}}"#.to_string()
+					} else if req.contains("refresh_token=LIMITED") {
+						status = "429 Too Many Requests";
+						r#"{"error":{"code":2}}"#.to_string()
+					} else if req.contains("x-verify-code") || req.contains("session_mode=true") {
 						if req.contains("notoken") {
-							r#"{"access_token":"A"}"#.to_string() // no mfa_trust_token -> error arm
+							r#"{"access_token":"BEARER"}"#.to_string()
+						} else if req.contains("datatoken") {
+							r#"{"data":{"access_token":"BEARER"}}"#.to_string()
+						} else if req.contains("wrongcode") {
+							r#"{"error":{"code":8200,"symbol":"incorrect_code"}}"#.to_string()
 						} else if req.contains("shortexp") {
-							// token present but no absolute-ms expiry -> fallback (~29d).
 							r#"{"access_token":"A","mfa_trust_token":"TT"}"#.to_string()
+						} else if req.contains("trustonly") {
+							// The real API gives this expiry in absolute milliseconds.
+							r#"{"access_token":"A","mfa_trust_token":"TT","mfa_trust_token_expires_in":4102444800000}"#.to_string()
 						} else if req.contains("refreshonly") {
-							// no trust token, only a refresh token (90-day duration).
 							r#"{"access_token":"A","refresh_token":"R","refresh_token_expires_in":7776000}"#.to_string()
 						} else {
-							// The real API gives this expiry in absolute milliseconds.
-							r#"{"access_token":"A","refresh_token":"R","mfa_trust_token":"TT","mfa_trust_token_expires_in":4102444800000}"#.to_string()
+							r#"{"access_token":"A","refresh_token":"R","refresh_token_expires_in":7776000,"mfa_trust_token":"TT","mfa_trust_token_expires_in":4102444800000}"#.to_string()
 						}
 					} else if req.contains("grant_type=password") {
 						r#"{"refresh_token":"R","access_token":"A1"}"#.to_string()
@@ -833,7 +847,7 @@ mod tests {
 				} else {
 					format!("Content-Length: {}\r\n", body.len())
 				};
-				let resp = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n{body}");
+				let resp = format!("HTTP/1.1 {status}\r\n{length}Connection: close\r\n\r\n{body}");
 				let _ = s.write_all(resp.as_bytes()).await;
 				let _ = s.shutdown().await;
 			}
@@ -877,6 +891,22 @@ mod tests {
 		assert!(sent[0].contains("refresh_token=R&"), "{}", sent[0]);
 		assert!(!sent.concat().contains("grant_type=password"), "{sent:#?}");
 
+		let (got, sent) = mint("9527000MOCKTEST4", Some("TRUST"), Some("REFUSED")).await;
+		assert_eq!(got.expect("mint after a refused token").token_s, "SIG");
+		assert!(sent[1].contains("mfa_trust_token=TRUST"), "{}", sent[1]);
+
+		// No answer about the token itself, so it is not replaced with a password login.
+		for (refresh, cause) in [
+			("OUTAGE", "HTTP 503"),
+			("LIMITED", "HTTP 429"),
+			("HANGUP", "connection closed"),
+		] {
+			let (got, sent) = mint("9527000MOCKTEST5", Some("TRUST"), Some(refresh)).await;
+			let err = got.expect_err(refresh);
+			assert!(err.to_string().contains(cause), "{refresh}: {err}");
+			assert_eq!(sent.len(), 1, "{refresh}: {sent:#?}");
+		}
+
 		let (got, sent) = mint("9527000MOCKPOW00", None, None).await;
 		assert_eq!(got.expect("mint with proof of work").token_s, "SIG");
 		assert!(sent[3].contains("x-api-challenge: type=pow/1;id=ID;token="));
@@ -895,7 +925,6 @@ mod tests {
 		assert_eq!(auth.account, "me@example.com");
 		assert_eq!(auth.mfa_trust_token.as_deref(), Some("TT"));
 		assert_eq!(auth.refresh_token.as_deref(), Some("R"));
-		assert_eq!(auth.expiry_unix_s, 4_102_444_800);
 		assert!(auth.is_valid(time::OffsetDateTime::now_utc().unix_timestamp()));
 
 		// `totp` exercises the non-email `data:{account:…}` request shape.
@@ -911,14 +940,32 @@ mod tests {
 		let empty = mfa_bootstrap("me@example.com", "pw", "email", |_| "  ".to_string()).await;
 		assert!(empty.is_err(), "empty code must error");
 
-		// Reolink issues no second trust token while one is active; the refresh token then sets the expiry.
-		let refresh_only = mfa_verified_login("me@example.com", "pw", "vid", "refreshonly")
-			.await
-			.expect("refresh-only login");
-		assert_eq!(refresh_only.mfa_trust_token, None);
-		assert_eq!(refresh_only.refresh_token.as_deref(), Some("R"));
-		let now_s = time::OffsetDateTime::now_utc().unix_timestamp();
-		assert!(refresh_only.expiry_unix_s > now_s + 80 * 86_400);
+		let now = time::OffsetDateTime::now_utc().unix_timestamp();
+		for (code, trust, refresh, expiry) in [
+			("both", Some("TT"), Some("R"), now + 90 * 86_400),
+			("refreshonly", None, Some("R"), now + 90 * 86_400),
+			("trustonly", Some("TT"), None, 4_102_444_800),
+			("shortexp", Some("TT"), None, now + 29 * 86_400),
+		] {
+			let auth = mfa_verified_login("me@example.com", "pw", "vid", code)
+				.await
+				.expect(code);
+			assert_eq!(auth.mfa_trust_token.as_deref(), trust, "{code}");
+			assert_eq!(auth.refresh_token.as_deref(), refresh, "{code}");
+			assert!((auth.expiry_unix_s - expiry).abs() < 60, "{code}: {auth:?}");
+		}
+		for (code, text) in [
+			("notoken", "no reusable token"),
+			("datatoken", "no reusable token"),
+			("wrongcode", "incorrect_code"),
+		] {
+			let err = mfa_verified_login("me@example.com", "pw", "vid", code)
+				.await
+				.expect_err(code)
+				.to_string();
+			assert!(err.contains(text), "{code}: {err}");
+			assert!(!err.contains("BEARER"), "{code}: {err}");
+		}
 
 		assert!(
 			mfa_create_code("email", "noid@example.com").await.is_err(),
@@ -928,18 +975,6 @@ mod tests {
 			mfa_create_session("BADSESS", "x").await.is_err(),
 			"missing session id/code -> error"
 		);
-		assert!(
-			mfa_verified_login("me@example.com", "pw", "vid", "notoken")
-				.await
-				.is_err(),
-			"missing mfa_trust_token -> error"
-		);
-		let now = time::OffsetDateTime::now_utc().unix_timestamp();
-		let fallback = mfa_verified_login("me@example.com", "pw", "vid", "shortexp")
-			.await
-			.expect("token present");
-		assert!(fallback.expiry_unix_s > now + 28 * 86_400);
-
 		server.abort();
 	}
 }

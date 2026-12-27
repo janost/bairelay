@@ -101,6 +101,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a cloud login that Reolink refuses is retried after 5–30 min, not every minute; one-shots exit with 4 instead of 5
 - a trace log no longer holds the cloud login token, nor the content of a late camera reply, which could be the webhook address with its token
 - a `config-cloud-auth.json` that bairelay cannot read gets a warning at start; it was ignored without a word. The messages about `cloud-authorise` say that bairelay must be restarted after it
+- the credential of `cloud-authorise` is used for its 90 days, not only for 30 (a file from an older version keeps its date); when Reolink refuses the refresh token, the password and the trust token are tried
+- errors of the cloud login name the cause (DNS, certificate, timeout) and the HTTP status, and none quotes an access token
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag
