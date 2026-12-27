@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction};
 
-use super::output::{Outcome, Preset};
+use super::output::Outcome;
 use super::runner::with_probes;
 
 pub async fn preset(cam: &dyn CameraDriver, preset_id: Option<u8>) -> Result<Outcome> {
@@ -12,22 +12,7 @@ pub async fn preset(cam: &dyn CameraDriver, preset_id: Option<u8>) -> Result<Out
 				.context("moveto_ptz_preset failed")?;
 			Ok(Outcome::PtzMoveTo { preset_id: id })
 		}
-		None => {
-			let ptz = cam
-				.get_ptz_preset()
-				.await
-				.context("get_ptz_preset failed")?;
-			let presets = ptz
-				.preset_list
-				.preset
-				.into_iter()
-				.map(|p| Preset {
-					id: p.id,
-					name: p.name,
-				})
-				.collect();
-			Ok(Outcome::Presets { presets })
-		}
+		None => super::presets::run(cam).await,
 	}
 }
 

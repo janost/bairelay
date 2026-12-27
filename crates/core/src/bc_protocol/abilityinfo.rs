@@ -5,6 +5,35 @@ use log::*;
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 
+impl AbilityInfo {
+	/// The section, the name and `"rw"` or `"ro"` of each ability.
+	pub fn abilities(&self) -> impl Iterator<Item = (&'static str, String, &'static str)> {
+		let sections = [
+			("system", &self.system),
+			("network", &self.network),
+			("alarm", &self.alarm),
+			("image", &self.image),
+			("video", &self.video),
+			("security", &self.security),
+			("replay", &self.replay),
+			("ptz", &self.ptz),
+			("io", &self.io),
+			("streaming", &self.streaming),
+		];
+		sections.into_iter().flat_map(|(section, token)| {
+			let modules = token.iter().flat_map(|token| &token.sub_module);
+			let values = modules.flat_map(|module| module.ability_value.split(','));
+			values.filter_map(move |ability| {
+				let ability = ability.replace(' ', "");
+				// Split at the last `_`: names such as `two_way_audio_rw` hold more of them.
+				let (name, kind) = ability.rsplit_once('_')?;
+				let kind = ["rw", "ro"].into_iter().find(|k| *k == kind)?;
+				Some((section, name.to_string(), kind))
+			})
+		})
+	}
+}
+
 impl BcCamera {
 	/// The abilities of the logged-in user.
 	pub async fn get_abilityinfo(&self) -> Result<AbilityInfo> {
@@ -64,50 +93,13 @@ impl BcCamera {
 			debug!("Abilities: {}", info_str);
 		}
 
-		let mut abilities: Vec<String> = vec![];
-
-		let mut tokens: Vec<Option<&AbilityInfoToken>> = vec![
-			info.system.as_ref(),
-			info.network.as_ref(),
-			info.alarm.as_ref(),
-			info.image.as_ref(),
-			info.video.as_ref(),
-			info.security.as_ref(),
-			info.replay.as_ref(),
-			info.ptz.as_ref(),
-			info.io.as_ref(),
-			info.streaming.as_ref(),
-		];
-
-		for token in tokens.drain(..).flatten() {
-			for sub_module in token.sub_module.iter() {
-				abilities.extend(
-					sub_module
-						.ability_value
-						.replace(' ', "")
-						.split(',')
-						.map(|s| s.to_string()),
-				);
-			}
-		}
-
-		let mut locked_abilities = self.abilities.write().await;
-		for ability in abilities.iter() {
-			// Split at the last `_`: names such as `two_way_audio_rw` hold more of them.
-			let Some((ability_name, ability_kind)) = ability.rsplit_once('_') else {
-				continue;
+		let mut abilities = self.abilities.write().await;
+		for (_, name, kind) in info.abilities() {
+			let kind = match kind {
+				"rw" => super::ReadKind::ReadWrite,
+				_ => super::ReadKind::ReadOnly,
 			};
-			match ability_kind {
-				"rw" => {
-					locked_abilities.insert(ability_name.to_string(), super::ReadKind::ReadWrite);
-				}
-				"ro" => {
-					locked_abilities.insert(ability_name.to_string(), super::ReadKind::ReadOnly);
-				}
-				_ => {
-					continue;
-				}
-			}
+			abilities.insert(name, kind);
 		}
 
 		Ok(())
@@ -132,7 +124,8 @@ mod tests {
 								sub_module: vec![AbilityInfoSubModule {
 									channel_id: Some(0),
 									ability_value:
-										"reboot_rw, general_ro, nothing, two_way_audio_rw".into(),
+										"reboot_rw, general_ro, nothing, odd_xx, , two_way_audio_rw"
+											.into(),
 								}],
 							}),
 							network: Some(AbilityInfoToken {
@@ -157,7 +150,9 @@ mod tests {
 		cam.has_ability_rw("two_way_audio").await.expect("rw ok");
 		cam.has_ability_rw("general").await.expect_err("only ro");
 		assert_eq!(cam.ability_advertised("general").await, Some(true));
-		assert_eq!(cam.ability_advertised("nothing").await, Some(false));
+		for garbage in ["nothing", "odd", ""] {
+			assert_eq!(cam.ability_advertised(garbage).await, Some(false));
+		}
 	}
 
 	#[tokio::test]

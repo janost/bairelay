@@ -4,9 +4,7 @@ use anyhow::{Context, Result};
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
 use super::output::Outcome;
-
-// As in `mqtt_dispatch`.
-const FLOODLIGHT_HOLD_SECS: u16 = 30;
+use crate::mqtt_dispatch::FLOODLIGHT_HOLD_SECS;
 
 // `listen_on_floodlight` only returns pushes, so without one a read would never end. A battery camera
 // fresh from sleep needs more than 3 s for its first push.

@@ -28,6 +28,7 @@ const WAKEUP_CONNECT_WAIT: Duration = Duration::from_secs(120);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// For reading back what a command wrote.
 const REREAD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const FLOODLIGHT_HOLD_SECS: u16 = 30;
 const NOT_CONNECTED: CoreError = CoreError::Other("camera did not connect");
 const NOT_CHANGED: CoreError = CoreError::Other("the camera did not make the change");
 
@@ -206,8 +207,8 @@ async fn run_command(
 ) -> Result<(), CoreError> {
 	match cmd {
 		ControlCommand::Floodlight { state } => {
-			let result =
-				timeout_to_result(timeout(CMD_TIMEOUT, bc.set_floodlight_manual(state, 30)).await);
+			let set = bc.set_floodlight_manual(state, FLOODLIGHT_HOLD_SECS);
+			let result = timeout_to_result(timeout(CMD_TIMEOUT, set).await);
 			// The camera's own message can come before the listener for it has started.
 			if result.is_ok() && cam.config().mqtt.enable_floodlight {
 				cam.status_cache().set_floodlight(state);

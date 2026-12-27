@@ -367,6 +367,14 @@ impl CameraHandle {
 		}
 	}
 
+	/// By the address of its last direct session or by the configured one.
+	pub fn is_at(&self, ip: IpAddr) -> bool {
+		[self.camera_ip(), self.configured_ip()]
+			.into_iter()
+			.flatten()
+			.any(|own| own.to_canonical() == ip.to_canonical())
+	}
+
 	pub fn webhook_token(&self) -> Option<&str> {
 		self.webhook_token.as_deref()
 	}

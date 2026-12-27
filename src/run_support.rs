@@ -414,11 +414,7 @@ password = "x"
 discovery = "cloud"
 "#,
 		);
-		let expiry = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_secs()
-			+ 86_400;
+		let expiry = time::OffsetDateTime::now_utc().unix_timestamp() + 86_400;
 		std::fs::write(
 			dir.path().join(crate::config::CLOUD_AUTH_FILE),
 			format!(

@@ -229,10 +229,9 @@ impl Shared {
 	}
 
 	fn is_known_peer(&self, peer: IpAddr) -> bool {
-		let peer = peer.to_canonical();
 		self.cameras
 			.values()
-			.any(|h| h.webhook_token().is_some() && is_camera_peer(h, peer))
+			.any(|h| h.webhook_token().is_some() && h.is_at(peer))
 	}
 
 	fn camera_for_token(&self, token: &str) -> Option<&Arc<CameraHandle>> {
@@ -300,13 +299,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 	}
 	let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
 	std::hint::black_box(diff) == 0
-}
-
-fn is_camera_peer(handle: &CameraHandle, peer: IpAddr) -> bool {
-	[handle.camera_ip(), handle.configured_ip()]
-		.into_iter()
-		.flatten()
-		.any(|ip| ip.to_canonical() == peer)
 }
 
 #[expect(
@@ -478,7 +470,7 @@ fn route(
 		.strip_prefix(HOOK_PATH_PREFIX)
 		.and_then(|token| shared.camera_for_token(token))
 		.ok_or(Status::NotFound)?;
-	if !is_camera_peer(handle, peer_ip) {
+	if !handle.is_at(peer_ip) {
 		tracing::debug!(camera = %handle.name(), peer_ip = %peer_ip, "webhook POST from an address other than the camera's");
 		return Err(Status::Forbidden);
 	}

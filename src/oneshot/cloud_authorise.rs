@@ -9,13 +9,6 @@ use std::path::Path;
 
 pub const METHODS: &[&str] = &["email", "totp", "backup_code"];
 
-fn now_unix() -> i64 {
-	std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.map(|d| d.as_secs() as i64)
-		.unwrap_or(0)
-}
-
 pub fn write_auth(path: &Path, auth: &CloudAuth) -> std::io::Result<()> {
 	let json = serde_json::to_string_pretty(auth).map_err(std::io::Error::other)?;
 	write_private(path, json.as_bytes())
@@ -83,7 +76,8 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 		eprintln!("cloud-authorise: could not write {}: {e}", path.display());
 		return EXIT_CONNECTION;
 	}
-	let days = ((auth.expiry_unix_s - now_unix()) / 86_400).max(0);
+	let now = time::OffsetDateTime::now_utc().unix_timestamp();
+	let days = ((auth.expiry_unix_s - now) / 86_400).max(0);
 	println!(
 		"Authorised. Credential stored at {} (valid ~{days} days). Restart \
 		 bairelay; cloud cameras on this host then connect without prompting.",

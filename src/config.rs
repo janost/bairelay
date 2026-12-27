@@ -916,11 +916,7 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 		);
 		return;
 	}
-	let now = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.map(|d| d.as_secs() as i64)
-		.unwrap_or(0);
-	if !auth.is_valid(now) {
+	if !auth.is_valid(time::OffsetDateTime::now_utc().unix_timestamp()) {
 		tracing::warn!(
 			"cloud credential in {} has expired/empty — run `cloud-authorise` to re-authorise this host, then restart bairelay",
 			auth_path.display()
@@ -2245,13 +2241,6 @@ preview_overlay = false
 		}
 	}
 
-	fn now_s() -> i64 {
-		std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.map(|d| d.as_secs() as i64)
-			.unwrap_or(0)
-	}
-
 	fn cloud_config() -> Config {
 		let mut config = Config {
 			cloud_account: Some("owner@example.com".into()),
@@ -2355,7 +2344,7 @@ preview_overlay = false
 	#[test]
 	fn only_a_cloud_camera_gets_the_account_and_a_valid_token() {
 		let auth = |account: &str, expires_in: i64| {
-			let expiry_unix_s = now_s() + expires_in;
+			let expiry_unix_s = time::OffsetDateTime::now_utc().unix_timestamp() + expires_in;
 			serde_json::json!({
 				"account": account,
 				"mfa_trust_token": "TT",

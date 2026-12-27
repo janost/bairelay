@@ -113,18 +113,12 @@ pub(crate) fn match_camera_by_uid<'a>(
 		.find(|h| h.config().uid.as_deref() == Some(uid))
 }
 
-/// By the camera's last session address or its configured one; two cameras at one IP match
-/// neither.
+/// Two cameras at one IP match neither.
 pub(crate) fn match_camera_by_address(
 	cameras: &HashMap<String, Arc<CameraHandle>>,
 	peer_ip: IpAddr,
 ) -> Option<&Arc<CameraHandle>> {
-	let mut matches = cameras.values().filter(|h| {
-		[h.camera_ip(), h.configured_ip()]
-			.into_iter()
-			.flatten()
-			.any(|ip| ip.to_canonical() == peer_ip)
-	});
+	let mut matches = cameras.values().filter(|h| h.is_at(peer_ip));
 	let first = matches.next()?;
 	matches.next().is_none().then_some(first)
 }

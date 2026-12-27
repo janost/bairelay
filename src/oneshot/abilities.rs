@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use bairelay_neolink_core::bc::xml::{AbilityInfo, AbilityInfoToken};
+use bairelay_neolink_core::bc::xml::AbilityInfo;
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
 use super::output::{AbilityEntry, Outcome};
@@ -10,7 +10,14 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 		.await
 		.context("camera abilityInfo query failed")?;
 	let xml = serialise_xml(&info)?;
-	let entries = flatten(&info);
+	let entries = info
+		.abilities()
+		.map(|(module, name, kind)| AbilityEntry {
+			module: module.to_string(),
+			name,
+			kind: kind.to_string(),
+		})
+		.collect();
 	Ok(Outcome::Abilities {
 		username: info.username,
 		xml,
@@ -20,59 +27,6 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 
 fn serialise_xml(info: &AbilityInfo) -> Result<String> {
 	quick_xml::se::to_string(info).context("re-serialise abilityInfo as XML")
-}
-
-/// An entry without an `_rw` or `_ro` suffix is skipped, as in `populate_abilities`.
-fn flatten(info: &AbilityInfo) -> Vec<AbilityEntry> {
-	const MODULES: &[&str] = &[
-		"system",
-		"network",
-		"alarm",
-		"image",
-		"video",
-		"security",
-		"replay",
-		"ptz",
-		"io",
-		"streaming",
-	];
-	let tokens: [Option<&AbilityInfoToken>; 10] = [
-		info.system.as_ref(),
-		info.network.as_ref(),
-		info.alarm.as_ref(),
-		info.image.as_ref(),
-		info.video.as_ref(),
-		info.security.as_ref(),
-		info.replay.as_ref(),
-		info.ptz.as_ref(),
-		info.io.as_ref(),
-		info.streaming.as_ref(),
-	];
-	let mut out = Vec::new();
-	for (module, token) in MODULES.iter().zip(tokens) {
-		let Some(token) = token else {
-			continue;
-		};
-		for sub in &token.sub_module {
-			for raw in sub.ability_value.replace(' ', "").split(',') {
-				if raw.is_empty() {
-					continue;
-				}
-				let Some((name, kind)) = raw.rsplit_once('_') else {
-					continue;
-				};
-				if kind != "rw" && kind != "ro" {
-					continue;
-				}
-				out.push(AbilityEntry {
-					module: (*module).to_string(),
-					name: name.to_string(),
-					kind: kind.to_string(),
-				});
-			}
-		}
-	}
-	out
 }
 
 #[cfg(test)]
@@ -136,30 +90,5 @@ mod tests {
 				.iter()
 				.any(|e| e.module == "ptz" && e.name == "two_way_audio" && e.kind == "rw")
 		);
-	}
-
-	#[tokio::test]
-	async fn run_skips_entries_with_unknown_or_missing_kind_suffix() {
-		for (system, want) in [
-			(
-				Some(&["ok_rw", "naked", "weird_xx", ""]),
-				vec![("ok", "rw")],
-			),
-			(None, vec![]),
-		] {
-			let fake = FakeCameraBuilder::new()
-				.with_abilityinfo(move || {
-					Ok(AbilityInfo {
-						system: system.map(|values| token(values)),
-						..Default::default()
-					})
-				})
-				.build();
-			let Outcome::Abilities { entries, .. } = run(&*fake).await.unwrap() else {
-				panic!("wrong variant");
-			};
-			let got = entries.iter().map(|e| (e.name.as_str(), e.kind.as_str()));
-			assert!(got.eq(want), "{system:?}: {entries:?}");
-		}
 	}
 }
