@@ -12,17 +12,13 @@ use tracing::info;
 use bairelay::bcmedia_dump::BcMediaDumpConfig;
 use bairelay::cli::{Cli, Command};
 use bairelay::cli_convert::{should_emit_ansi, verbosity_env_filter};
-use bairelay::config::{
-	warn_deprecated_pause_fields, warn_loopback_webhook_advertise, warn_neolink_compat_fields,
-	warn_wire_debug_enabled,
-};
 use bairelay::local_time::LocalTimer;
 use bairelay::mqtt_loop::{
-	SHUTDOWN_FANOUT_TIMEOUT, build_broker_config, build_rtsp_users, publish_shutdown_fanout,
-	resolve_topic_prefix, run_event_loop,
+	SHUTDOWN_FANOUT_TIMEOUT, build_rtsp_users, publish_shutdown_fanout, resolve_topic_prefix,
+	run_event_loop,
 };
 use bairelay::orchestrator::Orchestrator;
-use bairelay::run_support::{bind_service_listener, camera_names, load_config};
+use bairelay::run_support::{Prepared, Services, bind_service_listener, camera_names, prepare};
 use bairelay::watchdog::Watchdog;
 
 /// Caps the file descriptors that a flood of connections can use.
@@ -97,12 +93,15 @@ async fn async_main() -> Result<()> {
 	info!(version = %bairelay::VERSION, "bairelay starting");
 
 	let config_path = cli.config_path();
-	let config = load_config(config_path)?;
-
-	warn_deprecated_pause_fields(&config);
-	warn_neolink_compat_fields(&config);
-	warn_wire_debug_enabled(&config);
-	warn_loopback_webhook_advertise(&config);
+	let services = Services {
+		mqtt: cli.wants_mqtt(),
+		rtsp: cli.wants_rtsp(),
+	};
+	let Prepared {
+		config,
+		broker,
+		rtsp_tls,
+	} = prepare(config_path, services)?;
 
 	info!(
 		cameras = config.cameras.len(),
@@ -116,14 +115,8 @@ async fn async_main() -> Result<()> {
 
 	// rustls panics on first use when a dependency enables a second crypto provider, so name one here.
 	bairelay_rtsp::server::install_crypto_provider();
-	// Only in the MQTT modes: a broken `[mqtt]` must not stop `rtsp`.
-	let broker_config = if cli.wants_mqtt() {
-		build_broker_config(&config).context("Invalid [mqtt] configuration")?
-	} else {
-		None
-	};
-	let mqtt_client = match (broker_config, cli.wants_mqtt()) {
-		(Some(broker_config), true) => {
+	let mqtt_client = match broker {
+		Some(broker_config) => {
 			// A broker drops the older session when two processes use the same id.
 			let suffix = bairelay_neolink_core::ha_webhook::random_hex_token();
 			let client_id = format!("bairelay-{}", &suffix[..8]);
@@ -132,7 +125,7 @@ async fn async_main() -> Result<()> {
 			info!(broker = %broker_config.broker_addr, port = broker_config.port, prefix = %topic_prefix, client_id = %client_id, "MQTT client created");
 			Some((client, event_loop))
 		}
-		_ => None,
+		None => None,
 	};
 
 	let (mqtt_shared, mqtt_event_loop) = match mqtt_client {
@@ -145,19 +138,6 @@ async fn async_main() -> Result<()> {
 	let stream_prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
 	let rtsp_users = build_rtsp_users(&config);
 
-	let tls_loaded: Option<bairelay::tls_load::LoadedTls> =
-		if let Some(ref cert_path) = config.certificate {
-			Some(
-				bairelay::tls_load::load_server_tls(
-					cert_path,
-					config.tls_client_auth,
-					config.tls_client_ca.as_deref(),
-				)
-				.context("loading TLS config")?,
-			)
-		} else {
-			None
-		};
 	let tls_bind_port = config
 		.tls_bind_port
 		.unwrap_or(bairelay::config::DEFAULT_TLS_BIND_PORT);
@@ -280,7 +260,7 @@ async fn async_main() -> Result<()> {
 	}
 
 	// Bound here, not in the spawned task, so a port conflict stops startup before "started" is logged.
-	if cli.wants_rtsp() {
+	if services.rtsp {
 		let provider: Arc<dyn bairelay_rtsp::provider::StreamProvider> = Arc::new(
 			bairelay::camera_provider::CameraProvider::new(orchestrator.cameras_arc()),
 		);
@@ -313,7 +293,7 @@ async fn async_main() -> Result<()> {
 			info!("RTSP server started on {bind}");
 		}
 
-		if let Some(loaded) = tls_loaded {
+		if let Some(loaded) = rtsp_tls {
 			let tls_bind = SocketAddr::new(rtsp_bind_addr, tls_bind_port);
 			let listener = tokio::net::TcpListener::bind(tls_bind)
 				.await

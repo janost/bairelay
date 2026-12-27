@@ -239,7 +239,7 @@ impl WebhookAdvertise {
 }
 
 /// Only a camera on this host, e.g. a simulator, can reach a loopback address.
-pub fn warn_loopback_webhook_advertise(config: &Config) {
+pub(crate) fn warn_loopback_webhook_advertise(config: &Config) {
 	let advertise = config
 		.webhook
 		.as_ref()
@@ -249,6 +249,19 @@ pub fn warn_loopback_webhook_advertise(config: &Config) {
 	if let Some(advertise) = advertise.filter(WebhookAdvertise::is_loopback) {
 		tracing::warn!(
 			"config: [webhook] webhook_advertise {advertise} is a loopback address; only a camera on this host can reach it"
+		);
+	}
+}
+
+/// A warning and not an error: a container may publish only the TLS port.
+pub(crate) fn warn_plain_port_without_login(config: &Config) {
+	if config.tls_client_auth == TlsClientAuth::Require
+		&& config.bind_port != 0
+		&& config.users.is_empty()
+	{
+		tracing::warn!(
+			"config: tls_client_auth = \"require\" protects only tls_bind_port; RTSP on bind_port {} shows every camera to anyone. Set bind_port = 0 or add [[users]].",
+			config.bind_port
 		);
 	}
 }
@@ -984,7 +997,7 @@ pub mod test_helpers {
 }
 
 /// `timeout` still has an effect, see [`resolve_idle_disconnect_timeout`]; the others have none.
-pub fn warn_deprecated_pause_fields(config: &Config) {
+pub(crate) fn warn_deprecated_pause_fields(config: &Config) {
 	for cam in &config.cameras {
 		let p = &cam.pause;
 		if p.on_motion.is_some() {
@@ -1034,7 +1047,7 @@ pub fn warn_deprecated_pause_fields(config: &Config) {
 	}
 }
 
-pub fn warn_neolink_compat_fields(config: &Config) {
+pub(crate) fn warn_neolink_compat_fields(config: &Config) {
 	if config.tokio_console.is_some() {
 		tracing::warn!(
 			"config: tokio_console is a neolink debugging knob; bairelay drives verbosity via RUST_LOG (or -v / -vv / -vvv on the CLI). Remove this field."
@@ -1099,7 +1112,7 @@ pub fn warn_neolink_compat_fields(config: &Config) {
 }
 
 /// The dumps contain credential hashes and UIDs: say so before the operator shares a log.
-pub fn warn_wire_debug_enabled(config: &Config) {
+pub(crate) fn warn_wire_debug_enabled(config: &Config) {
 	for cam in &config.cameras {
 		if cam.debug == Some(true) {
 			tracing::warn!(
@@ -1373,7 +1386,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		));
 	}
 
-	check_tcp_ports(config)?;
 	if let Some(ws) = config.wake_server.as_ref().filter(|w| w.enable) {
 		ws.validate().map_err(|e| format!("[wake_server]: {e}"))?;
 	}
@@ -1417,18 +1429,18 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 
 /// Two listeners may share a port on different addresses. `0.0.0.0` overlaps each IPv4 address, `::`
 /// each address.
-fn check_tcp_ports(config: &Config) -> Result<(), String> {
+pub(crate) fn check_tcp_ports(config: &Config, rtsp: bool) -> Result<(), String> {
 	let covers = |wide: IpAddr, ip: IpAddr| {
 		wide == ip || wide.is_unspecified() && (wide.is_ipv6() || ip.is_ipv4())
 	};
 	let bind = config.bind_addr;
 	let mut listeners = Vec::new();
-	if config.bind_port != 0 {
+	if rtsp {
 		listeners.push(("bind_port", bind, config.bind_port));
-	}
-	if config.certificate.is_some() {
-		let port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
-		listeners.push(("tls_bind_port", bind, port));
+		if config.certificate.is_some() {
+			let port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
+			listeners.push(("tls_bind_port", bind, port));
+		}
 	}
 	if let Some(p) = config.push_listener.as_ref().filter(|p| p.enable) {
 		let ip = p.push_listener_addr.unwrap_or(bind);
@@ -1537,11 +1549,6 @@ mod tests {
 				"tls_bind_port must",
 			),
 			("bind = 'not-an-ip'", "", "column 8: expected an IP address"),
-			(
-				"certificate = 'c'\nbind_port = 8555",
-				"",
-				"bind_port and tls_bind_port must differ (both 8555)",
-			),
 			(
 				"certificate = 'c'\ntls_client_auth = 'request'",
 				"",
@@ -1679,34 +1686,9 @@ mod tests {
 				"Camera 'cam1': webhook = true requires",
 			),
 			(
-				"bind_port = 8780\n[webhook]\nenable = true",
-				"",
-				"bind_port and webhook_port must differ (both 8780)",
-			),
-			(
-				"certificate = 'c'\n[webhook]\nenable = true\nwebhook_port = 8555",
-				"",
-				"tls_bind_port and webhook_port must differ (both 8555)",
-			),
-			(
-				"[push_listener]\nenable = true\npush_listener_port = 8554",
-				"",
-				"bind_port and push_listener_port must differ (both 8554)",
-			),
-			(
-				"certificate = 'c'\nbind = '192.0.2.1'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '::'",
-				"",
-				"tls_bind_port and push_listener_port must differ (both 443)",
-			),
-			(
 				"[wake_server]\nenable = true\nmiddleman_port = 9\nregister_port = 9",
 				"",
 				"[wake_server]: middleman_port and register_port must differ",
-			),
-			(
-				"[push_listener]\nenable = true\npush_listener_port = 8780\n[webhook]\nenable = true",
-				"",
-				"push_listener_port and webhook_port must differ (both 8780)",
 			),
 			("typo = 1", "", "unknown field `typo`"),
 			(
@@ -1797,6 +1779,66 @@ mod tests {
 	}
 
 	#[test]
+	fn listeners_that_run_and_overlap_need_different_ports() {
+		const PUSH: &str = "[push_listener]\nenable = true\n";
+		const WEBHOOK: &str = "[webhook]\nenable = true\n";
+		const TLS_443: &str = "certificate = 'c'\ntls_bind_port = 443\n";
+		for (rtsp, toml, says) in [
+			(
+				true,
+				"certificate = 'c'\nbind_port = 8555\n",
+				"bind_port and tls_bind_port must differ (both 8555)",
+			),
+			(
+				true,
+				&*format!("bind_port = 8780\n{WEBHOOK}"),
+				"bind_port and webhook_port must differ (both 8780)",
+			),
+			(
+				true,
+				&format!("bind = '192.0.2.1'\n{TLS_443}{PUSH}"),
+				"tls_bind_port and push_listener_port must differ (both 443)",
+			),
+			(
+				true,
+				&format!("bind = '192.0.2.1'\n{TLS_443}{PUSH}push_listener_addr = '::'"),
+				"tls_bind_port and push",
+			),
+			(
+				true,
+				&format!("bind = '192.0.2.1'\n{TLS_443}{PUSH}push_listener_addr = '192.0.2.2'"),
+				"",
+			),
+			(
+				true,
+				&format!("{TLS_443}{PUSH}push_listener_addr = '2001:db8::1'"),
+				"",
+			),
+			(
+				false,
+				&format!("{PUSH}push_listener_port = 8780\n{WEBHOOK}"),
+				"push_listener_port and webhook_port must differ",
+			),
+			// A listener that is off or that the mode does not run.
+			(
+				false,
+				&format!("bind_port = 8780\n{TLS_443}{PUSH}{WEBHOOK}"),
+				"",
+			),
+			(true, "bind_port = 443\n[push_listener]\n", ""),
+			(true, "bind_port = 8780\n[webhook]\n", ""),
+			(true, &format!("tls_bind_port = 8780\n{WEBHOOK}"), ""),
+		] {
+			let got = check_tcp_ports(&parse_config(toml).unwrap(), rtsp);
+			let ok = match &got {
+				Ok(()) => says.is_empty(),
+				Err(e) => !says.is_empty() && e.contains(says),
+			};
+			assert!(ok, "rtsp: {rtsp}\n{toml}\n-> {got:?}");
+		}
+	}
+
+	#[test]
 	fn accepts() {
 		let with_cam1 = [
 			("", ""),
@@ -1819,26 +1861,7 @@ mod tests {
 				"[webhook]\nenable = true\nwebhook_addr = '192.0.2.1'\nmotion_wake_hold_secs = 0",
 				"webhook = true",
 			),
-			(
-				"certificate = 'c'\nbind = '192.0.2.1'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '192.0.2.2'",
-				"",
-			),
-			(
-				"certificate = 'c'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '2001:db8::1'",
-				"",
-			),
 			("[wake_server]\nmiddleman_port = 9\nregister_port = 9", ""),
-			// The webhook port may equal the port of a listener that is off.
-			("tls_bind_port = 8780\n[webhook]\nenable = true", ""),
-			(
-				"[push_listener]\npush_listener_port = 8780\n[webhook]\nenable = true",
-				"",
-			),
-			(
-				"bind_port = 0\ncertificate = 'c'\n[webhook]\nenable = true\nwebhook_port = 8554",
-				"",
-			),
-			("bind_port = 8780\n[webhook]\nenable = false", ""),
 		]
 		.map(|(root, camera)| (root, format!("{CAM1}{camera}")));
 		let whole_camera = [
@@ -2118,6 +2141,23 @@ preview_overlay = false
 		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		warn_loopback_webhook_advertise(&Config::default());
 		assert!(logs.text().is_empty());
+	}
+
+	#[test]
+	fn a_client_certificate_does_not_guard_the_plain_port() {
+		for (toml, warns) in [
+			("tls_client_auth = 'require'", true),
+			("tls_client_auth = 'request'", false),
+			("tls_client_auth = 'require'\nbind_port = 0", false),
+			(
+				"tls_client_auth = 'require'\n[[users]]\nname = 'a'\npass = 'p'",
+				false,
+			),
+		] {
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			warn_plain_port_without_login(&parse_config(toml).unwrap());
+			assert_eq!(logs.text().contains("bind_port 8554"), warns, "{toml}");
+		}
 	}
 
 	#[test]

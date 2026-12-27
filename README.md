@@ -314,7 +314,7 @@ HA fixes an entity's ID the first time it sees the entity, so existing installs 
 
 ### TLS (RTSPS)
 
-Set `certificate = "/path/to/fullchain-and-key.pem"` at the top level to enable parallel RTSPS on `tls_bind_port` (default 8555). Plain RTSP keeps running on `bind_port`; set `bind_port = 0` for TLS-only. `tls_client_auth = "none" | "request" | "require"` gates client-cert mTLS, with `tls_client_ca` pointing at the CA bundle. RTSPS carries the media only inside the TLS connection: a player that asks for UDP is refused and has to use TCP.
+Set `certificate = "/path/to/fullchain-and-key.pem"` at the top level to enable parallel RTSPS on `tls_bind_port` (default 8555). Plain RTSP keeps running on `bind_port`; set `bind_port = 0` for TLS-only. `tls_client_auth = "none" | "request" | "require"` gates client-cert mTLS, with `tls_client_ca` pointing at the CA bundle. It protects only `tls_bind_port`: without `[[users]]`, the plain port shows every camera to anyone, so set `bind_port = 0` or add users. RTSPS carries the media only inside the TLS connection: a player that asks for UDP is refused and has to use TCP.
 
 Bairelay reads the certificate at startup: after a renewal, write the combined PEM again and restart bairelay.
 
@@ -361,7 +361,7 @@ More details can be found in the documentation under [`docs/cloud-account.md`](d
 
 ### Battery doorbell webhook
 
-On firmware with HaCfg support, a sleeping battery doorbell can POST its wake reason to bairelay, so a button press publishes `status/doorbell` `press` instead of a bare motion edge. `bairelay webhook <camera>` shows whether the camera supports it.
+On firmware with HaCfg support, a sleeping battery doorbell can POST its wake reason to bairelay, so a button press publishes `status/doorbell` `press` instead of a bare motion edge. The listener needs `[mqtt]`. `bairelay webhook <camera>` shows whether the camera supports it.
 
 ```toml
 [webhook]
@@ -384,7 +384,7 @@ Every camera command takes a camera name (matched against `[[cameras]]` in the c
 
 Add `--json` to any read command for machine-readable output; `-v` / `-vv` / `-vvv` raises `RUST_LOG` (info → debug → trace). `-c` / `--config` is global and accepted before or after the subcommand (`bairelay -c cfg.toml <cmd>` and `bairelay <cmd> -c cfg.toml` are equivalent).
 
-`check-config` parses + validates the TOML, runs the same neolink-compat / `pause.timeout` shadowing warnings the daemon emits at startup, and exits 0 (OK), 2 (file missing), or 3 (parse / validate failure) without ever touching a camera. Use it in CI, Ansible pre-task hooks, or `systemctl` `ExecStartPre` to fail fast on bad configs.
+`check-config` runs the checks of a `mqtt-rtsp` start: it parses + validates the TOML, loads the certificates, prints the same warnings, and exits 0 (OK), 2 (file missing), or 3 (parse / validate failure) without ever touching a camera. Use it in CI, Ansible pre-task hooks, or `systemctl` `ExecStartPre` to fail fast on bad configs.
 
 ### Examples
 
@@ -478,7 +478,7 @@ push_listener_port = 443              # rebind if 443 is taken
 motion_wake_hold_secs = 30
 ```
 
-**What you have to do**: redirect DNS for `pushx.reolink.com` to bairelay. The camera connects, bairelay maps the peer IP to a camera (through the wake server's heartbeat registry, or failing that the camera whose `address` is that IP: the literal IP, or the IP its hostname resolved to on the last session), fires a `status/motion=on` MQTT publish, holds a wake-lock for `motion_wake_hold_secs`, and tears the socket. The TLS handshake never completes; the camera's retry state machine moves on within a few hundred milliseconds with no observable downstream effect.
+**What you have to do**: redirect DNS for `pushx.reolink.com` to bairelay. The camera connects, bairelay maps the peer IP to a camera (through the wake server's heartbeat registry, or failing that the camera whose `address` is that IP: the literal IP, or the IP its hostname resolved to on the last session), fires a `status/motion=on` MQTT publish (without `[mqtt]` the listener stays off), holds a wake-lock for `motion_wake_hold_secs`, and tears the socket. The TLS handshake never completes; the camera's retry state machine moves on within a few hundred milliseconds with no observable downstream effect.
 
 The "real" `motion=off` arrives once bairelay reconnects in-session and the camera reports `MotionStatus::Stop` natively. The hold-window timeout is a fallback so HA never sticks on `on`.
 

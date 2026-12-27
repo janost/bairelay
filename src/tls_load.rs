@@ -10,20 +10,29 @@ use rustls::RootCertStore;
 use rustls::pki_types::pem::{PemObject, SectionKind};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::config::TlsClientAuth;
+use crate::config::{Config, TlsClientAuth};
 
 #[derive(Debug)]
 pub struct LoadedTls {
 	pub tls_config: TlsConfig,
 }
 
-pub fn load_server_tls(
+/// `None` without `certificate`.
+pub fn load_rtsp_tls(config: &Config) -> Result<Option<LoadedTls>> {
+	let Some(cert_path) = &config.certificate else {
+		return Ok(None);
+	};
+	let ca_path = config.tls_client_ca.as_deref();
+	load_server_tls(cert_path, config.tls_client_auth, ca_path).map(Some)
+}
+
+fn load_server_tls(
 	cert_path: &str,
 	tls_client_auth: TlsClientAuth,
 	client_ca_path: Option<&str>,
 ) -> Result<LoadedTls> {
-	let pem =
-		fs::read(cert_path).with_context(|| format!("failed to read TLS cert PEM: {cert_path}"))?;
+	let pem = fs::read(cert_path)
+		.with_context(|| format!("failed to read TLS cert PEM: {}", pem_label(cert_path)))?;
 	let PemItems { certs: chain, key } = parse_pem(&pem, cert_path)?;
 	if chain.is_empty() {
 		return Err(anyhow!("TLS cert PEM has no certificate: {cert_path}"));
@@ -94,8 +103,8 @@ fn set_key_or_reject(
 }
 
 fn load_ca_roots(ca_path: &str) -> Result<Arc<RootCertStore>> {
-	let pem =
-		fs::read(ca_path).with_context(|| format!("failed to read tls_client_ca: {ca_path}"))?;
+	let pem = fs::read(ca_path)
+		.with_context(|| format!("failed to read tls_client_ca: {}", pem_label(ca_path)))?;
 	let certs = parse_pem(&pem, ca_path)?.certs;
 	if certs.is_empty() {
 		return Err(anyhow!("tls_client_ca PEM has no certificates: {ca_path}"));
@@ -499,6 +508,9 @@ mod tests {
 		let missing = load_server_tls("/nonexistent/path.pem", TlsClientAuth::None, None);
 		let err = missing.unwrap_err().to_string();
 		assert!(err.contains("/nonexistent/path.pem"), "{err}");
+		let inline = load_server_tls(&bundle, TlsClientAuth::None, None);
+		let err = format!("{:#}", inline.unwrap_err());
+		assert!(err.contains("PEM: inline PEM"), "{err}");
 
 		let file = write_temp_pem(bundle.as_bytes());
 		let ca = write_temp_pem(b"# nothing here\n");

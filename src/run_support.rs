@@ -8,10 +8,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::{Cli, Command};
 use crate::config::{Config, parse_config, validate_config};
+use crate::mqtt_loop::build_broker_config;
 use crate::oneshot::classify;
 use crate::oneshot::dispatch::{dispatch_oneshot, find_camera_config, snapshot_json_preflight};
 use crate::oneshot::output::{Mode, Outcome, format_failure, format_success};
 use crate::oneshot::{runner, snapshot};
+use crate::tls_load::{LoadedTls, load_rtsp_tls};
 
 pub fn cli_output_mode(cli: &Cli) -> Mode {
 	if cli.json { Mode::Json } else { Mode::Human }
@@ -64,6 +66,73 @@ pub fn load_config(path: &Path) -> Result<Config, LoadError> {
 		msg,
 	})?;
 	Ok(config)
+}
+
+/// The services that a mode runs.
+#[derive(Clone, Copy)]
+pub struct Services {
+	pub mqtt: bool,
+	pub rtsp: bool,
+}
+
+pub struct Prepared {
+	pub config: Config,
+	/// `None` also when `[mqtt]` is set but the mode runs no MQTT.
+	pub broker: Option<bairelay_mqtt::MqttConfig>,
+	pub rtsp_tls: Option<LoadedTls>,
+}
+
+/// Every check of the config that can stop the daemon, and its warnings. A mode does not fail over the
+/// files and ports of a service that it does not run.
+pub fn prepare(path: &Path, services: Services) -> Result<Prepared, LoadError> {
+	let invalid = |msg: String| LoadError::Validate {
+		path: path.to_path_buf(),
+		msg,
+	};
+	let mut config = load_config(path)?;
+	crate::config::warn_deprecated_pause_fields(&config);
+	crate::config::warn_neolink_compat_fields(&config);
+	crate::config::warn_wire_debug_enabled(&config);
+	crate::config::warn_loopback_webhook_advertise(&config);
+
+	let broker = if services.mqtt {
+		build_broker_config(&config).map_err(|e| invalid(format!("{e:#}")))?
+	} else {
+		None
+	};
+	if broker.is_none() {
+		if !services.rtsp {
+			return Err(invalid(
+				"no [mqtt] section, so `bairelay mqtt` has nothing to do; add one (see sample_config.toml) or run `bairelay rtsp`"
+					.into(),
+			));
+		}
+		if services.mqtt {
+			tracing::info!(
+				"no [mqtt] section in the config: only RTSP is served, and Home Assistant gets no entities"
+			);
+		}
+		// Their only output is MQTT. Without it each event would wake the camera for nothing.
+		let push = config.push_listener.take().is_some_and(|p| p.enable);
+		let webhook = config.webhook.take().is_some_and(|w| w.enable);
+		if push || webhook {
+			tracing::warn!(
+				"[push_listener] and [webhook] report motion and presses over MQTT, which does not run; they stay off"
+			);
+		}
+	}
+	crate::config::check_tcp_ports(&config, services.rtsp).map_err(invalid)?;
+	let rtsp_tls = if services.rtsp {
+		crate::config::warn_plain_port_without_login(&config);
+		load_rtsp_tls(&config).map_err(|e| invalid(format!("{e:#}")))?
+	} else {
+		None
+	};
+	Ok(Prepared {
+		config,
+		broker,
+		rtsp_tls,
+	})
 }
 
 /// `false` if `cancel` fired first.
@@ -143,9 +212,12 @@ pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 	stdout: &mut W1,
 	stderr: &mut W2,
 ) -> i32 {
-	let path = cli.config_path();
-	let config = match load_config(path) {
-		Ok(c) => c,
+	let services = Services {
+		mqtt: true,
+		rtsp: true,
+	};
+	let config = match prepare(cli.config_path(), services) {
+		Ok(prepared) => prepared.config,
 		Err(e) => {
 			let code = e.exit_code();
 			let kind = crate::cli_convert::exit_code_to_kind(code);
@@ -153,16 +225,6 @@ pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 			return code;
 		}
 	};
-	// Called for its checks only: it loads the MQTT certificates.
-	if let Err(e) = crate::mqtt_loop::build_broker_config(&config) {
-		let msg = anyhow::anyhow!(format!("validate {}: {:#}", path.display(), e));
-		emit_failure_to(mode, &msg, "config", stdout, stderr);
-		return classify::EXIT_CONFIG;
-	}
-	crate::config::warn_deprecated_pause_fields(&config);
-	crate::config::warn_neolink_compat_fields(&config);
-	crate::config::warn_wire_debug_enabled(&config);
-	crate::config::warn_loopback_webhook_advertise(&config);
 	let summary = format!(
 		"config OK: {} camera(s), bind {}\n",
 		config.cameras.len(),
@@ -496,6 +558,82 @@ discovery = "local"
 		assert_eq!(code, classify::EXIT_USAGE);
 	}
 
+	#[test]
+	fn prepare_takes_what_the_mode_runs_and_says_what_stays_off() {
+		const BROKER: &str = "[mqtt]\nbroker_addr = 'b'\n";
+		const BAD_BROKER: &str = "[mqtt]\nbroker_addr = 'b'\nca = '/nonexistent/ca.pem'\n";
+		const BAD_CERT: &str = "certificate = '/nonexistent/cert.pem'\n";
+		const PUSH: &str = "[wake_server]\nenable = true\n[push_listener]\nenable = true\n";
+		const RTSP_PORT: &str = "push_listener_port = 8554\n";
+		const WEBHOOK: &str = "[webhook]\nenable = true\n";
+		const ONLY_RTSP: &str = "INFO bairelay::run_support: no [mqtt] section";
+		const LISTENERS_OFF: &str =
+			"WARN bairelay::run_support: [push_listener] and [webhook] report";
+		const PLAIN_PORT: &str = "RTSP on bind_port 8554 shows every camera";
+
+		let pki = crate::tls_load::test_pki::Pki::generate();
+		let dir = tempfile::tempdir().unwrap();
+		let file = |name: &str, body: &str| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, body).unwrap();
+			path.display().to_string()
+		};
+		let cert = file("server.pem", &(pki.client_cert_pem + &pki.client_key_pem));
+		let ca = file("ca.pem", &pki.ca_pem);
+		let mutual_tls = &*format!(
+			"certificate = '{cert}'\ntls_client_ca = '{ca}'\ntls_client_auth = 'require'\n"
+		);
+
+		let run = |mqtt, rtsp, toml: &[&str]| {
+			let path = write_config(dir.path(), &toml.concat());
+			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
+			let prepared = prepare(&path, Services { mqtt, rtsp });
+			(prepared, logs.text())
+		};
+		for (mqtt, rtsp, toml, says) in [
+			(true, false, &[PUSH][..], "no [mqtt] section"),
+			(true, false, &[BAD_BROKER], "/nonexistent/ca.pem"),
+			(true, true, &[BAD_BROKER], "/nonexistent/ca.pem"),
+			(false, true, &[BAD_CERT], "/nonexistent/cert.pem"),
+			(true, true, &[BROKER, PUSH, RTSP_PORT], "must differ"),
+		] {
+			let err = run(mqtt, rtsp, toml).0.err().expect(says).to_string();
+			assert!(err.contains(says), "{toml:?}: {err}");
+		}
+		for (mqtt, rtsp, toml, listeners, says) in [
+			(true, true, &[BROKER, PUSH, WEBHOOK][..], true, &[][..]),
+			(
+				true,
+				false,
+				&[BAD_CERT, BROKER, PUSH, RTSP_PORT, WEBHOOK],
+				true,
+				&[],
+			),
+			(true, false, &[mutual_tls, BROKER, PUSH, WEBHOOK], true, &[]),
+			(true, true, &[], false, &[ONLY_RTSP]),
+			(
+				true,
+				true,
+				&[PUSH, RTSP_PORT],
+				false,
+				&[ONLY_RTSP, LISTENERS_OFF],
+			),
+			(false, true, &[BAD_BROKER, WEBHOOK], false, &[LISTENERS_OFF]),
+			(false, true, &[mutual_tls], false, &[PLAIN_PORT]),
+		] {
+			let (prepared, logs) = run(mqtt, rtsp, toml);
+			let Prepared { config, broker, .. } =
+				prepared.unwrap_or_else(|e| panic!("{toml:?}: {e}"));
+			let on = [config.push_listener.is_some(), config.webhook.is_some()];
+			assert_eq!(on, [listeners; 2], "{toml:?}");
+			assert_eq!(broker.is_some(), listeners, "{toml:?}");
+			assert_eq!(logs.lines().count(), says.len(), "{toml:?}: {logs}");
+			for says in says {
+				assert!(logs.contains(says), "{says}: {logs}");
+			}
+		}
+	}
+
 	fn check_config_capture(cli: &Cli) -> (i32, Vec<u8>, Vec<u8>) {
 		let mode = cli_output_mode(cli);
 		let mut out = Vec::new();
@@ -555,6 +693,17 @@ audio_type = "aac"
 		assert_eq!(code, classify::EXIT_CONFIG);
 		let s = String::from_utf8(err).expect("utf8");
 		assert!(s.contains("audio_type"), "stderr: {s}");
+	}
+
+	#[test]
+	fn check_config_loads_the_rtsps_certificate() {
+		let f = tempfile::NamedTempFile::new().unwrap();
+		std::fs::write(f.path(), "certificate = '/nonexistent/cert.pem'").unwrap();
+		let path = f.path().display().to_string();
+		let (code, _, err) = check_config_capture(&cli_from(&["b", "check-config", "-c", &path]));
+		assert_eq!(code, classify::EXIT_CONFIG);
+		let err = String::from_utf8(err).unwrap();
+		assert!(err.contains("/nonexistent/cert.pem"), "{err}");
 	}
 
 	#[test]

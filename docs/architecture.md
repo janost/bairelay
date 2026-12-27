@@ -27,9 +27,9 @@ bairelay/
 
 Owns the application lifecycle:
 
-- CLI parsing via `clap` — service modes (`mqtt` / `rtsp` / `mqtt-rtsp`), one-shot camera commands (`reboot`, `snapshot`, `battery`, `talk`, etc.), and `check-config` (parse + validate + warn, no camera connect).
+- CLI parsing via `clap` — service modes (`mqtt` / `rtsp` / `mqtt-rtsp`), one-shot camera commands (`reboot`, `snapshot`, `battery`, `talk`, etc.), and `check-config` (no camera connect).
 - Two-way audio (`src/talk/`) — WAV reader and linear resampler, plus the `TalkConfig` resolver shared by the `talk` one-shot and the MQTT `control/talk` topic.
-- TOML configuration loading and validation.
+- TOML configuration loading and validation: `run_support::prepare` holds every check that can stop the daemon and loads the certificates of the services that the mode runs. The daemon starts from its result, `check-config` calls it for `mqtt-rtsp`.
 - Camera orchestrator: spawns per-camera task trees, manages connections.
 - Wake-lock counter with Drop-based RAII guards.
 - Watchdog: 30 s sweep reconciling camera state vs. active wake locks.
