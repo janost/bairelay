@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::WakeServerError;
 use crate::config::RuntimeConfig;
 use crate::packet::{decode_discovery, encode_discovery, random_sid};
-use crate::registry::{CameraRegistry, SessionAnchors};
+use crate::registry::{CameraRegistry, SessionAnchors, Upsert};
 
 const WAKE_BURST_COUNT: usize = 10;
 const WAKE_BURST_INTERVAL: Duration = Duration::from_millis(100);
@@ -56,7 +56,6 @@ pub(crate) async fn run(
 ) -> Result<(), WakeServerError> {
 	let local = sock.local_addr().ok();
 	info!(?local, "wake-server register listening");
-	let stale = Duration::from_millis(cfg.stale_after_ms);
 	let mut bursts = Bursts::default();
 	let mut buf = vec![0u8; 4096];
 	loop {
@@ -70,7 +69,7 @@ pub(crate) async fn run(
 					Ok(p) => p,
 					Err(e) => { warn!(error = %e, "register recv_from"); continue; }
 				};
-				handle(&sock, &registry, &anchors, &mut bursts, &cfg, stale, src, &buf[..n], &cancel)
+				handle(&sock, &registry, &anchors, &mut bursts, &cfg, src, &buf[..n], &cancel)
 					.await;
 			}
 		}
@@ -84,7 +83,6 @@ async fn handle(
 	anchors: &Arc<SessionAnchors>,
 	bursts: &mut Bursts,
 	cfg: &RuntimeConfig,
-	stale_after: Duration,
 	src: SocketAddr,
 	raw: &[u8],
 	cancel: &CancellationToken,
@@ -97,24 +95,9 @@ async fn handle(
 		}
 	};
 	match payload {
-		UdpXml::D2rHb(hb) => {
-			handle_heartbeat(sock, registry, anchors, cfg, stale_after, src, tid, hb).await
-		}
-		UdpXml::C2rC(c) => {
-			handle_connect(
-				sock,
-				registry,
-				bursts,
-				cfg,
-				stale_after,
-				src,
-				tid,
-				c,
-				cancel,
-			)
-			.await
-		}
-		UdpXml::D2rR(r) => handle_register(sock, anchors, stale_after, src, tid, r).await,
+		UdpXml::D2rHb(hb) => handle_heartbeat(sock, registry, cfg, src, tid, hb).await,
+		UdpXml::C2rC(c) => handle_connect(sock, registry, bursts, cfg, src, tid, c, cancel).await,
+		UdpXml::D2rR(r) => handle_register(sock, anchors, cfg, src, tid, r).await,
 		UdpXml::D2rDisc(disc) => {
 			debug!(%src, sid = disc.sid, "D2R_DISC");
 			let reply = UdpXml::R2dDcr(R2dDcr {
@@ -138,13 +121,16 @@ async fn handle(
 async fn handle_register(
 	sock: &UdpSocket,
 	anchors: &Arc<SessionAnchors>,
-	stale_after: Duration,
+	cfg: &RuntimeConfig,
 	src: SocketAddr,
 	tid: u32,
 	r: D2rR,
 ) {
 	let now = tokio::time::Instant::now().into_std();
-	let ac = match anchors.lookup(&r.uid, now, stale_after) {
+	let anchor = cfg
+		.configured_uid(&r.uid)
+		.and_then(|uid| anchors.lookup(uid, now, cfg.stale_after()));
+	let ac = match anchor {
 		Some(a) if a.token == r.token => a.ac,
 		Some(a) => {
 			// A replay or a guess. No reply: it would give away the stored `ac`.
@@ -172,7 +158,6 @@ async fn handle_connect(
 	registry: &CameraRegistry,
 	bursts: &mut Bursts,
 	cfg: &RuntimeConfig,
-	stale_after: Duration,
 	src: SocketAddr,
 	tid: u32,
 	c: bairelay_neolink_core::bcudp::xml::C2rC,
@@ -181,7 +166,9 @@ async fn handle_connect(
 	debug!(%src, uid = %c.uid, cid = c.cid, "C2R_C");
 	// Tokio's clock, so that tests can pause and advance it.
 	let now = tokio::time::Instant::now().into_std();
-	let cam = registry.lookup_fresh(&c.uid, now, stale_after);
+	let cam = cfg
+		.configured_uid(&c.uid)
+		.and_then(|uid| registry.lookup_fresh(uid, now, cfg.stale_after()));
 	match cam {
 		None => {
 			debug!(%src, uid = %c.uid, "C2R_C for unknown or stale UID");
@@ -339,48 +326,38 @@ async fn send_reply(
 	}
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_heartbeat(
 	sock: &UdpSocket,
 	registry: &CameraRegistry,
-	anchors: &Arc<SessionAnchors>,
 	cfg: &RuntimeConfig,
-	stale_after: Duration,
 	src: SocketAddr,
 	tid: u32,
 	hb: D2rHb,
 ) {
 	debug!(%src, uid = %hb.uid, token = hb.token, "D2R_HB");
-	if !cfg.allows_uid(&hb.uid) {
+	let Some(uid) = cfg.configured_uid(&hb.uid) else {
 		debug!(%src, uid = %hb.uid, "D2R_HB for unconfigured UID; dropping packet");
 		return;
-	}
+	};
 	// Reply to the UDP source, not to `hb.dev`: that is the camera's address behind its NAT.
 	let now = tokio::time::Instant::now().into_std();
+	// Before the upsert, so that a camera that was away comes back as new and not as moved.
 	// Info and warn lines end up in bug reports, so they show only the UID tail.
-	match registry.upsert(&hb.uid, src, hb.token, now) {
-		Some(true) => {
-			info!(%src, uid = %UidTail(&hb.uid), "wake-server registered camera");
-			debug!(%src, uid = %hb.uid, "wake-server registered camera (full UID)");
-		}
-		Some(false) => {} // refresh, no log
-		None => {
-			debug!(%src, uid = %hb.uid, "registry full; rejected UID");
-			warn!(
-				%src, uid = %UidTail(&hb.uid),
-				cap = crate::registry::MAX_MAP_ENTRIES,
-				"camera registry at capacity; rejecting D2R_HB"
-			);
-			return;
-		}
-	}
-	// Every camera sends one about every 10 s, so the purge needs no task of its own.
-	for evicted in registry.purge_stale(now, stale_after) {
+	for evicted in registry.purge_stale(now, cfg.stale_after()) {
 		info!(uid = %UidTail(&evicted), "wake-server deregistered stale camera");
 		debug!(uid = %evicted, "wake-server deregistered stale camera (full UID)");
 	}
-	for evicted in anchors.purge_stale(now, stale_after) {
-		debug!(uid = %evicted, "wake-server purged stale session anchor");
+	match registry.upsert(uid, src, hb.token, now) {
+		Upsert::New => {
+			info!(%src, uid = %UidTail(uid), "wake-server registered camera");
+			debug!(%src, uid, "wake-server registered camera (full UID)");
+		}
+		Upsert::Moved { from } => warn!(
+			%from, to = %src, uid = %UidTail(uid),
+			"wake-server: a registered camera now sends from another address; \
+			 it got a new one, or another host uses its UID. Further changes are not logged",
+		),
+		Upsert::Refreshed => {}
 	}
 	if hb.needrsp == Some(1) {
 		let now_secs = SystemTime::now()

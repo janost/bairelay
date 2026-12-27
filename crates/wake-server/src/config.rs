@@ -1,8 +1,14 @@
 use bairelay_neolink_core::redact::UidTail;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::time::Duration;
 
-use crate::registry::{MIN_UID_LEN, uid_matches};
+/// Length of the UID on a camera's sticker. A camera with a shorter one is ignored: the UID is all
+/// that a wake request has to know.
+const MIN_UID_LEN: usize = 16;
+
+/// Argus firmware appends this many characters to its UID in `D2M_Q`, `D2R_HB` and `D2R_R`.
+const UID_SUFFIX_LEN: usize = 4;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -94,15 +100,17 @@ impl RuntimeConfig {
 				block.stale_after_ms, block.heartbeat_ms
 			));
 		}
-		let allowed_uids: Vec<String> = allowed_uids.into_iter().collect();
-		if allowed_uids.is_empty() {
-			tracing::warn!("wake server: no camera has a uid configured; every camera is ignored");
-		}
-		for uid in allowed_uids.iter().filter(|u| u.len() < MIN_UID_LEN) {
+		let (allowed_uids, short): (Vec<String>, Vec<String>) = allowed_uids
+			.into_iter()
+			.partition(|uid| uid.len() >= MIN_UID_LEN);
+		for uid in &short {
 			tracing::warn!(
 				uid = %UidTail(uid),
-				"wake server: uid shorter than {MIN_UID_LEN} characters; wake requests for it are refused",
+				"wake server: uid shorter than {MIN_UID_LEN} characters; this camera is ignored",
 			);
+		}
+		if allowed_uids.is_empty() {
+			tracing::warn!("wake server: no camera has a usable uid; every camera is ignored");
 		}
 		Ok(Self {
 			bind,
@@ -114,8 +122,17 @@ impl RuntimeConfig {
 		})
 	}
 
-	pub fn allows_uid(&self, reported: &str) -> bool {
-		self.allowed_uids.iter().any(|c| uid_matches(reported, c))
+	/// `reported` may carry the firmware suffix. A looser prefix match would let an empty or
+	/// truncated UID select any camera.
+	pub fn configured_uid(&self, reported: &str) -> Option<&str> {
+		let find = |uid: &str| self.allowed_uids.iter().find(|c| *c == uid);
+		find(reported)
+			.or_else(|| find(reported.get(..reported.len().checked_sub(UID_SUFFIX_LEN)?)?))
+			.map(String::as_str)
+	}
+
+	pub fn stale_after(&self) -> Duration {
+		Duration::from_millis(self.stale_after_ms)
 	}
 }
 
@@ -209,14 +226,25 @@ mod tests {
 	}
 
 	#[test]
-	fn allows_configured_uid_short_or_with_firmware_suffix_only() {
-		let rt =
-			RuntimeConfig::from_block(&WakeServerConfig::default(), loopback(), uids()).unwrap();
-		assert!(rt.allows_uid("9527000TESTCAM01"));
-		assert!(rt.allows_uid("9527000TESTCAM010123"));
-		assert!(!rt.allows_uid("9527000TESTCAM01012"));
-		assert!(!rt.allows_uid("9527000TESTCAM02"));
-		assert!(!rt.allows_uid("9527000TESTCAM0"));
-		assert!(!rt.allows_uid(""));
+	fn configured_uid_takes_an_exact_match_then_the_firmware_suffix() {
+		let uids = ["9527000TESTCAM01", "9527000TESTCAM010123", "9527000TESTCAM"];
+		let rt = RuntimeConfig::from_block(
+			&WakeServerConfig::default(),
+			loopback(),
+			uids.map(String::from),
+		)
+		.unwrap();
+		for (reported, configured) in [
+			("9527000TESTCAM01", Some("9527000TESTCAM01")),
+			("9527000TESTCAM019999", Some("9527000TESTCAM01")),
+			("9527000TESTCAM010123", Some("9527000TESTCAM010123")),
+			("9527000TESTCAM01012", None),
+			("9527000TESTCAM02", None),
+			// Too short to be a UID, though it is in the config.
+			("9527000TESTCAM", None),
+			("", None),
+		] {
+			assert_eq!(rt.configured_uid(reported), configured, "{reported:?}");
+		}
 	}
 }

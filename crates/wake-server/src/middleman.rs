@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bairelay_neolink_core::bcudp::xml::{EmptyTag, IpPort, M2cQr, M2dQr, UdpXml};
-use bairelay_neolink_core::redact::UidTail;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -63,6 +62,10 @@ async fn handle(
 	match payload {
 		UdpXml::C2mQ(q) => {
 			debug!(%src, uid = %q.uid, advertise = %advertise, "C2M_Q");
+			if cfg.configured_uid(&q.uid).is_none() {
+				debug!(%src, uid = %q.uid, "C2M_Q for unconfigured UID; dropping packet");
+				return;
+			}
 			let reply = UdpXml::M2cQr(M2cQr {
 				reg: Some(IpPort {
 					ip: advertise.clone(),
@@ -94,24 +97,16 @@ async fn handle(
 		}
 		UdpXml::D2mQ(q) => {
 			debug!(%src, uid = %q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
-			if !cfg.allows_uid(&q.uid) {
+			let Some(uid) = cfg.configured_uid(&q.uid) else {
 				debug!(%src, uid = %q.uid, "D2M_Q for unconfigured UID; dropping packet");
 				return;
-			}
+			};
 			// The fields match a capture of Reolink's cloud, which also makes a new token and
 			// `ac` for each query. The register loop echoes the `ac`.
 			let token = rand::random::<u64>();
 			let ac = rand::random::<u32>();
-			// Tokio's clock, like the register loop's purge and lookup.
-			let now = tokio::time::Instant::now().into_std();
-			if !anchors.issue(&q.uid, token, ac, now) {
-				warn!(
-					%src, uid = %UidTail(&q.uid),
-					cap = crate::registry::MAX_MAP_ENTRIES,
-					"session-anchor map at capacity; rejecting D2M_Q"
-				);
-				return;
-			}
+			// Tokio's clock, like the register loop's lookup.
+			anchors.issue(uid, token, ac, tokio::time::Instant::now().into_std());
 			let reply = UdpXml::M2dQr(M2dQr {
 				reg: IpPort {
 					ip: advertise.clone(),

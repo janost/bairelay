@@ -91,7 +91,7 @@ Local replacement for Reolink's P2P cloud. Full wire-level reference: `docs/clou
 - Two `tokio::net::UdpSocket` listeners (`middleman` port 9999, `register` port 58200) sharing one `Arc<CameraRegistry>` plus an `Arc<SessionAnchors>` map keyed by camera UID (issued at `M2D_Q_R`, echoed in `R2D_R_R` — cameras anchor to it).
 - Middleman: `C2M_Q` (clients) → `M2C_Q_R`; `D2M_Q` (cameras on boot) → `M2D_Q_R` issuing a fresh session token + ac.
 - Register: `D2R_R` (camera registration) → `R2D_R_R{rsp:-4, ac}`; `D2R_HB` upserts UID → source-addr at `Instant::now()`; `C2R_C` for a fresh entry spawns 10 × `R2D_C` at 100 ms then replies `R2C_C_R` + `R2C_T`; `D2R_DISC` acked with `R2D_DC_R`.
-- Lazy stale-on-lookup registry (default 80 s TTL, ≈ 4 × heartbeat). No background sweep. Long-form / short-form UID prefix-match on lookup so `C2R_C` from operator config matches `D2R_HB`'s firmware-suffixed UID.
+- Lazy stale-on-lookup registry (default 80 s TTL, ≈ 4 × heartbeat). No background sweep. `RuntimeConfig::configured_uid` turns the firmware-suffixed UID of a camera into the configured one where a packet enters; the registry and the anchors are keyed by that.
 - One public entrypoint `run(RuntimeConfig, CancellationToken) -> Result<(), WakeServerError>`. Bind IP inherited from the top-level `bind_addr`; `route::advertise_ip` derives the per-peer local IP when `bind = 0.0.0.0` so we never advertise the wildcard.
 
 ## Dependencies

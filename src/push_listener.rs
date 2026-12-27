@@ -79,17 +79,7 @@ fn handle_push(
 			tokio::time::Instant::now().into_std(),
 			cfg.stale_after,
 		)
-		.and_then(|(registry_uid, _entry)| {
-			let handle = match_camera_by_uid(cameras, &registry_uid);
-			if handle.is_none() {
-				tracing::debug!(
-					peer_ip = %peer_ip,
-					registry_uid = %registry_uid,
-					"push matched registry UID but no camera handle has a matching configured UID"
-				);
-			}
-			handle
-		});
+		.and_then(|(uid, _entry)| match_camera_by_uid(cameras, &uid));
 	let Some(handle) = by_registry.or_else(|| match_camera_by_address(cameras, peer_ip)) else {
 		tracing::debug!(peer_ip = %peer_ip, "push from unknown IP; no registry or address match");
 		return;
@@ -110,19 +100,13 @@ fn handle_push(
 	}
 }
 
-/// Two configured UIDs can match, if one is the other plus four characters: the longer one wins.
 pub(crate) fn match_camera_by_uid<'a>(
 	cameras: &'a HashMap<String, Arc<CameraHandle>>,
-	registry_uid: &str,
+	uid: &str,
 ) -> Option<&'a Arc<CameraHandle>> {
 	cameras
 		.values()
-		.filter(|h| {
-			h.config().uid.as_deref().is_some_and(|cfg_uid| {
-				bairelay_wake_server::registry::uid_matches(registry_uid, cfg_uid)
-			})
-		})
-		.max_by_key(|h| h.config().uid.as_deref().map_or(0, str::len))
+		.find(|h| h.config().uid.as_deref() == Some(uid))
 }
 
 /// By the camera's last session address or its configured one; two cameras at one IP match
@@ -273,7 +257,7 @@ mod tests {
 		let port = listener.local_addr().unwrap().port();
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"DUALUID01234",
+			"DUALUID0",
 			"127.0.0.1:55006".parse().unwrap(),
 			0x0BAD_F00D,
 			Instant::now(),
@@ -307,65 +291,10 @@ mod tests {
 	}
 
 	#[test]
-	fn match_by_uid_long_form_prefix() {
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		cameras.insert(
-			"front".into(),
-			handle_with_uid("front", Some("9527000FRONT")),
-		);
-		let h = match_camera_by_uid(&cameras, "9527000FRONT0123").expect("match");
-		assert_eq!(h.name(), "front");
-	}
-
-	#[test]
 	fn match_by_uid_returns_none_when_no_camera_configured_uid() {
 		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 		cameras.insert("front".into(), handle_with_uid("front", None));
 		assert!(match_camera_by_uid(&cameras, "UIDA").is_none());
-	}
-
-	#[test]
-	fn match_by_uid_prefers_longest_prefix_match() {
-		// `UID-A1234` is `UID-A` plus four characters and also a whole UID. Both insertion orders,
-		// because the map's order must not matter.
-		for (first, second) in [("short", "long"), ("long", "short")] {
-			let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-			let short = handle_with_uid("short", Some("UID-A"));
-			let long = handle_with_uid("long", Some("UID-A1234"));
-			cameras.insert(
-				first.into(),
-				if first == "short" {
-					Arc::clone(&short)
-				} else {
-					Arc::clone(&long)
-				},
-			);
-			cameras.insert(
-				second.into(),
-				if second == "short" {
-					Arc::clone(&short)
-				} else {
-					Arc::clone(&long)
-				},
-			);
-			let h = match_camera_by_uid(&cameras, "UID-A1234").expect("match");
-			assert_eq!(
-				h.name(),
-				"long",
-				"longest match must win regardless of insertion order"
-			);
-		}
-	}
-
-	#[test]
-	fn match_by_uid_rejects_loose_prefix() {
-		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		cameras.insert(
-			"front".into(),
-			handle_with_uid("front", Some("9527000FRONT")),
-		);
-		assert!(match_camera_by_uid(&cameras, "9527000FRONT012345").is_none());
-		assert!(match_camera_by_uid(&cameras, "9527000").is_none());
 	}
 
 	#[test]
@@ -413,7 +342,7 @@ mod tests {
 	async fn end_to_end_tcp_connect_no_mqtt_takes_wake_only_path() {
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"WAKEUID00000",
+			"WAKEUID0",
 			"127.0.0.1:55003".parse().unwrap(),
 			0xCAFE_BABE,
 			Instant::now(),
@@ -471,7 +400,7 @@ mod tests {
 	async fn end_to_end_tcp_connect_unrelated_uid_does_not_fire_wrong_camera() {
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"ALPHAUID0123",
+			"ALPHAUID",
 			"127.0.0.1:55001".parse().unwrap(),
 			0xDEAD_BEEF,
 			Instant::now(),
@@ -537,7 +466,7 @@ mod tests {
 	async fn end_to_end_tcp_connect_drives_wake_lock_and_motion_publish() {
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"FAKEUID01234",
+			"FAKEUID0",
 			"127.0.0.1:55000".parse().unwrap(),
 			0xDEAD_BEEF,
 			Instant::now(),
@@ -602,7 +531,7 @@ mod tests {
 		// A at 0 ms and B at about 400 ms, both held for 600 ms: only B may clear, at 1000 ms.
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"YARDUID01234",
+			"YARDUID0",
 			"127.0.0.1:55004".parse().unwrap(),
 			0xFEED_FACE,
 			Instant::now(),
@@ -676,7 +605,7 @@ mod tests {
 	async fn a_push_inside_a_webhook_wake_is_absorbed() {
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
-			"GATEUID01234",
+			"GATEUID0",
 			"127.0.0.1:55005".parse().unwrap(),
 			0xC0DE_CAFE,
 			Instant::now(),

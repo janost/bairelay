@@ -39,13 +39,14 @@ fn heartbeat(tid: u32, uid: &str) -> Vec<u8> {
 	.unwrap()
 }
 
+/// Claims a client address that is not the sender's.
 fn wake_request(tid: u32, uid: &str, reg_port: u16) -> Vec<u8> {
 	encode_discovery(
 		tid,
 		UdpXml::C2rC(C2rC {
 			uid: uid.into(),
 			cli: IpPort {
-				ip: "127.0.0.1".into(),
+				ip: "203.0.113.9".into(),
 				port: 12345,
 			},
 			relay: IpPort {
@@ -102,7 +103,7 @@ async fn middleman_replies_to_c2m_q_with_register_addr() {
 	let q = encode_discovery(
 		0xaabbccdd,
 		UdpXml::C2mQ(C2mQ {
-			uid: "TESTUID".into(),
+			uid: CAM.into(),
 			os: "MAC".into(),
 		}),
 	)
@@ -564,7 +565,7 @@ async fn loopback_self_call_succeeds() {
 	let q = encode_discovery(
 		0x55,
 		UdpXml::C2mQ(C2mQ {
-			uid: "SELF".into(),
+			uid: CAM.into(),
 			os: "MAC".into(),
 		}),
 	)
@@ -623,7 +624,7 @@ async fn bad_packets_do_not_crash_listener() {
 	let q = encode_discovery(
 		0x77,
 		UdpXml::C2mQ(C2mQ {
-			uid: "AFTERJUNK".into(),
+			uid: CAM.into(),
 			os: "MAC".into(),
 		}),
 	)
@@ -1048,7 +1049,7 @@ async fn bad_crc_packet_does_not_crash_listener() {
 	let valid = encode_discovery(
 		0x12345678,
 		UdpXml::C2mQ(C2mQ {
-			uid: "BADCRC".into(),
+			uid: CAM.into(),
 			os: "MAC".into(),
 		}),
 	)
@@ -1061,7 +1062,7 @@ async fn bad_crc_packet_does_not_crash_listener() {
 	let q = encode_discovery(
 		0x77,
 		UdpXml::C2mQ(C2mQ {
-			uid: "AFTERBADCRC".into(),
+			uid: CAM.into(),
 			os: "MAC".into(),
 		}),
 	)
@@ -1076,110 +1077,61 @@ async fn bad_crc_packet_does_not_crash_listener() {
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
+/// Another `ac`, or none, makes the camera ask `D2M_Q` again, and it never registers.
 #[tokio::test]
-async fn oversized_uid_in_d2m_q_is_rejected() {
-	use bairelay_neolink_core::bcudp::xml::D2mQ;
+async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
+	use bairelay_neolink_core::bcudp::xml::{D2mQ, D2rR};
 
 	let cancel = CancellationToken::new();
 	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let mid_addr = middleman.local_addr().unwrap();
 	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
 	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
+		runtime(mid_addr, reg_addr),
 		bairelay_wake_server::make_registry(),
 		middleman,
 		register,
 		cancel.clone(),
 	));
 
-	let attacker = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let huge_uid: String = "A".repeat(2048);
-	let pkt = encode_discovery(
-		0x99,
-		UdpXml::D2mQ(D2mQ {
-			uid: huge_uid,
+	let d2r_r = |tid, token| {
+		let r = D2rR {
+			uid: CAM_LONG.into(),
+			token,
 			revision: None,
-		}),
-	)
-	.unwrap();
-	attacker.send_to(&pkt, mid_addr).await.unwrap();
-
-	let mut buf = vec![0u8; 4096];
-	let recv = tokio::time::timeout(Duration::from_millis(150), attacker.recv_from(&mut buf)).await;
-	assert!(
-		recv.is_err(),
-		"server replied to oversized-UID D2M_Q (should have been dropped)",
-	);
-
-	let normal = encode_discovery(
-		0x9a,
-		UdpXml::D2mQ(D2mQ {
-			uid: CAM.into(),
-			revision: None,
-		}),
-	)
-	.unwrap();
-	attacker.send_to(&normal, mid_addr).await.unwrap();
-	let (r, _) = recv_one(&attacker).await;
-	let (_tid, p) = decode_discovery(&r).unwrap();
-	assert!(matches!(p, UdpXml::M2dQr(_)));
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
-}
-
-/// A reply would hand an `ac` to a peer that never got an `M2D_Q_R`.
-#[tokio::test]
-async fn d2r_r_with_no_anchor_is_dropped() {
-	use bairelay_neolink_core::bcudp::xml::D2rR;
-
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
+		};
+		encode_discovery(tid, UdpXml::D2rR(r)).unwrap()
 	};
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	cam.send_to(&d2r_r(1, 0), reg_addr).await.unwrap();
+	// Its answer shows that the packet before it was handled.
+	let disc = encode_discovery(2, UdpXml::D2rDisc(D2rDisc { sid: 1 })).unwrap();
+	cam.send_to(&disc, reg_addr).await.unwrap();
+	let (tid, _) = decode_discovery(&recv_one(&cam).await.0).unwrap();
+	assert_eq!(tid, 2, "no reply before D2M_Q");
 
-	let attacker = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let pkt = encode_discovery(
-		0x55,
-		UdpXml::D2rR(D2rR {
-			uid: "9527000TESTGHOST".into(),
-			token: 0x1111_2222_3333_4444,
-			revision: None,
-		}),
-	)
-	.unwrap();
-	attacker.send_to(&pkt, reg_addr).await.unwrap();
+	let q = D2mQ {
+		uid: CAM_LONG.into(),
+		revision: None,
+	};
+	cam.send_to(&encode_discovery(3, UdpXml::D2mQ(q)).unwrap(), mid_addr)
+		.await
+		.unwrap();
+	let (_, reply) = decode_discovery(&recv_one(&cam).await.0).unwrap();
+	let UdpXml::M2dQr(issued) = reply else {
+		panic!("expected M2dQr, got {reply:?}");
+	};
+	assert_eq!(issued.reg.port, reg_addr.port());
 
-	let mut buf = vec![0u8; 4096];
-	let recv = tokio::time::timeout(Duration::from_millis(150), attacker.recv_from(&mut buf)).await;
+	for (tid, token) in [(4, issued.token.wrapping_add(1)), (5, issued.token)] {
+		cam.send_to(&d2r_r(tid, token), reg_addr).await.unwrap();
+	}
+	let (tid, reply) = decode_discovery(&recv_one(&cam).await.0).unwrap();
+	assert_eq!(tid, 5, "no reply to a wrong token");
 	assert!(
-		recv.is_err(),
-		"server replied to D2R_R for unanchored UID (should have been dropped)",
+		matches!(&reply, UdpXml::R2dRr(r) if r.rsp == -4 && r.ac == issued.ac),
+		"{reply:?}"
 	);
 
 	cancel.cancel();
@@ -1213,9 +1165,9 @@ async fn cancel_returns_promptly() {
 	inner.expect("inner Result should be Ok");
 }
 
-/// The configured UID goes second: its answer proves that the first was processed.
+/// The configured UID goes last: its answer proves that the others were processed.
 #[tokio::test]
-async fn unconfigured_uids_are_ignored() {
+async fn only_configured_uids_are_served_and_each_has_one_entry() {
 	use bairelay_neolink_core::bcudp::xml::D2mQ;
 
 	let cancel = CancellationToken::new();
@@ -1234,38 +1186,59 @@ async fn unconfigured_uids_are_ignored() {
 		cancel.clone(),
 	));
 
-	let peer = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	for (tid, uid) in [(1, "9527000OTHERCAM00123"), (2, CAM_LONG)] {
-		let q = encode_discovery(
-			tid,
-			UdpXml::D2mQ(D2mQ {
-				uid: uid.into(),
-				revision: None,
-			}),
-		)
-		.unwrap();
-		peer.send_to(&q, mid_addr).await.unwrap();
+	let foreign = "9527000OTHERCAM00123";
+	let c2m_q = |uid: &str| {
+		UdpXml::C2mQ(C2mQ {
+			uid: uid.into(),
+			os: "MAC".into(),
+		})
+	};
+	let d2m_q = |uid: &str| {
+		UdpXml::D2mQ(D2mQ {
+			uid: uid.into(),
+			revision: None,
+		})
+	};
+	let forger = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	for (tid, q) in [
+		(1, c2m_q(foreign)),
+		(2, d2m_q(foreign)),
+		(3, d2m_q(CAM_LONG)),
+	] {
+		let q = encode_discovery(tid, q).unwrap();
+		forger.send_to(&q, mid_addr).await.unwrap();
 	}
-	let (r, _) = recv_one(&peer).await;
+	let (r, _) = recv_one(&forger).await;
+	assert_eq!(decode_discovery(&r).unwrap().0, 3, "foreign query answered");
+
+	let suffixed = ["AAAA", "BBBB"].map(|suffix| format!("{CAM}{suffix}"));
+	for (tid, uid) in [(4, foreign), (5, &suffixed[0]), (6, &suffixed[1])] {
+		forger
+			.send_to(&heartbeat(tid, uid), reg_addr)
+			.await
+			.unwrap();
+	}
+	let (r, _) = recv_one(&forger).await;
 	assert_eq!(
 		decode_discovery(&r).unwrap().0,
-		2,
-		"only the configured D2M_Q is answered"
+		5,
+		"foreign heartbeat answered"
 	);
 
-	peer.send_to(&heartbeat(3, "9527000OTHERCAM00123"), reg_addr)
+	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	cam.send_to(&heartbeat(7, CAM_LONG), reg_addr)
 		.await
 		.unwrap();
-	peer.send_to(&heartbeat(4, CAM_LONG), reg_addr)
-		.await
-		.unwrap();
-	let (r, _) = recv_one(&peer).await;
-	assert_eq!(
-		decode_discovery(&r).unwrap().0,
-		4,
-		"only the configured D2R_HB is answered"
-	);
+	let _ = recv_one(&cam).await;
 	assert_eq!(registry.len(), 1);
+	let entry = registry
+		.lookup_fresh(CAM, std::time::Instant::now(), Duration::from_secs(80))
+		.expect("the camera is registered");
+	assert_eq!(
+		entry.addr,
+		cam.local_addr().unwrap(),
+		"the last sender wins"
+	);
 
 	cancel.cancel();
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
@@ -1329,11 +1302,21 @@ async fn concurrent_wake_requests_share_one_burst() {
 	tokio::time::sleep(Duration::from_secs(2)).await;
 	let wakes = try_recv_all(&cam).await;
 	assert_eq!(wakes.len(), 10);
-	assert!(
-		wakes
-			.iter()
-			.all(|p| matches!(p, UdpXml::R2dC(R2dC { sid, .. }) if *sid == sids[0]))
-	);
+	for wake in wakes {
+		let UdpXml::R2dC(R2dC {
+			sid, cli, relay, ..
+		}) = wake
+		else {
+			panic!("expected R2dC, got {wake:?}");
+		};
+		assert_eq!(sid, sids[0]);
+		assert_eq!(
+			(cli.ip.as_str(), cli.port),
+			("127.0.0.1", 12345),
+			"the sender's IP, not the claimed one"
+		);
+		assert_eq!(relay.port, reg_addr.port());
+	}
 
 	cancel.cancel();
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;

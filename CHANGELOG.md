@@ -25,6 +25,9 @@ Two-way audio (talk), ported from the neolink talk client:
 - snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
 
+- wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
+- wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
+
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse

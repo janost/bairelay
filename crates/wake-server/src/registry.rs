@@ -3,21 +3,6 @@ use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Per map; bounds memory against a flood from the LAN.
-pub const MAX_MAP_ENTRIES: usize = 1024;
-
-/// Length of the UID on a camera's sticker. Wake requests with a shorter one are refused.
-pub const MIN_UID_LEN: usize = 16;
-
-/// Argus firmware appends this many characters to its UID in `D2M_Q`, `D2R_HB` and `D2R_R`.
-pub const UID_SUFFIX_LEN: usize = 4;
-
-/// `long` as the camera reports it, `short` as configured. A looser prefix match would let an
-/// empty or truncated UID select any camera.
-pub fn uid_matches(long: &str, short: &str) -> bool {
-	long == short || (long.len() == short.len() + UID_SUFFIX_LEN && long.starts_with(short))
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct SessionAnchor {
 	/// Echoed back by the camera in `D2R_R`.
@@ -27,7 +12,7 @@ pub struct SessionAnchor {
 	pub issued_at: Instant,
 }
 
-/// By UID with its firmware suffix.
+/// By configured UID.
 #[derive(Default)]
 pub struct SessionAnchors {
 	by_uid: Mutex<HashMap<String, SessionAnchor>>,
@@ -38,34 +23,18 @@ impl SessionAnchors {
 		Self::default()
 	}
 
-	/// `false` if the map is full and the UID is new.
-	pub fn issue(&self, uid: &str, token: u64, ac: u32, now: Instant) -> bool {
-		let mut map = self.by_uid.lock().expect("SessionAnchors mutex poisoned");
-		if map.len() >= MAX_MAP_ENTRIES && !map.contains_key(uid) {
-			return false;
-		}
-		map.insert(
-			uid.to_string(),
-			SessionAnchor {
-				token,
-				ac,
-				issued_at: now,
-			},
-		);
-		true
-	}
-
-	pub fn purge_stale(&self, now: Instant, stale_after: Duration) -> Vec<String> {
-		let mut map = self.by_uid.lock().expect("SessionAnchors mutex poisoned");
-		let stale: Vec<String> = map
-			.iter()
-			.filter(|(_, a)| now.saturating_duration_since(a.issued_at) > stale_after)
-			.map(|(uid, _)| uid.clone())
-			.collect();
-		for uid in &stale {
-			map.remove(uid);
-		}
-		stale
+	pub fn issue(&self, uid: &str, token: u64, ac: u32, now: Instant) {
+		self.by_uid
+			.lock()
+			.expect("SessionAnchors mutex poisoned")
+			.insert(
+				uid.to_string(),
+				SessionAnchor {
+					token,
+					ac,
+					issued_at: now,
+				},
+			);
 	}
 
 	pub fn lookup(&self, uid: &str, now: Instant, stale_after: Duration) -> Option<SessionAnchor> {
@@ -96,8 +65,21 @@ pub struct CameraEntry {
 	pub addr: SocketAddr,
 	pub token: u64,
 	pub last_seen: Instant,
+	/// Set by the first [`Upsert::Moved`]: two senders that take turns must not fill the log.
+	moved: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Upsert {
+	New,
+	Refreshed,
+	/// The first heartbeat from another IP than the one before. The port can change with the NAT.
+	Moved {
+		from: SocketAddr,
+	},
+}
+
+/// By configured UID.
 #[derive(Default)]
 pub struct CameraRegistry {
 	cameras: Mutex<HashMap<String, CameraEntry>>,
@@ -108,21 +90,28 @@ impl CameraRegistry {
 		Self::default()
 	}
 
-	/// `Some(true)` for a new UID, `Some(false)` for a refresh, `None` if full and the UID is new.
-	pub fn upsert(&self, uid: &str, addr: SocketAddr, token: u64, now: Instant) -> Option<bool> {
+	/// The last heartbeat wins: if the first address stayed, a forger who comes first would lock the
+	/// camera out for good.
+	pub fn upsert(&self, uid: &str, addr: SocketAddr, token: u64, now: Instant) -> Upsert {
 		let mut map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
-		if map.len() >= MAX_MAP_ENTRIES && !map.contains_key(uid) {
-			return None;
-		}
-		let prev = map.insert(
-			uid.to_string(),
-			CameraEntry {
+		let Some(entry) = map.get_mut(uid) else {
+			let entry = CameraEntry {
 				addr,
 				token,
 				last_seen: now,
-			},
-		);
-		Some(prev.is_none())
+				moved: false,
+			};
+			map.insert(uid.to_string(), entry);
+			return Upsert::New;
+		};
+		let from = std::mem::replace(&mut entry.addr, addr);
+		entry.token = token;
+		entry.last_seen = now;
+		if entry.moved || from.ip() == addr.ip() {
+			return Upsert::Refreshed;
+		}
+		entry.moved = true;
+		Upsert::Moved { from }
 	}
 
 	pub fn purge_stale(&self, now: Instant, stale_after: Duration) -> Vec<String> {
@@ -138,25 +127,18 @@ impl CameraRegistry {
 		stale
 	}
 
-	/// `uid` may lack the firmware suffix that the camera registered with. `C2R_C` is
-	/// unauthenticated, so a UID shorter than [`MIN_UID_LEN`] never matches.
 	pub fn lookup_fresh(
 		&self,
 		uid: &str,
 		now: Instant,
 		stale_after: Duration,
 	) -> Option<CameraEntry> {
-		if uid.len() < MIN_UID_LEN {
-			return None;
-		}
-		let map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
-		let fresh = |e: &CameraEntry| now.saturating_duration_since(e.last_seen) <= stale_after;
-		if let Some(e) = map.get(uid).filter(|e| fresh(e)) {
-			return Some(e.clone());
-		}
-		map.iter()
-			.find(|(stored, e)| uid_matches(stored, uid) && fresh(e))
-			.map(|(_, e)| e.clone())
+		self.cameras
+			.lock()
+			.expect("CameraRegistry mutex poisoned")
+			.get(uid)
+			.filter(|e| now.saturating_duration_since(e.last_seen) <= stale_after)
+			.cloned()
 	}
 
 	/// A camera's push connection comes from the IP of its heartbeats.
@@ -217,23 +199,6 @@ mod tests {
 		assert!(
 			reg.lookup_fresh("NOPE", now(), Duration::from_secs(60))
 				.is_none()
-		);
-	}
-
-	#[test]
-	fn lookup_short_uid_matches_only_its_suffixed_long_form() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		let ttl = Duration::from_secs(60);
-		reg.upsert("9527000TESTCAM010123", addr("10.0.0.1:1"), 1, t);
-		assert!(reg.lookup_fresh("9527000TESTCAM01", t, ttl).is_some());
-		for probe in ["", "9", "9527000TESTCAM0", "9527000TESTCAM01012"] {
-			assert!(reg.lookup_fresh(probe, t, ttl).is_none(), "{probe:?}");
-		}
-		reg.upsert("9527000TESTCAM0", addr("10.0.0.2:1"), 1, t);
-		assert!(
-			reg.lookup_fresh("9527000TESTCAM0", t, ttl).is_none(),
-			"short UIDs are refused even on an exact match"
 		);
 	}
 
@@ -328,37 +293,35 @@ mod tests {
 	}
 
 	#[test]
-	fn upsert_returns_some_true_on_first_insert_some_false_on_refresh() {
+	fn upsert_reports_a_new_uid_and_the_first_move_to_another_ip() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		assert_eq!(
-			reg.upsert("9527000TESTCAM01", addr("10.0.0.1:1"), 1, t),
-			Some(true)
-		);
-		assert_eq!(
-			reg.upsert("9527000TESTCAM01", addr("10.0.0.1:1"), 2, t),
-			Some(false)
-		);
-		assert_eq!(reg.upsert("UID2", addr("10.0.0.2:2"), 3, t), Some(true));
+		for (from, expected) in [
+			("10.0.0.1:1", Upsert::New),
+			("10.0.0.1:2", Upsert::Refreshed),
+			(
+				"10.0.0.2:3",
+				Upsert::Moved {
+					from: addr("10.0.0.1:2"),
+				},
+			),
+			("10.0.0.1:2", Upsert::Refreshed),
+			("10.0.0.2:3", Upsert::Refreshed),
+		] {
+			let got = reg.upsert("9527000TESTCAM01", addr(from), 1, t);
+			assert_eq!(got, expected, "{from}");
+		}
 	}
 
-	/// Under a flood, cameras that are already registered keep their slot.
 	#[test]
-	fn upsert_rejects_new_uid_when_at_capacity_but_allows_refresh() {
-		let reg = CameraRegistry::new();
+	fn an_anchor_past_its_age_is_not_accepted() {
+		let anchors = SessionAnchors::new();
 		let t = now();
-		for i in 0..MAX_MAP_ENTRIES {
-			let uid = format!("UID{i}");
-			assert_eq!(
-				reg.upsert(&uid, addr(&format!("10.0.0.{}:1", i % 250 + 1)), 1, t),
-				Some(true)
-			);
-		}
-		assert_eq!(reg.upsert("OVERFLOW", addr("10.0.0.1:1"), 1, t), None);
-		assert_eq!(
-			reg.upsert("UID0", addr("10.0.0.1:1"), 99, t + Duration::from_secs(1)),
-			Some(false)
-		);
+		let stale = Duration::from_secs(60);
+		anchors.issue("9527000TESTCAM01", 1, 2, t);
+		let ac_at = |now| anchors.lookup("9527000TESTCAM01", now, stale).map(|a| a.ac);
+		assert_eq!(ac_at(t + stale), Some(2));
+		assert_eq!(ac_at(t + stale + Duration::from_millis(1)), None);
 	}
 
 	#[test]

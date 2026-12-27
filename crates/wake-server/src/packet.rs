@@ -6,40 +6,14 @@ use bytes::BytesMut;
 
 use crate::WakeServerError;
 
-/// Cameras report 20 characters: 16 from the sticker plus a 4-character firmware suffix.
-const MAX_UID_LEN: usize = 64;
-
-/// Also refuses a UID longer than `MAX_UID_LEN`.
 pub fn decode_discovery(buf: &[u8]) -> Result<(u32, UdpXml), WakeServerError> {
 	let mut bm = BytesMut::from(buf);
 	let pkt = BcUdp::deserialize(&mut bm)?;
 	match pkt {
-		BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
-			validate_uid_bounds(&payload)?;
-			Ok((tid, payload))
-		}
+		BcUdp::Discovery(UdpDiscovery { tid, payload }) => Ok((tid, payload)),
 		BcUdp::Ack(_) => Err(WakeServerError::UnexpectedPacketKind { kind: "Ack" }),
 		BcUdp::Data(_) => Err(WakeServerError::UnexpectedPacketKind { kind: "Data" }),
 	}
-}
-
-fn validate_uid_bounds(payload: &UdpXml) -> Result<(), WakeServerError> {
-	let uid: Option<&str> = match payload {
-		UdpXml::C2mQ(q) => Some(q.uid.as_str()),
-		UdpXml::D2mQ(q) => Some(q.uid.as_str()),
-		UdpXml::C2rC(c) => Some(c.uid.as_str()),
-		UdpXml::D2rHb(hb) => Some(hb.uid.as_str()),
-		UdpXml::D2rR(r) => Some(r.uid.as_str()),
-		_ => None,
-	};
-	if let Some(u) = uid
-		&& u.len() > MAX_UID_LEN
-	{
-		return Err(WakeServerError::UnexpectedPacketKind {
-			kind: "uid-too-long",
-		});
-	}
-	Ok(())
 }
 
 pub fn encode_discovery(tid: u32, payload: UdpXml) -> Result<Vec<u8>, WakeServerError> {

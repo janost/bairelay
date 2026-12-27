@@ -103,6 +103,8 @@ Where every peer goes first. Two query types arrive:
 - `C2M_Q` from clients (neolink, bairelay's own relay/map discovery, the official mobile app). Reply: `M2C_Q_R`.
 - `D2M_Q` from cameras on first boot, before the camera has a register address to talk to. Reply: `M2D_Q_R`.
 
+A query for a UID that is not in `[[cameras]]` gets no reply.
+
 Both replies tell the peer where the register server is. **The schemas differ.** `M2C_Q_R` carries four `IpPort` fields (`reg`, `relay`, `log`, `t`) and no anchors; `M2D_Q_R` carries two `IpPort` fields (`reg`, `log`) plus `<timer/>`, `<retry/>`, `rsp`, `token`, `ac`. Cameras silently reject an `M2D_Q_R` shaped like `M2C_Q_R`.
 
 ### I.3.2 Register — UDP 58200
@@ -227,7 +229,7 @@ What happens when something — bairelay's MQTT wakeup handler, neolink, the off
          <p>MAC</p>
          <r>3</r>
        </C2R_C></P2P>
-   Short-form UID — see §6.2 for the prefix-match registry lookup.
+   Short-form UID — see §6.2.
 
 5. register -> camera         (R2D_C, ~226 B; sent 10 times at ~100 ms)
        <P2P><R2D_C>
@@ -285,7 +287,9 @@ When the session ends, the camera sends `D2R_DISC` with diagnostic counters; the
 
 ### I.6.2 Long-form vs short-form UIDs
 
-Argus firmware reports a 20-character UID in `D2R_HB` / `D2M_Q` / `D2R_R` — the 16-character UID printed on the camera's sticker plus a 4-character firmware-version suffix. Bairelay's config and `C2R_C` carry the short form. A reported UID matches a configured one if it is equal, or the configured UID plus exactly 4 more characters (`registry::uid_matches`). `D2M_Q` and `D2R_HB` for UIDs that match no configured camera are dropped (`RuntimeConfig::allows_uid`). `CameraRegistry::lookup_fresh` finds the registry entry for a `C2R_C` the same way and refuses UIDs shorter than 16 characters: a plain `starts_with` let an empty UID from any LAN peer pick an arbitrary camera, wake it and learn its address.
+Argus firmware reports a 20-character UID in `D2R_HB` / `D2M_Q` / `D2R_R` — the 16-character UID printed on the camera's sticker plus a 4-character firmware-version suffix. Bairelay's config and `C2R_C` carry the short form. A reported UID matches a configured one if it is equal, or the configured UID plus exactly 4 more characters; an equal one wins. A plain `starts_with` would let an empty UID from any LAN peer pick an arbitrary camera, wake it and learn its address. For the same reason a configured UID shorter than 16 characters is left out, with a warning at start.
+
+`RuntimeConfig::configured_uid` looks this up for every packet that carries a UID, and the configured UID is the key of the registry and of the session anchors. Made-up suffixes therefore cannot add entries. Packets for other UIDs are dropped, except `C2R_C`, which gets `rsp = -1`.
 
 ### I.6.3 `rsp = -4` is informational
 
@@ -300,6 +304,10 @@ Reolink's actual cloud sends `<rsp>-4</rsp>` in `R2D_R_R`. Cameras proceed to `D
 The cloud generates a fresh `token` (u64) and `ac` (u32) per `D2M_Q`. Subsequent `D2R_R` and `R2D_R_R` echo these. Cameras anchor to the **`ac`** value across the M2D_Q_R → D2R_R → R2D_R_R triangle: replying with a different `ac` in `R2D_R_R` makes the camera silently re-query `D2M_Q`. The `token` does not appear to be checked end-to-end (logged mismatches do not stop the camera from proceeding), but echoing it back faithfully matches the cloud.
 
 `crates/wake-server/src/registry.rs::SessionAnchors` keeps the `(token, ac)` pair under the camera's UID key. The middleman writes it on `D2M_Q`; the register reads it on `D2R_R`. Without that bookkeeping, every `R2D_R_R` would carry a fresh ac and the camera would loop on `D2M_Q` indefinitely.
+
+### I.6.6 What the server trusts
+
+A camera proves nothing but its UID, and a host that sends `D2M_Q` gets a valid `token` as well. So a host that reaches the two ports and knows a configured UID can send a heartbeat and move the camera's entry to itself: wakes then go to that host, and clients are told its address, until the camera's next heartbeat (~10 s) moves the entry back. The register loop warns once per camera when the entry of a registered camera moves to another IP. It does not hold on to the first address, because then a forger who comes first would lock the camera out for good.
 
 ## I.7 Operator deployment
 
@@ -421,11 +429,9 @@ The implementation drops the socket the instant `accept()` returns. There's no T
 
 3. push_listener accepts the TCP connection, takes the peer IP.
 
-4. CameraRegistry::lookup_by_ip(peer_ip) -> long-form UID + entry.
+4. CameraRegistry::lookup_by_ip(peer_ip) -> configured UID + entry.
 
-5. Linear scan of the camera HashMap finds the CameraHandle whose
-   configured (short) UID is a prefix of the registry (long) UID.
-   Same trick as `lookup_fresh` (§I.6.2).
+5. Linear scan of the camera HashMap finds the CameraHandle with that UID.
 
 6. push_listener:
    - publishes status/motion=on to MQTT
@@ -476,7 +482,7 @@ Same shape as Part I's recipe (`docs/testing.md` § "Local wake server live-veri
 |-----------------------------------------------|----------------------------------------------------------------------|
 | TCP listener + accept loop                    | `src/push_listener.rs::run`                                          |
 | Peer-IP → registry UID                        | `crates/wake-server/src/registry.rs::CameraRegistry::lookup_by_ip`   |
-| Long-form UID → camera handle (prefix match)  | `src/push_listener.rs::match_camera_by_uid`                          |
+| Registry UID → camera handle                  | `src/push_listener.rs::match_camera_by_uid`                          |
 | Motion publish + wake-lock + fallback off     | `src/wake_events.rs::push_edge` → `motion_edge`                      |
 | Operator-facing config schema                 | `src/config.rs::PushListenerConfig`, `sample_config.toml`            |
 | Shared-registry construction                  | `crates/wake-server/src/lib.rs::make_registry`                       |
