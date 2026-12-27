@@ -419,7 +419,7 @@ assert_eq!(*fake.calls().reboot.lock().unwrap(), 1);
 assert_eq!(fake.calls().pir_set.lock().unwrap().clone(), vec![true]);
 ```
 
-Unset reads panic with `FakeCamera: <method> not configured for this test` via a single `unset(method) -> !` helper. `*_pending()` builders return a never-resolving future for testing 30 s timeout error branches under `tokio::time::pause`.
+Unset reads panic with `FakeCamera: <method> not configured for this test`. `*_pending()` builders return a never-resolving future for testing 30 s timeout error branches under `tokio::time::pause`.
 
 ### `MockConnection` (`bairelay_neolink_core::bc_protocol::connection::mock`)
 

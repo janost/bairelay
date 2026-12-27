@@ -23,6 +23,40 @@ use super::{
 type BoxFn<T> = Box<dyn Fn() -> Result<T> + Send + Sync>;
 type CheckTcpFn = Box<dyn Fn(&BcCameraOpt) -> Result<()> + Send + Sync>;
 
+/// What a method answers
+#[derive(Default)]
+enum Script<T> {
+	#[default]
+	Unset,
+	Reply(BoxFn<T>),
+	/// Never returns
+	Pending,
+}
+
+impl<T> Script<T> {
+	fn reply(f: impl Fn() -> Result<T> + Send + Sync + 'static) -> Self {
+		Self::Reply(Box::new(f))
+	}
+
+	async fn run(&self, method: &str) -> Result<T> {
+		match self {
+			Self::Reply(f) => f(),
+			Self::Pending => std::future::pending().await,
+			Self::Unset => panic!("FakeCamera: {method} not configured for this test"),
+		}
+	}
+}
+
+impl Script<()> {
+	/// For a method that succeeds when it is unset
+	async fn run_or_ok(&self) -> Result<()> {
+		match self {
+			Self::Unset => Ok(()),
+			script => script.run("").await,
+		}
+	}
+}
+
 /// The arguments of [`CameraDriver::set_service_port`].
 pub type ServiceChange = (Service, Option<bool>, Option<u32>);
 
@@ -69,71 +103,51 @@ pub struct FakeCalls {
 	pub talk_ability: Mutex<u32>,
 }
 
-/// A `*_pending` flag makes its method never return.
 #[derive(Default)]
 struct FakeState {
-	battery_info: Option<BoxFn<BatteryInfo>>,
-	battery_info_pending: bool,
-	get_pirstate: Option<BoxFn<RfAlarmCfg>>,
-	get_pirstate_pending: bool,
-	get_ledstate_pending: bool,
-	led_writes_fail: bool,
+	listen_on_motion: Script<MotionData>,
+	listen_on_floodlight: Script<Receiver<FloodlightStatusList>>,
+	battery_info: Script<BatteryInfo>,
+	get_pirstate: Script<RfAlarmCfg>,
+	is_floodlight_tasks_enabled: Script<bool>,
+	get_snapshot: Script<Vec<u8>>,
+	get_ledstate: Script<LedState>,
+	get_ha_cfg: Script<Option<HaCfg>>,
+	get_ptz_preset: Script<PtzPreset>,
+	moveto_ptz_preset: Script<()>,
+	version: Script<VersionInfo>,
+	get_users: Script<UserList>,
+	get_service_ports: Script<Vec<(Service, ServicePort)>>,
+	get_linktype: Script<LinkType>,
+	get_support: Script<Support>,
+	get_abilityinfo: Script<AbilityInfo>,
+	talk_ability: Script<TalkAbility>,
+	talk: Script<()>,
+	send_ptz: Script<()>,
+	siren: Script<()>,
+	set_ha_cfg: Script<()>,
+	led_writes: Script<()>,
+	/// One [`MotionData`] per `listen_on_motion` call, in order.
+	motion_streams: Mutex<VecDeque<MotionData>>,
 	abilities: Option<Vec<String>>,
 	camera_ip: Option<IpAddr>,
 	session_path: Option<SessionPath>,
 	check_tcp: Option<CheckTcpFn>,
 	check_tcp_lasts: Duration,
-	is_floodlight_tasks_enabled: Option<BoxFn<bool>>,
-	get_snapshot: Option<BoxFn<Vec<u8>>>,
-	get_snapshot_pending: bool,
-	send_ptz_pending: bool,
-	siren_pending: bool,
-	is_floodlight_tasks_enabled_pending: bool,
-	get_ptz_preset_pending: bool,
-	get_ledstate: Option<BoxFn<LedState>>,
-	get_ha_cfg: Option<BoxFn<Option<HaCfg>>>,
-	get_ha_cfg_pending: bool,
-	set_ha_cfg_pending: bool,
-	get_ptz_preset: Option<BoxFn<PtzPreset>>,
-	moveto_ptz_preset: Option<BoxFn<()>>,
-	version: Option<BoxFn<VersionInfo>>,
-	get_users: Option<BoxFn<UserList>>,
-	get_service_ports: Option<BoxFn<Vec<(Service, ServicePort)>>>,
-	get_linktype: Option<BoxFn<LinkType>>,
-	get_support: Option<BoxFn<Support>>,
-	get_support_pending: bool,
-	get_abilityinfo: Option<BoxFn<AbilityInfo>>,
-	talk_ability: Option<BoxFn<TalkAbility>>,
-	talk_result: Option<BoxFn<()>>,
 	talk_lasts: Duration,
-	talk_ability_pending: bool,
-	/// One [`MotionData`] per `listen_on_motion` call, in order.
-	motion_stream: Mutex<VecDeque<MotionData>>,
-	floodlight_stream: Mutex<Option<Receiver<FloodlightStatusList>>>,
-	motion_stream_pending: bool,
-	motion_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
-	floodlight_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
 	calls: FakeCalls,
 }
 
 /// A scripted [`CameraDriver`]. A read or stream method that the test did not set panics. The PIR,
 /// snapshot and webhook reads wait for a waking camera, as in `BcCamera`.
 pub struct FakeCamera {
-	inner: Arc<FakeState>,
+	state: FakeState,
 }
 
 impl FakeCamera {
 	/// The recorded calls.
 	pub fn calls(&self) -> &FakeCalls {
-		&self.inner.calls
-	}
-
-	fn led_write_result(&self) -> Result<()> {
-		if self.inner.led_writes_fail {
-			Err(Error::Other("FakeCamera: scripted LED write failure"))
-		} else {
-			Ok(())
-		}
+		&self.state.calls
 	}
 }
 
@@ -149,229 +163,257 @@ impl FakeCameraBuilder {
 		Self::default()
 	}
 
-	/// Install the closure invoked on [`CameraDriver::battery_info`].
-	pub fn with_battery_info<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<BatteryInfo> + Send + Sync + 'static,
-	{
-		self.state.battery_info = Some(Box::new(f));
+	/// Result of [`CameraDriver::battery_info`].
+	pub fn with_battery_info(
+		mut self,
+		f: impl Fn() -> Result<BatteryInfo> + Send + Sync + 'static,
+	) -> Self {
+		self.state.battery_info = Script::reply(f);
 		self
 	}
 
-	/// Install the closure invoked on [`CameraDriver::get_pirstate`].
-	pub fn with_pirstate<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<RfAlarmCfg> + Send + Sync + 'static,
-	{
-		self.state.get_pirstate = Some(Box::new(f));
+	/// Result of [`CameraDriver::get_pirstate`].
+	pub fn with_pirstate(
+		mut self,
+		f: impl Fn() -> Result<RfAlarmCfg> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_pirstate = Script::reply(f);
 		self
 	}
 
 	/// Result of [`CameraDriver::is_floodlight_tasks_enabled`].
-	pub fn with_is_floodlight_tasks_enabled<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<bool> + Send + Sync + 'static,
-	{
-		self.state.is_floodlight_tasks_enabled = Some(Box::new(f));
+	pub fn with_is_floodlight_tasks_enabled(
+		mut self,
+		f: impl Fn() -> Result<bool> + Send + Sync + 'static,
+	) -> Self {
+		self.state.is_floodlight_tasks_enabled = Script::reply(f);
 		self
 	}
 
-	/// Install the closure invoked on [`CameraDriver::get_snapshot`].
-	pub fn with_snapshot<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<Vec<u8>> + Send + Sync + 'static,
-	{
-		self.state.get_snapshot = Some(Box::new(f));
+	/// Result of [`CameraDriver::get_snapshot`].
+	pub fn with_snapshot(
+		mut self,
+		f: impl Fn() -> Result<Vec<u8>> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_snapshot = Script::reply(f);
 		self
 	}
 
-	/// Queue the result of one [`CameraDriver::listen_on_motion`] call.
-	pub fn with_motion_stream(mut self, data: MotionData) -> Self {
-		self.state
-			.motion_stream
-			.get_mut()
-			.expect("motion_stream lock")
-			.push_back(data);
-		self
-	}
-
-	/// Result of the first [`CameraDriver::listen_on_floodlight`] call; a second one panics.
-	pub fn with_floodlight_stream(mut self, rx: Receiver<FloodlightStatusList>) -> Self {
-		self.state.floodlight_stream = Mutex::new(Some(rx));
-		self
-	}
-
-	/// Make every [`CameraDriver::listen_on_motion`] call fail with `f()`.
-	pub fn with_motion_stream_error<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Error + Send + Sync + 'static,
-	{
-		self.state.motion_stream_error = Some(Box::new(f));
-		self
-	}
-
-	/// `listen_on_motion` never returns.
-	pub fn with_motion_stream_pending(mut self) -> Self {
-		self.state.motion_stream_pending = true;
-		self
-	}
-
-	/// Make every [`CameraDriver::listen_on_floodlight`] call fail with `f()`.
-	pub fn with_floodlight_stream_error<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Error + Send + Sync + 'static,
-	{
-		self.state.floodlight_stream_error = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_ledstate`].
-	pub fn with_ledstate<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<LedState> + Send + Sync + 'static,
-	{
-		self.state.get_ledstate = Some(Box::new(f));
+	/// Result of [`CameraDriver::get_ledstate`].
+	pub fn with_ledstate(
+		mut self,
+		f: impl Fn() -> Result<LedState> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_ledstate = Script::reply(f);
 		self
 	}
 
 	/// Result of [`CameraDriver::get_ha_cfg`] and of the read-back in `set_ha_cfg`.
-	pub fn with_ha_cfg<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<Option<HaCfg>> + Send + Sync + 'static,
-	{
-		self.state.get_ha_cfg = Some(Box::new(f));
+	pub fn with_ha_cfg(
+		mut self,
+		f: impl Fn() -> Result<Option<HaCfg>> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_ha_cfg = Script::reply(f);
 		self
 	}
 
-	/// Make `get_ha_cfg` await `pending()` forever.
+	/// Result of [`CameraDriver::get_ptz_preset`].
+	pub fn with_ptz_preset(
+		mut self,
+		f: impl Fn() -> Result<PtzPreset> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_ptz_preset = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::moveto_ptz_preset`]; `Ok(())` if unset.
+	pub fn with_moveto_ptz_preset(
+		mut self,
+		f: impl Fn() -> Result<()> + Send + Sync + 'static,
+	) -> Self {
+		self.state.moveto_ptz_preset = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::version`].
+	pub fn with_version(
+		mut self,
+		f: impl Fn() -> Result<VersionInfo> + Send + Sync + 'static,
+	) -> Self {
+		self.state.version = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::get_users`].
+	pub fn with_users(mut self, f: impl Fn() -> Result<UserList> + Send + Sync + 'static) -> Self {
+		self.state.get_users = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::get_service_ports`].
+	pub fn with_service_ports(
+		mut self,
+		f: impl Fn() -> Result<Vec<(Service, ServicePort)>> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_service_ports = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::get_linktype`].
+	pub fn with_linktype(
+		mut self,
+		f: impl Fn() -> Result<LinkType> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_linktype = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::get_support`].
+	pub fn with_support(mut self, f: impl Fn() -> Result<Support> + Send + Sync + 'static) -> Self {
+		self.state.get_support = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::get_abilityinfo`].
+	pub fn with_abilityinfo(
+		mut self,
+		f: impl Fn() -> Result<AbilityInfo> + Send + Sync + 'static,
+	) -> Self {
+		self.state.get_abilityinfo = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::talk_ability`].
+	pub fn with_talk_ability(
+		mut self,
+		f: impl Fn() -> Result<TalkAbility> + Send + Sync + 'static,
+	) -> Self {
+		self.state.talk_ability = Script::reply(f);
+		self
+	}
+
+	/// Result of [`CameraDriver::talk`]; `Ok(())` if unset.
+	pub fn with_talk_result(mut self, f: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+		self.state.talk = Script::reply(f);
+		self
+	}
+
+	/// `battery_info` never returns.
+	pub fn with_battery_info_pending(mut self) -> Self {
+		self.state.battery_info = Script::Pending;
+		self
+	}
+
+	/// `get_pirstate` never returns.
+	pub fn with_pirstate_pending(mut self) -> Self {
+		self.state.get_pirstate = Script::Pending;
+		self
+	}
+
+	/// `is_floodlight_tasks_enabled` never returns.
+	pub fn with_is_floodlight_tasks_enabled_pending(mut self) -> Self {
+		self.state.is_floodlight_tasks_enabled = Script::Pending;
+		self
+	}
+
+	/// `get_snapshot` never returns.
+	pub fn with_snapshot_pending(mut self) -> Self {
+		self.state.get_snapshot = Script::Pending;
+		self
+	}
+
+	/// `get_ledstate` never returns.
+	pub fn with_ledstate_pending(mut self) -> Self {
+		self.state.get_ledstate = Script::Pending;
+		self
+	}
+
+	/// `get_ha_cfg` never returns.
 	pub fn with_ha_cfg_pending(mut self) -> Self {
-		self.state.get_ha_cfg_pending = true;
+		self.state.get_ha_cfg = Script::Pending;
 		self
 	}
 
-	/// Make `set_ha_cfg` record the call, then await `pending()` forever.
-	pub fn with_set_ha_cfg_pending(mut self) -> Self {
-		self.state.set_ha_cfg_pending = true;
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_ptz_preset`].
-	pub fn with_ptz_preset<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<PtzPreset> + Send + Sync + 'static,
-	{
-		self.state.get_ptz_preset = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::moveto_ptz_preset`]; without one it succeeds.
-	pub fn with_moveto_ptz_preset<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<()> + Send + Sync + 'static,
-	{
-		self.state.moveto_ptz_preset = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::version`].
-	pub fn with_version<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<VersionInfo> + Send + Sync + 'static,
-	{
-		self.state.version = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_users`].
-	pub fn with_users<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<UserList> + Send + Sync + 'static,
-	{
-		self.state.get_users = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_service_ports`].
-	pub fn with_service_ports<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<Vec<(Service, ServicePort)>> + Send + Sync + 'static,
-	{
-		self.state.get_service_ports = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_linktype`].
-	pub fn with_linktype<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<LinkType> + Send + Sync + 'static,
-	{
-		self.state.get_linktype = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_support`].
-	pub fn with_support<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<Support> + Send + Sync + 'static,
-	{
-		self.state.get_support = Some(Box::new(f));
+	/// `get_ptz_preset` never returns.
+	pub fn with_ptz_preset_pending(mut self) -> Self {
+		self.state.get_ptz_preset = Script::Pending;
 		self
 	}
 
 	/// `get_support` never returns.
 	pub fn with_support_pending(mut self) -> Self {
-		self.state.get_support_pending = true;
+		self.state.get_support = Script::Pending;
 		self
 	}
 
-	/// Install the closure invoked on [`CameraDriver::get_abilityinfo`].
-	pub fn with_abilityinfo<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<AbilityInfo> + Send + Sync + 'static,
-	{
-		self.state.get_abilityinfo = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::talk_ability`].
-	pub fn with_talk_ability<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<TalkAbility> + Send + Sync + 'static,
-	{
-		self.state.talk_ability = Some(Box::new(f));
+	/// `listen_on_motion` never returns.
+	pub fn with_motion_stream_pending(mut self) -> Self {
+		self.state.listen_on_motion = Script::Pending;
 		self
 	}
 
 	/// `talk_ability` never returns, like a battery doorbell that ignores message 10.
 	pub fn with_talk_ability_pending(mut self) -> Self {
-		self.state.talk_ability_pending = true;
+		self.state.talk_ability = Script::Pending;
 		self
 	}
 
-	/// Result of [`CameraDriver::talk`]; `Ok(())` if unset.
-	pub fn with_talk_result<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<()> + Send + Sync + 'static,
-	{
-		self.state.talk_result = Some(Box::new(f));
+	/// `set_ha_cfg` records the call and never returns.
+	pub fn with_set_ha_cfg_pending(mut self) -> Self {
+		self.state.set_ha_cfg = Script::Pending;
+		self
+	}
+
+	/// `send_ptz` records the call and never returns.
+	pub fn with_send_ptz_pending(mut self) -> Self {
+		self.state.send_ptz = Script::Pending;
+		self
+	}
+
+	/// `siren` records the call and never returns.
+	pub fn with_siren_pending(mut self) -> Self {
+		self.state.siren = Script::Pending;
+		self
+	}
+
+	/// Queue the result of one [`CameraDriver::listen_on_motion`] call.
+	pub fn with_motion_stream(mut self, data: MotionData) -> Self {
+		let streams = self.state.motion_streams.get_mut();
+		streams.expect("motion_streams lock").push_back(data);
+		self
+	}
+
+	/// Make every [`CameraDriver::listen_on_motion`] call fail with `f()`.
+	pub fn with_motion_stream_error(
+		mut self,
+		f: impl Fn() -> Error + Send + Sync + 'static,
+	) -> Self {
+		self.state.listen_on_motion = Script::reply(move || Err(f()));
+		self
+	}
+
+	/// Result of the first [`CameraDriver::listen_on_floodlight`] call; a second one panics.
+	pub fn with_floodlight_stream(mut self, rx: Receiver<FloodlightStatusList>) -> Self {
+		let rx = Mutex::new(Some(rx));
+		self.state.listen_on_floodlight = Script::reply(move || {
+			let rx = rx.lock().unwrap().take();
+			Ok(rx.expect("FakeCamera: listen_on_floodlight has one stream"))
+		});
+		self
+	}
+
+	/// Make every [`CameraDriver::listen_on_floodlight`] call fail with `f()`.
+	pub fn with_floodlight_stream_error(
+		mut self,
+		f: impl Fn() -> Error + Send + Sync + 'static,
+	) -> Self {
+		self.state.listen_on_floodlight = Script::reply(move || Err(f()));
 		self
 	}
 
 	/// How long [`CameraDriver::talk`] plays; it returns at once if unset.
 	pub fn with_talk_lasting(mut self, clip: Duration) -> Self {
 		self.state.talk_lasts = clip;
-		self
-	}
-
-	/// `battery_info` never returns.
-	pub fn with_battery_info_pending(mut self) -> Self {
-		self.state.battery_info_pending = true;
-		self
-	}
-
-	/// Make `get_pirstate` await `pending()` forever.
-	pub fn with_pirstate_pending(mut self) -> Self {
-		self.state.get_pirstate_pending = true;
 		self
 	}
 
@@ -393,11 +435,12 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Install the closure for [`CameraDriver::check_tcp`], which takes the time `lasts`.
-	pub fn with_check_tcp<F>(mut self, lasts: Duration, f: F) -> Self
-	where
-		F: Fn(&BcCameraOpt) -> Result<()> + Send + Sync + 'static,
-	{
+	/// Result of [`CameraDriver::check_tcp`], which takes the time `lasts`.
+	pub fn with_check_tcp(
+		mut self,
+		lasts: Duration,
+		f: impl Fn(&BcCameraOpt) -> Result<()> + Send + Sync + 'static,
+	) -> Self {
 		self.state.check_tcp = Some(Box::new(f));
 		self.state.check_tcp_lasts = lasts;
 		self
@@ -405,226 +448,122 @@ impl FakeCameraBuilder {
 
 	/// `led_light_set` and `irled_light_set` record the call and fail.
 	pub fn with_led_writes_failing(mut self) -> Self {
-		self.state.led_writes_fail = true;
-		self
-	}
-
-	/// Make `get_ledstate` await `pending()` forever.
-	pub fn with_ledstate_pending(mut self) -> Self {
-		self.state.get_ledstate_pending = true;
-		self
-	}
-
-	/// Make `get_snapshot` await `pending()` forever.
-	pub fn with_snapshot_pending(mut self) -> Self {
-		self.state.get_snapshot_pending = true;
-		self
-	}
-
-	/// `send_ptz` never returns.
-	pub fn with_send_ptz_pending(mut self) -> Self {
-		self.state.send_ptz_pending = true;
-		self
-	}
-
-	/// Make `siren()` await `pending()` forever.
-	pub fn with_siren_pending(mut self) -> Self {
-		self.state.siren_pending = true;
-		self
-	}
-
-	/// Make `is_floodlight_tasks_enabled()` await `pending()` forever.
-	pub fn with_is_floodlight_tasks_enabled_pending(mut self) -> Self {
-		self.state.is_floodlight_tasks_enabled_pending = true;
-		self
-	}
-
-	/// Make `get_ptz_preset()` await `pending()` forever.
-	pub fn with_ptz_preset_pending(mut self) -> Self {
-		self.state.get_ptz_preset_pending = true;
+		self.state.led_writes =
+			Script::reply(|| Err(Error::Other("FakeCamera: scripted LED write failure")));
 		self
 	}
 
 	/// Finalise the fake and hand back a shared handle.
 	pub fn build(self) -> Arc<FakeCamera> {
-		Arc::new(FakeCamera {
-			inner: Arc::new(self.state),
-		})
+		Arc::new(FakeCamera { state: self.state })
 	}
 }
 
-fn unset(method: &'static str) -> ! {
-	panic!("FakeCamera: {} not configured for this test", method)
+fn record<T>(calls: &Mutex<Vec<T>>, call: T) {
+	calls.lock().unwrap().push(call);
 }
 
 #[async_trait]
 impl CameraDriver for FakeCamera {
 	async fn listen_on_motion(&self) -> Result<MotionData> {
-		if self.inner.motion_stream_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		if let Some(f) = self.inner.motion_stream_error.as_ref() {
-			return Err(f());
-		}
-		match self.inner.motion_stream.lock().unwrap().pop_front() {
+		let stream = self.state.motion_streams.lock().unwrap().pop_front();
+		match stream {
 			Some(data) => Ok(data),
-			None => unset("listen_on_motion (stream not configured, or already consumed)"),
+			None => {
+				let script = &self.state.listen_on_motion;
+				script.run("listen_on_motion (or a further stream)").await
+			}
 		}
 	}
 
 	async fn battery_info(&self) -> Result<BatteryInfo> {
-		if self.inner.battery_info_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.battery_info.as_ref() {
-			Some(f) => f(),
-			None => unset("battery_info"),
-		}
+		self.state.battery_info.run("battery_info").await
 	}
 
 	async fn get_pirstate(&self) -> Result<RfAlarmCfg> {
-		if self.inner.get_pirstate_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_pirstate.as_ref() {
-			Some(f) => retry_while_waking(async || f()).await,
-			None => unset("get_pirstate"),
-		}
+		retry_while_waking(|| self.state.get_pirstate.run("get_pirstate")).await
 	}
 
 	async fn pir_set(&self, state: bool) -> Result<()> {
-		self.inner.calls.pir_set.lock().unwrap().push(state);
+		record(&self.state.calls.pir_set, state);
 		Ok(())
 	}
 
 	async fn listen_on_floodlight(&self) -> Result<Receiver<FloodlightStatusList>> {
-		if let Some(f) = self.inner.floodlight_stream_error.as_ref() {
-			return Err(f());
-		}
-		match self.inner.floodlight_stream.lock().unwrap().take() {
-			Some(rx) => Ok(rx),
-			None => unset("listen_on_floodlight (stream not configured, or already consumed)"),
-		}
+		self.state
+			.listen_on_floodlight
+			.run("listen_on_floodlight")
+			.await
 	}
 
 	async fn is_floodlight_tasks_enabled(&self) -> Result<bool> {
-		if self.inner.is_floodlight_tasks_enabled_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.is_floodlight_tasks_enabled.as_ref() {
-			Some(f) => f(),
-			None => unset("is_floodlight_tasks_enabled"),
-		}
+		self.state
+			.is_floodlight_tasks_enabled
+			.run("is_floodlight_tasks_enabled")
+			.await
 	}
 
 	async fn floodlight_tasks_enable(&self, state: bool) -> Result<()> {
-		self.inner
-			.calls
-			.floodlight_tasks_enable
-			.lock()
-			.unwrap()
-			.push(state);
+		record(&self.state.calls.floodlight_tasks_enable, state);
 		Ok(())
 	}
 
 	async fn set_floodlight_manual(&self, state: bool, duration: u16) -> Result<()> {
-		self.inner
-			.calls
-			.set_floodlight_manual
-			.lock()
-			.unwrap()
-			.push((state, duration));
+		record(&self.state.calls.set_floodlight_manual, (state, duration));
 		Ok(())
 	}
 
 	async fn send_ptz(&self, direction: Direction, amount: f32) -> Result<()> {
-		self.inner
-			.calls
-			.send_ptz
-			.lock()
-			.unwrap()
-			.push((direction, amount));
-		if self.inner.send_ptz_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		Ok(())
+		record(&self.state.calls.send_ptz, (direction, amount));
+		self.state.send_ptz.run_or_ok().await
 	}
 
 	async fn set_ptz_preset(&self, preset_id: u8, name: String) -> Result<()> {
-		self.inner
-			.calls
-			.set_ptz_preset
-			.lock()
-			.unwrap()
-			.push((preset_id, name));
+		record(&self.state.calls.set_ptz_preset, (preset_id, name));
 		Ok(())
 	}
 
 	async fn moveto_ptz_preset(&self, preset_id: u8) -> Result<()> {
-		self.inner
-			.calls
-			.moveto_ptz_preset
-			.lock()
-			.unwrap()
-			.push(preset_id);
-		self.inner
-			.moveto_ptz_preset
-			.as_ref()
-			.map_or(Ok(()), |f| f())
+		record(&self.state.calls.moveto_ptz_preset, preset_id);
+		self.state.moveto_ptz_preset.run_or_ok().await
 	}
 
 	async fn zoom_to(&self, zoom_pos: u32) -> Result<()> {
-		self.inner.calls.zoom_to.lock().unwrap().push(zoom_pos);
+		record(&self.state.calls.zoom_to, zoom_pos);
 		Ok(())
 	}
 
 	async fn get_snapshot(&self) -> Result<Vec<u8>> {
-		if self.inner.get_snapshot_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_snapshot.as_ref() {
-			Some(f) => retry_while_waking(async || f()).await,
-			None => unset("get_snapshot"),
-		}
+		retry_while_waking(|| self.state.get_snapshot.run("get_snapshot")).await
 	}
 
 	async fn led_light_set(&self, state: bool) -> Result<()> {
-		self.inner.calls.led_light_set.lock().unwrap().push(state);
-		self.led_write_result()
+		record(&self.state.calls.led_light_set, state);
+		self.state.led_writes.run_or_ok().await
 	}
 
 	async fn irled_light_set(&self, state: LightState) -> Result<()> {
-		self.inner.calls.irled_light_set.lock().unwrap().push(state);
-		self.led_write_result()
+		record(&self.state.calls.irled_light_set, state);
+		self.state.led_writes.run_or_ok().await
 	}
 
 	async fn reboot(&self) -> Result<()> {
-		*self.inner.calls.reboot.lock().unwrap() += 1;
+		*self.state.calls.reboot.lock().unwrap() += 1;
 		Ok(())
 	}
 
 	async fn siren(&self) -> Result<()> {
-		*self.inner.calls.siren.lock().unwrap() += 1;
-		if self.inner.siren_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		Ok(())
+		*self.state.calls.siren.lock().unwrap() += 1;
+		self.state.siren.run_or_ok().await
 	}
 
 	async fn ability_advertised(&self, name: &str) -> Option<bool> {
-		let names = self.inner.abilities.as_ref()?;
+		let names = self.state.abilities.as_ref()?;
 		Some(names.iter().any(|a| a == name))
 	}
 
 	async fn ability_name_contains(&self, needle: &str) -> Option<bool> {
-		let names = self.inner.abilities.as_ref()?;
+		let names = self.state.abilities.as_ref()?;
 		let needle = needle.to_ascii_lowercase();
 		Some(
 			names
@@ -634,181 +573,112 @@ impl CameraDriver for FakeCamera {
 	}
 
 	fn camera_ip(&self) -> Option<IpAddr> {
-		self.inner.camera_ip
+		self.state.camera_ip
 	}
 
 	fn session_path(&self) -> Option<SessionPath> {
-		self.inner.session_path
+		self.state.session_path
 	}
 
 	async fn check_tcp(&self, options: &BcCameraOpt) -> Result<()> {
-		tokio::time::sleep(self.inner.check_tcp_lasts).await;
-		match self.inner.check_tcp.as_ref() {
-			Some(f) => f(options),
-			None => unset("check_tcp"),
-		}
+		tokio::time::sleep(self.state.check_tcp_lasts).await;
+		let check = self.state.check_tcp.as_ref();
+		check.expect("FakeCamera: check_tcp not configured for this test")(options)
 	}
 
 	async fn get_ledstate(&self) -> Result<LedState> {
-		if self.inner.get_ledstate_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_ledstate.as_ref() {
-			Some(f) => f(),
-			None => unset("get_ledstate"),
-		}
+		self.state.get_ledstate.run("get_ledstate").await
 	}
 
 	async fn get_ha_cfg(&self) -> Result<Option<HaCfg>> {
-		if self.inner.get_ha_cfg_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_ha_cfg.as_ref() {
-			Some(f) => retry_while_waking(async || f()).await,
-			None => unset("get_ha_cfg"),
-		}
+		retry_while_waking(|| self.state.get_ha_cfg.run("get_ha_cfg")).await
 	}
 
 	async fn set_ha_cfg(&self, cfg: &HaCfg) -> Result<Option<HaCfg>> {
-		self.inner
-			.calls
-			.set_ha_cfg
-			.lock()
-			.unwrap()
-			.push(cfg.clone());
-		if self.inner.set_ha_cfg_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
+		record(&self.state.calls.set_ha_cfg, cfg.clone());
+		self.state.set_ha_cfg.run_or_ok().await?;
 		self.get_ha_cfg().await
 	}
 
 	async fn get_ptz_preset(&self) -> Result<PtzPreset> {
-		if self.inner.get_ptz_preset_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_ptz_preset.as_ref() {
-			Some(f) => f(),
-			None => unset("get_ptz_preset"),
-		}
+		self.state.get_ptz_preset.run("get_ptz_preset").await
 	}
 
 	async fn version(&self) -> Result<VersionInfo> {
-		match self.inner.version.as_ref() {
-			Some(f) => f(),
-			None => unset("version"),
-		}
+		self.state.version.run("version").await
 	}
 
 	async fn set_time(&self, timestamp: OffsetDateTime) -> Result<()> {
-		self.inner.calls.set_time.lock().unwrap().push(timestamp);
+		record(&self.state.calls.set_time, timestamp);
 		Ok(())
 	}
 
 	async fn get_users(&self) -> Result<UserList> {
-		match self.inner.get_users.as_ref() {
-			Some(f) => f(),
-			None => unset("get_users"),
-		}
+		self.state.get_users.run("get_users").await
 	}
+
 	async fn add_user(&self, user_name: String, password: String, user_level: u8) -> Result<()> {
-		self.inner
-			.calls
-			.add_user
-			.lock()
-			.unwrap()
-			.push((user_name, password, user_level));
+		record(
+			&self.state.calls.add_user,
+			(user_name, password, user_level),
+		);
 		Ok(())
 	}
+
 	async fn modify_user(&self, user_name: String, password: String) -> Result<()> {
-		self.inner
-			.calls
-			.modify_user
-			.lock()
-			.unwrap()
-			.push((user_name, password));
+		record(&self.state.calls.modify_user, (user_name, password));
 		Ok(())
 	}
+
 	async fn delete_user(&self, user_name: String) -> Result<()> {
-		self.inner.calls.delete_user.lock().unwrap().push(user_name);
+		record(&self.state.calls.delete_user, user_name);
 		Ok(())
 	}
 
 	async fn get_service_ports(&self) -> Result<Vec<(Service, ServicePort)>> {
-		match self.inner.get_service_ports.as_ref() {
-			Some(f) => f(),
-			None => unset("get_service_ports"),
-		}
+		self.state.get_service_ports.run("get_service_ports").await
 	}
+
 	async fn set_service_port(
 		&self,
 		service: Service,
 		on: Option<bool>,
 		port: Option<u32>,
 	) -> Result<()> {
-		let calls = &self.inner.calls.set_service_port;
-		calls.lock().unwrap().push((service, on, port));
+		record(&self.state.calls.set_service_port, (service, on, port));
 		Ok(())
 	}
 
 	async fn get_linktype(&self) -> Result<LinkType> {
-		match self.inner.get_linktype.as_ref() {
-			Some(f) => f(),
-			None => unset("get_linktype"),
-		}
+		self.state.get_linktype.run("get_linktype").await
 	}
 
 	async fn get_support(&self) -> Result<Support> {
-		if self.inner.get_support_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		match self.inner.get_support.as_ref() {
-			Some(f) => f(),
-			None => unset("get_support"),
-		}
+		self.state.get_support.run("get_support").await
 	}
 
 	async fn get_abilityinfo(&self) -> Result<AbilityInfo> {
-		match self.inner.get_abilityinfo.as_ref() {
-			Some(f) => f(),
-			None => unset("get_abilityinfo"),
-		}
+		self.state.get_abilityinfo.run("get_abilityinfo").await
 	}
 
 	async fn talk_ability(&self) -> Result<TalkAbility> {
-		*self.inner.calls.talk_ability.lock().unwrap() += 1;
-		if self.inner.talk_ability_pending {
-			std::future::pending::<()>().await;
-			unreachable!()
-		}
-		if self.ability_advertised("two_way_audio").await == Some(false) {
+		*self.state.calls.talk_ability.lock().unwrap() += 1;
+		let script = &self.state.talk_ability;
+		if !matches!(script, Script::Pending)
+			&& self.ability_advertised("two_way_audio").await == Some(false)
+		{
 			return Err(Error::MissingAbility {
 				name: "two_way_audio".to_string(),
 				requested: "read",
 				actual: "none",
 			});
 		}
-		match self.inner.talk_ability.as_ref() {
-			Some(f) => f(),
-			None => unset("talk_ability"),
-		}
+		script.run("talk_ability").await
 	}
 
 	async fn talk(&self, adpcm: &[u8], talk_config: TalkConfig) -> Result<()> {
-		self.inner
-			.calls
-			.talk
-			.lock()
-			.unwrap()
-			.push((adpcm.to_vec(), talk_config));
-		tokio::time::sleep(self.inner.talk_lasts).await;
-		match self.inner.talk_result.as_ref() {
-			Some(f) => f(),
-			None => Ok(()),
-		}
+		record(&self.state.calls.talk, (adpcm.to_vec(), talk_config));
+		tokio::time::sleep(self.state.talk_lasts).await;
+		self.state.talk.run_or_ok().await
 	}
 }
