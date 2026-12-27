@@ -5,9 +5,6 @@ use std::io::Write;
 #[derive(PartialEq, Eq, Debug, Deserialize, Serialize, Clone)]
 #[serde(rename = "P2P")]
 pub enum UdpXml {
-	/// C2D_S xml Discovery of any client
-	#[serde(rename = "C2D_S")]
-	C2dS(C2dS),
 	/// C2D_C xml Discovery of the client's camera by UID
 	#[serde(rename = "C2D_C")]
 	C2dC(C2dC),
@@ -56,9 +53,6 @@ pub enum UdpXml {
 	/// C2D_HB xml client to device heartbeat. This is the keep alive
 	#[serde(rename = "C2D_HB")]
 	C2dHb(C2dHb),
-	/// C2R_HB xml client to register heartbeat. This is the keep alive
-	#[serde(rename = "C2R_HB")]
-	C2rHb(C2rHb),
 	/// D2C_HB xml device to client heartbeat. This is the keep alive
 	#[serde(rename = "D2C_HB")]
 	D2cHb(D2cHb),
@@ -112,20 +106,6 @@ impl UdpXml {
 
 		Ok(w)
 	}
-}
-
-/// Broadcast to port 2015. The camera then sends binary data to port 3000 of the sender.
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct C2dS {
-	/// The destination to reply to
-	pub to: PortList,
-}
-
-/// Port list xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct PortList {
-	/// Port to open udp connections with
-	pub port: u32,
 }
 
 /// Broadcast to port 2018; starts a connection with the camera that has this UID
@@ -462,17 +442,6 @@ pub struct C2dA {
 /// Client to camera, the keep-alive
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dHb {
-	/// The client connection ID
-	pub cid: i32,
-	/// The camera connection ID
-	pub did: i32,
-}
-
-/// Client to register server, the keep-alive
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct C2rHb {
-	/// The connection ID
-	pub sid: u32,
 	/// The client connection ID
 	pub cid: i32,
 	/// The camera connection ID

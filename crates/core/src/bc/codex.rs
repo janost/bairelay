@@ -415,14 +415,18 @@ mod tests {
 	#[test]
 	fn decode_eof_with_complete_buffer_returns_some() {
 		let mut codex = BcCodex::new(empty_creds());
-		let bc = Bc::new_from_meta(BcMeta {
-			msg_id: 23,
-			channel_id: 0,
-			stream_type: 0,
-			response_code: 200,
-			msg_num: 0,
-			class: 0x6414,
-		});
+		let bc = Bc::new(
+			BcMeta {
+				msg_id: 23,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 200,
+				msg_num: 0,
+				class: 0x6414,
+			},
+			None,
+			None,
+		);
 		let bytes = bc
 			.serialize(vec![], &EncryptionProtocol::Unencrypted)
 			.unwrap();
@@ -438,7 +442,7 @@ mod tests {
 			binary_data: Some(0),
 			..Default::default()
 		};
-		let bc = Bc::new_from_ext(
+		let bc = Bc::new(
 			BcMeta {
 				msg_id: 100,
 				channel_id: 0,
@@ -447,7 +451,8 @@ mod tests {
 				msg_num: 9,
 				class: 0x6414,
 			},
-			ext,
+			Some(ext),
+			None,
 		);
 		let bytes = bc
 			.serialize(vec![], &EncryptionProtocol::Unencrypted)
@@ -463,7 +468,7 @@ mod tests {
 			binary_data: Some(1),
 			..Default::default()
 		};
-		let bc = Bc::new_from_ext(
+		let bc = Bc::new(
 			BcMeta {
 				msg_id: 100,
 				channel_id: 0,
@@ -472,7 +477,8 @@ mod tests {
 				msg_num: 7,
 				class: 0x6414,
 			},
-			ext,
+			Some(ext),
+			None,
 		);
 		let bytes = bc
 			.serialize(vec![], &EncryptionProtocol::Unencrypted)

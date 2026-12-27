@@ -207,22 +207,7 @@ impl Bc {
 		Self::new(meta, None, Some(BcPayloads::BcXml(xml)))
 	}
 
-	/// Constructs an Extension only Bc message
-	pub fn new_from_ext(meta: BcMeta, ext: Extension) -> Bc {
-		Self::new(meta, Some(ext), None)
-	}
-
-	/// Constucts a header only Bc message
-	pub fn new_from_meta(meta: BcMeta) -> Bc {
-		Self::new(meta, None, None)
-	}
-
-	/// Constructs a message with both extension and xml payload
-	pub fn new_from_ext_xml(meta: BcMeta, ext: Extension, xml: BcXml) -> Bc {
-		Self::new(meta, Some(ext), Some(BcPayloads::BcXml(xml)))
-	}
-
-	/// For a binary payload; the other constructors cover the rest
+	/// Any message; [`Self::new_from_xml`] is the short form for one with only an XML payload
 	pub fn new(meta: BcMeta, extension: Option<Extension>, payload: Option<BcPayloads>) -> Bc {
 		Bc {
 			meta,
@@ -241,7 +226,7 @@ impl BcContext {
 		}
 	}
 
-	#[allow(unused)] // Used in tests
+	#[cfg(any(test, feature = "fuzz-api"))]
 	pub(crate) fn new_with_encryption(encryption_protocol: EncryptionProtocol) -> BcContext {
 		BcContext {
 			credentials: super::super::bc_protocol::Credentials::new("", None::<String>),

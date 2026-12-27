@@ -1,10 +1,8 @@
 pub(crate) mod codex;
-/// Deserlizer for BCMedia
-pub mod de;
+mod de;
 /// Structure model for BCMedia
 pub mod model;
-/// Serlizer for BCMedia
-pub mod ser;
+mod ser;
 
 #[cfg(test)]
 mod roundtrip_tests {

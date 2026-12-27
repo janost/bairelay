@@ -439,14 +439,18 @@ mod tests {
 
 		let msg_num = cam.new_message_num();
 		let mut sub = conn.subscribe(1, msg_num).await.unwrap();
-		sub.send(Bc::new_from_meta(BcMeta {
-			msg_id: 1,
-			channel_id: 0,
-			msg_num,
-			stream_type: 0,
-			response_code: 0,
-			class: 0x6414,
-		}))
+		sub.send(Bc::new(
+			BcMeta {
+				msg_id: 1,
+				channel_id: 0,
+				msg_num,
+				stream_type: 0,
+				response_code: 0,
+				class: 0x6414,
+			},
+			None,
+			None,
+		))
 		.await
 		.unwrap();
 		assert_eq!(sub.recv().await.unwrap().meta.response_code, 200);

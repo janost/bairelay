@@ -4,10 +4,8 @@
 /// Contains the structure of the messages such as headers and payloads
 pub mod model;
 
-/// Contains code related to the deserialisation of the bc packets
-pub mod de;
-/// `Contains code related to the serialisation of the bc packets
-pub mod ser;
+mod de;
+mod ser;
 /// Contains the structs for the know xmls of payloads and extension
 pub mod xml;
 

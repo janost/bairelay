@@ -28,11 +28,8 @@ pub enum MaxEncryption {
 }
 
 impl BcCamera {
-	/// Log in with AES as the highest encryption. Most other commands need a login first.
-	pub async fn login(&self) -> Result<DeviceInfo> {
-		self.login_with_maxenc(MaxEncryption::Aes).await
-	}
-	/// Log in with `max_encryption` as the highest encryption.
+	/// Log in with `max_encryption` as the highest encryption. Most other commands need a login
+	/// first.
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
 		// After an lver=3 handshake the camera does not answer a LoginUpgrade: send the sigV3 login
 		// at once, with the nonce of the handshake.
@@ -512,20 +509,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn login_default_calls_login_with_maxenc_aes() {
-		use crate::bc_protocol::Credentials;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let creds = Credentials::new("admin", Some("hunter2"));
-		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		let err = cam.login().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
 	async fn login_aes_with_no_password_fails_before_wire_io() {
 		// The mock expects no message: the login must fail before anything is sent.
 		use crate::bc_protocol::Credentials;
@@ -665,7 +648,10 @@ mod tests {
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
 		cam.cloud = Some(test_bundle());
-		let err = cam.login().await.expect_err("no sigV3 offer");
+		let err = cam
+			.login_with_maxenc(MaxEncryption::Aes)
+			.await
+			.expect_err("no sigV3 offer");
 		// Not `Error::Cloud`: the camera is awake, and that error would wake it again every minute.
 		assert!(matches!(err, Error::CameraLoginFail), "got {err:?}");
 	}

@@ -21,16 +21,6 @@ fn disc(tid: u32, payload: UdpXml) -> BcUdp {
 }
 
 #[test]
-fn bcudp_discovery_c2d_s_roundtrip() {
-	roundtrip(&disc(
-		10,
-		UdpXml::C2dS(C2dS {
-			to: PortList { port: 3000 },
-		}),
-	));
-}
-
-#[test]
 fn bcudp_discovery_c2d_c_roundtrip() {
 	roundtrip(&disc(
 		11,
@@ -261,18 +251,6 @@ fn bcudp_discovery_c2d_hb_roundtrip() {
 }
 
 #[test]
-fn bcudp_discovery_c2r_hb_roundtrip() {
-	roundtrip(&disc(
-		27,
-		UdpXml::C2rHb(C2rHb {
-			sid: 42,
-			cid: 82000,
-			did: 80,
-		}),
-	));
-}
-
-#[test]
 fn bcudp_discovery_d2c_hb_roundtrip() {
 	roundtrip(&disc(
 		28,
@@ -470,24 +448,6 @@ fn bcudp_data_empty_payload_roundtrip() {
 		packet_id: 0,
 		payload: vec![],
 	}));
-}
-
-#[test]
-fn bcudp_connection_id_accessor_covers_all_variants() {
-	assert_eq!(
-		disc(10, UdpXml::R2cDisc(R2cDisc { sid: 0 })).get_connection_id(),
-		0
-	);
-	assert_eq!(BcUdp::Ack(UdpAck::empty(42)).get_connection_id(), 42);
-	assert_eq!(
-		BcUdp::Data(UdpData {
-			connection_id: 84,
-			packet_id: 0,
-			payload: vec![],
-		})
-		.get_connection_id(),
-		84
-	);
 }
 
 #[test]

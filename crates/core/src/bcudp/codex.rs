@@ -56,7 +56,7 @@ impl Decoder for BcUdpCodex {
 mod tests {
 	use super::*;
 	use crate::bcudp::model::{UdpAck, UdpData, UdpDiscovery};
-	use crate::bcudp::xml::{C2dDisc, D2cDisc, PortList, R2cDisc, UdpXml};
+	use crate::bcudp::xml::{C2dDisc, D2cDisc, R2cDisc, UdpXml};
 	use bytes::BytesMut;
 	use tokio_util::codec::{Decoder, Encoder};
 
@@ -176,21 +176,5 @@ mod tests {
 			}
 			other => panic!("expected Discovery, got {other:?}"),
 		}
-	}
-
-	#[test]
-	fn decode_c2d_s_takes_ok_arm() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec
-			.encode(
-				disc(UdpXml::C2dS(crate::bcudp::xml::C2dS {
-					to: PortList { port: 3000 },
-				})),
-				&mut buf,
-			)
-			.expect("encode");
-		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
-		assert!(matches!(out, BcUdp::Discovery(_)));
 	}
 }

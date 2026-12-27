@@ -1357,14 +1357,18 @@ mod tests {
 
 		let garbled: TickResult<BatteryInfo> = Ok(Err(
 			bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
-				reply: Arc::new(Bc::new_from_meta(BcMeta {
-					msg_id: MSG_ID_BATTERY_INFO,
-					channel_id: 0,
-					stream_type: 0,
-					response_code: 200,
-					msg_num: 0,
-					class: 0x6414,
-				})),
+				reply: Arc::new(Bc::new(
+					BcMeta {
+						msg_id: MSG_ID_BATTERY_INFO,
+						channel_id: 0,
+						stream_type: 0,
+						response_code: 200,
+						msg_num: 0,
+						class: 0x6414,
+					},
+					None,
+					None,
+				)),
 				why: "no level",
 			},
 		));

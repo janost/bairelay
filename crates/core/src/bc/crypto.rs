@@ -45,14 +45,6 @@ impl AesKey {
 }
 
 impl EncryptionProtocol {
-	/// Helper to make unencrypted
-	pub fn unencrypted() -> Self {
-		EncryptionProtocol::Unencrypted
-	}
-	/// Helper to make bcencrypted
-	pub fn bcencrypt() -> Self {
-		EncryptionProtocol::BCEncrypt
-	}
 	/// Helper to make aes
 	pub fn aes(key: [u8; 16]) -> Self {
 		EncryptionProtocol::Aes(AesKey { key, iv: IV })
@@ -101,14 +93,6 @@ impl EncryptionProtocol {
 
 #[test]
 fn helper_constructors_match_explicit_variants() {
-	assert!(matches!(
-		EncryptionProtocol::unencrypted(),
-		EncryptionProtocol::Unencrypted
-	));
-	assert!(matches!(
-		EncryptionProtocol::bcencrypt(),
-		EncryptionProtocol::BCEncrypt
-	));
 	let key = [0u8; 16];
 	assert!(matches!(
 		EncryptionProtocol::aes(key),

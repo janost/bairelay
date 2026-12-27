@@ -385,14 +385,18 @@ mod tests {
 	}
 
 	fn msg(msg_id: u32, msg_num: u16) -> Bc {
-		Bc::new_from_meta(BcMeta {
-			msg_id,
-			channel_id: 0,
-			stream_type: 0,
-			response_code: 200,
-			msg_num,
-			class: 0x6414,
-		})
+		Bc::new(
+			BcMeta {
+				msg_id,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 200,
+				msg_num,
+				class: 0x6414,
+			},
+			None,
+			None,
+		)
 	}
 
 	#[tokio::test]

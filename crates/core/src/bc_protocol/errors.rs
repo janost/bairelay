@@ -45,10 +45,6 @@ pub enum Error {
 	#[error("Dropped connection")]
 	DroppedConnection,
 
-	/// Raised when a connection is dropped during a tokio mpsc TryRecv event
-	#[error("Dropped connection (TryRecv)")]
-	DroppedConnectionTry(#[from] tokio::sync::mpsc::error::TryRecvError),
-
 	/// Raised when a stream thread has finished
 	#[error("End of Stream")]
 	StreamFinished,
@@ -299,14 +295,18 @@ mod tests {
 	use std::sync::Arc;
 
 	fn bare_bc() -> Bc {
-		Bc::new_from_meta(BcMeta {
-			msg_id: 0,
-			channel_id: 0,
-			stream_type: 0,
-			response_code: 0,
-			msg_num: 0,
-			class: 0,
-		})
+		Bc::new(
+			BcMeta {
+				msg_id: 0,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 0,
+				msg_num: 0,
+				class: 0,
+			},
+			None,
+			None,
+		)
 	}
 
 	#[test]
@@ -487,11 +487,6 @@ mod tests {
 			format!("{}", err),
 			"cannot encode the request: BufferTooSmall(1)"
 		);
-
-		let (_tx, mut rx) = tokio::sync::mpsc::channel::<u8>(1);
-		rx.close();
-		let send_err_result: Error = tokio::sync::mpsc::error::TryRecvError::Disconnected.into();
-		assert!(format!("{}", send_err_result).starts_with("Dropped connection"));
 
 		let parse_err: Result<std::net::IpAddr, _> = "not-an-ip".parse();
 		let addr_err: Error = parse_err.unwrap_err().into();

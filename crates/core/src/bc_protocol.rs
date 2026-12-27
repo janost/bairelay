@@ -463,7 +463,8 @@ impl BcCamera {
 		.await
 	}
 
-	/// Finds the camera and connects to it. The login is a separate step, [`BcCamera::login`].
+	/// Finds the camera and connects to it. The login is a separate step,
+	/// [`BcCamera::login_with_maxenc`].
 	pub async fn new(options: &BcCameraOpt) -> Result<Self> {
 		let username: String = options.credentials.username.clone();
 		let passwd: Option<String> = options.credentials.password.clone();

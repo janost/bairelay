@@ -3,12 +3,10 @@
 
 pub(crate) mod codex;
 mod crc;
-/// Functions to deserialize udp packets
-pub mod de;
+mod de;
 /// Contains the model describing the top level structures
 pub mod model;
-/// Functions to serialize udp packets
-pub mod ser;
+mod ser;
 /// Contains the udp related xml payloads
 pub mod xml;
 mod xml_crypto;

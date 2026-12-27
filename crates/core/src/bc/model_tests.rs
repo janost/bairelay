@@ -6,7 +6,7 @@ use super::xml::*;
 
 fn roundtrip_modern_meta(meta: BcMeta) {
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-	let bc = Bc::new_from_meta(meta);
+	let bc = Bc::new(meta, None, None);
 	let encoded = bc
 		.serialize(vec![], &EncryptionProtocol::Unencrypted)
 		.expect("serialize");
@@ -518,7 +518,7 @@ fn bc_meta_to_meta_preserves_all_fields() {
 		class: 0x0000,
 	};
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-	let bc = Bc::new_from_meta(meta);
+	let bc = Bc::new(meta, None, None);
 	let bytes = bc
 		.serialize(vec![], &EncryptionProtocol::Unencrypted)
 		.unwrap();
@@ -571,24 +571,6 @@ fn bc_constructors_set_extension_and_payload_correctly() {
 			payload: Some(BcPayloads::BcXml(_)),
 		}) => {}
 		_ => panic!("new_from_xml: wrong body shape"),
-	}
-
-	let bc = Bc::new_from_ext(make_meta(), Extension::default());
-	match bc.body {
-		BcBody::ModernMsg(ModernMsg {
-			extension: Some(_),
-			payload: None,
-		}) => {}
-		_ => panic!("new_from_ext: wrong body shape"),
-	}
-
-	let bc = Bc::new_from_ext_xml(make_meta(), Extension::default(), BcXml::default());
-	match bc.body {
-		BcBody::ModernMsg(ModernMsg {
-			extension: Some(_),
-			payload: Some(BcPayloads::BcXml(_)),
-		}) => {}
-		_ => panic!("new_from_ext_xml: wrong body shape"),
 	}
 }
 

@@ -12,17 +12,6 @@ pub enum BcUdp {
 	Data(UdpData),
 }
 
-impl BcUdp {
-	/// Gets a connection ID for any kind packet
-	pub fn get_connection_id(&self) -> i32 {
-		match self {
-			Self::Discovery(_) => 0,
-			Self::Ack(data) => data.connection_id,
-			Self::Data(data) => data.connection_id,
-		}
-	}
-}
-
 /// Magic for the UDP Discovery packet
 pub const MAGIC_HEADER_UDP_NEGO: u32 = 0x2a87cf3a;
 
