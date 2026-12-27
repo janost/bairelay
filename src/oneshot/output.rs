@@ -340,12 +340,15 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			(out, String::new())
 		}
 		Outcome::UserChanged { name, action } => {
-			let action = match action {
-				UserChange::Added => "added",
-				UserChange::PasswordChanged => "password changed for",
-				UserChange::Deleted => "deleted",
+			let done = match action {
+				UserChange::Added => format!("added user '{name}'"),
+				// Some cameras do not answer the change, and none sends a password back.
+				UserChange::PasswordChanged => {
+					format!("password sent for user '{name}'; log in with it to check")
+				}
+				UserChange::Deleted => format!("deleted user '{name}'"),
 			};
-			(String::new(), format!("ok ({} user '{}')\n", action, name))
+			(String::new(), format!("ok ({done})\n"))
 		}
 		Outcome::Abilities {
 			username,
@@ -634,7 +637,7 @@ mod tests {
 			(user(UserChange::Added), "ok (added user 'bob')\n"),
 			(
 				user(UserChange::PasswordChanged),
-				"ok (password changed for user 'bob')\n",
+				"ok (password sent for user 'bob'; log in with it to check)\n",
 			),
 			(user(UserChange::Deleted), "ok (deleted user 'bob')\n"),
 		] {
