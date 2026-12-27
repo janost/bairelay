@@ -1663,7 +1663,7 @@ mod internal_tests {
 	#[tokio::test]
 	async fn client_initiated_direct_success_round_trip() {
 		let (peer, peer_addr) = scripted_peer().await;
-		let d = Discoverer::new(false).await.unwrap();
+		let d = Discoverer::new(true).await.unwrap();
 
 		let uid = "TESTUID0001";
 		let client_id = 0xABCDi32;
@@ -1675,8 +1675,11 @@ mod internal_tests {
 				let tid = match pkt {
 					BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
 						match payload {
-							UdpXml::C2dC(C2dC { uid: u, cid, .. }) => {
+							UdpXml::C2dC(C2dC {
+								uid: u, cid, lver, ..
+							}) => {
 								assert_eq!(u, "TESTUID0001");
+								assert_eq!(lver, 3, "the camera then sends nc and pl");
 								assert_eq!(cid, client_id);
 							}
 							other => panic!("unexpected payload: {other:?}"),
@@ -1691,8 +1694,8 @@ mod internal_tests {
 						rsp,
 						cid,
 						did,
-						pl: None,
-						nc: None,
+						pl: Some("P2=v3".into()),
+						nc: Some(5),
 					}),
 				});
 				peer_send(&peer, reply, from).await;
@@ -1715,6 +1718,7 @@ mod internal_tests {
 		assert_eq!(res.client_id, client_id);
 		assert_eq!(res.camera_id, 99);
 		assert_eq!(res.addr, peer_addr);
+		assert_eq!((res.nc, res.pl.as_deref()), (Some(5), Some("P2=v3")));
 
 		camera.await.unwrap();
 	}

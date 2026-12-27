@@ -355,219 +355,124 @@ impl BcCamera {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::bc_protocol::connection::mock::{inspect_xml, reply_200_empty, reply_err_code};
 
-	#[tokio::test]
-	async fn login_legacy_reply_missing_encryption_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+	/// A camera before the login, for user `admin` with password `hunter2`
+	async fn camera(mock: MockConnection) -> BcCamera {
+		let credentials = crate::Credentials::new("admin", Some("hunter2"));
+		let cam = BcCamera::from_mock_connection_with_credentials(mock, credentials).await;
+		cam.logged_in.store(false, Ordering::Relaxed);
+		cam
 	}
 
-	fn encryption_reply(nonce: &str) -> BcXml {
-		BcXml {
-			encryption: Some(Encryption {
-				version: "1".into(),
-				nonce: nonce.into(),
-				type_: "md5".into(),
+	fn encryption(nonce: &str) -> Encryption {
+		Encryption {
+			version: "1".into(),
+			nonce: nonce.into(),
+			type_: "md5".into(),
+			..Default::default()
+		}
+	}
+
+	fn sigv3_encryption(nonce: &str) -> Encryption {
+		Encryption {
+			auth_type_list: Some(AuthTypeList {
+				auth_type: vec!["sigV3".into()],
+			}),
+			sig_ver: Some("v3".into()),
+			ecdhe: Some(Ecdhe {
+				public_key_algo: "X25519".into(),
+				public_key: CAM_PUB.into(),
+				public_key_sign: String::new(),
+				iterations: 1000,
+			}),
+			..encryption(nonce)
+		}
+	}
+
+	fn reply_encryption(req: &Bc, encryption: Encryption) -> Bc {
+		let xml = BcXml {
+			encryption: Some(encryption),
+			..Default::default()
+		};
+		reply_200_xml(req, xml)
+	}
+
+	fn reply_device_info(req: &Bc) -> Bc {
+		let xml = BcXml {
+			device_info: Some(DeviceInfo {
+				version: Some("9".into()),
 				..Default::default()
 			}),
 			..Default::default()
-		}
+		};
+		reply_200_xml(req, xml)
 	}
 
-	fn encryption_reply_sigv3(nonce: &str, cam_pub: &str) -> BcXml {
-		BcXml {
-			encryption: Some(Encryption {
-				version: "1".into(),
-				nonce: nonce.into(),
-				type_: "md5".into(),
-				auth_type_list: Some(AuthTypeList {
-					auth_type: vec!["sigV3".into()],
+	fn reply_can_reboot(req: &Bc) -> Bc {
+		let xml = BcXml {
+			ability_info: Some(AbilityInfo {
+				username: "admin".into(),
+				system: Some(AbilityInfoToken {
+					sub_module: vec![AbilityInfoSubModule {
+						channel_id: Some(0),
+						ability_value: "reboot_rw".into(),
+					}],
 				}),
-				sig_ver: Some("v3".into()),
-				ecdhe: Some(Ecdhe {
-					public_key_algo: "X25519".into(),
-					public_key: cam_pub.into(),
-					public_key_sign: String::new(),
-					iterations: 1000,
-				}),
+				..Default::default()
 			}),
 			..Default::default()
-		}
+		};
+		reply_200_xml(req, xml)
 	}
 
 	#[tokio::test]
-	async fn login_all_three_max_encryption_variants_hit_enc_byte_branch() {
-		use crate::bc_protocol::Credentials;
-		for max_enc in [
-			MaxEncryption::None,
-			MaxEncryption::BcEncrypt,
-			MaxEncryption::Aes,
+	async fn the_first_message_offers_the_highest_encryption() {
+		for (max_encryption, code) in [
+			(MaxEncryption::None, 0xdc00),
+			(MaxEncryption::BcEncrypt, 0xdc01),
+			(MaxEncryption::Aes, 0xdc12),
 		] {
-			let mock = MockConnection::new()
+			let mut mock = MockConnection::new()
 				.expect_msg(MSG_ID_LOGIN)
 				.reply_with(|req| reply_200_xml(req, BcXml::default()))
 				.build()
 				.await;
-			let creds = Credentials::new("admin", Some("hunter2"));
-			let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-			let err = cam.login_with_maxenc(max_enc).await.expect_err("err");
-			assert!(matches!(err, Error::UnintelligibleReply { .. }));
+			let script = mock.script();
+			let login = camera(mock).await.login_with_maxenc(max_encryption).await;
+			assert!(matches!(login, Err(Error::UnintelligibleReply { .. })));
+			let sent = &script.finished().await[0].meta;
+			assert_eq!((sent.class, sent.response_code), (0x6514, code));
 		}
 	}
 
 	#[tokio::test]
-	async fn login_modern_reply_non_200_returns_credential_error() {
-		use crate::bc_protocol::connection::mock::reply_err_code;
-		let mock = MockConnection::new()
+	async fn a_password_login_sends_digests_and_reads_the_abilities() {
+		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
+			.reply_with(|req| reply_encryption(req, encryption("nonce-xyz")))
 			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_err_code(req, 401))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("err");
-		assert!(matches!(err, Error::CameraLoginFail));
-	}
-
-	#[tokio::test]
-	async fn login_modern_reply_empty_modern_msg_is_auth_failed() {
-		use crate::bc_protocol::connection::mock::reply_200_empty;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("err");
-		assert!(matches!(err, Error::AuthFailed));
-	}
-
-	#[tokio::test]
-	async fn login_happy_path_full_three_exchange_round_trip() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce-xyz")))
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("1".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(reply_device_info)
 			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							system: Some(AbilityInfoToken {
-								sub_module: vec![AbilityInfoSubModule {
-									channel_id: Some(0),
-									ability_value: "reboot_rw".into(),
-								}],
-							}),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(reply_can_reboot)
 			.build()
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("ok");
-		assert_eq!(info.version.as_deref(), Some("1"));
+		let script = mock.script();
+		let cam = camera(mock).await;
+		let info = cam.login_with_maxenc(MaxEncryption::Aes).await.expect("ok");
+		assert_eq!(info.version.as_deref(), Some("9"));
 		assert!(cam.logged_in.load(Ordering::Relaxed));
-	}
-
-	#[tokio::test]
-	async fn login_aes_with_no_password_fails_before_wire_io() {
-		// The mock expects no message: the login must fail before anything is sent.
-		use crate::bc_protocol::Credentials;
-		let mock = MockConnection::new().build().await;
-		let creds = Credentials::new("admin", None::<String>);
-		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::Aes)
+		cam.has_ability_rw("reboot").await.expect("listed");
+		cam.has_ability_ro("ledState")
 			.await
-			.expect_err("must refuse AES + empty");
-		assert!(matches!(err, Error::AuthFailed));
-	}
+			.expect_err("not listed");
 
-	#[tokio::test]
-	async fn login_bcencrypt_with_empty_password_fails_before_wire_io() {
-		use crate::bc_protocol::Credentials;
-		let mock = MockConnection::new().build().await;
-		let creds = Credentials::new("admin", Some(""));
-		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::BcEncrypt)
-			.await
-			.expect_err("must refuse BcEncrypt + empty");
-		assert!(matches!(err, Error::AuthFailed));
-	}
-
-	#[tokio::test]
-	async fn login_none_with_empty_password_proceeds_to_wire() {
-		use crate::bc_protocol::Credentials;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let creds = Credentials::new("admin", Some(""));
-		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("legacy reply was empty → UnintelligibleReply");
-		// The missing Encryption xml proves that the request was sent.
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn login_modern_reply_missing_device_info_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("xyz")))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+		let login = &script.finished().await[1];
+		assert_eq!(login.meta.class, 0x6414);
+		let user = inspect_xml(login).login_user.as_ref().expect("LoginUser");
+		// printf adminnonce-xyz | md5sum, without the last character
+		assert_eq!(user.user_name, "9CBDC71C8739EA5FBA3FEC7200DD256");
+		assert_eq!(user.password, "A3E3B8AFE41DEFB8308FD6331D1E39E");
 	}
 
 	fn test_bundle() -> crate::cloud::Sigv3Bundle {
@@ -581,121 +486,92 @@ mod tests {
 
 	const CAM_PUB: &str = "FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=";
 
+	/// The offer of the camera comes from the discovery, or with the answer to the first message.
 	#[tokio::test]
-	async fn run_sigv3_login_builds_login_and_parses_device_info() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("9".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let info = cam
-			.run_sigv3_login("123456", CAM_PUB, 1000, &test_bundle())
-			.await
-			.expect("sigV3 login ok");
-		assert_eq!(info.version.as_deref(), Some("9"));
-		assert!(cam.logged_in.load(Ordering::Relaxed));
+	async fn a_cloud_login_sends_the_token_on_both_ways() {
+		for from_discovery in [true, false] {
+			let mut mock = MockConnection::new();
+			if !from_discovery {
+				mock = mock
+					.expect_msg(MSG_ID_LOGIN)
+					.reply_with(|req| reply_encryption(req, sigv3_encryption("123456")));
+			}
+			let mut mock = mock
+				.expect_msg(MSG_ID_LOGIN)
+				.reply_with(reply_device_info)
+				.expect_msg(MSG_ID_ABILITY_INFO)
+				.reply_with(|req| reply_err_code(req, 421))
+				.build()
+				.await;
+			let script = mock.script();
+			let mut cam = camera(mock).await;
+			cam.cloud = Some(test_bundle());
+			cam.sigv3_handshake =
+				from_discovery.then(|| (123456, format!("P2=v3,P4={CAM_PUB},P6=1000")));
+			let info = cam.login_with_maxenc(MaxEncryption::Aes).await.expect("ok");
+			assert_eq!(info.version.as_deref(), Some("9"));
+			assert!(cam.logged_in.load(Ordering::Relaxed));
+
+			let sent = script.finished().await;
+			let login = &sent[sent.len() - 2];
+			assert_eq!(login.meta.class, 0);
+			let user = inspect_xml(login).login_user.as_ref().expect("LoginUser");
+			// printf 123456 | md5sum, without the last character
+			assert_eq!(user.password, "E10ADC3949BA59ABBE56E057F20F883");
+			assert_eq!(user.client_type.as_deref(), Some("app"));
+			assert_eq!(user.token_key.as_deref(), Some("TOKENK"));
+			assert_eq!(user.cert_chain, Some(test_bundle().cert_chain));
+			assert!(user.public_key.is_some() && user.cipher_content.is_some());
+		}
 	}
 
 	#[tokio::test]
-	async fn run_sigv3_login_rejects_non_200() {
-		use crate::bc_protocol::connection::mock::reply_err_code;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_err_code(req, 417))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.run_sigv3_login("1", CAM_PUB, 1000, &test_bundle())
-			.await
-			.expect_err("417 -> CameraLoginFail");
-		assert!(matches!(err, Error::CameraLoginFail));
+	async fn a_refused_login_says_why() {
+		type Reply = fn(&Bc) -> Bc;
+		let no_offer: fn() -> Encryption = || encryption("1");
+		let offer: fn() -> Encryption = || sigv3_encryption("1");
+		let refused: Reply = |req| reply_err_code(req, 401);
+		let other: Reply = |req| reply_encryption(req, encryption("1"));
+		for (cloud, offered, reply, want) in [
+			(false, no_offer, Some(refused), "CameraLoginFail"),
+			(false, offer, Some(refused), "CameraLoginFail"),
+			(
+				false,
+				no_offer,
+				Some(reply_200_empty as Reply),
+				"AuthFailed",
+			),
+			(false, no_offer, Some(other), "UnintelligibleReply"),
+			(true, offer, Some(refused), "CameraLoginFail"),
+			(true, offer, Some(other), "UnintelligibleReply"),
+			(true, no_offer, None, "CameraLoginFail"),
+		] {
+			let mut mock = MockConnection::new()
+				.expect_msg(MSG_ID_LOGIN)
+				.reply_with(move |req| reply_encryption(req, offered()));
+			if let Some(reply) = reply {
+				mock = mock.expect_msg(MSG_ID_LOGIN).reply_with(reply);
+			}
+			let mut cam = camera(mock.build().await).await;
+			cam.cloud = cloud.then(test_bundle);
+			let err = cam.login_with_maxenc(MaxEncryption::Aes).await;
+			let err = format!("{:?}", err.expect_err(want));
+			assert!(err.starts_with(want), "{want}: {err}");
+			assert!(!cam.logged_in.load(Ordering::Relaxed), "{want}");
+		}
 	}
 
 	#[tokio::test]
-	async fn run_sigv3_login_rejects_non_device_info_200() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce")))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.run_sigv3_login("1", CAM_PUB, 1000, &test_bundle())
-			.await
-			.expect_err("non-DeviceInfo 200 -> err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn cloud_camera_without_sigv3_offer_is_a_failed_login() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(test_bundle());
-		let err = cam
-			.login_with_maxenc(MaxEncryption::Aes)
-			.await
-			.expect_err("no sigV3 offer");
-		// Not `Error::Cloud`: the camera is awake, and that error would wake it again every minute.
-		assert!(matches!(err, Error::CameraLoginFail), "got {err:?}");
-	}
-
-	#[tokio::test]
-	async fn cloud_camera_logs_in_via_encryption_negotiation() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply_sigv3("987654321", CAM_PUB)))
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("5".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(test_bundle());
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("cloud login over Encryption negotiation");
-		assert_eq!(info.version.as_deref(), Some("5"));
-		assert!(cam.logged_in.load(Ordering::Relaxed));
+	async fn a_login_without_a_password_fails_before_wire_io() {
+		for (password, max_encryption) in [
+			(None, MaxEncryption::Aes),
+			(Some(""), MaxEncryption::BcEncrypt),
+		] {
+			let mock = MockConnection::new().build().await;
+			let credentials = crate::Credentials::new("admin", password);
+			let cam = BcCamera::from_mock_connection_with_credentials(mock, credentials).await;
+			let login = cam.login_with_maxenc(max_encryption).await;
+			assert!(matches!(login, Err(Error::AuthFailed)), "{login:?}");
+		}
 	}
 }

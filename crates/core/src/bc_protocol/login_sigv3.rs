@@ -171,61 +171,32 @@ mod tests {
 			.collect()
 	}
 
+	/// The camera's half of the exchange, with a private key from RFC 7748, section 6.1.
 	#[test]
-	fn x25519_matches_rfc7748_vector() {
-		// RFC 7748 section 6.1.
-		let scalar = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
-		let u = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
-		let expect = unhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
-		let sk = StaticSecret::from(<[u8; 32]>::try_from(scalar.as_slice()).unwrap());
-		let pk = PublicKey::from(<[u8; 32]>::try_from(u.as_slice()).unwrap());
-		assert_eq!(
-			sk.diffie_hellman(&pk).as_bytes().as_slice(),
-			expect.as_slice()
-		);
-	}
-
-	#[test]
-	fn pbkdf2_hmac_sha256_matches_known_vector() {
-		let mut out = [0u8; 32];
-		pbkdf2::pbkdf2_hmac::<Sha256>(b"password", b"salt", 1, &mut out);
-		assert_eq!(
-			out.to_vec(),
-			unhex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
-		);
-	}
-
-	#[test]
-	fn aes128_cfb128_roundtrips_and_preserves_length() {
-		let key = unhex("000102030405060708090a0b0c0d0e0f");
-		let iv = unhex("101112131415161718191a1b1c1d1e1f");
-		let pt = b"hello sigv3 proof"; // 17 bytes (not block-aligned)
-		let mut buf = pt.to_vec();
-		Aes128CfbEnc::new_from_slices(&key, &iv)
-			.unwrap()
-			.encrypt(&mut buf);
-		assert_eq!(buf.len(), pt.len(), "CFB must not pad");
-		assert_ne!(&buf, pt, "must actually encrypt");
-		cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(&key, &iv)
-			.unwrap()
-			.decrypt(&mut buf);
-		assert_eq!(&buf, pt, "CFB decrypt must recover plaintext");
-	}
-
-	#[test]
-	fn build_extras_is_deterministic_in_shape() {
-		let cam_pub_b64 = B64.encode(unhex(
-			"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
-		));
+	fn the_camera_can_read_the_login_and_gets_the_same_session_key() {
+		let secret = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+		let secret = StaticSecret::from(<[u8; 32]>::try_from(secret).unwrap());
+		let public = B64.encode(PublicKey::from(&secret).as_bytes());
 		let nonce = "6a2da8d0-IuDIFGJQenDTaXFxRm7w";
-		let e = build_sigv3_extras(nonce, &cam_pub_b64, 1000, 1_700_000_000, "", "").unwrap();
-		assert_eq!(B64.decode(&e.public_key).unwrap().len(), 32);
-		let ct = B64.decode(&e.cipher_content).unwrap();
-		let json = format!(
-			r#"{{"nonce":"{nonce}","clientTime":{},"token":{{"p":"","s":""}}}}"#,
-			1_700_000_000
+		let e = build_sigv3_extras(nonce, &public, 1000, 1_700_000_000, "PPP", "SSS").unwrap();
+
+		let theirs = B64.decode(&e.public_key).unwrap();
+		let theirs = PublicKey::from(<[u8; 32]>::try_from(theirs).unwrap());
+		let shared = secret.diffie_hellman(&theirs);
+		let mut padded = nonce.as_bytes().to_vec();
+		padded.resize(32, 0);
+		let mut derived = [0u8; 32];
+		pbkdf2::pbkdf2_hmac::<Sha256>(&padded, shared.as_bytes(), 1000, &mut derived);
+		assert_eq!([e.session_key, e.session_iv].concat(), derived);
+
+		let mut json = B64.decode(&e.cipher_content).unwrap();
+		cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(&derived[..16], &derived[16..])
+			.unwrap()
+			.decrypt(&mut json);
+		assert_eq!(
+			String::from_utf8(json).unwrap(),
+			r#"{"nonce":"6a2da8d0-IuDIFGJQenDTaXFxRm7w","clientTime":1700000000,"token":{"p":"PPP","s":"SSS"}}"#
 		);
-		assert_eq!(ct.len(), json.len());
 	}
 
 	#[test]
