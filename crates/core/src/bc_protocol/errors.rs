@@ -108,6 +108,10 @@ pub enum Error {
 	#[error("camera not found: {0}")]
 	CameraNotFound(String),
 
+	/// As [`Self::CameraNotFound`], but a register server took the request to wake the camera
+	#[error("a server took the request to wake the camera, but it was not reached: {0}")]
+	CameraNotReached(String),
+
 	/// A message or packet cannot be written; carries what is wrong with it
 	#[error("cannot encode the request: {0}")]
 	Encode(String),
@@ -249,6 +253,7 @@ impl Error {
 			| Error::AddrResolutionError
 			| Error::AddrParseError(_)
 			| Error::CameraNotFound(_)
+			| Error::CameraNotReached(_)
 			| Error::ConnectionUnavailable
 			| Error::NoDev
 			| Error::RegisterError

@@ -16,6 +16,7 @@ use rand::seq::SliceRandom;
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::TryInto;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::time::MissedTickBehavior;
@@ -91,6 +92,8 @@ const P2P_RELAY_HOSTNAMES: [&str; 12] = [
 	"p2p11.reolink.com",
 	// p2p12 to p2p16 exist, but resolve to 127.0.0.1.
 ];
+/// A search binds one of these UDP ports, and the session that it finds keeps it.
+pub const SEARCH_PORTS: RangeInclusive<u16> = 53500..=53999;
 const MAXIMUM_WAIT: Duration = Duration::from_secs(15);
 pub(crate) const TCP_WAIT: Duration = Duration::from_secs(4);
 const RESEND_WAIT: Duration = Duration::from_millis(500);
@@ -1011,7 +1014,7 @@ fn generate_cid() -> i32 {
 }
 
 async fn connect() -> Result<UdpSocket> {
-	let mut ports: Vec<u16> = (53500..54000).collect();
+	let mut ports: Vec<u16> = SEARCH_PORTS.collect();
 	ports.shuffle(&mut rand::rng());
 
 	let addrs: Vec<_> = ports
@@ -1273,7 +1276,7 @@ mod internal_tests {
 		let sock = t_timeout(T, connect()).await.unwrap().unwrap();
 		assert!(sock.broadcast().unwrap(), "set_broadcast should be true");
 		let port = sock.local_addr().unwrap().port();
-		assert!((53500..54000).contains(&port));
+		assert!(SEARCH_PORTS.contains(&port));
 	}
 
 	#[tokio::test]

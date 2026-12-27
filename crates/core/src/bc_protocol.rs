@@ -52,6 +52,7 @@ pub use alarm::{
 	AiObject, AiObjects, AlarmUpdate, VisitorEdge, classify_alarm, classify_alarm_events,
 };
 pub use camera_driver::CameraDriver;
+pub use connection::discovery::SEARCH_PORTS;
 pub(crate) use connection::*;
 pub use credentials::*;
 pub use errors::{Error, ErrorClass};
@@ -306,15 +307,18 @@ async fn attempt(
 	}
 }
 
-/// Registers with Reolink's servers, then asks for the camera in every allowed way at once.
+/// Registers with Reolink's servers, then asks for the camera in every allowed way at once. The
+/// registration sets `woken`: the server then sends the camera its wake packets.
 async fn through_servers(
 	uid: &str,
 	flags: resolution::DiscoveryFlags,
 	reg_factory: &RegFactory,
+	woken: &AtomicBool,
 ) -> Search {
 	let (disc, registered) = register_with_retry(uid, reg_factory)
 		.await
 		.map_err(|why| vec![format!("Reolink's servers: {why}")])?;
+	woken.store(true, Ordering::Relaxed);
 	let mut ways = vec![];
 	if flags.remote {
 		let method = disc.remote(&registered);
@@ -393,6 +397,7 @@ impl BcCamera {
 		reg_factory: RegFactory,
 	) -> Result<CameraLocation> {
 		let mut failures = vec![];
+		let woken = AtomicBool::new(false);
 		let connect_limit = match options.protocol {
 			// A sleeping camera may not answer at all, and only the search by uid wakes it.
 			ConnectionProtocol::TcpUdp if options.uid.is_some() && !options.prefer_tcp => {
@@ -422,7 +427,7 @@ impl BcCamera {
 				ways.push(attempt(uid, SessionPath::Local, method).boxed());
 			}
 			if flags.remote || flags.map || flags.relay {
-				ways.push(through_servers(uid, flags, &reg_factory).boxed());
+				ways.push(through_servers(uid, flags, &reg_factory, &woken).boxed());
 			}
 			match first_found(ways).await {
 				Ok(location) => {
@@ -440,11 +445,13 @@ impl BcCamera {
 			}
 		}
 
-		Err(Error::CameraNotFound(if failures.is_empty() {
-			"no address and no uid to try".to_string()
+		Err(if failures.is_empty() {
+			Error::CameraNotFound("no address and no uid to try".to_string())
+		} else if woken.into_inner() {
+			Error::CameraNotReached(failures.join("; "))
 		} else {
-			failures.join("; ")
-		}))
+			Error::CameraNotFound(failures.join("; "))
+		})
 	}
 
 	/// Finds the camera and connects to it. The login is a separate step,
@@ -849,11 +856,14 @@ mod find_camera_tests {
 				TcpUdp,
 				Relay,
 				"--+---",
-				Err("camera not found: 192.0.2.1:9000: Dropped connection; \
+				Err(
+					"a server took the request to wake the camera, but it was not reached: \
+				 192.0.2.1:9000: Dropped connection; \
 				 udp-local: Timed out while waiting for camera reply; \
 				 udp-remote: Cannot perform lookup with this camera against reolink servers; \
 				 udp-map: Camera terminated the connection; \
-				 udp-relay: Relay terminated the connection"),
+				 udp-relay: Relay terminated the connection",
+				),
 			),
 			(
 				Udp,
