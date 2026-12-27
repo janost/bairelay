@@ -77,7 +77,7 @@ const P2P_RELAY_HOSTNAMES: [&str; 12] = [
 	// p2p12 to p2p16 exist, but resolve to 127.0.0.1.
 ];
 const MAXIMUM_WAIT: Duration = Duration::from_secs(15);
-const TCP_WAIT: Duration = Duration::from_secs(4);
+pub(crate) const TCP_WAIT: Duration = Duration::from_secs(4);
 const RESEND_WAIT: Duration = Duration::from_millis(500);
 
 type Subscriber = Arc<RwLock<BTreeMap<u32, Sender<Result<(UdpDiscovery, SocketAddr)>>>>>;
@@ -1028,11 +1028,19 @@ impl Discovery {
 	}
 
 	// Send a dummy login: any Bc packet in reply means that TCP works.
-	pub(crate) async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()> {
+	pub(crate) async fn check_tcp(
+		&self,
+		addr: SocketAddr,
+		channel_id: u8,
+		connect_limit: Duration,
+	) -> Result<()> {
 		let username = "admin";
 		let password = Some("123456");
-		let mut tcp_source =
-			timeout(TCP_WAIT, TcpSource::new(addr, username, password, false)).await??;
+		let mut tcp_source = timeout(
+			connect_limit,
+			TcpSource::new(addr, username, password, false),
+		)
+		.await??;
 
 		let md5_username = md5_string(username, Md5Trunc::ZeroLast);
 		let md5_password = password
@@ -1178,7 +1186,12 @@ impl Discovery {
 
 #[async_trait::async_trait]
 pub(crate) trait CameraDiscoverer: Send + Sync {
-	async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()>;
+	async fn check_tcp(
+		&self,
+		addr: SocketAddr,
+		channel_id: u8,
+		connect_limit: Duration,
+	) -> Result<()>;
 	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String>;
 	async fn local(
 		&self,
@@ -1192,8 +1205,13 @@ pub(crate) trait CameraDiscoverer: Send + Sync {
 
 #[async_trait::async_trait]
 impl CameraDiscoverer for Discovery {
-	async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()> {
-		Discovery::check_tcp(self, addr, channel_id).await
+	async fn check_tcp(
+		&self,
+		addr: SocketAddr,
+		channel_id: u8,
+		connect_limit: Duration,
+	) -> Result<()> {
+		Discovery::check_tcp(self, addr, channel_id, connect_limit).await
 	}
 	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
 		Discovery::get_registration(self, uid).await
@@ -1399,13 +1417,18 @@ pub(crate) mod test_support {
 
 	#[async_trait::async_trait]
 	impl CameraDiscoverer for ScriptedDiscoverer {
-		async fn check_tcp(&self, _addr: SocketAddr, _channel_id: u8) -> Result<()> {
+		async fn check_tcp(
+			&self,
+			_addr: SocketAddr,
+			_channel_id: u8,
+			connect_limit: Duration,
+		) -> Result<()> {
 			self.log
 				.entries
 				.lock()
 				.unwrap()
 				.push(("check_tcp", String::new()));
-			self.on_check_tcp.resolve(()).await
+			timeout(connect_limit, self.on_check_tcp.resolve(())).await?
 		}
 		async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
 			self.log
@@ -2784,7 +2807,12 @@ mod internal_tests {
 		let d = Discovery::new(false).await.unwrap();
 		let r = t_timeout(
 			Duration::from_secs(6),
-			<Discovery as CameraDiscoverer>::check_tcp(&d, "127.0.0.2:1".parse().unwrap(), 0),
+			<Discovery as CameraDiscoverer>::check_tcp(
+				&d,
+				"127.0.0.2:1".parse().unwrap(),
+				0,
+				TCP_WAIT,
+			),
 		)
 		.await
 		.unwrap();

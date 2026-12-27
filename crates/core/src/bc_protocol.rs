@@ -396,11 +396,19 @@ impl BcCamera {
 	) -> Result<CameraLocation> {
 		let name = &options.name;
 		let mut failures = vec![];
+		let connect_limit = match options.protocol {
+			// A sleeping camera may not answer at all, and only the search by uid wakes it.
+			ConnectionProtocol::TcpUdp if options.uid.is_some() => Duration::from_secs(1),
+			_ => TCP_WAIT,
+		};
 
 		if let ConnectionProtocol::Tcp | ConnectionProtocol::TcpUdp = options.protocol {
 			for socket in pick_tcp_sockets(&options.addrs, options.port) {
 				info!("{name}: Trying TCP discovery at {socket}");
-				match discovery.check_tcp(socket, options.channel_id).await {
+				match discovery
+					.check_tcp(socket, options.channel_id, connect_limit)
+					.await
+				{
 					Ok(()) => {
 						info!("{name}: TCP discovery success at {socket}");
 						return Ok(CameraLocation::Tcp(socket));
@@ -976,6 +984,25 @@ mod find_camera_tests {
 				wanted.map_err(String::from),
 				"{protocol:?} {discovery:?} {outcomes}"
 			);
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_address_costs_one_second_when_there_is_a_uid() {
+		let no_uid = BcCameraOpt {
+			uid: None,
+			..opts(TcpUdp, Relay)
+		};
+		for (case, opts, outcomes, secs) in [
+			("asleep", opts(TcpUdp, Relay), ".+....", 1),
+			("awake", opts(TcpUdp, Relay), "+xxxxx", 0),
+			("no uid", no_uid, ".xxxxx", 4),
+			("TCP only", opts(Tcp, Relay), ".xxxxx", 4),
+		] {
+			let start = tokio::time::Instant::now();
+			let (found, _) = search(&opts, outcomes).await;
+			assert_eq!(found.is_ok(), secs < 4, "{case}");
+			assert_eq!(start.elapsed().as_secs(), secs, "{case}");
 		}
 	}
 
