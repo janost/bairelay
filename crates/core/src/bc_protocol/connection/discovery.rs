@@ -1392,278 +1392,6 @@ pub(crate) mod test_support {
 	}
 }
 
-/*
-	# Discovery Methods
-
-	# Register
-
-	This is the inital query to known hosts with a known UID
-
-	- C->R Port 9999
-	```xml
-	<P2P>
-	<C2M_Q>
-	<uid>9527000XXXXXXXXX</uid>
-	<p>MAC</p>
-	</C2M_Q>
-	</P2P>
-	```
-
-	Replies with details of the camera we want to connect to
-
-	- R->C
-	```xml
-	<P2P>
-		<M2C_Q_R>
-			<reg>
-				<ip>198.51.100.10</ip>
-				<port>58200</port>
-			</reg>
-			<relay>
-				<ip>198.51.100.10</ip>
-				<port>58100</port>
-			</relay>
-			<log>
-				<ip>198.51.100.10</ip>
-				<port>57850</port>
-			</log>
-			<t>
-				<ip>198.51.100.10</ip>
-				<port>9996</port>
-			</t>
-			<timer/>
-			<retry/>
-			<mtu>1350</mtu>
-			<debug>251658240</debug>
-			<ac>-1700607721</ac>
-			<rsp>0</rsp>
-		</M2C_Q_R>
-	</P2P>
-	```
-
-	## Thread 1: Observed during relay
-
-	- D->C 59733
-	```xml
-	<P2P>
-	<D2C_T>
-	<sid>495151439</sid>
-	<conn>map</conn>
-	<cid>254000</cid>
-	<did>735</did>
-	</D2C_T>
-	</P2P>
-	```
-
-	- C->D
-	```xml
-	<P2P>
-	<C2D_A>
-	<sid>495151439</sid>
-	<conn>map</conn>
-	<cid>254000</cid>
-	<did>735</did>
-	<mtu>1350</mtu>
-	</C2D_A>
-	</P2P>
-	```
-
-	- D->C
-	```xml
-	<P2P>
-	<D2C_CFM>
-	<sid>495151439</sid>
-	<conn>map</conn>
-	<rsp>0</rsp>
-	<cid>254000</cid>
-	<did>735</did>
-	<time_r>55607</time_r>
-	</D2C_CFM>
-	</P2P>
-	 ```
-
-	## Thread 2: Observed during relay
-
-	- C->R: 58200
-	```xml
-	<P2P>
-	<C2R_C>
-	<uid>9527000XXXXXXXXX</uid>
-	<cli>
-	<ip>192.0.2.10</ip>
-	<port>12254</port>
-	</cli>
-	<relay>
-	<ip>198.51.100.10</ip>
-	<port>58100</port>
-	</relay>
-	<cid>254000</cid>
-	<debug>251658240</debug>
-	<family>4</family>
-	<p>MAC</p>
-	<r>3</r>
-	</C2R_C>
-	</P2P>
-	```
-
-	- R->C
-	```xml
-	<P2P><R2C_T><dev><ip>192.168.1.100</ip><port>57933</port></dev><dmap><ip>203.0.113.45</ip><port>57933</port></dmap><sid>495151439</sid><cid>254000</cid><rsp>0</rsp></R2C_T></P2P>
-	```
-
-	- R->C
-	```xml
-	<P2P>
-		<R2C_C_R>
-			<dmap>
-				<ip>203.0.113.45</ip>
-				<port>57933</port>
-			</dmap>
-			<dev>
-				<ip>192.168.1.100</ip>
-				<port>57933</port>
-			</dev>
-			<relay>
-				<ip>198.51.100.10</ip>
-				<port>51134</port>
-			</relay>
-			<relayt>
-				<ip>198.51.100.10</ip>
-				<port>9997</port>
-			</relayt>
-			<nat>NULL</nat>
-			<sid>495151439</sid>
-			<rsp>0</rsp>
-			<ac>495151439</ac>
-		</R2C_C_R>
-	</P2P>
-	```
-
-	- R->C
-	```xml
-	<P2P>
-		<R2C_T>
-			<dev>
-				<ip>192.168.1.100</ip>
-				<port>57933</port>
-			</dev>
-			<dmap>
-				<ip>203.0.113.45</ip>
-				<port>57933</port>
-			</dmap>
-			<sid>495151439</sid>
-			<cid>254000</cid>
-			<rsp>0</rsp>
-		</R2C_T>
-	</P2P>
-	```
-
-	- R->C Repeats later so possibly was not responded to by client
-	```xml
-	<P2P>
-		<R2C_C_R>
-			<dmap>
-				<ip>203.0.113.45</ip>
-				<port>57933</port>
-			</dmap>
-			<dev>
-				<ip>192.168.1.100</ip>
-				<port>57933</port>
-			</dev>
-			<relay>
-				<ip>198.51.100.10</ip>
-				<port>51134</port>
-			</relay>
-			<relayt>
-				<ip>198.51.100.10</ip>
-				<port>9997</port>
-			</relayt>
-			<nat>NULL</nat>
-			<sid>495151439</sid>
-			<rsp>0</rsp>
-			<ac>495151439</ac>
-		</R2C_C_R>
-	</P2P>
-	```
-
-	- C->R
-	```xml
-	<P2P>
-	<C2R_CFM>
-	<sid>495151439</sid>
-	<conn>map</conn>
-	<rsp>0</rsp>
-	<cid>254000</cid>
-	<did>735</did>
-	</C2R_CFM>
-	</P2P>
-	```
-
-	- R->C
-	```xml
-	<P2P>
-		<R2C_T>
-			<dev>
-				<ip>192.168.1.100</ip>
-				<port>57933</port>
-			</dev>
-			<dmap>
-				<ip>203.0.113.45</ip>
-				<port>57933</port>
-			</dmap>
-			<sid>495151439</sid>
-			<cid>254000</cid>
-			<rsp>0</rsp>
-		</R2C_T>
-	</P2P>
-	```
-
-	# Thread 3: Observed during relay
-	After connection. No response
-
-	- C->R
-	```xml
-	<P2P>
-	<C2R_CFM>
-	<sid>495151439</sid>
-	<conn>map</conn>
-	<rsp>0</rsp>
-	<cid>254000</cid>
-	<did>735</did>
-	</C2R_CFM>
-	</P2P>
-	```
-
-	# Thread 4: Observed when behind a NAT on both ends of the connection
-
-	- C->R
-	```
-	<P2P>
-	<C2D_T>
-	<sid>526020041</sid>
-	<conn>relay</conn>
-	<cid>38000</cid>
-	<mtu>1350</mtu>
-	</C2D_T>
-	</P2P>
-	```
-
-	- R->C
-	```xml
-	<P2P>
-	<D2C_CFM>
-	<sid>526020041</sid>
-	<conn>relay</conn>
-	<rsp>0</rsp>
-	<cid>38000</cid>
-	<did>32</did>
-	<time_r>0</time_r>
-	</D2C_CFM>
-	</P2P>
-	```
-
-*/
-
 #[cfg(test)]
 mod internal_tests {
 	use super::*;
@@ -1960,7 +1688,6 @@ mod internal_tests {
 				let reply = BcUdp::Discovery(UdpDiscovery {
 					tid,
 					payload: UdpXml::D2cCr(D2cCr {
-						timer: Timer::default(),
 						rsp,
 						cid,
 						did,
@@ -2274,7 +2001,6 @@ mod internal_tests {
 						rsp,
 						cid: 500,
 						did,
-						time_r: Some(0),
 					}),
 				});
 				peer_send(&peer, reply, from).await;
@@ -2373,7 +2099,6 @@ mod internal_tests {
 					cid: 600,
 					did: 44,
 					// The element must be there: quick_xml fails without it, and cameras always send it.
-					time_r: Some(0),
 				}),
 			});
 			peer_send(&peer, reply, from).await;
@@ -2442,7 +2167,6 @@ mod internal_tests {
 				rsp: 0,
 				cid: 500,
 				did: 7,
-				time_r: Some(0),
 			}),
 		});
 		peer_send(&peer, cfm, from).await;
@@ -2529,7 +2253,6 @@ mod internal_tests {
 			let reply = BcUdp::Discovery(UdpDiscovery {
 				tid,
 				payload: UdpXml::D2cCr(D2cCr {
-					timer: Timer::default(),
 					rsp: 0,
 					cid: client_id,
 					did: 7777,

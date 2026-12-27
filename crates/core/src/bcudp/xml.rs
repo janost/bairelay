@@ -144,9 +144,6 @@ pub struct ClientList {
 /// The camera's reply to `C2D_C`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cCr {
-	/// Purpose unknown; some firmware omits it
-	#[serde(default)]
-	pub timer: Timer,
 	/// Unknown seems to be 0 on success and -3 on fail
 	pub rsp: i32,
 	/// Client ID
@@ -160,17 +157,6 @@ pub struct D2cCr {
 	/// Only from sigV3 cameras: the login nonce, used instead of the one in the Bc `Encryption` reply
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub nc: Option<i64>,
-}
-
-/// Timer provided by D2C_C_R
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct Timer {
-	/// Unknown
-	def: u32,
-	/// Unknown
-	hb: u32,
-	/// Unknown
-	hbt: u32,
 }
 
 /// C2D_DISC xml
@@ -277,9 +263,6 @@ pub struct D2rR {
 	pub uid: String,
 	/// Echoed `<token>` from the matching `M2D_Q_R` reply.
 	pub token: u64,
-	/// Firmware revision (same value the camera supplied in `D2M_Q`).
-	#[serde(rename = "r", skip_serializing_if = "Option::is_none")]
-	pub revision: Option<i32>,
 }
 
 /// The reply to `D2R_R`. The real cloud sends `rsp` -4 here, and the camera goes on to heartbeats.
@@ -339,7 +322,8 @@ pub struct C2rC {
 	pub relay: IpPort,
 	/// The client id
 	pub cid: i32,
-	/// Debug setting. Unknown purpose observed values are `0`
+	/// Purpose unknown. Not read: a client sent 251658240, which fails the whole message as a bool.
+	#[serde(skip_deserializing)]
 	pub debug: bool,
 	/// Inet family. Observed values `4`
 	pub family: u8,
@@ -405,8 +389,6 @@ pub struct D2cCfm {
 	pub cid: i32,
 	/// The camera connection ID
 	pub did: i32,
-	/// The time but only value that has been observed is `0
-	pub time_r: Option<u32>,
 }
 
 /// Client to register server
@@ -491,14 +473,11 @@ fn ip_port_try_into_socket_addr_err_on_bad_ip() {
 	assert!(result.is_err(), "invalid IP should fail to parse");
 }
 
-/// Sent by battery cameras about every 10 s; the short form has no `<dev>`
+/// Sent by battery cameras about every 10 s
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2rHb {
 	/// Camera's unique identifier.
 	pub uid: String,
-	/// Camera's local LAN address as it sees itself; absent on the short form.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub dev: Option<IpPort>,
 	/// `Some(1)` when the camera wants an `R2D_HB_R` response; absent otherwise.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub needrsp: Option<u8>,
@@ -544,9 +523,6 @@ pub struct R2dC {
 pub struct D2rCr {
 	/// Echoes the `sid` from `R2D_C`.
 	pub sid: u32,
-	/// Camera's address; optional because firmwares vary.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub dev: Option<IpPort>,
 	/// `0` on success.
 	pub rsp: i32,
 }
@@ -565,218 +541,4 @@ pub struct R2dDcr {
 	pub sid: u32,
 	/// `0` on success.
 	pub rsp: i32,
-}
-
-/// From an Argus 3.
-#[test]
-fn test_d2c_c_r_deser() {
-	let sample = indoc::indoc!(
-		r#"
-        <P2P>
-        <D2C_C_R>
-        <timer>
-        <def>3000</def>
-        <hb>20000</hb>
-        <hbt>60000</hbt>
-        </timer>
-        <rsp>0</rsp>
-        <cid>-376737975</cid>
-        <did>49</did>
-        </D2C_C_R>
-        </P2P>
-        "#
-	);
-	let b: UdpXml = UdpXml::try_parse(sample.as_bytes()).unwrap();
-
-	assert_matches::assert_matches!(
-		b,
-		UdpXml::D2cCr(D2cCr {
-			timer: Timer {
-				def: 3000,
-				hb: 20000,
-				hbt: 60000,
-			},
-			rsp: 0,
-			cid: -376737975,
-			did: 49,
-			pl: None,
-			nc: None,
-		})
-	);
-}
-
-#[test]
-fn test_d2c_c_r_without_timer() {
-	let sample = "<P2P><D2C_C_R><rsp>0</rsp><cid>5</cid><did>49</did></D2C_C_R></P2P>";
-	let b: UdpXml = UdpXml::try_parse(sample.as_bytes()).unwrap();
-	assert_matches::assert_matches!(
-		b,
-		UdpXml::D2cCr(D2cCr {
-			cid: 5,
-			did: 49,
-			..
-		})
-	);
-}
-
-#[test]
-fn test_d2r_hb_long_form() {
-	let xml = indoc::indoc!(
-		r#"
-        <P2P>
-        <D2R_HB>
-        <uid>9527000TESTCAMERA</uid>
-        <dev>
-        <ip>10.0.0.91</ip>
-        <port>10177</port>
-        </dev>
-        <needrsp>1</needrsp>
-        <token>1770434238</token>
-        </D2R_HB>
-        </P2P>
-    "#
-	);
-	let parsed = UdpXml::try_parse(xml.as_bytes()).expect("parse");
-	assert_matches::assert_matches!(parsed,
-		UdpXml::D2rHb(D2rHb { ref uid, dev: Some(ref d), needrsp: Some(1), token: 1770434238 })
-		if uid == "9527000TESTCAMERA" && d.ip == "10.0.0.91" && d.port == 10177
-	);
-}
-
-#[test]
-fn test_d2r_hb_short_form() {
-	let xml =
-		b"<P2P><D2R_HB><uid>9527000TEST</uid><token>123</token><needrsp>1</needrsp></D2R_HB></P2P>";
-	let parsed = UdpXml::try_parse(&xml[..]).expect("parse");
-	assert_matches::assert_matches!(parsed,
-		UdpXml::D2rHb(D2rHb { ref uid, dev: None, needrsp: Some(1), token: 123 })
-		if uid == "9527000TEST"
-	);
-}
-
-#[test]
-fn test_r2d_hb_r_serialize() {
-	let msg = UdpXml::R2dHbr(R2dHbr {
-		rsp: 0,
-		time_t: 1772993748,
-		timer: HbTimer { hb: 20000 },
-	});
-	let buf = msg.serialize(Vec::new()).expect("serialize");
-	let s = String::from_utf8(buf).expect("utf8");
-	assert!(s.contains("<R2D_HB_R>"), "got: {s}");
-	assert!(s.contains("<hb>20000</hb>"), "got: {s}");
-	assert!(s.contains("<time_t>1772993748</time_t>"), "got: {s}");
-}
-
-#[test]
-fn test_r2d_hb_r_roundtrip() {
-	let msg = UdpXml::R2dHbr(R2dHbr {
-		rsp: 0,
-		time_t: 1,
-		timer: HbTimer { hb: 20000 },
-	});
-	let buf = msg.serialize(Vec::new()).expect("serialize");
-	let parsed = UdpXml::try_parse(buf.as_slice()).expect("parse");
-	assert_eq!(parsed, msg);
-}
-
-#[test]
-fn test_r2d_c_roundtrip() {
-	let msg = UdpXml::R2dC(R2dC {
-		cli: IpPort {
-			ip: "10.0.0.170".into(),
-			port: 10739,
-		},
-		cmap: IpPort {
-			ip: "192.0.2.35".into(),
-			port: 10739,
-		},
-		relay: IpPort {
-			ip: "10.0.0.1".into(),
-			port: 58200,
-		},
-		sid: 95196080,
-		cid: 330001,
-	});
-	let buf = msg.serialize(Vec::new()).expect("serialize");
-	let parsed = UdpXml::try_parse(buf.as_slice()).expect("parse");
-	assert_eq!(parsed, msg);
-}
-
-#[test]
-fn test_d2r_c_r_parse() {
-	let xml = indoc::indoc!(
-		r#"
-        <P2P>
-        <D2R_C_R>
-        <sid>95196080</sid>
-        <dev>
-        <ip>10.0.0.91</ip>
-        <port>10177</port>
-        </dev>
-        <rsp>0</rsp>
-        </D2R_C_R>
-        </P2P>
-    "#
-	);
-	let parsed = UdpXml::try_parse(xml.as_bytes()).expect("parse");
-	assert_matches::assert_matches!(
-		parsed,
-		UdpXml::D2rCr(D2rCr {
-			sid: 95196080,
-			dev: Some(_),
-			rsp: 0
-		})
-	);
-}
-
-#[test]
-fn test_d2r_disc_parse_with_stats() {
-	let xml = r#"<P2P><D2R_DISC><sid>95196080</sid><time><query>0</query><setup>0</setup><conn>7493</conn></time><conn>local</conn><rsp>0</rsp><did>743</did><send><spd>0</spd><cnt>0</cnt><cntr>0</cntr><size>0</size><sizer>0</sizer><lc>0</lc><rc>0</rc><sizew>0</sizew><itvl>0</itvl></send><recv><spd>0</spd><cnt>0</cnt><cntr>0</cntr><size>0</size><sizer>0</sizer><lc>0</lc><rc>0</rc><sizew>0</sizew><itvl>0</itvl></recv></D2R_DISC></P2P>"#;
-	let parsed = UdpXml::try_parse(xml.as_bytes()).expect("parse");
-	assert_matches::assert_matches!(parsed, UdpXml::D2rDisc(D2rDisc { sid: 95196080 }));
-}
-
-#[test]
-fn test_r2d_dc_r_roundtrip() {
-	let msg = UdpXml::R2dDcr(R2dDcr {
-		sid: 95196080,
-		rsp: 0,
-	});
-	let buf = msg.serialize(Vec::new()).expect("serialize");
-	let parsed = UdpXml::try_parse(buf.as_slice()).expect("parse");
-	assert_eq!(parsed, msg);
-}
-
-/// Cameras ignore a reply with another element order or shape, and ask again every 20 s.
-#[test]
-fn m2dqr_serialises_byte_for_byte_with_real_cloud() {
-	let r = UdpXml::M2dQr(M2dQr {
-		reg: IpPort {
-			ip: "203.0.113.140".into(),
-			port: 58200,
-		},
-		log: IpPort {
-			ip: "203.0.113.140".into(),
-			port: 57850,
-		},
-		timer: EmptyTag::default(),
-		retry: EmptyTag::default(),
-		rsp: 0,
-		token: 1,
-		ac: 2,
-	});
-	let buf = r.serialize(Vec::new()).expect("ok");
-	let cloud_shape = "<P2P><M2D_Q_R><reg><ip>203.0.113.140</ip><port>58200</port></reg><log><ip>203.0.113.140</ip><port>57850</port></log><timer/><retry/><rsp>0</rsp><token>1</token><ac>2</ac></M2D_Q_R></P2P>";
-	assert_eq!(String::from_utf8(buf).unwrap(), cloud_shape);
-}
-
-#[test]
-fn d2mq_parses_real_cloud_request() {
-	let xml = "<P2P><D2M_Q><uid>9527000TESTCAM00ABCD</uid><r>2</r></D2M_Q></P2P>";
-	let parsed = UdpXml::try_parse(xml.as_bytes()).expect("parse");
-	assert_matches::assert_matches!(parsed,
-		UdpXml::D2mQ(D2mQ { ref uid, revision: Some(2) })
-		if uid == "9527000TESTCAM00ABCD"
-	);
 }

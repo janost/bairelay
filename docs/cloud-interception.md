@@ -36,7 +36,7 @@ Target hardware: Argus-class battery cameras on firmware `v3.0.x`.
 
 # Part I — wake server
 
-XML schemas live in `crates/core/src/bcudp/xml.rs`; listener loops in `crates/wake-server/`. Round-trip tests in `crates/core/src/bcudp/model_tests.rs` pin the wire-format invariants. The `m2dqr_serialises_byte_for_byte_with_real_cloud` test pins the exact `M2D_Q_R` element shape Reolink's cloud emits.
+XML schemas live in `crates/core/src/bcudp/xml.rs`; listener loops in `crates/wake-server/`. The test `udp_messages_match_the_captured_xml` in `crates/core/src/bcudp/model_tests.rs` compares the messages with captures and with the XML in this document, so it also holds the element order of `M2D_Q_R`.
 
 ## I.1 Why the protocol exists
 
@@ -281,6 +281,15 @@ What happens when something — bairelay's MQTT wakeup handler, neolink, the off
 
 When the session ends, the camera sends `D2R_DISC` with diagnostic counters; the server replies `R2D_DC_R` with the same `sid` and `rsp = 0`. The camera resumes sleep-mode heartbeats.
 
+### I.5.1 From the reply to a UDP session
+
+`R2C_C_R` gives the client the `sid` and the addresses of the camera and of the relay. One side then opens the session. `<conn>` names the path, all messages carry the `sid` and the `cid`, and the camera picks the `did`.
+
+- The camera opens it, on the LAN (`local`) or through its NAT (`map`): camera -> client `D2C_T`, client -> camera `C2D_A`, camera -> client `D2C_CFM`, client -> register `C2R_CFM`.
+- The client opens it, on the LAN (`local`) or over the relay (`relay`): client -> camera or relay `C2D_T`, the answer is `D2C_CFM`, client -> register `C2R_CFM`.
+
+The register does not answer `C2R_CFM`. In `crates/core/src/bc_protocol/connection/discovery.rs` these are `device_initiated_dev` and `device_initiated_map`, `client_initiated_dev` and `client_initiated_relay`.
+
 ## I.6 Field-level subtleties
 
 ### I.6.1 Use the UDP source address, not `<dev>`
@@ -339,7 +348,7 @@ After changing the DNS redirect, cameras may take a long time (>5 minutes observ
 |----------------------------------------|--------------------------------------------------------------------|
 | Wire framing (header + CRC + XOR)      | `crates/core/src/bcudp/{de,ser,crc,xml_crypto}.rs`                 |
 | All `UdpXml` variants                  | `crates/core/src/bcudp/xml.rs`                                     |
-| Wire round-trip tests                  | `crates/core/src/bcudp/model_tests.rs`                             |
+| Messages against their captures        | `crates/core/src/bcudp/model_tests.rs`                             |
 | Listener loops                         | `crates/wake-server/src/{middleman,register}.rs`                   |
 | Camera registry + session anchors      | `crates/wake-server/src/registry.rs`                               |
 | `advertise_ip` (avoids `0.0.0.0` leak) | `crates/wake-server/src/route.rs`                                  |

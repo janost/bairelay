@@ -79,6 +79,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - UDP: on Windows a closed port at the camera's address no longer stops the local search or ends the session (not tried on Windows)
 - UDP: the first packet of a session is acknowledged within 10 ms, not after up to 500 ms, in which the camera could send it again
 - UDP: ACK truth table capped at 200 bytes; undecodable or foreign datagrams are dropped instead of ending the session; D2C_DISC only ends the session when it matches our cid/did
+- UDP: an unexpected value in a field that bairelay does not use no longer loses the message; a client that sent a number in the `<debug>` of its wake request could not wake a camera
 - UDP: answer post-connect D2C_T with C2D_A; heartbeats keep the discovery tid; remote discovery no longer fails when R2C_C_R has no `dev`
 - FullAes: keep the clear tail of binary payloads past `encryptLen`
 - TCP: a clean EOF fails subscribers immediately; a stalled subscriber no longer blocks routing for the whole connection

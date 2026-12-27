@@ -340,7 +340,8 @@ async fn handle_heartbeat(
 		debug!(%src, uid = ?hb.uid, "D2R_HB for unconfigured UID; dropping packet");
 		return;
 	};
-	// Reply to the UDP source, not to `hb.dev`: that is the camera's address behind its NAT.
+	// Reply to the UDP source, not to the `<dev>` of the message: that is the camera's address behind
+	// its NAT.
 	let now = tokio::time::Instant::now().into_std();
 	heard.0.insert(uid.to_string(), (Some(now), false));
 	// Before the upsert, so that a camera that was away comes back as new and not as moved.

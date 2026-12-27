@@ -31,7 +31,6 @@ fn heartbeat(tid: u32, uid: &str) -> Vec<u8> {
 		tid,
 		UdpXml::D2rHb(D2rHb {
 			uid: uid.into(),
-			dev: None,
 			needrsp: Some(1),
 			token: 7,
 		}),
@@ -160,7 +159,6 @@ async fn heartbeat_records_and_replies() {
 		0x42,
 		UdpXml::D2rHb(D2rHb {
 			uid: CAM.into(),
-			dev: None,
 			needrsp: Some(1),
 			token: 999,
 		}),
@@ -250,7 +248,6 @@ async fn stale_uid_reads_as_unknown() {
 		0x1,
 		UdpXml::D2rHb(D2rHb {
 			uid: CAM.into(),
-			dev: None,
 			needrsp: None,
 			token: 1,
 		}),
@@ -343,11 +340,7 @@ async fn packets_without_an_answer_get_none_and_stop_nothing() {
 	};
 	let mut bad_checksum = c2m_q(1);
 	bad_checksum[16..20].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
-	let camera_awake = UdpXml::D2rCr(D2rCr {
-		sid: 1,
-		dev: None,
-		rsp: 0,
-	});
+	let camera_awake = UdpXml::D2rCr(D2rCr { sid: 1, rsp: 0 });
 	let confirm = UdpXml::C2rCfm(C2rCfm {
 		sid: 1,
 		conn: "local".into(),
@@ -357,7 +350,6 @@ async fn packets_without_an_answer_get_none_and_stop_nothing() {
 	});
 	let silent_heartbeat = UdpXml::D2rHb(D2rHb {
 		uid: CAM_LONG.into(),
-		dev: None,
 		needrsp: None,
 		token: 1,
 	});
@@ -475,7 +467,6 @@ async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 		let r = D2rR {
 			uid: CAM_LONG.into(),
 			token,
-			revision: None,
 		};
 		encode_discovery(tid, UdpXml::D2rR(r)).unwrap()
 	};

@@ -77,55 +77,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_nego_disconnect() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_disc.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf: Vec<u8> = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-		// The bytes differ from the sample: the camera formats its XML with other whitespace.
-	}
-
-	#[test]
-	fn test_nego_cam_transmission() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_camt.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-	}
-
-	#[test]
-	fn test_nego_client_transmission() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_clientt.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-	}
-
-	#[test]
-	fn test_nego_cfm() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_camcfm.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-	}
-
-	#[test]
 	fn test_ack() {
 		init();
 

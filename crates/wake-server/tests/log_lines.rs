@@ -95,7 +95,6 @@ async fn a_camera_that_is_not_served_is_named_once_and_text_from_packets_is_quot
 	let hb = |uid: String| {
 		UdpXml::D2rHb(D2rHb {
 			uid,
-			dev: None,
 			needrsp: Some(1),
 			token: 1,
 		})
@@ -126,7 +125,6 @@ async fn a_camera_that_is_not_served_is_named_once_and_text_from_packets_is_quot
 		UdpXml::D2rR(D2rR {
 			uid: forged(0),
 			token: 1,
-			revision: None,
 		}),
 		c2r_c(forged(0), String::new()),
 		c2r_c(CAM.into(), forged(0)),
