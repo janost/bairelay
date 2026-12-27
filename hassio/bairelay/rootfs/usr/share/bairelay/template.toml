@@ -40,8 +40,9 @@ bind = "0.0.0.0"
 
 
 # MQTT bridge. The bairelay app auto-injects the broker, port, username,
-# and password from HA's Mosquitto integration on every start. Override
-# any field by uncommenting it below.
+# and password from HA's Mosquitto broker app on every start. Override
+# any field by uncommenting it below; the login goes to any broker_addr
+# unless you set credentials.
 # [mqtt]
 # broker_addr = "192.168.1.50"
 # port = 1883

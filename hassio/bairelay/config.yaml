@@ -10,11 +10,6 @@ init: false
 host_network: true
 services:
   - mqtt:want
-ports:
-  8554/tcp: 8554
-  8555/tcp: 8555
-  9999/udp: 9999
-  58200/udp: 58200
 map:
   - homeassistant_config:rw
   - ssl

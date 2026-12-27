@@ -517,7 +517,7 @@ Steps:
 
 Issues at this surface are usually:
 
-- `services: ["mqtt:want"]` not picking up the broker — the HA MQTT integration must be installed and started before the add-on.
+- `services: ["mqtt:want"]` not picking up the broker — the Mosquitto broker app must run before the add-on starts.
 - `host_network: true` failing to bind — another process on the host is already on 8554/8555/9999/58200.
 - Options form rejecting input — the regex `^[A-Za-z0-9_-]+$` on camera names doesn't allow dots or slashes; the password field type is `password` (masked) but accepts any string.
 

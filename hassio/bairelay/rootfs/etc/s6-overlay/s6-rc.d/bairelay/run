@@ -25,7 +25,7 @@ fi
 # Merge the app's options form (base) with the operator's file (overlay)
 # on every start. Form values are overridden field-by-field by the file;
 # cameras are matched by `name`. MQTT broker creds are injected from
-# HA's Mosquitto integration into the base; the file can override them.
+# HA's Mosquitto broker app into the base; the file can override them.
 # They go over stdin, because any account of the host can read a command line.
 # Without a broker bashio fails, which counts as empty input here.
 { bashio::services mqtt 2>/dev/null || true; } | bairelay render-hassio-config \

@@ -27,9 +27,3 @@ configuration:
       idle_disconnect:
         name: Idle Disconnect
         description: Drop the camera connection when no RTSP clients are streaming, letting battery cameras sleep. Leave unset to follow the power source the camera reports (on for battery, off for mains).
-
-network:
-  8554/tcp: Plain RTSP port (always on).
-  8555/tcp: TLS RTSP port (active only when a certificate is configured in the overlay).
-  9999/udp: Wake-server middleman listener (active when [wake_server] is enabled in the overlay).
-  58200/udp: Wake-server registration listener (active when [wake_server] is enabled in the overlay).
