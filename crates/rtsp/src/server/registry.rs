@@ -288,11 +288,6 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn registry_compiles() {
-		let _ = SessionRegistry::new();
-	}
-
-	#[test]
 	fn session_entry_new_holds_initial_tracks() {
 		let cancel = CancellationToken::new();
 		let track = TrackEntry {

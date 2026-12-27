@@ -54,7 +54,10 @@ async fn async_main() -> Result<()> {
 		.with_writer(std::io::stderr)
 		.with_ansi(ansi)
 		.with_timer(LocalTimer)
-		.with_env_filter(verbosity_env_filter(cli.verbose))
+		.with_env_filter(verbosity_env_filter(
+			cli.verbose,
+			std::env::var("RUST_LOG").ok().as_deref(),
+		))
 		.init();
 
 	// Before the one-shots: `is_oneshot` is true for this command too, but it has no camera.

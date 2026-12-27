@@ -262,6 +262,7 @@ dependencies = [
  "predicates",
  "quick-xml",
  "rcgen",
+ "regex",
  "rpassword",
  "rustls",
  "serde",

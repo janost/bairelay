@@ -275,83 +275,69 @@ mod tests {
 		.expect("warm on empty map should return well under 200ms");
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	/// Its stream delivers no frame. It has its own cancel token.
+	fn silent_camera() -> (Arc<CameraHandle>, Arc<crate::stream_source::StreamSource>) {
+		let handle = Arc::new(CameraHandle::new(
+			crate::config::test_helpers::minimal_camera_config("cam"),
+			CancellationToken::new(),
+			None,
+		));
+		let source = crate::stream_source::StreamSource::start_inert_for_test();
+		handle.insert_stream_source_for_test(
+			bairelay_rtsp::url::StreamKind::Main,
+			Arc::clone(&source),
+		);
+		(handle, source)
+	}
+
+	fn driver() -> Arc<bairelay_neolink_core::bc_protocol::FakeCamera> {
+		bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new()
+			.with_snapshot(|| Ok(vec![0xFF, 0xD8, 0xFF, 0xE0]))
+			.build()
+	}
+
+	async fn seconds_to_warm(handle: &Arc<CameraHandle>, cancel: CancellationToken) -> u64 {
+		let cameras = Arc::new(HashMap::from([("cam".to_string(), Arc::clone(handle))]));
+		let start = tokio::time::Instant::now();
+		warm_last_frame_buffers(&cameras, cancel).await;
+		start.elapsed().as_secs()
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn warm_last_frame_buffers_propagates_cancel() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-		use std::collections::HashMap;
-
+		let (handle, _source) = silent_camera();
+		handle.set_driver_for_test(driver());
 		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-nc"),
-			cancel.clone(),
-			None,
-		));
-		let mut map = HashMap::new();
-		map.insert("cam-nc".to_string(), handle);
-		let cameras = Arc::new(map);
-
-		let cancel_task = cancel.clone();
-		let canceller = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-			cancel_task.cancel();
+		let canceller = cancel.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			canceller.cancel();
 		});
-
-		warm_last_frame_buffers(&cameras, cancel).await;
-		let _ = canceller.await;
+		assert_eq!(seconds_to_warm(&handle, cancel).await, 1);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	#[tokio::test(start_paused = true)]
 	async fn warm_last_frame_buffers_times_out_per_camera() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-		use std::collections::HashMap;
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-to"),
-			cancel.clone(),
-			None,
-		));
-		let mut map = HashMap::new();
-		map.insert("cam-to".to_string(), handle);
-		let cameras = Arc::new(map);
-
-		warm_last_frame_buffers(&cameras, cancel).await;
+		let (handle, _source) = silent_camera();
+		let warm = tokio::spawn({
+			let handle = Arc::clone(&handle);
+			async move { seconds_to_warm(&handle, CancellationToken::new()).await }
+		});
+		// Connected after 20 s, so that the limit for the first frame would end at 35 s.
+		tokio::time::sleep(Duration::from_secs(20)).await;
+		assert_eq!(handle.wake_lock().count(), 1);
+		handle.set_driver_for_test(driver());
+		assert_eq!(warm.await.unwrap(), PER_CAMERA_TIMEOUT.as_secs());
+		assert_eq!(handle.wake_lock().count(), 0);
 	}
 
-	/// `stream_source()` succeeds with the inert source, but no frame ever comes.
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	#[tokio::test(start_paused = true)]
 	async fn warm_last_frame_buffers_completes_with_inert_source() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::stream_source::StreamSource;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-		use bairelay_rtsp::url::StreamKind;
-		use std::collections::HashMap;
-		use std::sync::Arc as StdArc;
-
-		let jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB];
-		let jpeg_clone = jpeg.clone();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(jpeg_clone.clone()))
-			.build();
-		let _: StdArc<dyn bairelay_neolink_core::bc_protocol::CameraDriver> = fake.clone();
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-inert"),
-			cancel.clone(),
-			None,
-		));
-		handle
-			.insert_stream_source_for_test(StreamKind::Main, StreamSource::start_inert_for_test());
-		handle.set_driver_for_test(fake);
-
-		let mut map = HashMap::new();
-		map.insert("cam-inert".to_string(), handle);
-		let cameras = Arc::new(map);
-		warm_last_frame_buffers(&cameras, cancel).await;
+		let (handle, source) = silent_camera();
+		handle.set_driver_for_test(driver());
+		let took = seconds_to_warm(&handle, CancellationToken::new()).await;
+		assert_eq!(took, FIRST_FRAME_TIMEOUT.as_secs());
+		assert!(source.last_frame().jpeg().is_none());
 	}
 
 	#[tokio::test]

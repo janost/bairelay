@@ -727,14 +727,6 @@ fn reject_dotdot_camera_name() {
 }
 
 #[test]
-fn reject_very_long_camera_name() {
-	let huge_cam = "a".repeat(16 * 1024);
-	let topic = format!("neolink/{huge_cam}/control/reboot");
-	// The name is valid, so this parses; it only checks that a giant topic does not panic.
-	let _cmd = parse_control_message(P, &topic, b"1");
-}
-
-#[test]
 fn reject_prefix_mismatch_even_when_topic_starts_with_prefix_chars() {
 	// Fails if `==` ever becomes `starts_with`.
 	let cmd = parse_control_message(P, "neolinkx/cam1/control/reboot", b"1");

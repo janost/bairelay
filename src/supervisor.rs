@@ -86,13 +86,15 @@ mod tests {
 		assert_eq!(counter.load(Ordering::SeqCst), 1);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn shutdown_cancels_long_running_service() {
 		let mut sup = Supervisor::new(CancellationToken::new());
 		sup.spawn("idler", move |cancel| async move {
 			cancel.cancelled().await;
 		});
+		let start = tokio::time::Instant::now();
 		sup.shutdown(Duration::from_secs(1)).await;
+		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 
 	#[tokio::test(start_paused = true)]

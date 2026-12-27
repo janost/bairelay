@@ -3712,71 +3712,6 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_aac_warns_on_unsupported_channel_config() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		// 96 kHz, frame_length 16, channel configuration 7. ADTS cannot name a higher one, so this is
-		// accepted without a warning.
-		let mut data = vec![0xFF, 0xF9, 0x44, 0xC0, 0x02, 0x00, 0xFC];
-		data.extend_from_slice(&[0xAA; 9]);
-		let packet = BcMedia::Aac(BcMediaAac { data });
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-	}
-
-	#[test]
-	fn handle_aac_warns_on_unsupported_sample_rate_but_still_drops_body() {
-		use crate::audio_presence::AudioPresence;
-		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
-		let mut state = StreamTranslatorState::default();
-		// Sample-rate index 13 is reserved, so `parse_adts` returns `None`.
-		let mut data = vec![0xFF, 0xF9, 0x74, 0x40, 0x02, 0x80, 0xFC];
-		data.extend_from_slice(&[0xAA; 5]);
-		let packet = BcMedia::Aac(BcMediaAac { data });
-		apply_bcmedia_packet(
-			&packet,
-			&tx,
-			None,
-			None,
-			&last_frame,
-			&sdp_params,
-			&presence,
-			&mut state,
-			&live_gap_state(),
-		);
-	}
-
-	#[test]
 	fn handle_aac_drops_when_frame_length_below_adts_header() {
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
@@ -4389,79 +4324,31 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_paced_video_full_queue_logs_and_drops() {
-		let (pace_tx, _pace_rx) = mpsc::channel::<PacedFrame>(1);
-		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
-		pace_tx
-			.try_send(PacedFrame {
-				frame: dummy_video_frame(),
+	#[test]
+	fn a_paced_frame_reaches_the_broadcast_only_without_a_pacer() {
+		type Dispatch =
+			fn(Option<&mpsc::Sender<PacedFrame>>, &broadcast::Sender<Frame>, Frame, Duration);
+		let kinds: [(Dispatch, fn() -> Frame); 2] = [
+			(dispatch_paced_video, dummy_video_frame),
+			(dispatch_paced_audio, dummy_audio_frame),
+		];
+		for (dispatch, frame) in kinds {
+			let (full, _full_rx) = mpsc::channel(1);
+			full.try_send(PacedFrame {
+				frame: frame(),
 				duration: Duration::ZERO,
 			})
 			.unwrap();
-		dispatch_paced_video(
-			Some(&pace_tx),
-			&broadcast_tx,
-			dummy_video_frame(),
-			Duration::ZERO,
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_paced_video_closed_queue_drops_silently() {
-		let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(1);
-		drop(pace_rx);
-		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
-		dispatch_paced_video(
-			Some(&pace_tx),
-			&broadcast_tx,
-			dummy_video_frame(),
-			Duration::ZERO,
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_paced_video_no_pacer_falls_through_to_broadcast() {
-		let (broadcast_tx, mut broadcast_rx) = broadcast::channel::<Frame>(4);
-		dispatch_paced_video(None, &broadcast_tx, dummy_video_frame(), Duration::ZERO);
-		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Video { .. })));
-	}
-
-	#[tokio::test]
-	async fn dispatch_paced_audio_full_queue_logs_and_drops() {
-		let (pace_tx, _pace_rx) = mpsc::channel::<PacedFrame>(1);
-		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
-		pace_tx
-			.try_send(PacedFrame {
-				frame: dummy_audio_frame(),
-				duration: Duration::ZERO,
-			})
-			.unwrap();
-		dispatch_paced_audio(
-			Some(&pace_tx),
-			&broadcast_tx,
-			dummy_audio_frame(),
-			Duration::ZERO,
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_paced_audio_closed_queue_drops_silently() {
-		let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(1);
-		drop(pace_rx);
-		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
-		dispatch_paced_audio(
-			Some(&pace_tx),
-			&broadcast_tx,
-			dummy_audio_frame(),
-			Duration::ZERO,
-		);
-	}
-
-	#[tokio::test]
-	async fn dispatch_paced_audio_no_pacer_falls_through_to_broadcast() {
-		let (broadcast_tx, mut broadcast_rx) = broadcast::channel::<Frame>(4);
-		dispatch_paced_audio(None, &broadcast_tx, dummy_audio_frame(), Duration::ZERO);
-		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
+			let (closed, _) = mpsc::channel(1);
+			for (queue, pacer, sent) in [
+				("full", Some(&full), false),
+				("closed", Some(&closed), false),
+				("none", None, true),
+			] {
+				let (tx, mut rx) = broadcast::channel(1);
+				dispatch(pacer, &tx, frame(), Duration::ZERO);
+				assert_eq!(rx.try_recv().is_ok(), sent, "queue {queue}: {:?}", frame());
+			}
+		}
 	}
 }

@@ -63,6 +63,7 @@ tests/
 ├── integration_test.rs    # orchestrator + camera lifecycle
 ├── orchestrator_test.rs   # per-camera task tree
 ├── sample_config_parses.rs
+├── tree_rules.rs          # rules about the source text
 ├── wake_lock_test.rs      # dual-Notify wake lock
 └── watchdog_test.rs       # periodic-sweep watchdog
 ```

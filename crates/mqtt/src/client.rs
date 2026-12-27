@@ -70,7 +70,13 @@ impl MqttConfig {
 /// `(topic, payload, retained)`
 pub(crate) type CaptureRow = (String, Vec<u8>, bool);
 
-pub(crate) type CaptureSink = std::sync::Arc<std::sync::Mutex<Vec<CaptureRow>>>;
+#[derive(Default)]
+pub(crate) struct Capture {
+	pub(crate) published: Mutex<Vec<CaptureRow>>,
+	pub(crate) subscribed: Mutex<Vec<String>>,
+}
+
+pub(crate) type CaptureSink = Arc<Capture>;
 
 /// The event loop drains the channel at network speed, so reaching this means that it has stalled.
 const PUBLISH_SLOT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,10 +102,6 @@ pub struct SharedMqttClient {
 }
 
 impl SharedMqttClient {
-	pub fn client(&self) -> &AsyncClient {
-		&self.client
-	}
-
 	#[doc(hidden)]
 	pub fn for_test(client: AsyncClient) -> Self {
 		Self::new(client, None)
@@ -120,8 +122,7 @@ impl SharedMqttClient {
 		self
 	}
 
-	#[doc(hidden)]
-	pub fn __test_new_with_capture(client: AsyncClient, capture: CaptureSink) -> Self {
+	pub(crate) fn __test_new_with_capture(client: AsyncClient, capture: CaptureSink) -> Self {
 		Self::new(client, Some(capture))
 	}
 
@@ -191,11 +192,10 @@ impl SharedMqttClient {
 
 	fn record_publish(&self, topic: &str, payload: &[u8], retained: bool) {
 		if let Some(ref sink) = self.capture {
-			sink.lock().unwrap_or_else(|p| p.into_inner()).push((
-				topic.to_string(),
-				payload.to_vec(),
-				retained,
-			));
+			sink.published
+				.lock()
+				.unwrap_or_else(|p| p.into_inner())
+				.push((topic.to_string(), payload.to_vec(), retained));
 		}
 	}
 
@@ -204,6 +204,12 @@ impl SharedMqttClient {
 			.subscribe(topic, QoS::AtLeastOnce)
 			.await
 			.map_err(|e| MqttError::SubscribeError(e.to_string()))?;
+		if let Some(ref sink) = self.capture {
+			sink.subscribed
+				.lock()
+				.unwrap_or_else(|p| p.into_inner())
+				.push(topic.to_string());
+		}
 		Ok(())
 	}
 
@@ -525,11 +531,5 @@ mod tests {
 			.await
 			.unwrap();
 		client.subscribe_all("bairelay", "cam").await.unwrap();
-	}
-
-	#[test]
-	fn shared_client_exposes_inner() {
-		let client = SharedMqttClient::for_test_stub("inner-test");
-		let _inner: &rumqttc::AsyncClient = client.client();
 	}
 }

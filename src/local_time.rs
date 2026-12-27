@@ -39,17 +39,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn offset_returns_utc_or_captured_value() {
-		let _ = offset();
-	}
-
-	#[test]
-	fn init_is_idempotent() {
-		init();
-		init();
-	}
-
-	#[test]
 	fn now_local_does_not_panic_and_uses_captured_offset() {
 		let dt = now_local();
 		assert_eq!(dt.offset(), offset());

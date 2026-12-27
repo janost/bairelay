@@ -1,0 +1,107 @@
+//! Rules about the source text that rustc and clippy cannot check.
+
+use regex::Regex;
+use std::{fs, path::Path};
+
+/// Path and lines of every `.rs` file in the repository.
+fn sources() -> Vec<(String, Vec<String>)> {
+	fn walk(dir: &Path, out: &mut Vec<(String, Vec<String>)>) {
+		for entry in fs::read_dir(dir).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() && !path.ends_with("target") {
+				walk(&path, out);
+			} else if path.extension().is_some_and(|e| e == "rs") {
+				let text = fs::read_to_string(&path).unwrap();
+				let name = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
+				out.push((
+					name.display().to_string(),
+					text.lines().map(String::from).collect(),
+				));
+			}
+		}
+	}
+	let mut out = Vec::new();
+	for dir in ["src", "crates", "tests", "fuzz"] {
+		walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join(dir), &mut out);
+	}
+	out
+}
+
+fn code(line: &str) -> &str {
+	if line.trim_start().starts_with("//") {
+		""
+	} else {
+		line.split(" // ").next().unwrap()
+	}
+}
+
+/// The lines above the test module; none for files that only tests use.
+fn production<'a>(path: &str, lines: &'a [String]) -> &'a [String] {
+	let file = path.rsplit('/').next().unwrap();
+	let test_only = path == format!("tests/{file}")
+		|| path.starts_with("crates/") && path.contains("/tests/")
+		|| ["test_support.rs", "mock.rs", "fake_camera.rs"].contains(&file)
+		|| file.ends_with("_tests.rs");
+	if test_only {
+		return &[];
+	}
+	let test_mod = |w: &[String]| {
+		w[0].starts_with("#[cfg(")
+			&& w[0].contains("test")
+			&& w[1].contains("mod ")
+			&& w[1].ends_with('{')
+	};
+	&lines[..lines.windows(2).position(test_mod).unwrap_or(lines.len())]
+}
+
+#[test]
+fn every_test_checks_something() {
+	let check = Regex::new(r"assert|panic|expect|unwrap|matches!|unreachable!|\?;").unwrap();
+	let is_test = Regex::new(r"#\[(tokio::)?test\b").unwrap();
+	let func = Regex::new(r"^(\s*)(?:pub(?:\(\w+\))? )?(?:async )?fn (\w+)").unwrap();
+	let mut hits = Vec::new();
+	for (path, lines) in sources() {
+		// rustfmt puts the closing brace of an item at the indentation of the item.
+		let mut funcs = Vec::new();
+		for (i, line) in lines.iter().enumerate() {
+			let Some(f) = func.captures(line) else {
+				continue;
+			};
+			let end = format!("{}}}", &f[1]);
+			let body = lines[i..]
+				.iter()
+				.take_while(|l| **l != end)
+				.map(|l| code(l))
+				.collect::<Vec<_>>()
+				.join("\n");
+			let attributes = lines[..i]
+				.iter()
+				.rev()
+				.take_while(|l| l.trim_start().starts_with("#["));
+			let attributes = attributes.cloned().collect::<String>();
+			funcs.push((
+				i + 1,
+				f[2].to_string(),
+				format!("{attributes}{body}"),
+				is_test.is_match(&attributes),
+			));
+		}
+		let test_start = production(&path, &lines).len();
+		let helpers: Vec<_> = funcs
+			.iter()
+			.filter(|f| f.0 > test_start && !f.3 && check.is_match(&f.2))
+			.map(|f| format!("{}(", f.1))
+			.collect();
+		for (line, name, body, is_test) in &funcs {
+			if *is_test && !check.is_match(body) && !helpers.iter().any(|h| body.contains(h)) {
+				hits.push(format!("{path}:{line} {name}"));
+			}
+		}
+	}
+	assert!(
+		hits.is_empty(),
+		"a test without a check cannot fail ({} places):\n{}",
+		hits.len(),
+		hits.join("\n")
+	);
+}

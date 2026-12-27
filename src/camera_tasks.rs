@@ -1734,52 +1734,45 @@ mod tests {
 		assert_eq!(rendered, jpeg, "Live state must be passthrough");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn preview_poller_publishes_cached_jpeg_while_disconnected() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		last_frame.set_jpeg(fake_jpeg());
+		for (jpeg, publishes) in [(Some(fake_jpeg()), true), (None, false)] {
+			let last_frame = Arc::new(LastFrameBuffer::new());
+			if let Some(jpeg) = jpeg {
+				last_frame.set_jpeg(jpeg);
+			}
+			let cancel = CancellationToken::new();
+			let handle = Arc::new(CameraHandle::new(
+				minimal_camera_config("cam"),
+				cancel.clone(),
+				None,
+			));
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let rx = handle.preview_state_rx();
 
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-preview-test"),
-			cancel.clone(),
-			None,
-		));
-
-		let (mqtt, mqtt_handle) = bairelay_mqtt::test_support::mock_client();
-		let rx = handle.preview_state_rx();
-
-		let cancel_task = cancel.clone();
-		let task = tokio::spawn(async move {
+			let task = tokio::spawn(preview_poller(
+				"cam".to_string(),
+				handle,
+				last_frame,
+				mqtt,
+				"bairelay".to_string(),
+				10,
+				rx,
+				true,
+				cancel.clone(),
+			));
 			tokio::time::sleep(Duration::from_millis(100)).await;
-			cancel_task.cancel();
-		});
+			cancel.cancel();
+			task.await.unwrap();
 
-		preview_poller(
-			"cam-preview-test".to_string(),
-			Arc::clone(&handle),
-			Arc::clone(&last_frame),
-			mqtt,
-			"bairelay".to_string(),
-			10, // 10 ms — fast tick for the test
-			rx,
-			true,
-			cancel,
-		)
-		.await;
-		let _ = task.await;
-
-		let topics = mqtt_handle.published_topics();
-		assert!(
-			topics
-				.iter()
-				.any(|t| t == "bairelay/cam-preview-test/status/preview"),
-			"preview poller did not publish to status/preview; topics seen: {:?}",
-			topics
-		);
+			let published = mock
+				.published_topics()
+				.contains(&"bairelay/cam/status/preview".to_string());
+			assert_eq!(published, publishes);
+		}
 	}
 
 	#[tokio::test]
@@ -2909,62 +2902,25 @@ mod tests {
 		let _ = canceller.await;
 	}
 
-	#[tokio::test]
-	async fn preview_poller_noops_when_buffer_is_empty() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-preview-empty"),
-			cancel.clone(),
-			None,
-		));
-
-		let mqtt = SharedMqttClient::for_test_stub("preview-poller-empty");
-		let rx = handle.preview_state_rx();
-
-		let cancel_task = cancel.clone();
-		let task = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(80)).await;
-			cancel_task.cancel();
-		});
-
-		preview_poller(
-			"cam-preview-empty".to_string(),
-			Arc::clone(&handle),
-			Arc::clone(&last_frame),
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			rx,
-			true,
-			cancel,
-		)
-		.await;
-		let _ = task.await;
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn motion_listener_retries_after_subscribe_error() {
+		let subscribes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let count = Arc::clone(&subscribes);
 		let fake = FakeCameraBuilder::new()
-			.with_motion_stream_error(|| {
+			.with_motion_stream_error(move || {
+				count.fetch_add(1, Ordering::SeqCst);
 				bairelay_neolink_core::bc_protocol::Error::Other("scripted subscribe failure")
 			})
 			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
 
 		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
 		let task = tokio::spawn(motion_listener(
 			"cam-retry".to_string(),
-			driver,
+			fake,
 			mqtt,
 			"bairelay".to_string(),
-			wl,
+			crate::wake_lock::WakeLockCounter::new(),
 			cancel.clone(),
 			Duration::from_secs(30),
 			empty_cache(),
@@ -2972,9 +2928,11 @@ mod tests {
 			None,
 		));
 
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		// At 0, 1, 3 and 7 s.
+		tokio::time::sleep(Duration::from_secs(10)).await;
+		assert_eq!(subscribes.load(Ordering::SeqCst), 4);
 		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+		task.await.unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]

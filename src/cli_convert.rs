@@ -10,9 +10,9 @@ pub fn should_emit_ansi(stderr_is_tty: bool, no_color_set: bool) -> bool {
 	stderr_is_tty && !no_color_set
 }
 
-/// `RUST_LOG` wins when it is set.
-pub fn verbosity_env_filter(verbose: u8) -> EnvFilter {
-	if let Ok(explicit) = EnvFilter::try_from_default_env() {
+/// A valid `rust_log` wins.
+pub fn verbosity_env_filter(verbose: u8, rust_log: Option<&str>) -> EnvFilter {
+	if let Some(explicit) = rust_log.and_then(|v| EnvFilter::try_new(v).ok()) {
 		return explicit;
 	}
 	let directive = match verbose {
@@ -131,23 +131,20 @@ mod tests {
 
 	#[test]
 	fn verbosity_env_filter_maps_each_level() {
-		// Make sure RUST_LOG isn't set in the test env so the
-		// implicit mapping path runs (don't touch global env here —
-		// we just verify the fn doesn't panic and builds an EnvFilter
-		// for each level).
-		// SAFETY (single-threaded test, scoped flip): ensure the
-		// explicit env-var branch is not taken.
-		let previous = std::env::var("RUST_LOG").ok();
-		unsafe {
-			std::env::remove_var("RUST_LOG");
-		}
-		for v in [0u8, 1, 2, 3, 255] {
-			let _f = verbosity_env_filter(v);
-		}
-		if let Some(v) = previous {
-			unsafe {
-				std::env::set_var("RUST_LOG", v);
-			}
+		for (verbose, rust_log, want) in [
+			(0, None, "warn,bairelay=info,rumqttc=warn"),
+			(1, None, "info,bairelay=debug"),
+			(2, None, "debug,bairelay=trace,bairelay_neolink_core=debug"),
+			(3, None, "trace"),
+			(3, Some("warn"), "warn"),
+			(1, Some("a=b=c"), "info,bairelay=debug"),
+		] {
+			// `to_string` sorts the directives.
+			assert_eq!(
+				verbosity_env_filter(verbose, rust_log).to_string(),
+				EnvFilter::new(want).to_string(),
+				"-v x {verbose}, RUST_LOG {rust_log:?}"
+			);
 		}
 	}
 
@@ -344,24 +341,6 @@ mod tests {
 				.any(|c| c.is::<crate::oneshot::errors::UsageError>()),
 			"empty password must classify as UsageError; chain: {err:#}"
 		);
-	}
-
-	#[test]
-	fn verbosity_honours_explicit_rust_log() {
-		let previous = std::env::var("RUST_LOG").ok();
-		unsafe {
-			std::env::set_var("RUST_LOG", "warn");
-		}
-		let _ = verbosity_env_filter(0);
-		if let Some(v) = previous {
-			unsafe {
-				std::env::set_var("RUST_LOG", v);
-			}
-		} else {
-			unsafe {
-				std::env::remove_var("RUST_LOG");
-			}
-		}
 	}
 
 	#[test]

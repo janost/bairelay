@@ -891,7 +891,7 @@ mod tests {
 		}
 
 		fn recorded(&self) -> usize {
-			self.sink.lock().unwrap().len()
+			self.sink.published.lock().unwrap().len()
 		}
 	}
 
@@ -936,7 +936,7 @@ mod tests {
 			sink,
 			in_flight,
 		} = StalledPublish::start().await;
-		let recorded = move || sink.lock().unwrap().len();
+		let recorded = move || sink.published.lock().unwrap().len();
 
 		let seal = tokio::spawn({
 			let publisher = publisher.clone();

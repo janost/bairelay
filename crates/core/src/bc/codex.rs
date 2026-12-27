@@ -201,16 +201,6 @@ mod tests {
 	}
 
 	#[test]
-	fn new_constructs_codex_without_debug() {
-		let _codex = BcCodex::new(empty_creds());
-	}
-
-	#[test]
-	fn new_with_debug_constructs_codex_with_debug_on() {
-		let _codex = BcCodex::new_with_debug(empty_creds());
-	}
-
-	#[test]
 	fn encode_then_decode_modern_login_round_trip() {
 		let mut codex = BcCodex::new(empty_creds());
 		let bc = Bc::new_from_xml(

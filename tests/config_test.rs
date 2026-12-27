@@ -1277,68 +1277,6 @@ fn validate_rejects_nan_pause_timeout() {
 }
 
 #[test]
-fn warn_idle_timeout_below_prune_floor_runs_for_clamped_camera() {
-	use bairelay::config::warn_idle_timeout_below_prune_floor;
-	let mut cfg = Config {
-		stream_prune_grace_secs: 30,
-		cameras: vec![test_helpers::minimal_camera_config("cam-clamp")],
-		..Default::default()
-	};
-	cfg.cameras[0].idle_disconnect_timeout_secs = Some(5.0);
-	warn_idle_timeout_below_prune_floor(&cfg);
-}
-
-#[test]
-fn warn_idle_timeout_below_prune_floor_silent_when_above_prune() {
-	use bairelay::config::warn_idle_timeout_below_prune_floor;
-	let cfg = Config {
-		stream_prune_grace_secs: 30,
-		cameras: vec![test_helpers::minimal_camera_config("cam-ok")],
-		..Default::default()
-	};
-	warn_idle_timeout_below_prune_floor(&cfg);
-}
-
-#[test]
-fn warn_deprecated_pause_fields_exercises_every_compat_field() {
-	use bairelay::config::warn_deprecated_pause_fields;
-	let mut cfg = Config {
-		cameras: vec![test_helpers::minimal_camera_config("cam1")],
-		..Default::default()
-	};
-	let p = &mut cfg.cameras[0].pause;
-	p.on_motion = Some(true);
-	p.on_client = Some(true);
-	p.on_disconnect = Some(false);
-	p.motion_timeout = Some(2.5);
-	p.mode = Some("still".into());
-	p.timeout = Some(45.0);
-	warn_deprecated_pause_fields(&cfg);
-}
-
-#[test]
-fn warn_deprecated_pause_fields_flags_shadowed_timeout() {
-	use bairelay::config::warn_deprecated_pause_fields;
-	let mut cfg = Config {
-		cameras: vec![test_helpers::minimal_camera_config("cam1")],
-		..Default::default()
-	};
-	cfg.cameras[0].idle_disconnect_timeout_secs = Some(60.0);
-	cfg.cameras[0].pause.timeout = Some(10.0);
-	warn_deprecated_pause_fields(&cfg);
-}
-
-#[test]
-fn warn_deprecated_pause_fields_noop_when_clean() {
-	use bairelay::config::warn_deprecated_pause_fields;
-	let cfg = Config {
-		cameras: vec![test_helpers::minimal_camera_config("cam1")],
-		..Default::default()
-	};
-	warn_deprecated_pause_fields(&cfg);
-}
-
-#[test]
 fn placement_scan_flags_certificate_inside_mqtt_section() {
 	let toml_str = r#"
 		[mqtt]
@@ -1625,40 +1563,6 @@ fn neolink_per_camera_mqtt_discovery_parses_as_optional() {
 }
 
 #[test]
-fn warn_neolink_compat_fields_runs_for_every_field() {
-	use bairelay::config::warn_neolink_compat_fields;
-	let mut cfg = Config {
-		tokio_console: Some(true),
-		cameras: vec![test_helpers::minimal_camera_config("cam1")],
-		..Default::default()
-	};
-	let cam = &mut cfg.cameras[0];
-	cam.print_format = Some("human".into());
-	cam.update_time = Some(true);
-	cam.buffer_duration = Some(3000);
-	cam.use_splash = Some(true);
-	cam.splash_pattern = Some("snow".into());
-	cam.max_discovery_retries = Some(10);
-	cam.push_notifications = Some(false);
-	cam.strict = Some(true);
-	cam.mqtt.discovery = Some(bairelay::config::MqttDiscoveryConfig {
-		topic: "homeassistant".into(),
-		features: Default::default(),
-	});
-	warn_neolink_compat_fields(&cfg);
-}
-
-#[test]
-fn warn_neolink_compat_fields_noop_when_clean() {
-	use bairelay::config::warn_neolink_compat_fields;
-	let cfg = Config {
-		cameras: vec![test_helpers::minimal_camera_config("cam1")],
-		..Default::default()
-	};
-	warn_neolink_compat_fields(&cfg);
-}
-
-#[test]
 fn camera_debug_knob_parses_and_defaults_off() {
 	let toml_str = r#"
 		[[cameras]]
@@ -1680,22 +1584,6 @@ fn camera_debug_knob_parses_and_defaults_off() {
 	"#;
 	let cfg = parse_config(clean).expect("parses");
 	assert_eq!(cfg.cameras[0].debug, None);
-}
-
-#[test]
-fn warn_wire_debug_enabled_covers_set_and_unset() {
-	use bairelay::config::warn_wire_debug_enabled;
-	let mut cfg = Config {
-		cameras: vec![
-			test_helpers::minimal_camera_config("cam1"),
-			test_helpers::minimal_camera_config("cam2"),
-			test_helpers::minimal_camera_config("cam3"),
-		],
-		..Default::default()
-	};
-	cfg.cameras[0].debug = Some(true); // warns
-	cfg.cameras[1].debug = Some(false); // silent
-	warn_wire_debug_enabled(&cfg);
 }
 
 #[test]

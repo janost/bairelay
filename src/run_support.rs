@@ -872,12 +872,4 @@ cameras = []
 		assert!(s.contains("\"ok\":true"));
 		assert!(s.contains("\"cameras\":0"));
 	}
-
-	#[tokio::test]
-	async fn spawn_shutdown_cancel_returns_handle() {
-		let tok = CancellationToken::new();
-		let handle = spawn_shutdown_cancel(tok.clone());
-		handle.abort();
-		let _ = handle.await;
-	}
 }

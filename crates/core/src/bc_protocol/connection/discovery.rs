@@ -1841,13 +1841,6 @@ mod internal_tests {
 	}
 
 	#[test]
-	fn generate_cid_varies() {
-		let a = generate_cid();
-		let b = generate_cid();
-		let _ = (a, b);
-	}
-
-	#[test]
 	fn get_broadcasts_returns_at_least_global_broadcast() {
 		let addrs = get_broadcasts(&[2015, 2018]).expect("broadcasts");
 		let global_2015 = SocketAddr::new(Ipv4Addr::BROADCAST.into(), 2015);

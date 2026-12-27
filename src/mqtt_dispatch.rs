@@ -475,12 +475,13 @@ mod tests {
 	#[tokio::test]
 	async fn dispatch_unknown_camera_returns_early() {
 		let cameras = test_cameras("cam-known");
-		let mqtt = SharedMqttClient::for_test_stub("dispatch-unknown");
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let cmd = ControlCommand::Floodlight {
 			camera: "cam-missing".to_string(),
 			state: true,
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		assert_eq!(mock.count(), 0);
 	}
 
 	#[tokio::test]

@@ -1,6 +1,6 @@
-//! An MQTT client that records its publishes. Its event loop is leaked, so it never connects.
+//! An MQTT client that records its publishes and subscribes. Its event loop is leaked, so it never connects.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rumqttc::{AsyncClient, MqttOptions};
 
@@ -12,7 +12,7 @@ pub struct MockHandle {
 }
 
 fn capture_lock(buf: &CaptureSink) -> std::sync::MutexGuard<'_, Vec<crate::client::CaptureRow>> {
-	buf.lock().unwrap_or_else(|p| p.into_inner())
+	buf.published.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl MockHandle {
@@ -38,10 +38,18 @@ impl MockHandle {
 	pub fn count(&self) -> usize {
 		capture_lock(&self.buf).len()
 	}
+
+	pub fn subscribed(&self) -> Vec<String> {
+		self.buf
+			.subscribed
+			.lock()
+			.unwrap_or_else(|p| p.into_inner())
+			.clone()
+	}
 }
 
 pub fn mock_client() -> (SharedMqttClient, MockHandle) {
-	let buf = Arc::new(Mutex::new(Vec::new()));
+	let buf = CaptureSink::default();
 	let (client, event_loop) =
 		AsyncClient::new(MqttOptions::new("mock-client", "127.0.0.1", 1883), 1024);
 	Box::leak(Box::new(event_loop));

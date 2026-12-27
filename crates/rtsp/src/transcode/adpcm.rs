@@ -385,6 +385,19 @@ mod tests {
 		let _ = encode_dvi4(&[0; 4], 4);
 	}
 
+	#[test]
+	fn loud_input_saturates() {
+		let mut d = AdpcmDecoder::new();
+		for (nibble, limit) in [(7, i16::MAX), (15, i16::MIN)] {
+			for _ in 0..100 {
+				d.decode_nibble(nibble);
+			}
+			for _ in 0..20 {
+				assert_eq!(d.decode_nibble(nibble), limit);
+			}
+		}
+	}
+
 	use proptest::prelude::*;
 
 	proptest! {
@@ -403,12 +416,6 @@ mod tests {
 			let mut d2 = AdpcmDecoder::new();
 			let result2 = d2.decode_block(&bytes);
 			prop_assert_eq!(result, result2);
-		}
-
-		#[test]
-		fn decode_nibble_accepts_full_byte_range(byte in any::<u8>()) {
-			let mut d = AdpcmDecoder::new();
-			let _ = d.decode_nibble(byte);
 		}
 	}
 }

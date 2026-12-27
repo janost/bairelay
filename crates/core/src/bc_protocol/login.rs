@@ -547,15 +547,6 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
-	#[test]
-	fn max_encryption_enum_derives_debug_and_clone() {
-		let a = MaxEncryption::None;
-		let _ = format!("{:?}", a);
-		let _b = a;
-		let _ = format!("{:?}", MaxEncryption::BcEncrypt);
-		let _ = format!("{:?}", MaxEncryption::Aes);
-	}
-
 	fn encryption_reply(nonce: &str) -> BcXml {
 		BcXml {
 			encryption: Some(Encryption {

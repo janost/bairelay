@@ -1547,6 +1547,68 @@ mod tests {
 		assert!(logs.text().is_empty());
 	}
 
+	#[test]
+	fn neolink_fields_parse_and_warn() {
+		for (root, camera, names) in [
+			("", "", ""),
+			("tokio_console = true", "", "tokio_console"),
+			("", "print_format = 'human'", "print_format"),
+			("", "print = 'human'", "print_format"),
+			("", "update_time = true", "update_time"),
+			("", "time = true", "update_time"),
+			("", "buffer_duration = 5000", "buffer_duration"),
+			("", "duration = 5000", "buffer_duration"),
+			("", "buffer = 5000", "buffer_duration"),
+			("", "use_splash = true", "use_splash"),
+			("", "splash = true", "use_splash"),
+			("", "splash_pattern = 'snow'", "splash_pattern"),
+			("", "pattern = 'snow'", "splash_pattern"),
+			("", "max_discovery_retries = 5", "max_discovery_retries"),
+			("", "retries = 5", "max_discovery_retries"),
+			("", "max_retries = 5", "max_discovery_retries"),
+			("", "push_notifications = true", "push_notifications"),
+			("", "push = true", "push_notifications"),
+			("", "push_noti = true", "push_notifications"),
+			("", "strict = true", "strict"),
+			("", "mqtt.discovery.topic = 'ha'", "[mqtt.discovery]"),
+			("", "pause.on_motion = true", "on_motion"),
+			("", "pause.on_client = true", "on_client"),
+			("", "pause.on_disconnect = true", "on_disconnect"),
+			("", "pause.motion_timeout = 2.5", "motion_timeout"),
+			("", "pause.mode = 'still'", "mode is deprecated"),
+			("", "pause.timeout = 45.0", "timeout is deprecated"),
+			(
+				"",
+				"idle_disconnect_timeout_secs = 60\npause.timeout = 45.0",
+				"overridden by idle_disconnect_timeout_secs",
+			),
+			(
+				"",
+				"idle_disconnect_timeout_secs = 5",
+				"stream_prune_grace_secs",
+			),
+			("", "debug = true", "debug"),
+			("", "debug = false", ""),
+		] {
+			let cfg = parse_config(&format!(
+				"{root}\n[[cameras]]\nname = 'cam1'\nusername = 'admin'\n{camera}"
+			))
+			.expect(camera);
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			warn_deprecated_pause_fields(&cfg);
+			warn_neolink_compat_fields(&cfg);
+			warn_wire_debug_enabled(&cfg);
+			warn_idle_timeout_below_prune_floor(&cfg);
+			let out = logs.text();
+			assert_eq!(
+				out.matches("WARN").count(),
+				usize::from(!names.is_empty()),
+				"{root}{camera}: {out}"
+			);
+			assert!(out.contains(names), "{root}{camera}: {out}");
+		}
+	}
+
 	fn now_s() -> i64 {
 		std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)

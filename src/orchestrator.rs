@@ -296,6 +296,9 @@ mod tests {
 			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 			cancel.cancel();
 		};
-		tokio::join!(cancel_fut, run_fut);
+		let both = async { tokio::join!(cancel_fut, run_fut) };
+		tokio::time::timeout(std::time::Duration::from_secs(10), both)
+			.await
+			.expect("run() returns after the cancel");
 	}
 }

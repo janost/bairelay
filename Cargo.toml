@@ -29,6 +29,7 @@ exclude = [
 	"/tests/ha-token",
 	"/tests/logs/",
 	"/tests/scripts/",
+	"/tests/tree_rules.rs",
 ]
 
 [workspace]
@@ -132,6 +133,7 @@ strip = "symbols"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+regex = "1"
 tempfile = "3"
 rcgen = "0.14"
 

@@ -526,13 +526,6 @@ mod tests {
 		assert!(log, "reset must clear the suppression cache");
 	}
 
-	#[tokio::test]
-	async fn handle_connack_with_empty_cameras_is_noop() {
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		handle_connack(&cameras, &mqtt, "bairelay").await;
-	}
-
 	use crate::config::{Config, MqttServerConfig, UserConfig};
 
 	#[test]
@@ -682,9 +675,10 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn handle_connack_sends_the_connection_of_each_camera() {
+	async fn handle_connack_sends_the_connection_of_each_camera_and_subscribes() {
 		use crate::camera::CameraState;
 		use crate::config::test_helpers::minimal_camera_config;
+		use std::collections::HashSet;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let rows = [
@@ -712,40 +706,15 @@ mod tests {
 		});
 		want.sort();
 		assert_eq!(published, want);
-	}
 
-	#[tokio::test]
-	async fn handle_connack_subscribes_to_the_bridge_status() {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-		let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let config = bairelay_mqtt::MqttConfig {
-			broker_addr: "127.0.0.1".into(),
-			port: broker.local_addr().unwrap().port(),
-			credentials: None,
-			ca: None,
-			client_auth: None,
-		};
-		let (mqtt, mut event_loop) = bairelay_mqtt::connect(&config, "test", "bairelay").unwrap();
-		let poller = tokio::spawn(async move {
-			loop {
-				let _ = event_loop.poll().await;
-			}
-		});
-		let (mut sock, _) = broker.accept().await.unwrap();
-		sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
-		handle_connack(&HashMap::new(), &mqtt, "bairelay").await;
-
-		// Only a SUBSCRIBE has the requested QoS after the topic.
-		let want = b"\x00\x0fbairelay/status\x01";
-		let mut sent = Vec::new();
-		tokio::time::timeout(Duration::from_secs(5), async {
-			while !sent.windows(want.len()).any(|w| w == want) {
-				assert_ne!(sock.read_buf(&mut sent).await.unwrap(), 0);
-			}
-		})
-		.await
-		.expect("SUBSCRIBE to the bridge status");
-		poller.abort();
+		let topics = rows
+			.iter()
+			.flat_map(|(name, ..)| topics::subscribe_topics("bairelay", name))
+			.chain(["bairelay/status".to_string()]);
+		assert_eq!(
+			HashSet::from_iter(mock.subscribed()),
+			topics.collect::<HashSet<_>>()
+		);
 	}
 
 	type Polls = Arc<std::sync::atomic::AtomicUsize>;
