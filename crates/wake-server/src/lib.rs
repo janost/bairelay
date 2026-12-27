@@ -26,9 +26,6 @@ pub enum WakeServerError {
 	#[error("BcUdp framing error: {0}")]
 	Frame(#[from] bairelay_neolink_core::Error),
 
-	#[error("BcUdp XML error: {0}")]
-	Xml(#[from] quick_xml::de::DeError),
-
 	#[error("invalid wake-server config: {0}")]
 	Config(String),
 

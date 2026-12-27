@@ -148,7 +148,7 @@ impl StreamProvider for FakeStreamProvider {
 			.ok_or(StreamError::UnknownCamera)?;
 
 		let bytes = read_bounded(&path, MAX_FIXTURE_BYTES)
-			.map_err(|e| StreamError::Internal(format!("fixture read: {e}")))?;
+			.map_err(|e| StreamError::Unavailable(format!("fixture read: {e}")))?;
 
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {

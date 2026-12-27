@@ -222,7 +222,7 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 
 Use `BcCamera::get_linktype()`, as neolink does. Some cameras return `UnintelligibleReply` for link-type queries: treat that as success (camera is alive but doesn't support the query), not failure.
 
-Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `ConnectionShutdown`, `TimeoutDisconnected`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
+Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `ConnectionShutdown`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
 
 Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `KEEPALIVE_MAX_FAILURES = 5` constants in `src/camera.rs`. Two decision-table helpers are exported for testing under a paused virtual clock:
 

@@ -359,7 +359,6 @@ version = "1.1.2"
 dependencies = [
  "bairelay-neolink-core",
  "bytes",
- "quick-xml",
  "rand",
  "serde",
  "thiserror",

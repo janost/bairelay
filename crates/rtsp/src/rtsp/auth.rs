@@ -8,8 +8,6 @@ use crate::url::{split_track, uri_path};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
-	#[error("missing Authorization header")]
-	Missing,
 	#[error("malformed Authorization header")]
 	Malformed,
 	#[error("unknown auth scheme")]

@@ -1,4 +1,4 @@
-use super::errors::{ConfigError, InterruptedError, UsageError};
+use super::errors::{InterruptedError, UsageError};
 use bairelay_neolink_core::bc_protocol::Error as CoreError;
 
 pub const EXIT_OK: i32 = 0;
@@ -18,9 +18,6 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 		}
 		if cause.is::<UsageError>() {
 			return EXIT_USAGE;
-		}
-		if cause.is::<ConfigError>() {
-			return EXIT_CONFIG;
 		}
 		if let Some(e) = cause.downcast_ref::<crate::run_support::LoadError>() {
 			return e.exit_code();
@@ -44,12 +41,10 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::CloudRateLimited(_)
 		| CoreError::DiscoveryTimeout
 		| CoreError::DiscoveryIgnored
-		| CoreError::NoDmap
 		| CoreError::NoDev
 		| CoreError::RegisterError
 		| CoreError::DroppedConnection
 		| CoreError::DroppedConnectionTry(_)
-		| CoreError::BroadcastDroppedConnectionTry(_)
 		| CoreError::ConnectionShutdown
 		| CoreError::ConnectionUnavailable
 		| CoreError::CannotInitCamera
@@ -58,8 +53,6 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::AddrResolutionError
 		| CoreError::AddrParseError(_)
 		| CoreError::Timeout(_)
-		| CoreError::TimeoutError(_)
-		| CoreError::TimeoutDisconnected
 		| CoreError::BcUdpTimeout
 		| CoreError::BcUdpReconnectTimeout
 		| CoreError::BcUdpDropReceiver(_)
@@ -75,12 +68,6 @@ fn classify_core(err: &CoreError) -> i32 {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc_protocol::Error as CoreError;
-
-	#[test]
-	fn classify_config_error() {
-		let e: anyhow::Error = ConfigError::new("camera not found").into();
-		assert_eq!(classify(&e), EXIT_CONFIG);
-	}
 
 	#[test]
 	fn classify_usage_error() {
@@ -125,7 +112,11 @@ mod tests {
 
 	#[test]
 	fn classify_wrapped_error_walks_chain() {
-		let e: anyhow::Error = anyhow::Error::from(ConfigError::new("missing"))
+		let parse = crate::run_support::LoadError::Parse {
+			path: "config.toml".into(),
+			msg: "missing".into(),
+		};
+		let e = anyhow::Error::from(parse)
 			.context("while loading config")
 			.context("during bairelay startup");
 		assert_eq!(classify(&e), EXIT_CONFIG);

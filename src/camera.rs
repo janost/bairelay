@@ -92,7 +92,6 @@ pub(crate) fn classify_keepalive_tick<T>(
 		Ok(Err(
 			E::DroppedConnection
 			| E::ConnectionShutdown
-			| E::TimeoutDisconnected
 			| E::TokioBcSendError
 			| E::CameraTerminate
 			| E::RelayTerminate,

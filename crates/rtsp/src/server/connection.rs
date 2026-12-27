@@ -480,7 +480,7 @@ fn stream_error_status(
 			tracing::info!(user, camera, "user may not view this camera");
 			StatusCode::Forbidden
 		}
-		StreamError::Unavailable(_) | StreamError::Internal(_) => {
+		StreamError::Unavailable(_) => {
 			tracing::warn!(camera, error = %error, "provider error");
 			StatusCode::ServiceUnavailable
 		}
@@ -937,7 +937,7 @@ mod tests {
 	struct MockProv {
 		unavailable_extern: std::sync::atomic::AtomicBool,
 		deny_access: std::sync::atomic::AtomicBool,
-		internal_error: std::sync::atomic::AtomicBool,
+		unavailable: std::sync::atomic::AtomicBool,
 		known: std::sync::Mutex<Vec<String>>,
 		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
 	}
@@ -959,11 +959,8 @@ mod tests {
 			kind: crate::url::StreamKind,
 			_user: Option<&str>,
 		) -> Result<SubscriptionHandle, StreamError> {
-			if self
-				.internal_error
-				.load(std::sync::atomic::Ordering::SeqCst)
-			{
-				return Err(StreamError::Internal("boom".into()));
+			if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+				return Err(StreamError::Unavailable("boom".into()));
 			}
 			if self.deny_access.load(std::sync::atomic::Ordering::SeqCst) {
 				return Err(StreamError::AccessDenied);
@@ -1552,7 +1549,7 @@ mod tests {
 			let flag = if deny_access {
 				&provider.deny_access
 			} else {
-				&provider.internal_error
+				&provider.unavailable
 			};
 			flag.store(true, std::sync::atomic::Ordering::SeqCst);
 			let (state, mut client) = make_state(provider);
@@ -1761,10 +1758,10 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn setup_provider_internal_error_returns_503() {
+	async fn setup_provider_unavailable_returns_503() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		provider
-			.internal_error
+			.unavailable
 			.store(true, std::sync::atomic::Ordering::SeqCst);
 		let (state, mut client) = make_state(provider);
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";

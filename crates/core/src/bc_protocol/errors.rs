@@ -8,23 +8,7 @@ use thiserror::Error;
 pub enum Error {
 	/// Underlying IO errors
 	#[error(transparent)]
-	Io(#[from] std::sync::Arc<std::io::Error>),
-
-	/// Raised when fails to parse time from the camera
-	#[error("Error in time coversion: {:?}", _0)]
-	TimeRange(#[from] time::error::ComponentRange),
-
-	/// Raised when fails to parse time from the camera
-	#[error("Error in time parsing")]
-	TimeParse,
-
-	/// Raised when fails to parse time from the camera
-	#[error("Error in try from NonZeroInt")]
-	TryFromInt(#[from] std::num::TryFromIntError),
-
-	/// Raised when a time from the camera cannot be converted
-	#[error("Error in time conversion")]
-	TimeTryFrom(#[from] time::error::TryFromParsed),
+	Io(std::sync::Arc<std::io::Error>),
 
 	/// Raised when a Bc reply was not understood
 	#[error("unexpected camera reply: {why}")]
@@ -65,10 +49,6 @@ pub enum Error {
 	#[error("Dropped connection (TryRecv)")]
 	DroppedConnectionTry(#[from] tokio::sync::mpsc::error::TryRecvError),
 
-	/// Raised when a connection is dropped during a TryRecv event
-	#[error("Dropped connection (Broadcast TryRecv)")]
-	BroadcastDroppedConnectionTry(#[from] tokio::sync::broadcast::error::TryRecvError),
-
 	/// Raised when a stream thread has finished
 	#[error("End of Stream")]
 	StreamFinished,
@@ -107,15 +87,7 @@ pub enum Error {
 
 	/// Raised when the TIMEOUT is reach
 	#[error("no answer in time")]
-	Timeout(#[from] std::sync::Arc<tokio::time::error::Elapsed>),
-
-	/// Raised when a timeout fails in a non standard way such as timeout during shutdown
-	#[error("TimeoutError")]
-	TimeoutError(#[from] tokio::time::error::Error),
-
-	/// Raised when connection is dropped because the timeout is reach
-	#[error("Dropped connection (Timeout)")]
-	TimeoutDisconnected,
+	Timeout(#[source] std::sync::Arc<tokio::time::error::Elapsed>),
 
 	/// Raised when a camera cannot be connected to ay any of the given addresses
 	#[error("Cannot contact camera at given address")]
@@ -185,22 +157,9 @@ pub enum Error {
 	#[error("Dropped Subscriber")]
 	DroppedSubscriber,
 
-	/// Raised when a unknown connection ID attempts to connect with us over UDP
-	#[error("Connection with unknown connectionID: {0:?}")]
-	UnknownConnectionId(i32),
-
-	/// Raised when a unknown SocketAddr attempts to connect with us over UDP
-	#[error("Connection from unknown source: {0:?}")]
-	UnknownSource(std::net::SocketAddr),
-
 	/// Raised when the IP/Hostname cannot be understood
 	#[error("Could not parse as IP")]
 	AddrParseError(#[from] std::net::AddrParseError),
-
-	/// Raised when a relay connection is not possible
-	/// usually happens if the camera has not contacted reolink yet
-	#[error("Cannot perform relay connection with this camera")]
-	NoDmap,
 
 	/// Raised when a dev connection is not possible
 	/// usually happens if the camera has not contacted reolink yet
@@ -240,7 +199,7 @@ pub enum Error {
 
 	/// Raised when a thread panics
 	#[error("Thread panicked")]
-	JoinError(#[from] std::sync::Arc<tokio::task::JoinError>),
+	JoinError(#[source] std::sync::Arc<tokio::task::JoinError>),
 
 	/// A generic catch all error
 	#[error("Other error: {0}")]
@@ -389,7 +348,6 @@ mod tests {
 
 	#[test]
 	fn display_simple_variants() {
-		assert_eq!(format!("{}", Error::TimeParse), "Error in time parsing");
 		assert_eq!(
 			format!("{}", Error::CameraLoginFail),
 			"Camera responded with Err during login"
@@ -422,10 +380,6 @@ mod tests {
 		);
 		assert_eq!(format!("{}", Error::TokioBcSendError), "Send Error");
 		assert_eq!(
-			format!("{}", Error::TimeoutDisconnected),
-			"Dropped connection (Timeout)"
-		);
-		assert_eq!(
 			format!("{}", Error::CannotInitCamera),
 			"Cannot contact camera at given address"
 		);
@@ -456,10 +410,6 @@ mod tests {
 		assert_eq!(
 			format!("{}", Error::DroppedSubscriber),
 			"Dropped Subscriber"
-		);
-		assert_eq!(
-			format!("{}", Error::NoDmap),
-			"Cannot perform relay connection with this camera"
 		);
 		assert_eq!(
 			format!("{}", Error::NoDev),
@@ -502,15 +452,6 @@ mod tests {
 			"Unknown encryption: ab"
 		);
 		assert_eq!(
-			format!("{}", Error::UnknownConnectionId(-5)),
-			"Connection with unknown connectionID: -5"
-		);
-		let addr: std::net::SocketAddr = "192.168.1.1:9000".parse().unwrap();
-		assert_eq!(
-			format!("{}", Error::UnknownSource(addr)),
-			format!("Connection from unknown source: {:?}", addr)
-		);
-		assert_eq!(
 			format!("{}", Error::NomIncomplete(16)),
 			"Nom Parsing incomplete: 16"
 		);
@@ -541,10 +482,6 @@ mod tests {
 		let io_err: Error = io.into();
 		assert_eq!(format!("{}", io_err), "bad");
 
-		let int_err: std::num::TryFromIntError = u8::try_from(-1_i32).unwrap_err();
-		let err: Error = int_err.into();
-		assert_eq!(format!("{}", err), "Error in try from NonZeroInt");
-
 		let err: Error = cookie_factory::GenError::BufferTooSmall(1).into();
 		assert_eq!(
 			format!("{}", err),
@@ -555,9 +492,6 @@ mod tests {
 		rx.close();
 		let send_err_result: Error = tokio::sync::mpsc::error::TryRecvError::Disconnected.into();
 		assert!(format!("{}", send_err_result).starts_with("Dropped connection"));
-
-		let bcast_err: Error = tokio::sync::broadcast::error::TryRecvError::Empty.into();
-		assert!(format!("{}", bcast_err).starts_with("Dropped connection"));
 
 		let parse_err: Result<std::net::IpAddr, _> = "not-an-ip".parse();
 		let addr_err: Error = parse_err.unwrap_err().into();
