@@ -51,12 +51,9 @@ impl H264NalType {
 		b & 0x1F
 	}
 
-	pub const NON_IDR_SLICE: u8 = 1;
 	pub const IDR_SLICE: u8 = 5;
-	pub const SEI: u8 = 6;
 	pub const SPS: u8 = 7;
 	pub const PPS: u8 = 8;
-	pub const AUD: u8 = 9;
 }
 
 pub struct H265NalType;
@@ -69,7 +66,6 @@ impl H265NalType {
 	pub const VPS: u8 = 32;
 	pub const SPS: u8 = 33;
 	pub const PPS: u8 = 34;
-	pub const AUD: u8 = 35;
 	pub const BLA_W_LP: u8 = 16;
 	pub const IDR_W_RADL: u8 = 19;
 	pub const IDR_N_LP: u8 = 20;
@@ -131,39 +127,6 @@ pub fn is_decodable_nal(nal: &[u8], codec: VideoCodec) -> bool {
 	}
 }
 
-/// Guesses from the header bytes and falls back to H.264.
-pub fn detect_codec(nal: &[u8]) -> Option<VideoCodec> {
-	if nal.is_empty() {
-		return None;
-	}
-	let byte0 = nal[0];
-	// forbidden_zero_bit, the same in both codecs.
-	if byte0 & 0x80 != 0 {
-		return None;
-	}
-	let h264_type = H264NalType::from_header_byte(byte0);
-	let h265_type = H265NalType::from_header_byte(byte0);
-
-	if matches!(h264_type, 7 | 8) && h265_type < 32 {
-		return Some(VideoCodec::H264);
-	}
-	// Non-VCL types. H.265 stores the temporal id plus one, so the field is never 0 there; that tells
-	// them from H.264 slices such as 0x41.
-	if matches!(h265_type, 32..=40) && nal.len() >= 2 && (nal[1] & 0x07) >= 1 {
-		return Some(VideoCodec::H265);
-	}
-	if h264_type == 5 && !(19..=21).contains(&h265_type) {
-		return Some(VideoCodec::H264);
-	}
-	if (19..=21).contains(&h265_type) && nal.len() >= 2 {
-		let tid_plus1 = nal[1] & 0x07;
-		if tid_plus1 >= 1 {
-			return Some(VideoCodec::H265);
-		}
-	}
-	Some(VideoCodec::H264)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -194,31 +157,6 @@ mod tests {
 		assert_eq!(split_annex_b(&at_limit).unwrap().len(), 1024);
 		for too_many in [1025, 1026, 100_000] {
 			assert_eq!(split_annex_b(&nal.repeat(too_many)), None, "{too_many}");
-		}
-	}
-
-	#[test]
-	fn detect_codec_table() {
-		use VideoCodec::{H264, H265};
-		for (case, nal, codec) in [
-			("empty", &[][..], None),
-			("forbidden_zero_bit", &[0x80, 0x00], None),
-			("forbidden_zero_bit, 1 byte", &[0xFF], None),
-			("H.264 SPS", &[0x67, 0x42, 0x00, 0x1f], Some(H264)),
-			("H.264 SPS, low nal_ref_idc", &[0x07, 0x00], Some(H264)),
-			("H.264 PPS, low nal_ref_idc", &[0x08, 0x00], Some(H264)),
-			("H.264 IDR", &[0x65, 0x00], Some(H264)),
-			// Reads as type 32 (VPS) in H.265; only the second byte tells them apart.
-			("H.264 slice", &[0x41, 0x98, 0x00, 0x00], Some(H264)),
-			("H.265 VPS without its second byte", &[0x40], Some(H264)),
-			("ambiguous", &[0x01, 0x00], Some(H264)),
-			("H.265 VPS", &[0x40, 0x01, 0x0c, 0x01], Some(H265)),
-			("H.265 IDR", &[0x26, 0x01], Some(H265)),
-			// An SEI in H.264.
-			("H.265 AUD", &[0x46, 0x01], Some(H265)),
-			("H.265 prefix SEI", &[0x4E, 0x01], Some(H265)),
-		] {
-			assert_eq!(detect_codec(nal), codec, "{case}");
 		}
 	}
 

@@ -1640,11 +1640,7 @@ fn handle_aac(
 	}
 
 	let frame = Frame::Audio {
-		payload: AudioPayload::Aac {
-			au_data,
-			sample_rate: header.sample_rate,
-			channels: header.channels,
-		},
+		payload: AudioPayload::Aac { au_data },
 		pts,
 	};
 
@@ -1813,8 +1809,6 @@ mod tests {
 					frame: Frame::Audio {
 						payload: AudioPayload::Aac {
 							au_data: bytes::Bytes::new(),
-							sample_rate: 16_000,
-							channels: 1,
 						},
 						pts: i.wrapping_mul(1024),
 					},
@@ -2623,17 +2617,9 @@ mod tests {
 
 		match rx.try_recv().expect("audio frame broadcast") {
 			Frame::Audio {
-				payload: AudioPayload::Aac {
-					au_data,
-					sample_rate,
-					channels,
-				},
+				payload: AudioPayload::Aac { au_data },
 				..
-			} => {
-				assert_eq!(au_data.len(), 9);
-				assert_eq!(sample_rate, 16_000);
-				assert_eq!(channels, 1);
-			}
+			} => assert_eq!(au_data.len(), 9),
 			other => panic!("expected AAC audio frame, got {other:?}"),
 		}
 

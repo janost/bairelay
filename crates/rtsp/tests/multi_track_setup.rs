@@ -229,8 +229,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	let audio = Frame::Audio {
 		payload: AudioPayload::Aac {
 			au_data: Bytes::from_static(&[0xAA; 20]),
-			sample_rate: 16000,
-			channels: 1,
 		},
 		pts: 16000,
 	};
@@ -373,8 +371,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 	let audio = Frame::Audio {
 		payload: AudioPayload::Aac {
 			au_data: Bytes::from_static(&[0xAA; 20]),
-			sample_rate: 16000,
-			channels: 1,
 		},
 		pts: 16000,
 	};

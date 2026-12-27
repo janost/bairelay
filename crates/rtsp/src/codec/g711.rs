@@ -1,6 +1,4 @@
 pub const G711_PAYLOAD_TYPE: u8 = 0;
-pub const G711_CLOCK_HZ: u32 = 8_000;
-pub const G711_SAMPLES_PER_FRAME: usize = 160; // 20 ms at 8 kHz
 
 const BIAS: i16 = 0x84;
 const CLIP: i16 = 32635;
@@ -31,48 +29,24 @@ fn log2_exp(biased: u16) -> u8 {
 	exp
 }
 
-pub fn decode_sample(ulaw: u8) -> i16 {
-	let u = !ulaw;
-	let sign = u & 0x80;
-	let exponent = (u >> 4) & 0x07;
-	let mantissa = u & 0x0F;
-	let magnitude =
-		((mantissa as i32) << (exponent + 3)) + (BIAS as i32) * (1 << exponent) - BIAS as i32;
-	let s = magnitude.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-	if sign != 0 { -s } else { s }
-}
-
 pub fn encode(pcm: &[i16]) -> Vec<u8> {
-	let mut out = Vec::with_capacity(pcm.len());
-	encode_into(pcm, &mut out);
-	out
-}
-
-/// Appends to `out`, so that a loop can reuse one buffer.
-pub fn encode_into(pcm: &[i16], out: &mut Vec<u8>) {
-	out.reserve(pcm.len());
-	for &s in pcm {
-		out.push(encode_sample(s));
-	}
-}
-
-pub fn decode(ulaw: &[u8]) -> Vec<i16> {
-	let mut out = Vec::with_capacity(ulaw.len());
-	decode_into(ulaw, &mut out);
-	out
-}
-
-/// Appends to `out`.
-pub fn decode_into(ulaw: &[u8], out: &mut Vec<i16>) {
-	out.reserve(ulaw.len());
-	for &b in ulaw {
-		out.push(decode_sample(b));
-	}
+	pcm.iter().map(|&s| encode_sample(s)).collect()
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn decode_sample(ulaw: u8) -> i16 {
+		let u = !ulaw;
+		let sign = u & 0x80;
+		let exponent = (u >> 4) & 0x07;
+		let mantissa = u & 0x0F;
+		let magnitude =
+			((mantissa as i32) << (exponent + 3)) + (BIAS as i32) * (1 << exponent) - BIAS as i32;
+		let s = magnitude.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+		if sign != 0 { -s } else { s }
+	}
 
 	#[test]
 	fn full_scale_round_trips() {
@@ -85,26 +59,6 @@ mod tests {
 	#[test]
 	fn known_ulaw_zero_is_0xff() {
 		assert_eq!(encode_sample(0), 0xFF);
-	}
-
-	#[test]
-	fn encode_into_appends_to_existing_buffer() {
-		let mut buf = vec![0xDEu8, 0xAD];
-		encode_into(&[0i16, 1000, -1000], &mut buf);
-		assert_eq!(buf.len(), 2 + 3);
-		assert_eq!(buf[0], 0xDE);
-		assert_eq!(buf[1], 0xAD);
-		assert_eq!(buf[2..], encode(&[0i16, 1000, -1000])[..]);
-	}
-
-	#[test]
-	fn decode_into_appends_to_existing_buffer() {
-		let mut buf = vec![123i16, -456];
-		decode_into(&[0xFF, 0x80], &mut buf);
-		assert_eq!(buf.len(), 2 + 2);
-		assert_eq!(buf[0], 123);
-		assert_eq!(buf[1], -456);
-		assert_eq!(buf[2..], decode(&[0xFF, 0x80])[..]);
 	}
 
 	#[test]

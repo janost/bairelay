@@ -224,11 +224,6 @@ fn try_consume_request(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, String> {
 		let end = pos + 4;
 		let headers = &buf[..end];
 		let body_len = parse_content_length(headers).unwrap_or(0);
-		if body_len > MAX_REQUEST_BYTES {
-			return Err(format!(
-				"Content-Length {body_len} exceeds maximum {MAX_REQUEST_BYTES}"
-			));
-		}
 		let total = end
 			.checked_add(body_len)
 			.ok_or_else(|| "request size overflows usize".to_string())?;

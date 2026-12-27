@@ -65,9 +65,7 @@ pub struct ParsedRequest {
 	/// Without the `;timeout=N` suffix.
 	pub session: Option<String>,
 	pub authorization: Option<String>,
-	pub user_agent: Option<String>,
 	pub transport: Option<String>,
-	pub range: Option<String>,
 	pub has_body: bool,
 }
 
@@ -110,9 +108,7 @@ pub fn parse_request(buf: &[u8]) -> Result<ParsedRequest, MessageError> {
 		session: header_str("Session")
 			.map(|s| s.split(';').next().unwrap_or(&s).trim().to_string()),
 		authorization: header_str("Authorization"),
-		user_agent: header_str("User-Agent"),
 		transport: header_str("Transport"),
-		range: header_str("Range"),
 		has_body: !req.body().is_empty(),
 	})
 }

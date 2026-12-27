@@ -26,17 +26,6 @@ impl AdpcmDecoder {
 
 	/// One sample from the header, then two per byte.
 	pub fn decode_block(&mut self, block: &[u8]) -> Result<Vec<i16>, AdpcmError> {
-		let mut out = Vec::new();
-		self.decode_block_into(block, &mut out)?;
-		Ok(out)
-	}
-
-	/// Replaces the content of `out`, or leaves it untouched on an error.
-	pub fn decode_block_into(
-		&mut self,
-		block: &[u8],
-		out: &mut Vec<i16>,
-	) -> Result<(), AdpcmError> {
 		// A header alone would give one useless sample.
 		if block.len() < 5 {
 			return Err(AdpcmError::TooShort);
@@ -48,8 +37,7 @@ impl AdpcmDecoder {
 		}
 
 		let data = &block[4..];
-		out.clear();
-		out.reserve(1 + data.len() * 2);
+		let mut out = Vec::with_capacity(1 + data.len() * 2);
 		out.push(self.predictor as i16);
 
 		for &byte in data {
@@ -58,7 +46,7 @@ impl AdpcmDecoder {
 			out.push(self.decode_nibble(high));
 			out.push(self.decode_nibble(low));
 		}
-		Ok(())
+		Ok(out)
 	}
 
 	pub fn decode_nibble(&mut self, nibble: u8) -> i16 {
@@ -165,7 +153,7 @@ pub fn encode_dvi4(pcm: &[i16], block_align: usize) -> Vec<u8> {
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum AdpcmError {
 	/// No data behind the 4-byte header.
-	#[error("block too short: must be at least 4 header bytes")]
+	#[error("block too short: need more than the 4-byte header")]
 	TooShort,
 	#[error("invalid step index {0}; must be 0..=88")]
 	InvalidStepIndex(u8),
@@ -206,20 +194,6 @@ mod tests {
 		let last = *d.decode_block(block).unwrap().last().unwrap();
 		assert_eq!(last, i16::from_le_bytes([next[0], next[1]]));
 		assert_eq!(d.step_index, i32::from(next[2]));
-	}
-
-	#[test]
-	fn decode_block_into_reuses_buffer_and_clears_old_data() {
-		let block = &[0x10, 0x00, 5, 0, 0x44, 0x04];
-		let mut buf = vec![999i16, 999, 999, 999, 999];
-		let mut d = AdpcmDecoder::new();
-		d.decode_block_into(block, &mut buf).unwrap();
-		assert_eq!(buf[0], 16);
-		assert_eq!(buf.len(), 5);
-		let block2 = &[0x20, 0x00, 7, 0, 0x00];
-		d.decode_block_into(block2, &mut buf).unwrap();
-		assert_eq!(buf[0], 32);
-		assert_eq!(buf.len(), 3);
 	}
 
 	fn sine(n: usize, freq: f64, rate: f64, amp: f64) -> Vec<i16> {
