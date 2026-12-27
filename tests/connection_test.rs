@@ -4,72 +4,47 @@ use std::time::Duration;
 async fn republish_cached_status_emits_each_set_field_as_retained() {
 	use bairelay::camera::CameraHandle;
 	use bairelay::config::test_helpers::minimal_camera_config;
+	use bairelay_mqtt::control::IrMode;
+	use bairelay_neolink_core::bc_protocol::AiObject;
 	use tokio_util::sync::CancellationToken;
 
 	let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 	let cancel = CancellationToken::new();
 	let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, Some(mqtt));
+	let cache = cam.status_cache();
+	cache.set_battery_level(73);
+	cache.set_motion(true);
+	cache.set_floodlight(false);
+	cache.set_floodlight_tasks(true);
+	cache.set_pir(false);
+	cache.set_ir(IrMode::Auto);
+	cache.set_led(true);
+	cache.set_ai_objects([AiObject::Vehicle].into_iter().collect());
 
-	cam.status_cache().set_battery_level(73);
-	cam.status_cache().set_motion(true);
-	cam.status_cache().set_floodlight(false);
-	cam.status_cache().set_floodlight_tasks(true);
-	cam.status_cache().set_pir(false);
-	cam.status_cache()
-		.set_ir(bairelay_mqtt::control::IrMode::Auto);
-	cam.status_cache().set_led(true);
-	cam.status_cache().set_ai_objects(
-		[bairelay_neolink_core::bc_protocol::AiObject::Vehicle]
-			.into_iter()
-			.collect(),
-	);
+	cam.republish_cached_status().await.unwrap();
 
-	cam.republish_cached_status()
-		.await
-		.expect("republish must succeed");
-
-	let pubs = mock.published();
-	let saw = |topic: &str, payload: &[u8]| {
-		pubs.iter()
-			.any(|(t, p, r)| t == topic && p == payload && *r)
-	};
-
-	assert!(
-		saw("bairelay/cam1/status/battery_level", b"73"),
-		"battery_level=73 retained must land; got {:?}",
-		mock.published_topics()
-	);
-	assert!(
-		saw("bairelay/cam1/status/motion", b"on"),
-		"motion=on retained must land"
-	);
-	assert!(
-		saw("bairelay/cam1/status/floodlight", br#"{"state":"off"}"#),
-		"floodlight off retained must land"
-	);
-	assert!(
-		saw("bairelay/cam1/status/floodlight_tasks", b"on"),
-		"floodlight_tasks=on retained must land"
-	);
-	assert!(
-		saw("bairelay/cam1/status/pir", b"off"),
-		"pir=off retained must land"
-	);
-	assert!(
-		saw("bairelay/cam1/status/ir", b"auto"),
-		"ir=auto retained must land"
-	);
-	assert!(
-		saw("bairelay/cam1/status/led", b"on"),
-		"led=on retained must land"
-	);
-	for object in ["person", "vehicle", "animal", "face", "package"] {
-		let payload: &[u8] = if object == "vehicle" { b"on" } else { b"off" };
-		assert!(
-			saw(&format!("bairelay/cam1/status/ai/{object}"), payload),
-			"ai/{object} retained must land"
-		);
-	}
+	let mut published = mock.published();
+	published.sort();
+	let want = [
+		("status", "disconnected"),
+		("status/ai/animal", "off"),
+		("status/ai/face", "off"),
+		("status/ai/package", "off"),
+		("status/ai/person", "off"),
+		("status/ai/vehicle", "on"),
+		("status/battery_level", "73"),
+		("status/floodlight", r#"{"state":"off"}"#),
+		("status/floodlight_tasks", "on"),
+		("status/ir", "auto"),
+		("status/led", "on"),
+		("status/motion", "on"),
+		("status/pir", "off"),
+	]
+	.map(|(topic, payload)| {
+		let topic = format!("bairelay/cam1/{topic}");
+		(topic, payload.as_bytes().to_vec(), true)
+	});
+	assert_eq!(published, want);
 }
 
 /// A cached `on` is replayed all the same: it proves that the camera has the object.
