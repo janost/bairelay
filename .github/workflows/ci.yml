@@ -3,13 +3,14 @@ name: CI
 on:
   push:
     branches: [main]
+    # `*` stops at `/`, so the crate in tests/scripts/decode-bc-pcap/ is checked.
     paths-ignore:
       - '**.md'
       - 'docs/**'
       - 'LICENSE'
       - '.gitignore'
       - 'scripts/**'
-      - 'tests/scripts/**'
+      - 'tests/scripts/*'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/PULL_REQUEST_TEMPLATE.md'
   pull_request:
@@ -20,7 +21,7 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - 'scripts/**'
-      - 'tests/scripts/**'
+      - 'tests/scripts/*'
       - '.github/ISSUE_TEMPLATE/**'
       - '.github/PULL_REQUEST_TEMPLATE.md'
 
@@ -32,12 +33,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  # Opt third-party JS actions (codecov-action, taiki-e/install-action,
-  # etc.) onto Node 24 ahead of GitHub's 2026-06-02 default flip. Some
-  # of these actions still bundle Node 20 internally and trip the
-  # runner's deprecation warning until they re-release. Becomes a
-  # no-op once Node 24 is the default.
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   fmt:
@@ -62,7 +57,16 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
+      # Without --all-targets the test-util features are off, as in a release.
+      - run: cargo clippy --locked --lib --bins -- -D warnings
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Crates outside the workspace still compile
+        # With pipefail: a failed `git ls-files` must not pass as "no crates".
+        shell: bash
+        run: |
+          git ls-files '*/Cargo.toml' ':!crates' | while read -r manifest; do
+            cargo check --manifest-path "$manifest" || exit 1
+          done
 
   rustdoc:
     name: rustdoc
@@ -106,11 +110,10 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --all-targets
+      - run: cargo test --locked
 
   coverage:
     name: coverage (tarpaulin)
-    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
