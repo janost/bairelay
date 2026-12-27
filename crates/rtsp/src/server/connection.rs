@@ -899,6 +899,10 @@ mod tests {
 	use crate::rtsp::auth::Nonce;
 	use crate::sdp::{AudioParams, SdpParams, VideoParams};
 	use crate::server::registry::TrackKind;
+	use rtsp_types::headers::{
+		CONTENT_BASE, CONTENT_TYPE, CSEQ, PUBLIC, RTP_INFO, SESSION, TRANSPORT, WWW_AUTHENTICATE,
+	};
+	use rtsp_types::{Data, HeaderName, Message, ParseError, Response};
 	use std::net::Ipv4Addr;
 
 	#[derive(Default)]
@@ -981,16 +985,14 @@ mod tests {
 		}]
 	}
 
-	fn make_state(
-		provider: Arc<dyn crate::provider::StreamProvider>,
-	) -> (ConnectionState, tokio::io::DuplexStream) {
+	fn make_state(provider: Arc<dyn crate::provider::StreamProvider>) -> (ConnectionState, Client) {
 		make_state_with_users(provider, vec![])
 	}
 
 	fn make_state_with_users(
 		provider: Arc<dyn crate::provider::StreamProvider>,
 		users: Vec<UserCred>,
-	) -> (ConnectionState, tokio::io::DuplexStream) {
+	) -> (ConnectionState, Client) {
 		make_state_full(provider, users, false)
 	}
 
@@ -998,7 +1000,7 @@ mod tests {
 		provider: Arc<dyn crate::provider::StreamProvider>,
 		users: Vec<UserCred>,
 		is_tls: bool,
-	) -> (ConnectionState, tokio::io::DuplexStream) {
+	) -> (ConnectionState, Client) {
 		let (client, stream) = tokio::io::duplex(64 * 1024);
 		let server = ServerState {
 			users,
@@ -1014,7 +1016,7 @@ mod tests {
 			writer: Arc::new(Mutex::new(Box::new(stream))),
 			closing: CancellationToken::new(),
 		};
-		(state, client)
+		(state, Client::new(client))
 	}
 
 	fn server_state(
@@ -1031,38 +1033,59 @@ mod tests {
 		}
 	}
 
-	async fn read_response(client: &mut tokio::io::DuplexStream) -> (String, Vec<u8>) {
-		use tokio::io::AsyncReadExt;
-		let mut buf = Vec::new();
-		let mut tmp = [0u8; 4096];
-		loop {
-			let n = client.read(&mut tmp).await.unwrap();
-			if n == 0 {
-				break;
-			}
-			buf.extend_from_slice(&tmp[..n]);
-			if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-				let head = std::str::from_utf8(&buf[..pos + 4]).unwrap().to_string();
-				let mut cl = 0usize;
-				for line in head.split("\r\n") {
-					if let Some((k, v)) = line.split_once(':')
-						&& k.eq_ignore_ascii_case("Content-Length")
-					{
-						cl = v.trim().parse().unwrap_or(0);
-					}
-				}
-				let body_start = pos + 4;
-				while buf.len() < body_start + cl {
-					let n = client.read(&mut tmp).await.unwrap();
-					if n == 0 {
-						break;
-					}
-					buf.extend_from_slice(&tmp[..n]);
-				}
-				return (head, buf[body_start..body_start + cl].to_vec());
+	/// Keeps leftover bytes between calls and sets `$` packets aside.
+	struct Client {
+		stream: tokio::io::DuplexStream,
+		buf: Vec<u8>,
+		packets: Vec<Data<Vec<u8>>>,
+	}
+
+	impl Client {
+		fn new(stream: tokio::io::DuplexStream) -> Self {
+			Self {
+				stream,
+				buf: Vec::new(),
+				packets: Vec::new(),
 			}
 		}
-		panic!("no response");
+
+		async fn reply(&mut self) -> Response<Vec<u8>> {
+			loop {
+				match self.read_message().await {
+					Message::Response(reply) => return reply,
+					Message::Data(packet) => self.packets.push(packet),
+					Message::Request(request) => panic!("the server sent {request:?}"),
+				}
+			}
+		}
+
+		/// Fails if a reply arrives first.
+		async fn packet(&mut self) -> Data<Vec<u8>> {
+			if !self.packets.is_empty() {
+				return self.packets.remove(0);
+			}
+			match self.read_message().await {
+				Message::Data(packet) => packet,
+				other => panic!("expected a $ packet, got {other:?}"),
+			}
+		}
+
+		async fn read_message(&mut self) -> Message<Vec<u8>> {
+			loop {
+				match Message::parse(&self.buf) {
+					Ok((message, len)) => {
+						self.buf.drain(..len);
+						return message;
+					}
+					Err(ParseError::Incomplete(_)) => {}
+					Err(e) => panic!("{e:?}: {:?}", String::from_utf8_lossy(&self.buf)),
+				}
+				let read = self.stream.read_buf(&mut self.buf);
+				let read = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+				let n = read.expect("the server sends nothing").unwrap();
+				assert!(n > 0, "the server closed the connection");
+			}
+		}
 	}
 
 	fn stored_keyframe() -> crate::buffer::VideoBurst {
@@ -1079,8 +1102,13 @@ mod tests {
 		leases.collect::<Vec<_>>().len()
 	}
 
-	fn status_of(head: &str) -> u16 {
-		head.split_whitespace().nth(1).unwrap().parse().unwrap()
+	fn status_of(reply: &Response<Vec<u8>>) -> u16 {
+		reply.status().into()
+	}
+
+	/// Empty when the reply does not have it.
+	fn header<'a>(reply: &'a Response<Vec<u8>>, name: &HeaderName) -> &'a str {
+		reply.header(name).map_or("", |value| value.as_str())
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1091,7 +1119,11 @@ mod tests {
 		for (after_15_s, closes_after) in [("", 15), (options, 30), (client_hello, 0)] {
 			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 			tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-			client.write_all(after_15_s.as_bytes()).await.unwrap();
+			client
+				.stream
+				.write_all(after_15_s.as_bytes())
+				.await
+				.unwrap();
 			let silent_since = tokio::time::Instant::now();
 			tokio::time::timeout(std::time::Duration::from_secs(60), task)
 				.await
@@ -1123,20 +1155,21 @@ mod tests {
 			),
 		] {
 			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
-			let mut rr = ResponseReader::default();
 			client
+				.stream
 				.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
 				.await
 				.unwrap();
-			let sid = session_of(&rr.next(&mut client).await);
+			let sid = session_of(&client.reply().await);
 			let message = message.replace("{sid}", &sid);
 			for _ in 0..times {
 				tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-				let _ = client.write_all(message.as_bytes()).await;
+				let _ = client.stream.write_all(message.as_bytes()).await;
 			}
 			assert_eq!(task.is_finished(), !alive, "{secs} s, {message:?}");
 			if alive {
 				client
+					.stream
 					.write_all(
 						format!(
 							"TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n"
@@ -1145,11 +1178,11 @@ mod tests {
 					)
 					.await
 					.unwrap();
-				let mut head = rr.next(&mut client).await;
-				while !head.contains("CSeq: 3") {
-					head = rr.next(&mut client).await;
+				let mut reply = client.reply().await;
+				while header(&reply, &CSEQ) != "3" {
+					reply = client.reply().await;
 				}
-				assert_eq!(status_of(&head), 200, "{secs} s, {message:?}");
+				assert_eq!(status_of(&reply), 200, "{secs} s, {message:?}");
 			}
 		}
 	}
@@ -1159,17 +1192,18 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		use tokio::time::{Duration, Instant, sleep, timeout};
 		let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
-		let mut rr = ResponseReader::default();
 		let mut session = String::new();
 		let mut rtcp_ports = Vec::new();
 		for track in 0..2 {
 			let setup = format!(
 				"SETUP rtsp://x/cam1/main/trackID={track} RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port=5000-5001\r\n{session}\r\n"
 			);
-			client.write_all(setup.as_bytes()).await.unwrap();
-			let head = rr.next(&mut client).await;
-			session = format!("Session: {}\r\n", session_of(&head));
-			let (_, ports) = head.split_once("server_port=").unwrap();
+			client.stream.write_all(setup.as_bytes()).await.unwrap();
+			let reply = client.reply().await;
+			session = format!("Session: {}\r\n", session_of(&reply));
+			let (_, ports) = header(&reply, &TRANSPORT)
+				.split_once("server_port=")
+				.unwrap();
 			let (_, port) = ports.split(';').next().unwrap().split_once('-').unwrap();
 			rtcp_ports.push(port.parse::<u16>().unwrap());
 		}
@@ -1194,11 +1228,7 @@ mod tests {
 
 	fn spawn_connection(
 		provider: Arc<dyn crate::provider::StreamProvider>,
-	) -> (
-		tokio::io::DuplexStream,
-		CancellationToken,
-		tokio::task::JoinHandle<()>,
-	) {
+	) -> (Client, CancellationToken, tokio::task::JoinHandle<()>) {
 		let lo = Ipv4Addr::LOCALHOST;
 		spawn_connection_with_addrs(provider, lo.into(), (lo, 0).into())
 	}
@@ -1207,11 +1237,7 @@ mod tests {
 		provider: Arc<dyn crate::provider::StreamProvider>,
 		bind_ip: IpAddr,
 		local: SocketAddr,
-	) -> (
-		tokio::io::DuplexStream,
-		CancellationToken,
-		tokio::task::JoinHandle<()>,
-	) {
+	) -> (Client, CancellationToken, tokio::task::JoinHandle<()>) {
 		let (client, stream) = tokio::io::duplex(256 * 1024);
 		let cancel = CancellationToken::new();
 		let task = tokio::spawn(handle_connection(
@@ -1221,7 +1247,7 @@ mod tests {
 			local,
 			cancel.clone(),
 		));
-		(client, cancel, task)
+		(Client::new(client), cancel, task)
 	}
 
 	#[tokio::test]
@@ -1234,13 +1260,13 @@ mod tests {
 				"[::ffff:127.0.0.1]:554".parse().unwrap(),
 			);
 			client
+				.stream
 				.write_all(b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n")
 				.await
 				.unwrap();
-			let mut rr = ResponseReader::default();
-			let head = rr.next(&mut client).await;
-			assert_eq!(status_of(&head), 200, "bound to {bind}");
-			let sdp = String::from_utf8(rr.body.clone()).unwrap();
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "bound to {bind}");
+			let sdp = std::str::from_utf8(reply.body()).unwrap();
 			assert!(
 				sdp.contains(&format!("c=IN IP4 {advertised}\r\n")),
 				"bound to {bind}: {sdp}"
@@ -1250,76 +1276,9 @@ mod tests {
 		}
 	}
 
-	/// Keeps leftover bytes between calls and sets `$` frames aside.
-	#[derive(Default)]
-	struct ResponseReader {
-		buf: Vec<u8>,
-		/// (channel, payload)
-		frames: Vec<(u8, Vec<u8>)>,
-		/// Body of the last response returned by `next`.
-		body: Vec<u8>,
-	}
-
-	impl ResponseReader {
-		async fn next(&mut self, client: &mut tokio::io::DuplexStream) -> String {
-			self.read_until(client, false).await.unwrap()
-		}
-
-		/// Fails if an RTSP response arrives first.
-		async fn frame(&mut self, client: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
-			if self.frames.is_empty() {
-				assert!(self.read_until(client, true).await.is_none());
-			}
-			self.frames.remove(0)
-		}
-
-		async fn read_until(
-			&mut self,
-			client: &mut tokio::io::DuplexStream,
-			want_frame: bool,
-		) -> Option<String> {
-			use tokio::io::AsyncReadExt;
-			loop {
-				if self.buf.first() == Some(&b'$') && self.buf.len() >= 4 {
-					let len = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
-					if self.buf.len() >= 4 + len {
-						let frame: Vec<u8> = self.buf.drain(..4 + len).collect();
-						self.frames.push((frame[1], frame[4..].to_vec()));
-						if want_frame {
-							return None;
-						}
-						continue;
-					}
-				} else if let Some(pos) = find_double_crlf(&self.buf) {
-					let head = String::from_utf8(self.buf[..pos + 4].to_vec()).unwrap();
-					let cl = parse_content_length(head.as_bytes()).unwrap_or(0);
-					if self.buf.len() >= pos + 4 + cl {
-						let msg: Vec<u8> = self.buf.drain(..pos + 4 + cl).collect();
-						self.body = msg[pos + 4..].to_vec();
-						assert!(!want_frame, "expected a $ frame, got {head}");
-						return Some(head);
-					}
-				}
-				let mut tmp = [0u8; 4096];
-				let n =
-					tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut tmp))
-						.await
-						.expect("timed out waiting for response")
-						.unwrap();
-				assert!(n > 0, "connection closed while waiting for a response");
-				self.buf.extend_from_slice(&tmp[..n]);
-			}
-		}
-	}
-
-	fn session_of(head: &str) -> String {
-		head.split("\r\n")
-			.find_map(|l| l.strip_prefix("Session: "))
-			.expect("Session header")
-			.split(';')
-			.next()
-			.unwrap()
-			.to_string()
+	fn session_of(reply: &Response<Vec<u8>>) -> String {
+		let session = reply.header(&SESSION).expect("Session header").as_str();
+		session.split(';').next().unwrap().to_string()
 	}
 
 	#[tokio::test]
@@ -1327,15 +1286,15 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		let (mut client, cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 		client
+			.stream
 			.write_all(
 				b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n\
 				  OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\n\r\n",
 			)
 			.await
 			.unwrap();
-		let mut rr = ResponseReader::default();
-		assert!(rr.next(&mut client).await.contains("CSeq: 1"));
-		assert!(rr.next(&mut client).await.contains("CSeq: 2"));
+		assert_eq!(header(&client.reply().await, &CSEQ), "1");
+		assert_eq!(header(&client.reply().await, &CSEQ), "2");
 		cancel.cancel();
 		task.await.unwrap();
 	}
@@ -1346,29 +1305,29 @@ mod tests {
 		// writes and glued to the next request.
 		use tokio::io::AsyncWriteExt;
 		let (mut client, cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
-		let mut rr = ResponseReader::default();
 		client
+			.stream
 			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
 			.await
 			.unwrap();
-		let head = rr.next(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		let sid = session_of(&head);
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 200);
+		let sid = session_of(&reply);
 
 		let rtcp_rr = [0x81u8, 201, 0x00, 0x07, 1, 2, 3, 4];
 		let mut frame = vec![b'$', 1, 0, rtcp_rr.len() as u8];
 		frame.extend_from_slice(&rtcp_rr);
-		client.write_all(&frame[..3]).await.unwrap();
+		client.stream.write_all(&frame[..3]).await.unwrap();
 		tokio::task::yield_now().await;
 		let mut rest = frame[3..].to_vec();
 		rest.extend_from_slice(
 			format!("GET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: {sid}\r\n\r\n")
 				.as_bytes(),
 		);
-		client.write_all(&rest).await.unwrap();
-		let head = rr.next(&mut client).await;
-		assert_eq!(status_of(&head), 200, "{head}");
-		assert!(head.contains("CSeq: 2"));
+		client.stream.write_all(&rest).await.unwrap();
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 200, "{reply:?}");
+		assert_eq!(header(&reply, &CSEQ), "2");
 		assert!(!task.is_finished());
 		cancel.cancel();
 		task.await.unwrap();
@@ -1379,22 +1338,23 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (mut client, _cancel, _task) = spawn_connection(provider.clone());
-		let mut rr = ResponseReader::default();
 		client
+			.stream
 			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
 			.await
 			.unwrap();
-		let sid = session_of(&rr.next(&mut client).await);
+		let sid = session_of(&client.reply().await);
 		client
+			.stream
 			.write_all(
 				format!("PLAY rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 2\r\nSession: {sid}\r\n\r\n")
 					.as_bytes(),
 			)
 			.await
 			.unwrap();
-		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		assert_eq!(status_of(&client.reply().await), 200);
 		provider.streams.lock().unwrap().clear();
-		let eof = client.read_to_end(&mut rr.buf);
+		let eof = client.stream.read_to_end(&mut client.buf);
 		tokio::time::timeout(std::time::Duration::from_secs(2), eof)
 			.await
 			.expect("the connection stays open")
@@ -1420,6 +1380,7 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 		client
+			.stream
 			.write_all(&vec![b'a'; MAX_REQUEST_BYTES + 1])
 			.await
 			.unwrap();
@@ -1435,20 +1396,21 @@ mod tests {
 		use tokio::io::AsyncWriteExt;
 		let (mut client, cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 		client
+			.stream
 			.write_all(
 				b"ANNOUNCE rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 3\r\n\r\nv=0",
 			)
 			.await
 			.unwrap();
-		let mut rr = ResponseReader::default();
-		let head = rr.next(&mut client).await;
-		assert_eq!(status_of(&head), 501);
-		assert!(head.contains("CSeq: 3"));
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 501);
+		assert_eq!(header(&reply, &CSEQ), "3");
 		client
+			.stream
 			.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 4\r\n\r\n")
 			.await
 			.unwrap();
-		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		assert_eq!(status_of(&client.reply().await), 200);
 		cancel.cancel();
 		task.await.unwrap();
 	}
@@ -1459,15 +1421,15 @@ mod tests {
 		for method in ["GET_PARAMETER", "SET_PARAMETER"] {
 			let req = format!("{method} rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: abc\r\n\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200, "{method}");
-			assert!(head.contains("Session: abc"), "{method}: {head}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "{method}");
+			assert_eq!(session_of(&reply), "abc", "{method}");
 		}
 		let req =
 			b"SET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 6\r\n\r\nfoo: 1";
 		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 451);
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 451);
 	}
 
 	#[tokio::test]
@@ -1476,9 +1438,9 @@ mod tests {
 			let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
 			let req = format!("OPTIONS {uri} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200, "{uri}");
-			assert!(head.contains("Public: OPTIONS"), "{head}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "{uri}");
+			assert!(header(&reply, &PUBLIC).starts_with("OPTIONS"), "{reply:?}");
 		}
 	}
 
@@ -1489,8 +1451,8 @@ mod tests {
 		let req = b"not a valid rtsp request\r\n\r\n";
 		let res = dispatch_request(&state, req).await;
 		assert!(res.is_err());
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 400);
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 400);
 	}
 
 	#[tokio::test]
@@ -1499,15 +1461,15 @@ mod tests {
 		let (state, mut client) = make_state(provider);
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
-		let sid = session_of(&read_response(&mut client).await.0);
+		let sid = session_of(&client.reply().await);
 		let shared = state.sessions.with_entry(&sid, |e| Arc::clone(&e.shared));
 		let shared = shared.unwrap();
 		for (method, paused) in [("PAUSE", true), ("PLAY", false)] {
 			let req =
 				format!("{method} rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\n\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200, "{method}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "{method}");
 			assert_eq!(shared.paused.load(Ordering::Relaxed), paused, "{method}");
 		}
 	}
@@ -1546,8 +1508,8 @@ mod tests {
 			let (state, mut client) = make_state(provider);
 			let req = format!("{method} rtsp://x/{path} RTSP/1.0\r\nCSeq: 4\r\n{header}\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), status, "{case}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), status, "{case}");
 			assert!(state.sessions.is_empty(), "{case}");
 		}
 	}
@@ -1558,14 +1520,11 @@ mod tests {
 			let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
 			let req = format!("DESCRIBE {uri} RTSP/1.0\r\nCSeq: 4\r\n\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, body) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200, "{uri}");
-			assert!(head.contains("application/sdp"), "{head}");
-			assert!(
-				head.contains(&format!("Content-Base: {uri}/\r\n")),
-				"{head}"
-			);
-			assert!(!body.is_empty(), "{uri}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "{uri}");
+			assert_eq!(header(&reply, &CONTENT_TYPE), "application/sdp");
+			assert_eq!(header(&reply, &CONTENT_BASE), format!("{uri}/"));
+			assert!(!reply.body().is_empty(), "{uri}");
 		}
 	}
 
@@ -1584,8 +1543,8 @@ mod tests {
 				"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nAuthorization: {ALICE}\r\n\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200, "{method}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200, "{method}");
 			let requested = std::mem::take(&mut *provider.requested.lock().unwrap());
 			assert_eq!(
 				requested,
@@ -1601,10 +1560,14 @@ mod tests {
 		let (state, mut client) = make_state_full(provider, alice(), true);
 		let req = b"DESCRIBE rtsps://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 401);
-		assert!(head.contains("WWW-Authenticate: Digest"));
-		assert!(head.contains("Basic realm=\"test-realm\"\r\n"), "{head}");
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 401);
+		let challenge = header(&reply, &WWW_AUTHENTICATE);
+		assert!(challenge.starts_with("Digest"), "{challenge}");
+		assert!(
+			challenge.ends_with("Basic realm=\"test-realm\""),
+			"{challenge}"
+		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1636,8 +1599,8 @@ mod tests {
 					pause_secs,
 					"{method} {login:?}"
 				);
-				let (head, _) = read_response(&mut client).await;
-				assert_eq!(status_of(&head), status, "{method} {login:?}");
+				let reply = client.reply().await;
+				assert_eq!(status_of(&reply), status, "{method} {login:?}");
 				let served = if status == 200 {
 					vec![(Main, Some("alice".to_string()))]
 				} else {
@@ -1645,11 +1608,16 @@ mod tests {
 				};
 				let requested = provider.requested.lock().unwrap().clone();
 				assert_eq!(requested, served, "{method} {login:?}");
-				let offers_digest = head.contains("WWW-Authenticate: Digest");
-				assert_eq!(offers_digest, status == 401, "{method} {login:?}: {head}");
+				let challenge = header(&reply, &WWW_AUTHENTICATE);
+				let offers_digest = challenge.starts_with("Digest");
+				assert_eq!(
+					offers_digest,
+					status == 401,
+					"{method} {login:?}: {challenge}"
+				);
 				assert!(
-					!head.contains("Basic realm"),
-					"{method} {login:?}: Basic must not be offered over plain TCP: {head}"
+					!challenge.contains("Basic realm"),
+					"{method} {login:?}: Basic must not be offered over plain TCP: {challenge}"
 				);
 			}
 		}
@@ -1689,13 +1657,18 @@ mod tests {
 				"DESCRIBE {uri} RTSP/1.0\r\nCSeq: 4\r\nAuthorization: Digest username=\"alice\", realm=\"test-realm\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", qop=auth, nc=00000001, cnonce=\"c\"\r\n\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), status, "{case}");
-			assert_eq!(head.contains("stale=true"), stale, "{case}: {head}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), status, "{case}");
+			let challenge = header(&reply, &WWW_AUTHENTICATE);
+			assert_eq!(
+				challenge.contains("stale=true"),
+				stale,
+				"{case}: {challenge}"
+			);
 			if stale {
 				let fresh = state.current_nonce.lock().await.value.clone();
 				assert_ne!(fresh, current, "{case}");
-				assert!(head.contains(&fresh), "{case}: {head}");
+				assert!(challenge.contains(&fresh), "{case}: {challenge}");
 			}
 		}
 	}
@@ -1706,22 +1679,14 @@ mod tests {
 		let (state, mut client) = make_state(provider);
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("Session:"));
-		let sid = head
-			.split("\r\n")
-			.find_map(|l| l.strip_prefix("Session: "))
-			.unwrap()
-			.split(';')
-			.next()
-			.unwrap()
-			.to_string();
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 200);
+		let sid = session_of(&reply);
 
 		let req = format!("TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 7\r\nSession: {sid}\r\n\r\n");
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 200);
 		assert!(state.sessions.is_empty());
 	}
 
@@ -1737,7 +1702,7 @@ mod tests {
 				"SETUP rtsp://x/{path} RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let sid = session_of(&read_response(&mut client).await.0);
+			let sid = session_of(&client.reply().await);
 			let has_track = state.sessions.with_entry(&sid, |e| e.has_track(kind));
 			assert_eq!(has_track, Some(true), "{path}");
 		}
@@ -1749,15 +1714,15 @@ mod tests {
 		let (state, mut client) = make_state(provider);
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		let sid = session_of(&head);
+		let reply = client.reply().await;
+		let sid = session_of(&reply);
 		for (cseq, uri) in [(6, "cam2/main"), (7, "cam1/sub")] {
 			let req = format!(
 				"SETUP rtsp://x/{uri}/trackID=1 RTSP/1.0\r\nCSeq: {cseq}\r\nSession: {sid}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 459, "{uri}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 459, "{uri}");
 		}
 		let added = state
 			.sessions
@@ -1771,34 +1736,39 @@ mod tests {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		*provider.burst.lock().unwrap() = Some(stored_keyframe());
 		let (mut client, cancel, task) = spawn_connection(provider.clone());
-		let mut rr = ResponseReader::default();
 		let video_uri = "rtsp://x/cam1/main/trackID=0";
 		let audio_uri = "rtsp://x/cam1/main/trackID=1";
 		client
+			.stream
 			.write_all(format!("SETUP {video_uri} RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n").as_bytes())
 			.await
 			.unwrap();
-		let sid = session_of(&rr.next(&mut client).await);
+		let sid = session_of(&client.reply().await);
 		client
+			.stream
 			.write_all(format!("SETUP {audio_uri} RTSP/1.0\r\nCSeq: 2\r\nSession: {sid}\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n\r\n").as_bytes())
 			.await
 			.unwrap();
-		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		assert_eq!(status_of(&client.reply().await), 200);
 
 		// The second PLAY comes before the send loop has taken the replay.
 		let play =
 			format!("PLAY rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n");
-		client.write_all(play.repeat(2).as_bytes()).await.unwrap();
-		let head = rr.next(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(rr.frames.is_empty(), "media arrived before the PLAY reply");
-		let again = rr.next(&mut client).await;
+		client
+			.stream
+			.write_all(play.repeat(2).as_bytes())
+			.await
+			.unwrap();
+		let reply = client.reply().await;
+		assert_eq!(status_of(&reply), 200);
+		assert!(
+			client.packets.is_empty(),
+			"media arrived before the PLAY reply"
+		);
+		let again = client.reply().await;
 		assert_eq!(status_of(&again), 200);
-		assert!(!again.contains("RTP-Info"), "{again}");
-		let rtp_info = head
-			.split("\r\n")
-			.find_map(|l| l.strip_prefix("RTP-Info: "))
-			.expect("RTP-Info");
+		assert_eq!(header(&again, &RTP_INFO), "");
+		let rtp_info = header(&reply, &RTP_INFO);
 		let (video_info, audio_info) = rtp_info.split_once(',').unwrap();
 		assert!(video_info.starts_with(&format!("url={video_uri};seq=")));
 		assert!(video_info.ends_with(";rtptime=12345"), "{video_info}");
@@ -1811,8 +1781,9 @@ mod tests {
 			.parse()
 			.unwrap();
 
-		let (channel, rtp) = rr.frame(&mut client).await;
-		assert_eq!(channel, 0);
+		let packet = client.packet().await;
+		assert_eq!(packet.channel_id(), 0);
+		let rtp = packet.into_body();
 		assert_eq!(u16::from_be_bytes([rtp[2], rtp[3]]), seq);
 		assert_eq!(u32::from_be_bytes([rtp[4], rtp[5], rtp[6], rtp[7]]), 12_345);
 
@@ -1823,19 +1794,19 @@ mod tests {
 			keyframe: true,
 		};
 		provider.streams.lock().unwrap()[0].send(live).unwrap();
-		let (_, rtp) = rr.frame(&mut client).await;
+		let packet = client.packet().await;
+		let rtp = packet.into_body();
 		assert_eq!(rtp[2..4], seq.wrapping_add(1).to_be_bytes());
 		assert_eq!(rtp[4..8], 15_945u32.to_be_bytes(), "one replay, then live");
 
 		let resume = format!(
 			"PAUSE rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 4\r\nSession: {sid}\r\n\r\n{play}"
 		);
-		client.write_all(resume.as_bytes()).await.unwrap();
-		assert_eq!(status_of(&rr.next(&mut client).await), 200);
-		let head = rr.next(&mut client).await;
-		let same_moment =
-			format!("RTP-Info: url={video_uri};rtptime=12345,url={audio_uri};rtptime=6789\r\n");
-		assert!(head.contains(&same_moment), "{head}");
+		client.stream.write_all(resume.as_bytes()).await.unwrap();
+		assert_eq!(status_of(&client.reply().await), 200);
+		let reply = client.reply().await;
+		let same_moment = format!("url={video_uri};rtptime=12345,url={audio_uri};rtptime=6789");
+		assert_eq!(header(&reply, &RTP_INFO), same_moment);
 		cancel.cancel();
 		task.await.unwrap();
 	}
@@ -1855,10 +1826,10 @@ mod tests {
 				"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port={port}-{port}\r\n{session}\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 200);
-			assert!(head.contains("server_port="), "{head}");
-			session = format!("Session: {}\r\n", session_of(&head));
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 200);
+			assert!(header(&reply, &TRANSPORT).contains("server_port="));
+			session = format!("Session: {}\r\n", session_of(&reply));
 		}
 		assert_eq!(free_port_pairs(&state), free - 1);
 
@@ -1899,12 +1870,12 @@ mod tests {
 				"{method} rtsp://x/{path} RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n{session}\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), status, "{case}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), status, "{case}");
 			if status == 200 && method == "SETUP" {
 				free -= 1;
 				if session.is_empty() {
-					sessions.push(session_of(&head));
+					sessions.push(session_of(&reply));
 				}
 			}
 			subscribed += usize::from(subscribes);
@@ -1926,8 +1897,8 @@ mod tests {
 				std::iter::from_fn(|| state.server.udp_pool.acquire().ok()).collect();
 			let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
 			dispatch_request(&state, req).await.unwrap();
-			let (head, _) = read_response(&mut client).await;
-			assert_eq!(status_of(&head), 461, "TLS: {is_tls}");
+			let reply = client.reply().await;
+			assert_eq!(status_of(&reply), 461, "TLS: {is_tls}");
 			assert!(state.sessions.is_empty(), "TLS: {is_tls}");
 			let subscribed = provider.requested.lock().unwrap().len();
 			assert_eq!(subscribed, usize::from(!is_tls), "TLS: {is_tls}");
