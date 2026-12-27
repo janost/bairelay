@@ -260,7 +260,7 @@ if [ -s "$TOKEN_FILE" ]; then
 	if [ "$EXISTING" -gt 0 ] 2>/dev/null; then
 		log "HA MQTT integration already configured (count=$EXISTING)"
 	else
-		log "configuring HA MQTT integration → host.docker.internal:$MQTT_PORT..."
+		log "configuring HA MQTT integration → 127.0.0.1:$MQTT_PORT..."
 		FLOW_RSP=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 			-H "Content-Type: application/json" \
 			-d '{"handler":"mqtt"}' \
@@ -270,7 +270,7 @@ if [ -s "$TOKEN_FILE" ]; then
 			echo "could not start MQTT flow: $FLOW_RSP" >&2
 			exit 1
 		fi
-		PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({"broker":"host.docker.internal","port":int(sys.argv[1]),"username":"bairelay-test","password":"bairelay-test-password"}))' "$MQTT_PORT")
+		PAYLOAD=$(python3 -c 'import json,sys; print(json.dumps({"broker":"127.0.0.1","port":int(sys.argv[1]),"username":"bairelay-test","password":"bairelay-test-password"}))' "$MQTT_PORT")
 		FINAL=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" \
 			-H "Content-Type: application/json" \
 			-d "$PAYLOAD" \

@@ -2,6 +2,11 @@
 # Loads default set of integrations. Do not remove.
 default_config:
 
+# The admin token of this instance is public in the repository. Home Assistant 2026.8 and
+# later drops this block 5 minutes after the first start and uses .storage/http.
+http:
+  server_host: 127.0.0.1
+
 # Load frontend themes from the themes folder
 frontend:
   themes: !include_dir_merge_named themes
