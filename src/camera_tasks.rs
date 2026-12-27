@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use bairelay_neolink_core::bc::model::MSG_ID_BATTERY_INFO;
@@ -23,9 +22,8 @@ use crate::camera::ReconnectBackoff;
 use crate::capabilities::CameraCapabilities;
 #[cfg(test)]
 use crate::capabilities::Presence;
-use crate::preview_overlay::OverlayCache;
 use crate::preview_state::PreviewState;
-use crate::status_cache::StatusCache;
+use crate::status_cache::{SentPreview, StatusCache};
 use crate::stream_source::MutexPoisonRecover as _;
 use crate::wake_lock::{WakeLockCounter, WakeLockGuard};
 
@@ -584,21 +582,19 @@ pub async fn battery_poller(
 	}
 }
 
-/// Takes no wake lock: asks for a new snapshot only while something else keeps the camera connected,
-/// and otherwise publishes the cached JPEG.
-#[allow(clippy::too_many_arguments)]
+/// Takes no wake lock: asks for a new snapshot only while something else keeps the camera connected.
+/// Publishes the last picture when it or its caption changes.
 pub async fn preview_poller(
 	camera_name: String,
 	camera: Arc<crate::camera::CameraHandle>,
 	mqtt: SharedMqttClient,
 	topic_prefix: String,
 	interval_ms: u64,
-	mut preview_state_rx: watch::Receiver<PreviewState>,
 	preview_overlay_enabled: bool,
 	cancel: CancellationToken,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	let overlay_cache = Arc::new(OverlayCache::new());
+	let status_cache = camera.status_cache();
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	ticker.tick().await;
@@ -608,6 +604,7 @@ pub async fn preview_poller(
 		tokio::select! {
 			_ = cancel.cancelled() => break,
 			_ = ticker.tick() => {
+				let mut fresh = false;
 				if camera.state().is_connected()
 					&& let Some(bc) = camera.bc_camera() {
 						let Some(snapshot) =
@@ -618,6 +615,7 @@ pub async fn preview_poller(
 						match snapshot {
 							Ok(Ok(bytes)) => {
 								failing = false;
+								fresh = true;
 								camera.set_preview_jpeg(bytes::Bytes::from(bytes));
 							}
 							Ok(Err(e)) => {
@@ -629,24 +627,33 @@ pub async fn preview_poller(
 						}
 					}
 
-				let Some(jpeg_bytes) = camera.preview_jpeg() else {
+				let mut sent = status_cache.lock_preview().await;
+				let Some(jpeg) = camera.preview_jpeg() else {
 					continue;
 				};
+				let state = if fresh || !preview_overlay_enabled {
+					PreviewState::Live
+				} else {
+					camera.cached_preview_state()
+				};
+				// By address: `sent` keeps its picture alive, so a new one is somewhere else.
+				if sent.as_ref().is_some_and(|sent| {
+					sent.state == state && std::ptr::eq(&sent.jpeg[..], &jpeg[..])
+				}) {
+					continue;
+				}
 
 				// Decodes and re-encodes the JPEG: too slow for a runtime worker.
-				let state = *preview_state_rx.borrow_and_update();
-				let payload = if preview_overlay_enabled {
-					let cache = Arc::clone(&overlay_cache);
-					let render = tokio::task::spawn_blocking(move || cache.render(&jpeg_bytes, state));
-					match render.await {
-						Ok(rendered) => rendered,
-						Err(e) => {
-							tracing::warn!(camera = %camera_name, error = %e, "preview overlay render failed");
-							continue;
-						}
+				let render = {
+					let jpeg = jpeg.clone();
+					move || crate::preview_overlay::render(&jpeg, state)
+				};
+				let payload = match tokio::task::spawn_blocking(render).await {
+					Ok(rendered) => rendered,
+					Err(e) => {
+						tracing::warn!(camera = %camera_name, error = %e, "preview overlay render failed");
+						continue;
 					}
-				} else {
-					jpeg_bytes
 				};
 
 				if let Err(e) = publisher.publish_preview(&payload).await {
@@ -656,7 +663,9 @@ pub async fn preview_poller(
 						error = %e,
 						"preview publish failed"
 					);
+					continue;
 				}
+				*sent = Some(SentPreview { jpeg, state, payload });
 			}
 		}
 	}
@@ -1571,73 +1580,82 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn preview_poller_publishes_the_newest_picture_with_the_state_drawn_on_it() {
-		use crate::camera::CameraHandle;
+	async fn a_preview_is_published_when_the_picture_or_its_caption_changes() {
+		use crate::camera::{CameraHandle, CameraState};
 		use crate::config::test_helpers::minimal_camera_config;
 		use crate::preview_overlay::render;
-		use PreviewState::{Connecting, Live, Sleeping};
+		use PreviewState::{Connecting, Sleeping};
 
-		type Snapshot = Option<Result<Vec<u8>, &'static str>>;
-		let old = fake_jpeg(32, 32);
-		let new: Snapshot = Some(Ok(b"new".to_vec()));
-		let refused: Snapshot = Some(Err("refused"));
-		let drawn = |state| Some(render(&old, state));
-		// Snapshot of a connected camera or `None`, cached picture, state, overlay on: published.
-		let rows = [
-			(None, None, Sleeping, true, None),
-			(None, Some(old.clone()), Sleeping, true, drawn(Sleeping)),
-			(None, Some(old.clone()), Sleeping, false, Some(old.clone())),
-			(new, Some(old.clone()), Live, true, Some("new".into())),
-			(
-				refused.clone(),
-				Some(old.clone()),
-				Connecting,
-				true,
-				drawn(Connecting),
-			),
-			(refused, None, Live, true, None),
-		];
-		for (i, (snapshot, cached, state, overlay, want)) in rows.into_iter().enumerate() {
+		for overlay in [true, false] {
 			let cancel = CancellationToken::new();
-			let handle = Arc::new(CameraHandle::new(
-				minimal_camera_config("cam"),
-				cancel.clone(),
-				None,
-			));
-			if let Some(jpeg) = cached {
-				handle.set_preview_jpeg(jpeg);
-			}
-			if let Some(reply) = snapshot {
-				let fake = FakeCameraBuilder::new()
-					.with_snapshot(move || {
-						reply
-							.clone()
-							.map_err(bairelay_neolink_core::bc_protocol::Error::Other)
-					})
-					.build();
-				handle.set_driver_for_test(fake);
-			}
-			handle.set_preview_state(state);
+			let mut config = minimal_camera_config("cam");
+			config.power = Some(crate::config::PowerSource::Battery);
+			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			let (old, new) = (fake_jpeg(32, 32), fake_jpeg(48, 32));
+			let refuses = Arc::new(AtomicBool::new(true));
+			let fake = FakeCameraBuilder::new()
+				.with_snapshot({
+					let (new, refuses) = (new.to_vec(), Arc::clone(&refuses));
+					move || match refuses.load(Ordering::SeqCst) {
+						true => Err(CoreError::Other("refused")),
+						false => Ok(new.clone()),
+					}
+				})
+				.build();
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let task = tokio::spawn(preview_poller(
 				"cam".to_string(),
 				Arc::clone(&handle),
 				mqtt,
 				"bairelay".to_string(),
-				1_000,
-				handle.preview_state_rx(),
+				2_000,
 				overlay,
 				cancel.clone(),
 			));
-			tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+			let mut seen = 0;
+			let mut published_in_a_minute = async |step: &str, want: &[&bytes::Bytes]| {
+				tokio::time::sleep(Duration::from_secs(60)).await;
+				let mut rows = Vec::new();
+				for picture in want {
+					rows.extend(preview_rows(picture).await);
+				}
+				let got = mock.on("bairelay/cam/status/preview").split_off(seen);
+				assert!(got == rows, "overlay {overlay}, {step}: {} rows", got.len());
+				seen += got.len();
+			};
+			let captioned = |jpeg, state| match overlay {
+				true => vec![render(jpeg, state)],
+				false => Vec::new(),
+			};
+
+			// Between two ticks.
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			published_in_a_minute("no picture", &[]).await;
+			handle.set_preview_jpeg(old.clone());
+			let first = if overlay {
+				render(&old, Sleeping)
+			} else {
+				old.clone()
+			};
+			published_in_a_minute("asleep", &[&first]).await;
+			let wake = handle.wake_lock().acquire();
+			let waking = captioned(&old, Connecting);
+			published_in_a_minute("waking", &Vec::from_iter(&waking)).await;
+			handle.set_driver_for_test(fake);
+			published_in_a_minute("connected, no picture", &[]).await;
+			refuses.store(false, Ordering::SeqCst);
+			published_in_a_minute("connected", &[&new; 30]).await;
+			refuses.store(true, Ordering::SeqCst);
+			let refused = captioned(&new, Connecting);
+			published_in_a_minute("refused", &Vec::from_iter(&refused)).await;
+			drop(wake);
+			handle.set_state_for_test(CameraState::Disconnected);
+			let asleep = captioned(&new, Sleeping);
+			published_in_a_minute("asleep again", &Vec::from_iter(&asleep)).await;
+
 			cancel.cancel();
 			task.await.unwrap();
-
-			let want = match want {
-				Some(jpeg) => preview_rows(&jpeg).await,
-				None => Vec::new(),
-			};
-			assert!(mock.on("bairelay/cam/status/preview") == want, "row {i}");
 		}
 	}
 
@@ -2481,7 +2499,6 @@ mod tests {
 					mqtt.clone(),
 					prefix(),
 					10,
-					handle.preview_state_rx(),
 					true,
 					cancel.clone(),
 				)),

@@ -17,6 +17,8 @@ use crate::camera_tasks::{
 	LedWrite, battery_info_with_retry, publish_after_led_write, snapshot_with_retry,
 };
 use crate::orchestrator::camera_span;
+use crate::preview_state::PreviewState;
+use crate::status_cache::SentPreview;
 
 /// Per camera.
 const QUEUE_LEN: usize = 32;
@@ -353,24 +355,21 @@ async fn query_preview(
 	// Otherwise the preview poller publishes its older picture over this one.
 	cam.set_preview_jpeg(jpeg.clone());
 
-	// CPU work, so off the runtime.
-	let overlay = cam.config().pause.preview_overlay;
-	let state = *cam.preview_state_rx().borrow();
-	let payload = tokio::task::spawn_blocking(move || {
-		crate::preview_overlay::rendered_preview(jpeg, overlay, state, None)
-	})
-	.await
-	.map_err(|e| {
-		tracing::warn!(camera = %cam.name(), error = %e, "QueryPreview render failed");
-		CoreError::Other("preview render failed")
-	})?;
+	let cache = cam.status_cache();
+	let mut sent = cache.lock_preview().await;
 	StatusPublisher::new(mqtt, topic_prefix, cam.name())
-		.publish_preview(&payload)
+		.publish_preview(&jpeg)
 		.await
 		.map_err(|e| {
 			tracing::warn!(camera = %cam.name(), error = %e, "QueryPreview publish failed");
 			CoreError::Other("preview publish failed")
-		})
+		})?;
+	*sent = Some(SentPreview {
+		jpeg: jpeg.clone(),
+		state: PreviewState::Live,
+		payload: jpeg,
+	});
+	Ok(())
 }
 
 /// Errors on `status/talk` carry only [`crate::talk::TalkError::code`], never the path or OS text.
@@ -1340,40 +1339,24 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_query_preview_publishes_the_picture() {
-		use crate::preview_state::PreviewState;
-
+	async fn dispatch_query_preview_publishes_the_picture_without_a_caption() {
 		let jpeg = fake_jpeg(32, 32);
-		let captioned = crate::preview_overlay::render(&jpeg, PreviewState::Connecting);
-		assert_ne!(captioned, jpeg);
-		for (overlay, state, picture) in [
-			(false, PreviewState::Connecting, &jpeg),
-			(true, PreviewState::Live, &jpeg),
-			(true, PreviewState::Connecting, &captioned),
-		] {
-			let snapshot = jpeg.to_vec();
-			let fake = FakeCameraBuilder::new()
-				.with_snapshot(move || Ok(snapshot.clone()))
-				.build();
-			let mut cfg = minimal_camera_config("cam-qp");
-			cfg.pause.preview_overlay = overlay;
-			let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
-			handle.set_driver_for_test(fake);
-			handle.set_preview_state(state);
-			let cameras = HashMap::from([("cam-qp".to_string(), handle)]);
-			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let cmd = ControlCommand::QueryPreview {
-				camera: "cam-qp".to_string(),
-			};
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		let snapshot = jpeg.to_vec();
+		let fake = FakeCameraBuilder::new()
+			.with_snapshot(move || Ok(snapshot.clone()))
+			.build();
+		let (cameras, _fake) = test_cameras_with_fake("cam", fake);
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let cmd = ControlCommand::QueryPreview {
+			camera: "cam".to_string(),
+		};
+		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 
-			let published = mock.on("bairelay/cam-qp/status/preview");
-			assert_eq!(
-				published,
-				preview_rows(picture).await,
-				"{overlay} {state:?}"
-			);
-		}
+		let published = mock.on("bairelay/cam/status/preview");
+		assert_eq!(published, preview_rows(&jpeg).await);
+		let cache = cameras["cam"].status_cache();
+		let sent = cache.lock_preview().await;
+		assert_eq!(sent.as_ref().map(|sent| &sent.payload), Some(&jpeg));
 	}
 
 	#[tokio::test]

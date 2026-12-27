@@ -58,6 +58,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - publishes never block on a dead broker; retained control messages are ignored
 - entity names carry only the feature; HA adds the device name (upstream #13)
 - a preview picture with a side over 8192 pixels goes out without the CONNECTING / SLEEPING caption, and the caption is never larger than on a 4K picture; drawing it could take gigabytes of memory and minutes of CPU
+- a preview picture is published when it or its caption changes, and once after a reconnect to the broker; the unchanged picture of a sleeping camera went out every 2 s, about 21 GB a day at 0.5 MB a picture
+- the caption of a preview follows the picture: only a new picture goes out without one. The old picture of a camera that refused a new one looked live, and a new one could say CONNECTING; `query/preview` never draws a caption
 
 ### Protocol fixes
 

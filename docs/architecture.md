@@ -258,7 +258,7 @@ Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last
 
 With `bridge_gaps` off (mains by default) there are no replay frames, so the same ticker ends a reader that has had no video frame for 30 s (`MEDIA_STALL_TIMEOUT`). The source turns dead, subscribers see the channel close and reconnect, and the next SETUP starts a fresh `start_video`. A per-camera `StallBudget` allows 3 such restarts in any 60 s; a stall past the cap holds the reader until the oldest restart leaves the window.
 
-Per-camera `PreviewState { Live, Connecting, Sleeping }` published via `watch::Sender`. The MQTT preview publisher composites a caption (e.g. `SLEEPING`) on stale JPEGs so HA dashboards distinguish live from stale.
+A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }`), so that HA dashboards distinguish it from a live one. The caption follows the picture, not the streams: a picture that the preview poller took in this tick has none, an older one gets `SLEEPING` or `CONNECTING`. The poller publishes only when the picture or its caption changes; `StatusCache::lock_preview` holds what is on the topic and is sent again after each ConnAck.
 
 ### Trait abstractions for testing
 

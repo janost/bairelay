@@ -1,9 +1,11 @@
 //! Re-emitted on every broker reconnect: a broker without persistence loses the retained states, and
 //! event-driven topics (motion, floodlight) would stay unknown until the next event.
 
+use crate::preview_state::PreviewState;
 use crate::stream_source::RwLockPoisonRecover as _;
 use bairelay_mqtt::control::IrMode;
 use bairelay_neolink_core::bc_protocol::AiObjects;
+use bytes::Bytes;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -19,6 +21,16 @@ pub enum WakeSource {
 	Webhook,
 }
 
+/// What `status/preview` holds.
+#[derive(Debug)]
+pub struct SentPreview {
+	/// As the camera sent it.
+	pub jpeg: Bytes,
+	pub state: PreviewState,
+	/// With the caption drawn on it.
+	pub payload: Bytes,
+}
+
 #[derive(Debug, Default)]
 pub struct StatusCache {
 	battery_level: RwLock<Option<u8>>,
@@ -30,6 +42,7 @@ pub struct StatusCache {
 	led: RwLock<Option<bool>>,
 	ai_objects: RwLock<Option<AiObjects>>,
 	ai_publish: tokio::sync::Mutex<()>,
+	preview: tokio::sync::Mutex<Option<SentPreview>>,
 	last_doorbell_press: RwLock<Option<tokio::time::Instant>>,
 	last_wake: RwLock<Option<(WakeSource, tokio::time::Instant)>>,
 }
@@ -106,6 +119,12 @@ impl StatusCache {
 	/// emits a stale set. Never await it on the MQTT event-loop task: holders wait for its drain.
 	pub async fn lock_ai_publish(&self) -> tokio::sync::MutexGuard<'_, ()> {
 		self.ai_publish.lock().await
+	}
+
+	/// Held over the publish, so that the reconnect replay never puts an older picture over a newer
+	/// one. Never await it on the MQTT event-loop task either.
+	pub async fn lock_preview(&self) -> tokio::sync::MutexGuard<'_, Option<SentPreview>> {
+		self.preview.lock().await
 	}
 
 	/// `false` when a press was claimed less than [`DOORBELL_PRESS_DEDUPE_WINDOW`] before `now`.

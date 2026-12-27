@@ -466,10 +466,6 @@ impl StreamSource {
 	pub(crate) fn subscribe_for_test(&self) -> broadcast::Receiver<Frame> {
 		self.subscribe()
 	}
-
-	pub(crate) fn set_gap_state_for_test(&self, state: GapState) {
-		*lock_recover(&self.gap_state) = state;
-	}
 }
 
 /// Public behind `test-util` because `tests/fixture_replay.rs` uses it.

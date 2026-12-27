@@ -48,31 +48,6 @@ impl CameraState {
 	}
 }
 
-/// `last_own_write` tells the aggregator's own downgrade from a `Connecting` that the connect loop
-/// wrote: only the first goes back to `Live` when the bridging ends.
-fn aggregate_preview_state(
-	current: PreviewState,
-	any_bridging: bool,
-	last_own_write: Option<PreviewState>,
-) -> PreviewState {
-	match (current, any_bridging, last_own_write) {
-		(PreviewState::Sleeping, _, _) => PreviewState::Sleeping,
-		(PreviewState::Live, true, _) => PreviewState::Connecting,
-		(PreviewState::Live, false, _) => PreviewState::Live,
-		(PreviewState::Connecting, false, Some(PreviewState::Connecting)) => PreviewState::Live,
-		(PreviewState::Connecting, _, _) => PreviewState::Connecting,
-	}
-}
-
-/// `Sleeping` only if the next iteration parks, so that a reconnect does not flash SLEEPING.
-fn post_keepalive_preview_state(idle_disconnect: bool, wake_lock_idle: bool) -> PreviewState {
-	if idle_disconnect && wake_lock_idle {
-		PreviewState::Sleeping
-	} else {
-		PreviewState::Connecting
-	}
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeepaliveTickOutcome {
 	Ok,
@@ -150,8 +125,6 @@ pub struct CameraHandle {
 	preset_cache: std::sync::RwLock<Option<Vec<(u8, String)>>>,
 	/// `None` without `[mqtt.discovery]`.
 	discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
-	preview_state_tx: Arc<watch::Sender<PreviewState>>,
-	preview_state_rx: watch::Receiver<PreviewState>,
 	/// Last published MQTT status values, sent again on every ConnAck.
 	status_cache: Arc<StatusCache>,
 	/// The camera has refused `battery_info` too often. Kept until restart, so that a wake does not
@@ -206,8 +179,6 @@ impl CameraHandle {
 		topic_prefix: String,
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 	) -> Self {
-		let (preview_state_tx, preview_state_rx) = watch::channel(PreviewState::Sleeping);
-		let preview_state_tx = Arc::new(preview_state_tx);
 		let webhook_token = config
 			.webhook
 			.then(bairelay_neolink_core::ha_webhook::random_hex_token);
@@ -229,8 +200,6 @@ impl CameraHandle {
 			capabilities: std::sync::RwLock::new(None),
 			preset_cache: std::sync::RwLock::new(None),
 			discovery_publisher: None,
-			preview_state_tx,
-			preview_state_rx,
 			status_cache: Arc::new(StatusCache::default()),
 			battery_unsupported: Arc::new(AtomicBool::new(false)),
 			was_connected: AtomicBool::new(false),
@@ -266,6 +235,15 @@ impl CameraHandle {
 
 	pub fn set_preview_jpeg(&self, jpeg: Bytes) {
 		*self.preview_jpeg.write_recover() = Some(jpeg);
+	}
+
+	/// For a picture from an earlier moment. `Sleeping` only if the connect loop waits for a wake lock.
+	pub(crate) fn cached_preview_state(&self) -> PreviewState {
+		if self.state().is_disconnected() && self.idle_disconnect() && self.wake_lock.is_idle() {
+			PreviewState::Sleeping
+		} else {
+			PreviewState::Connecting
+		}
 	}
 
 	pub fn audio_presence(&self) -> Arc<RwLock<AudioPresence>> {
@@ -317,14 +295,6 @@ impl CameraHandle {
 			.flatten()
 			.find(|(id, _)| *id == preset_id)
 			.map(|(_, n)| n.clone())
-	}
-
-	pub fn preview_state_rx(&self) -> watch::Receiver<PreviewState> {
-		self.preview_state_rx.clone()
-	}
-
-	pub(crate) fn set_preview_state(&self, s: PreviewState) {
-		let _ = self.preview_state_tx.send(s);
 	}
 
 	/// Does nothing without a publisher or before the capabilities are known. Safe to repeat.
@@ -475,6 +445,9 @@ impl CameraHandle {
 		}
 		if let Some(on) = self.status_cache.led() {
 			publisher.publish_led(on).await?;
+		}
+		if let Some(sent) = self.status_cache.lock_preview().await.as_ref() {
+			publisher.publish_preview(&sent.payload).await?;
 		}
 		let _ai_serial = self.status_cache.lock_ai_publish().await;
 		let caps = self.capabilities().unwrap_or_default().into();
@@ -693,13 +666,6 @@ impl CameraHandle {
 		}
 	}
 
-	pub(crate) fn any_stream_source_bridging(&self) -> bool {
-		let guard = self.stream_sources.read_recover();
-		guard
-			.values()
-			.any(|s| s.gap_state() == crate::stream_source::GapState::Bridging)
-	}
-
 	/// Waits for the readers: a detached one keeps its `Arc<BcCamera>` and races the next session.
 	async fn stop_all_stream_sources(&self) {
 		// Keeps a SETUP that is past its state check from inserting a source after the drain.
@@ -831,7 +797,6 @@ impl CameraHandle {
 		}
 		self.set_state(CameraState::Connected);
 		self.was_connected.store(true, Ordering::Release);
-		self.set_preview_state(PreviewState::Live);
 		self.log_connected(
 			evidence,
 			device_type,
@@ -868,11 +833,6 @@ impl CameraHandle {
 		// Before the teardown, which can take seconds: the watchdog and new SETUPs look at this.
 		*self.session_cancel.lock_recover() = None;
 		self.set_state(CameraState::Disconnected);
-
-		self.set_preview_state(post_keepalive_preview_state(
-			self.idle_disconnect(),
-			self.wake_lock.is_idle(),
-		));
 
 		session.cancel();
 		self.teardown_session_tasks(tasks, concrete).await;
@@ -1018,14 +978,6 @@ impl CameraHandle {
 		session_cancel: &CancellationToken,
 	) -> tokio::task::JoinSet<()> {
 		let mut tasks = tokio::task::JoinSet::new();
-
-		{
-			let handle = Arc::clone(self);
-			let cancel = session_cancel.clone();
-			tasks.spawn(async move {
-				aggregate_preview_state_loop(handle, cancel).await;
-			});
-		}
 
 		// Spawned: its round trips must not hold up the tasks below.
 		if self.webhook_token.is_some() && self.webhook_target.is_some() {
@@ -1268,7 +1220,6 @@ impl CameraHandle {
 					mqtt.clone(),
 					self.topic_prefix.clone(),
 					self.config.mqtt.preview_update,
-					self.preview_state_rx(),
 					self.config.pause.preview_overlay,
 					self.cancel.clone(),
 				);
@@ -1291,7 +1242,6 @@ impl CameraHandle {
 			// until its first session nothing is known about it.
 			let was_connected = self.was_connected.load(Ordering::Acquire);
 			if was_connected && self.idle_disconnect() && self.wake_lock.is_idle() {
-				self.set_preview_state(PreviewState::Sleeping);
 				tracing::info!(camera = %self.config.name, "Idle disconnect enabled, waiting for wake lock...");
 				tokio::select! {
 					_ = self.cancel.cancelled() => break,
@@ -1302,7 +1252,6 @@ impl CameraHandle {
 			}
 
 			self.set_state(CameraState::Connecting);
-			self.set_preview_state(PreviewState::Connecting);
 			tracing::info!(camera = %self.config.name, "Connecting...");
 
 			let connect_result = tokio::select! {
@@ -1373,36 +1322,6 @@ async fn grace_period_watch(gp: GracePeriod, session_cancel: CancellationToken, 
 			session_cancel.cancel();
 		}
 		_ = session_cancel.cancelled() => {}
-	}
-}
-
-async fn aggregate_preview_state_loop(
-	handle: Arc<CameraHandle>,
-	session_cancel: CancellationToken,
-) {
-	let mut ticker = tokio::time::interval(Duration::from_millis(200));
-	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	ticker.tick().await;
-	let mut last_write: Option<PreviewState> = None;
-	loop {
-		tokio::select! {
-			_ = session_cancel.cancelled() => break,
-			_ = ticker.tick() => {
-				let current = *handle.preview_state_rx.borrow();
-				let any_bridging = handle.any_stream_source_bridging();
-				let next = aggregate_preview_state(current, any_bridging, last_write);
-				if next != current {
-					handle.set_preview_state(next);
-					last_write = Some(next);
-				} else if matches!(current, PreviewState::Sleeping)
-					|| (matches!(current, PreviewState::Connecting)
-						&& last_write != Some(PreviewState::Connecting))
-				{
-					// Not ours: the connect loop wrote this state.
-					last_write = None;
-				}
-			}
-		}
 	}
 }
 
@@ -1556,42 +1475,26 @@ mod tests {
 	}
 
 	#[test]
-	fn aggregate_preview_state_restores_only_its_own_downgrade() {
-		use PreviewState::{Connecting, Live, Sleeping};
-		for (current, bridging, own_write, want) in [
-			(Live, true, None, Connecting),
-			(Live, false, None, Live),
-			(Live, false, Some(Live), Live),
-			(Connecting, true, Some(Connecting), Connecting),
-			(Connecting, false, Some(Connecting), Live),
-			(Connecting, true, None, Connecting),
-			(Connecting, false, None, Connecting),
-			(Sleeping, true, None, Sleeping),
-			(Sleeping, false, None, Sleeping),
-			(Sleeping, true, Some(Connecting), Sleeping),
-		] {
-			assert_eq!(
-				aggregate_preview_state(current, bridging, own_write),
-				want,
-				"{current:?}, bridging {bridging}, own write {own_write:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn post_keepalive_sleeping_only_when_idle_disconnect_and_wake_lock_idle() {
-		use PreviewState::{Connecting, Sleeping};
-		for (idle_disconnect, lock_idle, want) in [
-			(true, true, Sleeping),
-			(true, false, Connecting),
-			(false, true, Connecting),
-			(false, false, Connecting),
-		] {
-			assert_eq!(
-				post_keepalive_preview_state(idle_disconnect, lock_idle),
-				want,
-				"idle_disconnect {idle_disconnect}, wake lock idle {lock_idle}"
-			);
+	fn an_old_picture_is_sleeping_only_while_the_connect_loop_waits() {
+		use crate::config::PowerSource::{self, Battery, Mains};
+		use CameraState::{Connected, Connecting, Disconnected};
+		type Row = (Option<PowerSource>, CameraState, bool, PreviewState);
+		let rows: [Row; 6] = [
+			(Some(Battery), Disconnected, false, PreviewState::Sleeping),
+			(Some(Battery), Disconnected, true, PreviewState::Connecting),
+			(Some(Battery), Connecting, false, PreviewState::Connecting),
+			(Some(Battery), Connected, false, PreviewState::Connecting),
+			(Some(Mains), Disconnected, false, PreviewState::Connecting),
+			(None, Disconnected, false, PreviewState::Connecting),
+		];
+		for (power, state, in_use, want) in rows {
+			let mut config = crate::config::test_helpers::minimal_camera_config("cam");
+			config.power = power;
+			let handle = CameraHandle::new(config, CancellationToken::new(), None);
+			handle.set_state_for_test(state);
+			let _lock = in_use.then(|| handle.wake_lock().acquire());
+			let got = handle.cached_preview_state();
+			assert_eq!(got, want, "{power:?} {state:?} in use {in_use}");
 		}
 	}
 
@@ -1751,38 +1654,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn aggregator_upgrades_back_to_live_when_gap_clears() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::stream_source::GapState;
-
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam"),
-			CancellationToken::new(),
-			None,
-		));
-		handle.set_preview_state(PreviewState::Live);
-		let preview = handle.preview_state_rx();
-		let source = StreamSource::start_inert_for_test_with_gap(Duration::MAX);
-		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
-
-		let session = CancellationToken::new();
-		let aggregator = tokio::spawn(aggregate_preview_state_loop(
-			Arc::clone(&handle),
-			session.clone(),
-		));
-		for (gap, want) in [
-			(GapState::Bridging, PreviewState::Connecting),
-			(GapState::Live, PreviewState::Live),
-		] {
-			source.set_gap_state_for_test(gap);
-			tokio::time::sleep(Duration::from_millis(300)).await;
-			assert_eq!(*preview.borrow(), want, "{gap:?}");
-		}
-		session.cancel();
-		aggregator.await.unwrap();
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn run_parks_until_the_wake_lock_is_taken() {
 		use crate::config::PowerSource::{Battery, Mains};
 		use crate::config::test_helpers::minimal_camera_config;
@@ -1818,7 +1689,7 @@ mod tests {
 				handle.run_connected_session_for_test(camera, None).await;
 			}
 			let startup_wake = handle.wake_lock().acquire();
-			let mut preview = handle.preview_state_rx();
+			let mut state = handle.state.subscribe();
 			let run = tokio::spawn({
 				let handle = Arc::clone(&handle);
 				async move { handle.run().await }
@@ -1826,18 +1697,21 @@ mod tests {
 			tokio::time::sleep(Duration::from_secs(30)).await;
 			drop(startup_wake);
 
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			state.mark_unchanged();
 			tokio::time::sleep(Duration::from_secs(600)).await;
-			let parked = *preview.borrow_and_update() == PreviewState::Sleeping;
-			assert_eq!(parked, parks, "{name}");
+			assert_eq!(!state.has_changed().unwrap(), parks, "{name}");
 
-			let _lock = handle.wake_lock().acquire();
-			tokio::time::timeout(
-				Duration::from_secs(5),
-				preview.wait_for(|s| *s == PreviewState::Connecting),
-			)
-			.await
-			.unwrap_or_else(|_| panic!("{name}: a wake lock must start a connect"))
-			.unwrap();
+			if parks {
+				let _lock = handle.wake_lock().acquire();
+				tokio::time::timeout(
+					Duration::from_secs(5),
+					state.wait_for(CameraState::is_connecting),
+				)
+				.await
+				.unwrap_or_else(|_| panic!("{name}: a wake lock must start a connect"))
+				.unwrap();
+			}
 			cancel.cancel();
 			run.await.unwrap();
 		}
@@ -1893,8 +1767,6 @@ mod tests {
 		config.address = Some("127.0.0.1:1".to_string());
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-		let preview = handle.preview_state_rx();
-		assert_eq!(*preview.borrow(), PreviewState::Sleeping);
 		let run = tokio::spawn({
 			let handle = Arc::clone(&handle);
 			async move { handle.run().await }
@@ -1902,7 +1774,8 @@ mod tests {
 
 		// The refused connect is over by now, and the loop sleeps its 2 s.
 		tokio::time::sleep(Duration::from_millis(500)).await;
-		assert_eq!(*preview.borrow(), PreviewState::Connecting);
+		assert_eq!(handle.state(), CameraState::Disconnected);
+		assert_eq!(handle.cached_preview_state(), PreviewState::Connecting);
 		cancel.cancel();
 		tokio::time::timeout(Duration::from_secs(1), run)
 			.await

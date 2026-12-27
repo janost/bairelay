@@ -63,7 +63,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 
 `run_connected_session` is the per-session lifecycle coordinator: it installs a session token (a child of the camera token, cancelled by `request_disconnect`), fetches `<Support>` and detects the power source before setting `Connected`, sets up via `spawn_session_tasks`, runs the keepalive loop, then on connection loss / shutdown clears the token, leaves `Connected`, cancels the session and hands off to `teardown_session_tasks`, which performs:
 
-1. Wait up to **2 seconds** for `JoinSet` tasks (motion / battery / floodlight / PIR / preview-aggregator) to exit gracefully.
+1. Wait up to **2 seconds** for `JoinSet` tasks (motion / battery / floodlight / PIR) to exit gracefully.
 2. After the deadline, call `abort_all()` on the `JoinSet`.
 3. `stop_all_stream_sources().await` — fires cancel + awaits each reader task with a 7 s budget. Reader tasks hold their own `Arc<BcCamera>` clones outside the `JoinSet`; without this await the next session's `start_video` can race a still-running previous reader.
 4. `logout()` with a 5 s timeout (`LOGOUT_TIMEOUT`). Uses the local `concrete: Option<Arc<BcCamera>>` parameter — the trait surface intentionally omits `logout()`.

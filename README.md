@@ -505,7 +505,7 @@ Local-time timestamps, ANSI colours when stderr is a TTY (disabled when piped or
 
 ### MQTT preview JPEGs
 
-By default each camera's `status/preview` topic publishes a base64-encoded JPEG every 2 s when the camera is awake, and a stale JPEG with a `SLEEPING` / `CONNECTING` overlay when not. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
+By default each camera's `status/preview` topic publishes a base64-encoded JPEG every 2 s when the camera is awake. Otherwise the last JPEG stays on the topic with a `SLEEPING` / `CONNECTING` overlay. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
 
 ### Build version
 

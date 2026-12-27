@@ -4,6 +4,8 @@ use std::time::Duration;
 async fn republish_cached_status_emits_each_set_field_as_retained() {
 	use bairelay::camera::CameraHandle;
 	use bairelay::config::test_helpers::minimal_camera_config;
+	use bairelay::preview_state::PreviewState;
+	use bairelay::status_cache::SentPreview;
 	use bairelay_mqtt::control::IrMode;
 	use bairelay_neolink_core::bc_protocol::AiObject;
 	use tokio_util::sync::CancellationToken;
@@ -20,6 +22,11 @@ async fn republish_cached_status_emits_each_set_field_as_retained() {
 	cache.set_ir(IrMode::Auto);
 	cache.set_led(true);
 	cache.set_ai_objects([AiObject::Vehicle].into_iter().collect());
+	*cache.lock_preview().await = Some(SentPreview {
+		jpeg: "camera".into(),
+		state: PreviewState::Sleeping,
+		payload: "captioned".into(),
+	});
 
 	cam.republish_cached_status().await.unwrap();
 
@@ -39,6 +46,7 @@ async fn republish_cached_status_emits_each_set_field_as_retained() {
 		("status/led", "on"),
 		("status/motion", "on"),
 		("status/pir", "off"),
+		("status/preview", "Y2FwdGlvbmVk"),
 	]
 	.map(|(topic, payload)| {
 		let topic = format!("bairelay/cam1/{topic}");

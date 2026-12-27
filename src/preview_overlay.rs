@@ -2,7 +2,7 @@
 //! or encoded passes unchanged.
 
 use std::io::Cursor;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use bytes::Bytes;
@@ -175,74 +175,6 @@ fn blend(bg: Rgba<u8>, fg: Rgba<u8>) -> Rgba<u8> {
 	])
 }
 
-/// The last rendered frame. One per camera: cameras that share it evict each other's frame.
-pub struct OverlayCache {
-	inner: Mutex<Option<CacheEntry>>,
-}
-
-struct CacheEntry {
-	state: PreviewState,
-	input_hash: u64,
-	rendered: Bytes,
-}
-
-impl OverlayCache {
-	pub fn new() -> Self {
-		Self {
-			inner: Mutex::new(None),
-		}
-	}
-
-	pub fn render(&self, jpeg: &Bytes, state: PreviewState) -> Bytes {
-		let input_hash = fast_hash(jpeg);
-		{
-			let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-			if let Some(entry) = guard.as_ref()
-				&& entry.state == state
-				&& entry.input_hash == input_hash
-			{
-				return entry.rendered.clone();
-			}
-		}
-		let rendered = render(jpeg, state);
-		*self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(CacheEntry {
-			state,
-			input_hash,
-			rendered: rendered.clone(),
-		});
-		rendered
-	}
-}
-
-impl Default for OverlayCache {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-/// `cache` is `None` for a single render.
-pub fn rendered_preview(
-	jpeg: Bytes,
-	overlay_enabled: bool,
-	state: PreviewState,
-	cache: Option<&OverlayCache>,
-) -> Bytes {
-	if !overlay_enabled {
-		return jpeg;
-	}
-	match cache {
-		Some(c) => c.render(&jpeg, state),
-		None => render(&jpeg, state),
-	}
-}
-
-fn fast_hash(b: &Bytes) -> u64 {
-	use std::hash::{Hash, Hasher};
-	let mut h = std::collections::hash_map::DefaultHasher::new();
-	b.as_ref().hash(&mut h);
-	h.finish()
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -260,14 +192,6 @@ mod tests {
 		let src = fake_jpeg(64, 64);
 		let out = render(&src, PreviewState::Connecting);
 		assert_ne!(out, src);
-	}
-
-	#[test]
-	fn render_deterministic_for_same_inputs() {
-		let src = fake_jpeg(64, 64);
-		let a = render(&src, PreviewState::Sleeping);
-		let b = render(&src, PreviewState::Sleeping);
-		assert_eq!(a, b);
 	}
 
 	#[test]
@@ -292,35 +216,6 @@ mod tests {
 	}
 
 	#[test]
-	fn cache_serves_repeat_request_from_storage() {
-		let cache = OverlayCache::new();
-		let src = fake_jpeg(64, 64);
-		let a = cache.render(&src, PreviewState::Sleeping);
-		let b = cache.render(&src, PreviewState::Sleeping);
-		assert_eq!(a, b);
-	}
-
-	#[test]
-	fn cache_invalidates_on_state_change() {
-		let cache = OverlayCache::new();
-		let src = fake_jpeg(64, 64);
-		let a = cache.render(&src, PreviewState::Sleeping);
-		let b = cache.render(&src, PreviewState::Connecting);
-		assert_ne!(a, b);
-	}
-
-	#[test]
-	fn overlay_cache_default_equals_new() {
-		let a = OverlayCache::default();
-		let b = OverlayCache::new();
-		let src = fake_jpeg(64, 64);
-		assert_eq!(
-			a.render(&src, PreviewState::Sleeping),
-			b.render(&src, PreviewState::Sleeping)
-		);
-	}
-
-	#[test]
 	fn overlay_renders_on_tiny_image_without_panic() {
 		// A 16 x 16 image is smaller than the caption's typical glyph
 		// bounding box at 10 % text-height → exercises the "pixel out of
@@ -328,15 +223,5 @@ mod tests {
 		let src = fake_jpeg(16, 16);
 		let rendered = render(&src, PreviewState::Connecting);
 		assert!(rendered.starts_with(&[0xFF, 0xD8, 0xFF]));
-	}
-
-	#[test]
-	fn overlay_caption_with_space_character_handles_empty_glyph_bbox() {
-		// No `PreviewState` caption has a space, so this only checks that a second render is the same.
-		let cache = OverlayCache::new();
-		let src = fake_jpeg(64, 64);
-		let a = cache.render(&src, PreviewState::Connecting);
-		let b = cache.render(&src, PreviewState::Connecting);
-		assert_eq!(a, b);
 	}
 }
