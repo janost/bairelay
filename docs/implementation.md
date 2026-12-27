@@ -33,7 +33,7 @@ Day-to-day implementation knowledge: API gotchas, design decisions and their rea
 | `set_ptz_preset(u8, String)`          | Preset ID + name.                                         |
 | `talk_ability()` / `talk(adpcm, cfg)` | Two-way audio. `talk` sends `TalkConfig` (msg 201), the ADPCM blocks (msg 202, paced at real time) and talk-stop (msg 11). Only `talk_ability` is gated on `two_way_audio` (neolink parity); `talk::play` refuses a camera that reports abilities without it, unless it has `[cameras.talk_config]`. Battery doorbells never answer `TalkAbility` (msg 10). |
 | `start_video(kind, buffer_size)` / `stop_video(kind)` | Returns `StreamData`; covered by `VideoStream` trait. |
-| `get_snapshot()`                      | JPEG; each call wakes battery cameras — use sparingly. An Argus answers msg 109 with `400` (`CameraServiceUnavailable`) for several seconds after connect (6 s or more). So `retry_while_waking` (`bc_protocol/request.rs`) asks again every 2 s, for as long as the next attempt starts within 12 s of the first; an attempt fails when the camera sends nothing for 10 s, not when a large picture takes longer. The PIR state, `<HaCfg>` and the service ports are read the same way. `get_support()` is not: the session waits for it before it turns `Connected`, and repeats it by itself. |
+| `get_snapshot()`                      | JPEG; each call wakes battery cameras — use sparingly. An Argus answers msg 109 with `400` (`CameraServiceUnavailable`) for several seconds after connect (6 s or more). So `retry_while_waking` (`bc_protocol/request.rs`) asks again 2 s after each refusal that comes within 12 s of the first attempt, so the last attempt starts at most 14 s after the first; an attempt fails when the camera sends nothing for 10 s, not when a large picture takes longer. The PIR state, `<HaCfg>` and the service ports are read the same way. `get_support()` is not: the session waits for it before it turns `Connected`, and repeats it by itself. |
 
 ### Calls that can hang
 
@@ -41,7 +41,7 @@ A command sends its requests through `BcCamera::request` (`bc_protocol/request.r
 
 | Operation         | Deadline |
 |-------------------|----------|
-| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`). The question for the abilities comes after these 30 s and ends by itself after 22 s at most, so it cannot undo a login |
+| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`). The question for the abilities comes after these 30 s and ends by itself after 24 s at most, so it cannot undo a login |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |

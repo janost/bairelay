@@ -220,7 +220,7 @@ impl BcCamera {
 	}
 
 	/// Account cameras refuse this with 421: neither that nor silence is an error. A battery camera
-	/// can show its battery only in this list. Takes 22 s at most.
+	/// can show its battery only in this list. Takes 24 s at most.
 	pub async fn ask_abilities(&self) -> Result<()> {
 		log::debug!("Populating abilities");
 		match retry_while_waking(|| self.populate_abilities()).await {

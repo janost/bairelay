@@ -9,7 +9,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cameras that answer a SET at all do so within tens of ms; the rest is for slow replies on a
 /// busy session.
 const SET_TIMEOUT: Duration = Duration::from_millis(500);
-/// How long after the first attempt a retry may still start.
+/// A camera that refuses later than this after the first attempt is not asked again.
 const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
 const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
 /// The reply code of an Argus that finishes waking up. For some requests it can also mean that the
@@ -113,7 +113,7 @@ where
 					code: NOT_READY_CODE,
 					..
 				},
-			) if started.elapsed() + NOT_READY_BACKOFF <= NOT_READY_WINDOW => {
+			) if started.elapsed() < NOT_READY_WINDOW => {
 				log::debug!("{e}; asking again");
 			}
 			result => return result,
@@ -139,29 +139,80 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn only_a_waking_camera_is_asked_again() {
-		let refused = |code| Error::CameraServiceUnavailable { id: 1, code };
-		type Row = (&'static str, u64, u16, usize, u64);
-		let rows: [Row; 4] = [
-			("ready", 0, 400, 1, 0),
-			("ready after 7 s", 7, 400, 5, 8),
-			("never ready", 60, 400, 7, 12),
-			("another refusal", 60, 500, 1, 0),
+		const REFUSED: Error = Error::CameraServiceUnavailable {
+			id: 1,
+			code: NOT_READY_CODE,
+		};
+		const LACKS_IT: Error = Error::CameraServiceUnavailable { id: 1, code: 500 };
+		// When the camera is ready and how long it takes to answer, both in milliseconds. Then the
+		// number of requests and when the last one was answered.
+		type Row = (&'static str, u64, Error, u64, usize, u64);
+		let rows: [Row; 8] = [
+			("mains connected", 0, REFUSED, 20, 1, 20),
+			(
+				"battery asleep again",
+				60_000,
+				Error::BcUdpTimeout,
+				20,
+				1,
+				20,
+			),
+			(
+				"battery waking, ready after 7 s",
+				7_000,
+				REFUSED,
+				20,
+				5,
+				8_100,
+			),
+			(
+				"battery waking, ready after 11 s",
+				11_000,
+				REFUSED,
+				20,
+				7,
+				12_140,
+			),
+			(
+				"battery waking, slow answers",
+				60_000,
+				REFUSED,
+				1_900,
+				4,
+				13_600,
+			),
+			(
+				"mains with a dropped link",
+				60_000,
+				Error::DroppedConnection,
+				20,
+				1,
+				20,
+			),
+			(
+				"power unknown, refuses it for ever",
+				60_000,
+				REFUSED,
+				20,
+				7,
+				12_140,
+			),
+			("power unknown, lacks it", 60_000, LACKS_IT, 20, 1, 20),
 		];
-		for (name, ready_after, code, asked, secs) in rows {
+		for (name, ready_after, error, answer, asked, end) in rows {
 			let start = Instant::now();
 			let count = Cell::new(0);
 			let result = retry_while_waking(async || {
 				count.set(count.get() + 1);
-				if start.elapsed().as_secs() < ready_after {
-					return Err(refused(code));
-				}
-				Ok(())
+				let ready = start.elapsed().as_millis() >= ready_after.into();
+				sleep(Duration::from_millis(answer)).await;
+				if ready { Ok(()) } else { Err(error.clone()) }
 			})
 			.await;
-			assert_eq!(result.is_ok(), ready_after < 12, "{name}");
+			assert_eq!(result.is_ok(), ready_after < 12_000, "{name}");
 			assert_eq!(
-				(count.get(), start.elapsed().as_secs()),
-				(asked, secs),
+				(count.get(), start.elapsed().as_millis()),
+				(asked, end.into()),
 				"{name}"
 			);
 		}
