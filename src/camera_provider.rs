@@ -192,7 +192,6 @@ mod tests {
 					nals: vec![],
 					pts_90khz: 0,
 					keyframe: false,
-					access_unit_end: true,
 				});
 			}
 			source.set_sdp_params_for_test(sdp(true, true));

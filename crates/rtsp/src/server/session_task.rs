@@ -50,10 +50,7 @@ fn build_runtime_for_kind(
 	let entry = guard.iter().find(|t| t.kind == kind)?;
 	Some(RuntimeTrack {
 		transport: Arc::clone(&entry.transport),
-		counters: RtpCounters {
-			ssrc: entry.ssrc,
-			seq: entry.initial_seq,
-		},
+		counters: RtpCounters::new(entry.ssrc, entry.initial_seq),
 	})
 }
 
@@ -241,7 +238,6 @@ async fn replay_burst(
 		burst.codec,
 		&burst.iframe_nals,
 		burst.captured_pts_90khz,
-		true,
 		&mut track.counters,
 	);
 	send_all(&pkts, &track.transport, cancel).await?;
@@ -279,7 +275,6 @@ mod tests {
 			})],
 			pts_90khz: pts,
 			keyframe,
-			access_unit_end: true,
 		}
 	}
 
@@ -626,7 +621,7 @@ mod tests {
 	fn failing_track() -> RuntimeTrack {
 		RuntimeTrack {
 			transport: Arc::new(FailingTransport),
-			counters: RtpCounters { ssrc: 1, seq: 0 },
+			counters: RtpCounters::new(1, 0),
 		}
 	}
 

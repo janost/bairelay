@@ -21,8 +21,6 @@ pub enum Frame {
 		nals: Vec<Bytes>,
 		pts_90khz: u32,
 		keyframe: bool,
-		/// The last of `nals` ends the access unit.
-		access_unit_end: bool,
 	},
 	Audio {
 		payload: AudioPayload,

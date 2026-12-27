@@ -1768,7 +1768,6 @@ mod tests {
 			nals: vec![bytes::Bytes::from_static(&[0x65, 0xcc])],
 			pts_90khz: 15_945,
 			keyframe: true,
-			access_unit_end: true,
 		};
 		provider.streams.lock().unwrap()[0].send(live).unwrap();
 		let (_, rtp) = rr.frame(&mut client).await;

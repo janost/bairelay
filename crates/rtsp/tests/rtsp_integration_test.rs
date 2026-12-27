@@ -131,7 +131,6 @@ pub fn keyframe_access_unit(pts_90khz: u32) -> Frame {
 		nals: vec![sps, pps, idr],
 		pts_90khz,
 		keyframe: true,
-		access_unit_end: true,
 	}
 }
 

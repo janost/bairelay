@@ -1,76 +1,59 @@
-use bairelay_rtsp::codec::{h264, h265};
+use bairelay_rtsp::codec::{VideoCodec, packetize_nal};
 use bairelay_rtsp::rtp::RtpCounters;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
-const MTU: usize = 1400;
-
-fn h264_single_packetize(c: &mut Criterion) {
-	let nal = vec![0x67u8; 32];
-	let mut group = c.benchmark_group("h264_packetize_single");
-	group.throughput(Throughput::Bytes(nal.len() as u64));
-	group.bench_function("32B", |b| {
-		let mut counters = RtpCounters::fixed(0xdead_beef, 0);
-		b.iter(|| {
-			let pkt = h264::packetize_single(black_box(&nal), &mut counters, 90_000, true);
-			black_box(pkt);
+fn packetize(c: &mut Criterion) {
+	let filled = |header: &[u8], len| {
+		let mut nal = header.to_vec();
+		nal.resize(len, 0xa5);
+		nal
+	};
+	for (group, id, codec, nal) in [
+		(
+			"h264_packetize_single",
+			"32B",
+			VideoCodec::H264,
+			filled(&[0x67], 32),
+		),
+		(
+			"h264_packetize_fu_a",
+			"32KiB",
+			VideoCodec::H264,
+			filled(&[0x65], 32 * 1024),
+		),
+		(
+			"h265_packetize_single",
+			"4B",
+			VideoCodec::H265,
+			filled(&[0x40, 0x01], 4),
+		),
+		// Keyframes of the Argus 4K main stream are this big.
+		(
+			"h265_packetize_fu",
+			"64KiB",
+			VideoCodec::H265,
+			filled(&[0x26, 0x01], 2 + 64 * 1024),
+		),
+	] {
+		let mut group = c.benchmark_group(group);
+		group.throughput(Throughput::Bytes(nal.len() as u64));
+		group.bench_function(id, |b| {
+			let mut counters = RtpCounters::new(0xdead_beef, 0);
+			b.iter(|| {
+				black_box(packetize_nal(
+					codec,
+					black_box(&nal),
+					&mut counters,
+					90_000,
+					true,
+				))
+			});
 		});
-	});
-	group.finish();
+		group.finish();
+	}
 }
 
-fn h264_fu_a_packetize(c: &mut Criterion) {
-	// 32 KiB I-slice → fragmented into ~24 FU-A packets.
-	let mut nal = vec![0x65u8; 32 * 1024];
-	nal[0] = 0x65; // IDR slice header
-	let mut group = c.benchmark_group("h264_packetize_fu_a");
-	group.throughput(Throughput::Bytes(nal.len() as u64));
-	group.bench_function("32KiB", |b| {
-		let mut counters = RtpCounters::fixed(0xdead_beef, 0);
-		b.iter(|| {
-			let pkts = h264::packetize_fu_a(black_box(&nal), &mut counters, 90_000, true, MTU);
-			black_box(pkts);
-		});
-	});
-	group.finish();
-}
-
-fn h265_single_packetize(c: &mut Criterion) {
-	let nal = vec![0x40u8, 0x01, 0xff, 0xff]; // VPS-shaped stub
-	let mut group = c.benchmark_group("h265_packetize_single");
-	group.throughput(Throughput::Bytes(nal.len() as u64));
-	group.bench_function("4B", |b| {
-		let mut counters = RtpCounters::fixed(0xdead_beef, 0);
-		b.iter(|| {
-			let pkt = h265::packetize_single(black_box(&nal), &mut counters, 90_000, true);
-			black_box(pkt);
-		});
-	});
-	group.finish();
-}
-
-fn h265_fu_packetize(c: &mut Criterion) {
-	// 64 KiB IRAP — Argus 4K main-stream keyframes are this big.
-	let mut nal = vec![0x26u8, 0x01]; // IRAP (NUT=19), TID=1
-	nal.extend(std::iter::repeat_n(0xa5u8, 64 * 1024));
-	let mut group = c.benchmark_group("h265_packetize_fu");
-	group.throughput(Throughput::Bytes(nal.len() as u64));
-	group.bench_function("64KiB", |b| {
-		let mut counters = RtpCounters::fixed(0xdead_beef, 0);
-		b.iter(|| {
-			let pkts = h265::packetize_fu(black_box(&nal), &mut counters, 90_000, true, MTU);
-			black_box(pkts);
-		});
-	});
-	group.finish();
-}
-
-criterion_group!(
-	benches,
-	h264_single_packetize,
-	h264_fu_a_packetize,
-	h265_single_packetize,
-	h265_fu_packetize,
-);
+criterion_group!(benches, packetize);
 criterion_main!(benches);

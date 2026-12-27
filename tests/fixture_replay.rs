@@ -1886,7 +1886,6 @@ async fn fixture_replay_bridges_injected_gap() {
 			nals: burst.iframe_nals.clone(),
 			pts_90khz,
 			keyframe: true,
-			access_unit_end: true,
 		});
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}
@@ -1901,7 +1900,6 @@ async fn fixture_replay_bridges_injected_gap() {
 			nals: burst.iframe_nals.clone(),
 			pts_90khz,
 			keyframe: true,
-			access_unit_end: true,
 		});
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}

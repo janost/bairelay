@@ -769,7 +769,6 @@ fn emit_replay_frame_if_bridging(
 		nals: burst.iframe_nals,
 		pts_90khz: synth_pts,
 		keyframe: true,
-		access_unit_end: true,
 	};
 	let _ = tx.send(frame);
 }
@@ -1273,7 +1272,6 @@ fn handle_iframe(
 		nals,
 		pts_90khz,
 		keyframe: true,
-		access_unit_end: true,
 	};
 	let duration = video_frame_duration(state, pts_90khz);
 	dispatch_paced_video(video_pace_tx, tx, frame, duration);
@@ -1433,7 +1431,6 @@ fn handle_pframe(
 		nals,
 		pts_90khz,
 		keyframe: false,
-		access_unit_end: true,
 	};
 	let duration = video_frame_duration(state, pts_90khz);
 	dispatch_paced_video(video_pace_tx, tx, frame, duration);
@@ -4139,7 +4136,6 @@ mod tests {
 			nals: vec![],
 			pts_90khz: 0,
 			keyframe: false,
-			access_unit_end: true,
 		}
 	}
 
@@ -4190,7 +4186,6 @@ mod tests {
 				nals: vec![Bytes::from(vec![0; bytes_per_frame])],
 				pts_90khz: 0,
 				keyframe: false,
-				access_unit_end: true,
 			};
 			for _ in 0..3 {
 				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone(), Duration::ZERO);

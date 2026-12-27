@@ -226,7 +226,6 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 		nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB, 0xCC])],
 		pts_90khz: 9000,
 		keyframe: false,
-		access_unit_end: true,
 	};
 	provider.tx.send(video).expect("broadcast video");
 
@@ -359,7 +358,6 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 		nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB, 0xCC])],
 		pts_90khz: 9000,
 		keyframe: false,
-		access_unit_end: true,
 	};
 	provider.tx.send(video).expect("broadcast video");
 	let video_pkt = read_channel_first_packet(&mut client, 0, std::time::Duration::from_secs(2))
