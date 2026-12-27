@@ -244,6 +244,14 @@ async fn a_client_gets_picture_and_sound_as_the_camera_sent_them() {
 		let (source, camera) = StreamSource::start_fed_for_test(Duration::MAX);
 		let send = || packets.iter().for_each(|p| camera.send(p.clone()).unwrap());
 		send();
+		source.await_sdp_ready(Duration::MAX).await.unwrap();
+		// As in a pacer that still holds the keyframe: else the time until PLAY would count.
+		let (last_frame, due) = (
+			source.last_frame(),
+			Instant::now() + Duration::from_secs(60),
+		);
+		let keyframe = last_frame.video_snapshot().unwrap().captured_pts_90khz;
+		last_frame.set_live_pts(due, keyframe);
 		let mut client = Client::connect(&source).await;
 		let sdp = client.play(&source).await;
 		for line in sdp_lines {

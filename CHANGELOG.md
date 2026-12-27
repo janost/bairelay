@@ -125,7 +125,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - stream: after a gap that was filled with the last picture, timestamps only move forward and the video starts with a keyframe; they jumped back by seconds and the picture was smeared
 - stream: sound and picture stay together when media is lost on the way from the camera; the sound was ahead by the length of each hole until the player reconnected
 - stream: a gap is filled with one keyframe per second instead of five
-- stream: a player that connects while a gap is filled starts at the current time. It got a step as long as the gap, and mpv with low latency stood still for that long
+- stream: a player that connects starts at the current time, also while the camera is silent. It got a step as long as the silence, and mpv with low latency stood still for that long
 - stream: after a stall of the network the viewers stay connected, and the stream catches up at no more than twice the speed; the frames that had waited went out at once, and every viewer was cut off
 - stream: video is smooth again after a pause of more than 5 s; it used to stutter until the stream restarted
 - stream: when more video waits than the pacer can hold, the stream goes on at the next keyframe instead of with a smeared picture

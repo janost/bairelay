@@ -590,7 +590,9 @@ async fn handle_setup(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	use crate::rtsp::session::random_hex_id;
-	use crate::server::registry::{SessionEntry, SessionShared, TrackEntry, TrackKind};
+	use crate::server::registry::{
+		SessionClock, SessionEntry, SessionShared, TrackEntry, TrackKind,
+	};
 
 	let user = match require_user(state, parsed).await {
 		Ok(user) => user,
@@ -724,8 +726,10 @@ async fn handle_setup(
 		guard,
 	}) = subscription
 	{
+		let audio_rate = sdp_params.audio.as_ref().map_or(0, |a| a.sample_rate);
 		let shared = Arc::new(SessionShared {
 			tracks: std::sync::Mutex::new(vec![track]),
+			clock: std::sync::Mutex::new(SessionClock::new(audio_rate)),
 			..Default::default()
 		});
 		let (play, started) = oneshot::channel();
@@ -847,15 +851,20 @@ async fn handle_play(
 	} else {
 		None
 	};
-	if first || burst.is_some() {
-		headers.push(("RTP-Info", rtp_info(&shared.tracks, burst.as_ref(), first)));
+	let times = burst.as_ref().map(|burst| {
+		let live = last_frame.live_pts().unwrap_or(burst.captured_pts_90khz);
+		let mut clock = shared.clock.lock().expect("clock lock poisoned");
+		clock.play(burst, live)
+	});
+	if first || times.is_some() {
+		headers.push(("RTP-Info", rtp_info(&shared.tracks, times, first)));
 	}
 	respond(state, cseq, StatusCode::Ok, &headers, None).await?;
 	// Only after the reply (RFC 2326 §10.5): ffmpeg drops `$` packets while it waits for it, and
 	// the replayed IDR would be lost.
 	shared.paused.store(false, Ordering::Relaxed);
 	if let Some(play) = play {
-		let _ = play.send(burst);
+		let _ = play.send(burst.zip(times.map(|(video, _)| video)));
 	}
 	Ok(())
 }
@@ -864,7 +873,7 @@ async fn handle_play(
 /// both tracks for the same one. After a pause only the send loop knows the next `seq`.
 fn rtp_info(
 	tracks: &std::sync::Mutex<Vec<crate::server::registry::TrackEntry>>,
-	burst: Option<&crate::buffer::VideoBurst>,
+	times: Option<(u32, u32)>,
 	first: bool,
 ) -> String {
 	use crate::server::registry::TrackKind;
@@ -876,10 +885,10 @@ fn rtp_info(
 			if first {
 				s.push_str(&format!(";seq={}", t.initial_seq));
 			}
-			if let Some(burst) = burst {
+			if let Some((video, audio)) = times {
 				let rtptime = match t.kind {
-					TrackKind::Video => burst.captured_pts_90khz,
-					TrackKind::Audio => burst.audio_pts,
+					TrackKind::Video => video,
+					TrackKind::Audio => audio,
 				};
 				s.push_str(&format!(";rtptime={rtptime}"));
 			}
@@ -987,7 +996,7 @@ mod tests {
 		/// The answer to the next `subscribe`.
 		error: std::sync::Mutex<Option<StreamError>>,
 		known: Vec<String>,
-		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
+		last_frame: Arc<LastFrameBuffer>,
 		/// Each `subscribe` with its user.
 		requested: std::sync::Mutex<Vec<(crate::url::StreamKind, Option<String>)>>,
 		/// The streams end when a test clears this.
@@ -1024,10 +1033,6 @@ mod tests {
 			}
 			let (tx, rx) = tokio::sync::broadcast::channel::<Frame>(16);
 			self.streams.lock().unwrap().push(tx);
-			let last_frame = Arc::new(LastFrameBuffer::new());
-			if let Some(burst) = self.burst.lock().unwrap().clone() {
-				last_frame.replace_video(burst);
-			}
 			Ok(SubscriptionHandle {
 				frames: rx,
 				sdp_params: SdpParams {
@@ -1045,7 +1050,7 @@ mod tests {
 						asc_hex: None,
 					}),
 				},
-				last_frame,
+				last_frame: Arc::clone(&self.last_frame),
 				guard: Box::new(()),
 			})
 		}
@@ -1817,7 +1822,7 @@ mod tests {
 	async fn play_response_precedes_replay_and_rtp_info_describes_it() {
 		use tokio::io::AsyncWriteExt;
 		let provider = MockProv::with_cameras(&["cam1"]);
-		*provider.burst.lock().unwrap() = Some(stored_keyframe());
+		provider.last_frame.replace_video(stored_keyframe());
 		let (mut client, cancel, task) = spawn_connection(provider.clone());
 		let video_uri = "rtsp://x/cam1/main/trackID=0";
 		let audio_uri = "rtsp://x/cam1/main/trackID=1";
@@ -1894,10 +1899,117 @@ mod tests {
 		task.await.unwrap();
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn a_viewer_starts_at_the_time_that_the_stream_has() {
+		use crate::provider::AudioPayload;
+		use tokio::io::AsyncWriteExt;
+		use tokio::time::{Duration, Instant, advance, sleep};
+		let video = |keyframe, pts_90khz| Frame::Video {
+			codec: crate::codec::VideoCodec::H264,
+			nals: vec![bytes::Bytes::from_static(&[0x65, 0xcc])],
+			pts_90khz,
+			keyframe,
+		};
+		let sound = |pts| Frame::Audio {
+			payload: AudioPayload::G711Ulaw {
+				samples: bytes::Bytes::from_static(&[0xff; 160]),
+			},
+			pts,
+		};
+		// The stored keyframe has the time 10 s and is due after 1 s. PLAY comes after `passed`.
+		for (case, passed, rtptimes, live, sent) in [
+			(
+				"the camera goes on after 21 s of silence",
+				21,
+				[2_700_000, 240_001],
+				[
+					sound(240_100),
+					video(false, 2_786_400),
+					video(true, 2_790_000),
+					sound(248_000),
+				],
+				vec![2_700_000, 240_100, 2_790_000, 248_000],
+			),
+			(
+				"the camera sends what it held back for 21 s",
+				21,
+				[2_700_000, 240_001],
+				[
+					sound(80_160),
+					video(false, 903_600),
+					video(true, 990_000),
+					sound(88_000),
+				],
+				vec![2_700_000, 2_786_490, 247_688],
+			),
+			(
+				"the keyframe still waits in the pacer",
+				0,
+				[900_000, 80_001],
+				[
+					sound(72_160),
+					video(false, 896_400),
+					video(true, 900_000),
+					video(false, 903_600),
+				],
+				vec![900_000, 72_160, 903_600],
+			),
+		] {
+			let provider = MockProv::with_cameras(&["cam1"]);
+			provider
+				.last_frame
+				.replace_video(crate::buffer::VideoBurst {
+					captured_pts_90khz: 900_000,
+					audio_pts: 80_001,
+					..stored_keyframe()
+				});
+			let due = Instant::now() + Duration::from_secs(1);
+			provider.last_frame.set_live_pts(due, 900_000);
+			advance(Duration::from_secs(passed)).await;
+
+			let (mut client, cancel, task) = spawn_connection(provider.clone());
+			let mut session = String::new();
+			let mut request = async |method: &str, track: &str, channels: &str| {
+				let request = format!(
+					"{method} rtsp://x/cam1/main{track} RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved={channels}\r\n{session}\r\n"
+				);
+				client.stream.write_all(request.as_bytes()).await.unwrap();
+				let reply = client.reply().await;
+				assert_eq!(status_of(&reply), 200, "{case}");
+				session = format!("Session: {}\r\n", session_of(&reply));
+				(reply, std::mem::take(&mut client.packets))
+			};
+			request("SETUP", "/trackID=0", "0-1").await;
+			request("SETUP", "/trackID=1", "2-3").await;
+			let (reply, _) = request("PLAY", "", "").await;
+			let info = header(&reply, &RTP_INFO);
+			let times = info.split(',').filter_map(|t| t.split("rtptime=").nth(1));
+			let times = times.map(|t| t.parse().unwrap()).collect::<Vec<u32>>();
+			assert_eq!(times, rtptimes, "{case}");
+
+			for frame in live {
+				// The loops for picture and sound take each frame before the next one comes.
+				sleep(Duration::from_millis(1)).await;
+				provider.streams.lock().unwrap()[0].send(frame).unwrap();
+			}
+			sleep(Duration::from_millis(1)).await;
+			let (_, packets) = request("GET_PARAMETER", "", "").await;
+			let timestamp =
+				|p: &Data<Vec<u8>>| u32::from_be_bytes(p.as_ref()[4..8].try_into().unwrap());
+			assert_eq!(
+				packets.iter().map(timestamp).collect::<Vec<_>>(),
+				sent,
+				"{case}"
+			);
+			cancel.cancel();
+			task.await.unwrap();
+		}
+	}
+
 	#[tokio::test]
 	async fn a_repeated_setup_moves_the_stream_to_the_new_port() {
 		let provider = MockProv::with_cameras(&["cam1"]);
-		*provider.burst.lock().unwrap() = Some(stored_keyframe());
+		provider.last_frame.replace_video(stored_keyframe());
 		let (state, mut client) = make_state(provider);
 		let free = free_port_pairs(&state);
 		let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

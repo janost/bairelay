@@ -34,13 +34,72 @@ pub struct SessionShared {
 	/// One of each kind. The send loops see the tracks that a later SETUP adds.
 	pub tracks: Mutex<Vec<TrackEntry>>,
 	pub paused: AtomicBool,
+	pub clock: Mutex<SessionClock>,
+}
+
+/// The timestamps of a session are those of the stream, unless that is behind the start that PLAY
+/// gave: a camera that was silent then sends its backlog. The session stays ahead by `shift`.
+#[derive(Default)]
+pub struct SessionClock {
+	/// 0 without sound.
+	audio_rate: u32,
+	/// The time that picture and sound of the stream had at PLAY, until the first live picture.
+	start: Option<(u32, u32)>,
+	/// In ticks of 90 kHz.
+	shift: u32,
+}
+
+impl SessionClock {
+	pub fn new(audio_rate: u32) -> Self {
+		Self {
+			audio_rate,
+			..Default::default()
+		}
+	}
+
+	/// Returns the `rtptime` of picture and sound. `live` is the time that the stream has now.
+	pub fn play(&mut self, burst: &VideoBurst, live: u32) -> (u32, u32) {
+		// No picture may have followed the start before a PAUSE yet.
+		self.video(live);
+		let since_burst = live.wrapping_sub(burst.captured_pts_90khz).cast_signed();
+		let audio_at = |ticks: i64| burst.audio_pts.wrapping_add(self.samples(ticks));
+		let start = (live, audio_at(since_burst.into()));
+		// A burst that still waits in the pacer keeps its time: its P-frames follow it at once, and
+		// ffmpeg would show the first picture for as long as the step to them.
+		let moved = self.shift.wrapping_add(since_burst.max(0).cast_unsigned());
+		let video = burst.captured_pts_90khz.wrapping_add(moved);
+		let audio = audio_at(moved.into()).max(1);
+		self.start = Some(start);
+		(video, audio)
+	}
+
+	pub fn video(&mut self, pts: u32) -> u32 {
+		if let Some((start, _)) = self.start.take() {
+			// 1 ms after the start, the finest step that Matroska and FLV can store.
+			let behind = start.wrapping_add(90).wrapping_sub(pts).cast_signed();
+			self.shift = self.shift.wrapping_add(behind.max(0).cast_unsigned());
+		}
+		pts.wrapping_add(self.shift)
+	}
+
+	/// `None` for sound from before the start: the shift is not known before the first picture.
+	pub fn audio(&self, pts: u32) -> Option<u32> {
+		let after = |(_, start)| pts.wrapping_sub(start).cast_signed() >= 0;
+		self.start
+			.is_none_or(after)
+			.then(|| pts.wrapping_add(self.samples(self.shift.into())))
+	}
+
+	fn samples(&self, ticks: i64) -> u32 {
+		(ticks * i64::from(self.audio_rate) / 90_000) as u32
+	}
 }
 
 pub struct SessionEntry {
 	pub shared: Arc<SessionShared>,
-	/// The first PLAY takes it and starts the send loops with the burst that `RTP-Info` describes.
-	/// RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
-	pub play: Option<oneshot::Sender<Option<VideoBurst>>>,
+	/// The first PLAY takes it and starts the send loops with the burst that `RTP-Info` describes and
+	/// its PTS. RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
+	pub play: Option<oneshot::Sender<Option<(VideoBurst, u32)>>>,
 	pub last_frame: Arc<LastFrameBuffer>,
 	_guard: SessionGuard,
 	/// What the first SETUP asked for, before any fallback from `Extern` to `Sub`.
@@ -52,7 +111,7 @@ pub struct SessionEntry {
 impl SessionEntry {
 	pub fn new(
 		shared: Arc<SessionShared>,
-		play: oneshot::Sender<Option<VideoBurst>>,
+		play: oneshot::Sender<Option<(VideoBurst, u32)>>,
 		last_frame: Arc<LastFrameBuffer>,
 		guard: SessionGuard,
 		path: crate::url::ResolvedPath,
@@ -193,7 +252,7 @@ pub(crate) mod tests {
 
 	pub(crate) fn stub_entry(
 		tracks: Vec<TrackEntry>,
-	) -> (SessionEntry, oneshot::Receiver<Option<VideoBurst>>) {
+	) -> (SessionEntry, oneshot::Receiver<Option<(VideoBurst, u32)>>) {
 		let shared = SessionShared {
 			tracks: Mutex::new(tracks),
 			..Default::default()
@@ -213,6 +272,22 @@ pub(crate) mod tests {
 		let cancel = entry.shared.cancel.clone();
 		registry.insert(id.to_string(), entry);
 		cancel
+	}
+
+	#[test]
+	fn a_pause_does_not_take_the_session_back_behind_its_start() {
+		let burst = VideoBurst {
+			codec: crate::codec::VideoCodec::H264,
+			iframe_nals: vec![],
+			captured_pts_90khz: 900_000,
+			audio_pts: 80_001,
+		};
+		let mut clock = SessionClock::new(8_000);
+		// In a silence of the camera. Its backlog comes during the pause.
+		assert_eq!(clock.play(&burst, 2_700_000), (2_700_000, 240_001));
+		assert_eq!(clock.play(&burst, 1_000_000), (2_700_090, 240_009));
+		assert_eq!(clock.video(1_003_600), 2_703_690);
+		assert_eq!(clock.audio(89_000), Some(89_000 + 151_119));
 	}
 
 	#[test]

@@ -149,7 +149,9 @@ impl Translator {
 	) -> Self {
 		let (tx, _) = broadcast::channel::<Frame>(BROADCAST_CAPACITY);
 		let cancel = CancellationToken::new();
-		let (audio_pace_tx, video_pace_tx) = spawn_pacers(&tx, &cancel, tuning.stream_latency);
+		let last_frame = Arc::new(LastFrameBuffer::new());
+		let (audio_pace_tx, video_pace_tx) =
+			spawn_pacers(&tx, &last_frame, &cancel, tuning.stream_latency);
 		let sdp_params = SdpParams {
 			session_name: format!("{camera_name}/{rtsp_kind}"),
 			video: None,
@@ -161,7 +163,7 @@ impl Translator {
 			tx,
 			audio_pace_tx,
 			video_pace_tx,
-			last_frame: Arc::new(LastFrameBuffer::new()),
+			last_frame,
 			sdp_params: Arc::new(RwLock::new(sdp_params)),
 			cancel,
 			bcmedia_dump,
@@ -601,6 +603,7 @@ const AUDIO_CATCH_UP: u32 = 10;
 /// Zero latency means no pacers: frames then go out as the camera delivers them.
 fn spawn_pacers(
 	tx: &broadcast::Sender<Frame>,
+	last_frame: &Arc<LastFrameBuffer>,
 	cancel: &CancellationToken,
 	latency: Duration,
 ) -> (Option<PaceQueue>, Option<PaceQueue>) {
@@ -612,6 +615,7 @@ fn spawn_pacers(
 	tokio::spawn(media_pacer_task(
 		audio_rx,
 		tx.clone(),
+		Arc::clone(last_frame),
 		cancel.clone(),
 		audio,
 	));
@@ -620,6 +624,7 @@ fn spawn_pacers(
 	tokio::spawn(media_pacer_task(
 		video_rx,
 		tx.clone(),
+		Arc::clone(last_frame),
 		cancel.clone(),
 		video,
 	));
@@ -707,6 +712,7 @@ fn media_time(ticks: u32, rate: u32) -> Duration {
 async fn media_pacer_task(
 	mut rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
+	last_frame: Arc<LastFrameBuffer>,
 	cancel: CancellationToken,
 	mut schedule: PaceSchedule,
 ) {
@@ -719,10 +725,14 @@ async fn media_pacer_task(
 				None => return, // all senders dropped, source is winding down
 			},
 		};
+		let due = schedule.due(&item);
+		if let Frame::Video { pts_90khz, .. } = item.frame {
+			last_frame.set_live_pts(due, pts_90khz);
+		}
 		tokio::select! {
 			biased;
 			_ = cancel.cancelled() => return,
-			_ = tokio::time::sleep_until(schedule.due(&item)) => {}
+			_ = tokio::time::sleep_until(due) => {}
 		}
 		// Fails only without subscribers.
 		let _ = broadcast.send(item.frame);
@@ -999,6 +1009,11 @@ fn handle_iframe(t: &mut Translator, iframe: &BcMediaIframe) -> Option<u32> {
 		captured_pts_90khz: pts_90khz,
 		audio_pts: t.state.audio_pts_next.max(1),
 	});
+	if t.video_pace_tx.is_none() {
+		// Only for keyframes: an Argus sends the rest of a GOP faster than it plays.
+		t.last_frame
+			.set_live_pts(tokio::time::Instant::now(), pts_90khz);
+	}
 	let frame = Frame::Video {
 		codec,
 		nals,
@@ -1341,7 +1356,8 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel(BROADCAST_CAPACITY);
 		let cancel = CancellationToken::new();
 		let latency = Duration::from_millis(latency);
-		let (audio_queue, video_queue) = spawn_pacers(&tx, &cancel, latency);
+		let last_frame = Arc::default();
+		let (audio_queue, video_queue) = spawn_pacers(&tx, &last_frame, &cancel, latency);
 		let start = tokio::time::Instant::now();
 		tokio::spawn(async move {
 			for (arrival, pts) in frames {
@@ -1475,6 +1491,7 @@ mod tests {
 			let pacer = tokio::spawn(media_pacer_task(
 				pace_rx,
 				tx.clone(),
+				Arc::default(),
 				cancel.clone(),
 				schedule,
 			));
@@ -1497,10 +1514,14 @@ mod tests {
 			let (src, packets) = StreamSource::start_fed_for_test(threshold);
 			let mut rx = src.subscribe();
 			packets.send(h264_iframe(1_000_000)).unwrap();
+			packets.send(h264_pframe(2_000_000)).unwrap();
 			assert_eq!(must_recv_video(&mut rx).await, 90_000);
+			assert!(rx.recv().await.is_ok());
 			tokio::time::sleep(Duration::from_secs(3)).await;
 			let replay = rx.try_recv();
 			assert_eq!(replay.is_ok(), filled, "{replay:?}");
+			// The P-frame came 1 s before its time.
+			assert_eq!(src.last_frame().live_pts(), Some(90_000 + 270_000));
 		}
 	}
 
@@ -1630,14 +1651,20 @@ mod tests {
 		let (mut t, mut rx) = translator();
 		t.gap_threshold = Duration::from_secs(3);
 		let latency = Duration::from_millis(1_500);
-		t.video_pace_tx = spawn_pacers(&t.tx, &t.cancel, latency).1;
+		t.video_pace_tx = spawn_pacers(&t.tx, &t.last_frame, &t.cancel, latency).1;
+		let last_frame = Arc::clone(&t.last_frame);
 		let (camera, packets) = mpsc::unbounded_channel();
 		tokio::spawn(async move {
 			drive_translator_loop(&mut t, &mut PacketChannel(packets)).await;
 		});
 
 		camera.send(h264_iframe(0)).unwrap();
-		tokio::time::sleep(Duration::from_millis(4_500)).await;
+		// The pacer sends it after 1.5 s.
+		for (sleep, pts) in [(500, -90_000), (2_000, 90_000)] {
+			tokio::time::sleep(Duration::from_millis(sleep)).await;
+			assert_eq!(last_frame.live_pts().map(u32::cast_signed), Some(pts));
+		}
+		tokio::time::sleep(Duration::from_millis(2_000)).await;
 		for i in 1..=9 {
 			camera.send(h264_iframe(i * 500_000)).unwrap();
 		}
@@ -2490,7 +2517,8 @@ mod tests {
 		let (closed, _) = PaceQueue::new(1);
 		let (tx, _) = broadcast::channel(1);
 		assert!(dispatch_paced(Some(&full), &tx, video_frame(0)));
-		let (none, _) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
+		let cancel = CancellationToken::new();
+		let (none, _) = spawn_pacers(&tx, &Arc::default(), &cancel, Duration::ZERO);
 		for (name, queue, taken, sent) in [
 			("full", Some(&full), false, false),
 			("closed", Some(&closed), true, false),
@@ -2508,7 +2536,7 @@ mod tests {
 		const HALF: usize = MAX_VIDEO_BYTES / 2;
 		for latency in [Duration::ZERO, Duration::from_millis(200)] {
 			let (mut t, mut viewer) = translator();
-			t.video_pace_tx = spawn_pacers(&t.tx, &t.cancel, latency).1;
+			t.video_pace_tx = spawn_pacers(&t.tx, &t.last_frame, &t.cancel, latency).1;
 			let mut second = 0;
 			for (packets, received) in [
 				(&[(true, HALF), (false, HALF), (false, 1)][..], &[1, 2][..]),

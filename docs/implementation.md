@@ -342,7 +342,14 @@ There is no track-append notification. Late-SETUP append picks up the new track 
 
 ## RTCP
 
-The session task does not emit Sender Reports: mpv and ffmpeg re-anchor on each one. The PLAY response aligns the tracks instead. `RTP-Info` gives both tracks the `rtptime` of the same moment, the replayed keyframe: its own timestamp and the audio counter when it came from the camera (`VideoBurst::audio_pts`). ffmpeg takes both as zero; without them it takes the first packet of each track, a stored keyframe and live sound, which are up to a keyframe interval apart. The PLAY that ends a PAUSE gives the same two times without a replay, because ffmpeg starts its clocks again. A camera that sends its sound in bursts (Argus) can leave a fixed offset. After that the pacers hold the wire cadence at `clock_rate`, and the receiver derives the slope from successive RTP packets.
+The session task does not emit Sender Reports: mpv and ffmpeg re-anchor on each one. The PLAY response aligns the tracks instead. `RTP-Info` gives both tracks the `rtptime` of the same moment, the one that the stream has at PLAY (`LastFrameBuffer::live_pts`), and the replayed keyframe goes out with it. With the time that the keyframe came with, GStreamer over UDP played the sound late by the age of the keyframe, and a client that joined in a silence got a step as long as that silence. The audio time is the audio counter when the keyframe came from the camera (`VideoBurst::audio_pts`), moved on by as much. ffmpeg takes both as zero; without them it takes the first packet of each track. The PLAY that ends a PAUSE gives these two times without a replay, because ffmpeg starts its clocks again.
+
+Two cases differ (`SessionClock`):
+
+- **The keyframe is ahead of that time**, because it still waits in the pacer or was moved on in a gap. It keeps its own time. ffmpeg passes the first picture on when the second one arrives, so low-latency mpv shows it for as long as the step between them and stays behind by that, and here the step is short. GStreamer over UDP then plays the sound up to 1.5 s early on battery cameras.
+- **The live stream is behind the start.** The time goes on in a silence, but a camera that was cut off then sends what it held back. The first live picture shows it, and the session moves all its timestamps on by the difference, picture and sound alike. Sound from before the start is dropped until then. Other sessions do not change.
+
+A camera that sends its sound in bursts (Argus) can leave a fixed offset. After that the pacers hold the wire cadence at `clock_rate`, and the receiver derives the slope from successive RTP packets.
 
 Over UDP the server sends no RTCP either, but it keeps the advertised RTCP port bound, so client receiver reports do not draw ICMP port-unreachable. It empties that socket at each 5 s keepalive tick: a datagram from the client's address holds the session, counted from the tick before, so that a client that vanishes is gone 35 s after its last sign at the latest, whether that was a request or RTCP.
 

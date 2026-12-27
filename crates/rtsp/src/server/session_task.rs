@@ -65,7 +65,7 @@ pub async fn run(
 	shared: Arc<SessionShared>,
 	sessions: Arc<SessionRegistry>,
 	session_id: String,
-	play: oneshot::Receiver<Option<VideoBurst>>,
+	play: oneshot::Receiver<Option<(VideoBurst, u32)>>,
 	connection: CancellationToken,
 ) {
 	let started = tokio::time::Instant::now();
@@ -77,7 +77,7 @@ pub async fn run(
 async fn send_until_the_end(
 	mut frames: broadcast::Receiver<Frame>,
 	shared: Arc<SessionShared>,
-	play: oneshot::Receiver<Option<VideoBurst>>,
+	play: oneshot::Receiver<Option<(VideoBurst, u32)>>,
 	connection: CancellationToken,
 ) {
 	// The session has ended before PLAY.
@@ -137,7 +137,7 @@ async fn next_frame(
 
 async fn video_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
-	replay: Option<VideoBurst>,
+	replay: Option<(VideoBurst, u32)>,
 	shared: Arc<SessionShared>,
 ) -> io::Result<()> {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&shared, TrackKind::Video);
@@ -145,14 +145,14 @@ async fn video_dispatch_loop(
 	// While set, live P-frames lack their reference: only a keyframe after this timestamp goes out.
 	let mut awaiting_live_keyframe: Option<u32> = None;
 	if let Some(t) = track.as_mut()
-		&& let Some(burst) = replay
+		&& let Some((burst, pts)) = replay
 	{
-		let sent = replay_burst(&burst, t, &shared.cancel).await?;
+		let sent = replay_burst(&burst, pts, t, &shared.cancel).await?;
 		// An empty burst must not hold live P-frames back until the next IDR.
 		awaiting_live_keyframe = sent.then_some(burst.captured_pts_90khz);
 	}
 
-	while let Some(frame) = next_frame(
+	while let Some(mut frame) = next_frame(
 		&mut frames,
 		&shared.cancel,
 		"video",
@@ -164,19 +164,21 @@ async fn video_dispatch_loop(
 			keyframe,
 			pts_90khz,
 			..
-		} = frame
+		} = &mut frame
 		else {
 			continue;
 		};
+		let (keyframe, pts) = (*keyframe, *pts_90khz);
 
-		let step = |before: u32| pts_90khz.wrapping_sub(before).cast_signed();
+		let step = |before: u32| pts.wrapping_sub(before).cast_signed();
 		if shared.paused.load(Ordering::Relaxed) {
 			// Only forward: the pacer can still hold frames that are older than the replay.
 			if awaiting_live_keyframe.is_none_or(|before| step(before) > 0) {
-				awaiting_live_keyframe = Some(pts_90khz);
+				awaiting_live_keyframe = Some(pts);
 			}
 			continue;
 		}
+		*pts_90khz = shared.clock.lock().expect("clock lock poisoned").video(pts);
 
 		if track.is_none() {
 			track = build_runtime_for_kind(&shared, TrackKind::Video);
@@ -207,10 +209,22 @@ async fn audio_dispatch_loop(
 ) -> io::Result<()> {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&shared, TrackKind::Audio);
 
-	while let Some(frame) = next_frame(&mut frames, &shared.cancel, "audio", false).await {
-		if !matches!(frame, Frame::Audio { .. }) || shared.paused.load(Ordering::Relaxed) {
+	while let Some(mut frame) = next_frame(&mut frames, &shared.cancel, "audio", false).await {
+		let Frame::Audio { pts, .. } = &mut frame else {
+			continue;
+		};
+		if shared.paused.load(Ordering::Relaxed) {
 			continue;
 		}
+		let moved = shared
+			.clock
+			.lock()
+			.expect("clock lock poisoned")
+			.audio(*pts);
+		let Some(moved) = moved else {
+			continue;
+		};
+		*pts = moved;
 
 		if track.is_none() {
 			track = build_runtime_for_kind(&shared, TrackKind::Audio);
@@ -224,17 +238,18 @@ async fn audio_dispatch_loop(
 	Ok(())
 }
 
-/// Keeps the camera's pts: a jump from 0 to the live pts made go2rtc drop the feed. Sends no
-/// parameter sets: go2rtc packed them into an HEVC AP that its own depayloader cannot split.
+/// Not from 0: the jump to the live pts made go2rtc drop the feed. Sends no parameter sets: go2rtc
+/// packed them into an HEVC AP that its own depayloader cannot split.
 async fn replay_burst(
 	burst: &VideoBurst,
+	pts: u32,
 	track: &mut RuntimeTrack,
 	cancel: &CancellationToken,
 ) -> io::Result<bool> {
 	let pkts = crate::server::packetizer::packetize_video(
 		burst.codec,
 		&burst.iframe_nals,
-		burst.captured_pts_90khz,
+		pts,
 		&mut track.counters,
 	);
 	send_all(&pkts, &track.transport, cancel).await?;
@@ -299,7 +314,7 @@ mod tests {
 		tx: broadcast::Sender<Frame>,
 		rx: broadcast::Receiver<Frame>,
 		shared: Arc<SessionShared>,
-		started: oneshot::Receiver<Option<VideoBurst>>,
+		started: oneshot::Receiver<Option<(VideoBurst, u32)>>,
 		/// Holds one session, "sess".
 		sessions: Arc<SessionRegistry>,
 		connection: CancellationToken,
@@ -338,6 +353,7 @@ mod tests {
 
 	fn play(sessions: &SessionRegistry, replay: Option<VideoBurst>) {
 		let play = sessions.with_entry("sess", |e| e.play.take()).unwrap();
+		let replay = replay.map(|burst| (burst.clone(), burst.captured_pts_90khz));
 		play.unwrap().send(replay).unwrap();
 	}
 
@@ -641,7 +657,8 @@ mod tests {
 				iframe_nals: vec![big.into()],
 				..burst(0)
 			};
-			let res = replay_burst(&burst, &mut failing_track(), &CancellationToken::new()).await;
+			let res =
+				replay_burst(&burst, 0, &mut failing_track(), &CancellationToken::new()).await;
 			assert!(res.is_err());
 		}
 	}
