@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction};
 
 use super::output::{Outcome, Preset};
+use super::runner::with_probes;
 
 pub async fn preset(cam: &dyn CameraDriver, preset_id: Option<u8>) -> Result<Outcome> {
 	match preset_id {
@@ -44,9 +45,8 @@ pub async fn control(
 	speed: Option<u32>,
 ) -> Result<Outcome> {
 	let wire_speed = speed.map_or(crate::ptz::DEFAULT_SPEED, |s| s as f32);
-	crate::ptz::ptz_move(cam, direction, amount as f32, wire_speed)
-		.await
-		.context("PTZ move failed")?;
+	let moved = crate::ptz::ptz_move(cam, direction, amount as f32, wire_speed);
+	with_probes(cam, moved).await.context("PTZ move failed")?;
 	Ok(Outcome::PtzControl {
 		direction: direction_label(direction).into(),
 		amount,
@@ -74,8 +74,10 @@ fn direction_label(dir: Direction) -> &'static str {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bc::xml::{Preset as XmlPreset, PresetList, PtzPreset};
+	use bairelay_neolink_core::bc::xml::{LinkType, Preset as XmlPreset, PresetList, PtzPreset};
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	#[tokio::test]
 	async fn preset_move_to_logs_call_and_returns_moveto() {
@@ -128,14 +130,21 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn control_moves_at_speed_then_stops() {
-		let fake = FakeCameraBuilder::new().build();
-		let outcome = control(&*fake, Direction::Up, 2, Some(5)).await.unwrap();
+	async fn control_moves_at_speed_then_stops_and_probes_meanwhile() {
+		let probes = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&probes);
+		let fake = FakeCameraBuilder::new()
+			.with_linktype(move || {
+				counter.fetch_add(1, Ordering::Relaxed);
+				Ok(LinkType::default())
+			})
+			.build();
+		let outcome = control(&*fake, Direction::Up, 45, Some(5)).await.unwrap();
 		assert_eq!(
 			outcome,
 			Outcome::PtzControl {
 				direction: "up".into(),
-				amount: 2,
+				amount: 45,
 				speed: Some(5),
 			}
 		);
@@ -143,6 +152,7 @@ mod tests {
 			*fake.calls().send_ptz.lock().unwrap(),
 			[(Direction::Up, 5.0), (Direction::Stop, 5.0)]
 		);
+		assert_eq!(probes.load(Ordering::Relaxed), 1, "every 5 s for 9 s");
 	}
 
 	#[tokio::test(start_paused = true)]

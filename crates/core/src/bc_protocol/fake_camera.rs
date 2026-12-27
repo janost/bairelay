@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -108,6 +109,7 @@ struct FakeState {
 	get_abilityinfo: Option<BoxFn<AbilityInfo>>,
 	talk_ability: Option<BoxFn<TalkAbility>>,
 	talk_result: Option<BoxFn<()>>,
+	talk_lasts: Duration,
 	talk_ability_pending: bool,
 	/// One [`MotionData`] per `listen_on_motion` call, in order.
 	motion_stream: Mutex<VecDeque<MotionData>>,
@@ -378,6 +380,12 @@ impl FakeCameraBuilder {
 		F: Fn() -> Result<()> + Send + Sync + 'static,
 	{
 		self.state.talk_result = Some(Box::new(f));
+		self
+	}
+
+	/// How long [`CameraDriver::talk`] plays; it returns at once if unset.
+	pub fn with_talk_lasting(mut self, clip: Duration) -> Self {
+		self.state.talk_lasts = clip;
 		self
 	}
 
@@ -858,6 +866,7 @@ impl CameraDriver for FakeCamera {
 			.lock()
 			.unwrap()
 			.push((adpcm.to_vec(), talk_config));
+		tokio::time::sleep(self.inner.talk_lasts).await;
 		match self.inner.talk_result.as_ref() {
 			Some(f) => f(),
 			None => Ok(()),

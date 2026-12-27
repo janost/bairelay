@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bairelay_neolink_core::bc_protocol::BcCamera;
+use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver};
 use futures::future::BoxFuture;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::bc_opts::{build_bc_opts_resolved, max_encryption};
+use crate::camera::CameraHandle;
 use crate::config::CameraConfig;
 use crate::oneshot::errors::InterruptedError;
 
@@ -60,6 +61,21 @@ where
 			let _ = timeout(LOGOUT_TIMEOUT, camera.logout()).await;
 			op_result
 		} => res,
+	}
+}
+
+/// For an `op` that goes on for seconds without a question to the camera: a UDP session ends after
+/// 10 s without data from it. A lost session fails `op` too, so the probe's error is dropped.
+pub(super) async fn with_probes<T>(cam: &dyn CameraDriver, op: impl Future<Output = T>) -> T {
+	let probes = async {
+		loop {
+			tokio::time::sleep(CameraHandle::KEEPALIVE_INTERVAL).await;
+			let _ = cam.keepalive_probe().await;
+		}
+	};
+	tokio::select! {
+		out = op => out,
+		never = probes => never,
 	}
 }
 

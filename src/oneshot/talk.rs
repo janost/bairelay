@@ -2,6 +2,7 @@ use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
 use super::output::Outcome;
+use super::runner::with_probes;
 use crate::config::CameraConfig;
 use crate::talk::{self, wav::MonoPcm};
 
@@ -11,7 +12,7 @@ pub async fn run(
 	clip: &MonoPcm,
 	volume: f32,
 ) -> Result<Outcome> {
-	let s = talk::play(cam, cam_cfg, clip, volume).await?;
+	let s = with_probes(cam, talk::play(cam, cam_cfg, clip, volume)).await?;
 	Ok(Outcome::Talk {
 		config_source: s.source.as_str().to_string(),
 		sample_rate: s.sample_rate,
@@ -23,13 +24,23 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bc::xml::TalkAbility;
+	use bairelay_neolink_core::bc::xml::{LinkType, TalkAbility};
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::time::Duration;
 
-	#[tokio::test]
-	async fn talk_returns_talk_outcome_and_calls_driver_once() {
+	#[tokio::test(start_paused = true)]
+	async fn talk_plays_once_and_probes_the_camera_meanwhile() {
+		let probes = Arc::new(AtomicUsize::new(0));
+		let counter = Arc::clone(&probes);
 		let fake = FakeCameraBuilder::new()
 			.with_talk_ability(|| Ok(TalkAbility::default()))
+			.with_talk_lasting(Duration::from_secs(16))
+			.with_linktype(move || {
+				counter.fetch_add(1, Ordering::Relaxed);
+				Ok(LinkType::default())
+			})
 			.build();
 		let cfg = crate::config::test_helpers::minimal_camera_config("door");
 		let clip = MonoPcm {
@@ -47,5 +58,6 @@ mod tests {
 			}
 		);
 		assert_eq!(fake.calls().talk.lock().unwrap().len(), 1);
+		assert_eq!(probes.load(Ordering::Relaxed), 3, "every 5 s for 16 s");
 	}
 }

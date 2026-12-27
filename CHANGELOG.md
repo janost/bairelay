@@ -30,6 +30,7 @@ Two-way audio (talk), ported from the neolink talk client:
 - set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
 
 - talk: `talk` one-shot and `control/talk` topic
+- one-shots: `talk` and `ptz` probe the camera every 5 s, so that a UDP session does not end after 10 s, in the middle of a clip or before the stop of a long move
 - talk: read a `TalkAbility` reply with several stream modes; pace the audio against a schedule so that late timers do not add up
 - talk: three-tier `TalkConfig` resolver (config table, camera `TalkAbility`, Reolink defaults)
 - talk: WAV reader and linear resampler; DVI4 IMA ADPCM encoder in `bairelay-rtsp` next to the decoder
