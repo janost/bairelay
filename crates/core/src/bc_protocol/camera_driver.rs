@@ -12,7 +12,7 @@ use crate::bc::xml::{
 	TalkConfig, UserList, VersionInfo,
 };
 
-use super::{BcCamera, Direction, Error, LightState, MotionData, Result};
+use super::{BcCamera, BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath};
 
 /// Each method has the name and signature of its `BcCamera` method, so that the
 /// forwarding blanket impl reads as one line per method.
@@ -83,6 +83,13 @@ pub trait CameraDriver: Send + Sync {
 
 	/// The camera's IP when the session reaches it directly, over TCP or local discovery.
 	fn camera_ip(&self) -> Option<IpAddr>;
+
+	/// How the session reaches the camera; `None` only for a mock.
+	fn session_path(&self) -> Option<SessionPath>;
+
+	/// Whether the camera also answers at the address in `options`, which has no uid. The error says
+	/// why not.
+	async fn check_tcp(&self, options: &BcCameraOpt) -> Result<()>;
 
 	/// Read the camera's PTZ preset list.
 	async fn get_ptz_preset(&self) -> Result<PtzPreset>;
@@ -235,6 +242,14 @@ impl CameraDriver for BcCamera {
 
 	fn camera_ip(&self) -> Option<IpAddr> {
 		BcCamera::camera_ip(self)
+	}
+
+	fn session_path(&self) -> Option<SessionPath> {
+		self.path
+	}
+
+	async fn check_tcp(&self, options: &BcCameraOpt) -> Result<()> {
+		BcCamera::find_camera(options).await.map(drop)
 	}
 
 	async fn get_ptz_preset(&self) -> Result<PtzPreset> {

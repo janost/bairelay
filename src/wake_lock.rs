@@ -80,6 +80,11 @@ impl WakeLockCounter {
 		// Cannot fail: `self` holds a sender.
 		let _ = self.subscribe().wait_for(|state| state.count > 0).await;
 	}
+
+	pub async fn wait_for_idle(&self) {
+		// Cannot fail: `self` holds a sender.
+		let _ = self.subscribe().wait_for(|state| state.count == 0).await;
+	}
 }
 
 impl Drop for WakeLockGuard {

@@ -8,7 +8,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver};
+use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver, SessionPath};
 use bairelay_neolink_core::cloud::CloudLogin;
 use bairelay_rtsp::provider::StreamError;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
@@ -90,6 +90,8 @@ pub(crate) enum SessionEnd {
 	/// The session token fired: shutdown, grace period or watchdog.
 	Requested,
 	Lost,
+	/// The camera answers over TCP too, and the next session uses that.
+	Moved,
 }
 
 pub struct CameraHandle {
@@ -818,8 +820,23 @@ impl CameraHandle {
 			),
 			None => None,
 		};
+		let searched_as = self.power();
 		if let Some(evidence) = evidence {
 			self.record_power(evidence);
+		}
+		if let Some(path) = self.path_to_leave(searched_as, &*driver) {
+			// Beside the probes: a UDP session ends after 10 s without an answer.
+			let end = tokio::select! {
+				end = self.keepalive_loop(&*driver, &session) => Some(end),
+				answers = self.answers_over_tcp(path, &*driver) => answers.then_some(SessionEnd::Moved),
+			};
+			if let Some(end) = end {
+				*self.session_cancel.lock_recover() = None;
+				session.cancel();
+				self.teardown_session_tasks(Default::default(), concrete, end)
+					.await;
+				return end;
+			}
 		}
 		// Before `Connected`: a waiting SETUP reads `bc_camera_concrete` at once.
 		*self.bc_camera.write_recover() = Some(Arc::clone(&driver));
@@ -832,7 +849,7 @@ impl CameraHandle {
 		self.log_connected(
 			evidence,
 			device_type,
-			concrete.as_ref().and_then(|c| c.session_path()),
+			driver.session_path(),
 			driver.camera_ip(),
 		);
 
@@ -873,11 +890,70 @@ impl CameraHandle {
 		end
 	}
 
+	/// The way of a session that was searched for before the camera was known to be on mains. Without
+	/// an idle timeout it would stay on Reolink's relay until the link drops.
+	fn path_to_leave(&self, searched_as: Power, driver: &dyn CameraDriver) -> Option<SessionPath> {
+		let first_known = searched_as == Power::Unknown
+			&& crate::bc_opts::prefers_tcp(&self.config, self.power());
+		driver
+			.session_path()
+			.filter(|path| first_known && *path != SessionPath::Tcp)
+	}
+
+	/// Asked before such a session ends: the next search does not go through Reolink's servers, so
+	/// it may not find the camera again.
+	async fn answers_over_tcp(&self, path: SessionPath, driver: &dyn CameraDriver) -> bool {
+		let at_address = CameraConfig {
+			uid: None,
+			..self.config.clone()
+		};
+		let options = crate::bc_opts::build_bc_opts_resolved(&at_address, self.power(), None);
+		let answer = async { anyhow::Ok(driver.check_tcp(&options.await?).await?) };
+		match answer.await {
+			Ok(()) => {
+				tracing::info!(
+					camera = %self.config.name,
+					path = %path.as_str(),
+					"The camera is on mains power and answers at its address: connecting again over TCP"
+				);
+				true
+			}
+			Err(e) => {
+				tracing::warn!(
+					camera = %self.config.name,
+					path = %path.as_str(),
+					error = %format!("{e:#}"),
+					"The camera is on mains power, but does not answer at its address: it stays on this path until the connection drops, and later searches leave out Reolink's servers; correct `address` or remove it"
+				);
+				false
+			}
+		}
+	}
+
+	/// Ends a session that viewers can use already, so it waits until nobody does.
+	async fn move_to_tcp(
+		&self,
+		path: SessionPath,
+		driver: &dyn CameraDriver,
+		session: &CancellationToken,
+	) {
+		loop {
+			self.wake_lock.wait_for_idle().await;
+			if !self.answers_over_tcp(path, driver).await {
+				return;
+			}
+			if self.wake_lock.is_idle() {
+				session.cancel();
+				return;
+			}
+		}
+	}
+
 	fn log_connected(
 		&self,
 		evidence: Option<crate::power::Evidence>,
 		device_type: Option<&str>,
-		path: Option<bairelay_neolink_core::bc_protocol::SessionPath>,
+		path: Option<SessionPath>,
 		camera_ip: Option<IpAddr>,
 	) {
 		use crate::config::PowerSource;
@@ -892,7 +968,7 @@ impl CameraHandle {
 			power_reason = power_reason.map(tracing::field::display),
 			device_type = device_type.map(tracing::field::display),
 			path = path
-				.map(bairelay_neolink_core::bc_protocol::SessionPath::as_str)
+				.map(SessionPath::as_str)
 				.map(tracing::field::display),
 			camera_ip = camera_ip.map(tracing::field::display),
 			"Connected"
@@ -937,7 +1013,8 @@ impl CameraHandle {
 			}
 		};
 		let watched = self.idle_disconnect();
-		let polled = self.power() == Power::Battery;
+		let searched_as = self.power();
+		let polled = searched_as == Power::Battery;
 		let evidence = crate::power::detect(&*driver, Some(&support), self.config.channel_id).await;
 		self.record_power(evidence);
 		let support_battery = evidence.support_battery();
@@ -973,6 +1050,12 @@ impl CameraHandle {
 					// Its setup ends only here: the requests above need as long as in any session.
 					drop(self.wake_lock.acquire(Linger::Command));
 					Arc::clone(&self).watch_grace_period(session.clone()).await;
+				}
+			},
+			async {
+				if let Some(path) = self.path_to_leave(searched_as, &*driver) {
+					let moved = self.move_to_tcp(path, &*driver, &session);
+					session.run_until_cancelled(moved).await;
 				}
 			}
 		);
@@ -1267,6 +1350,7 @@ impl CameraHandle {
 			SessionEnd::Lost => "connection lost",
 			SessionEnd::Requested if self.cancel.is_cancelled() => "shutdown",
 			SessionEnd::Requested => "not in use",
+			SessionEnd::Moved => "moving to TCP",
 		};
 		tracing::info!(camera = %self.config.name, reason, "Disconnected");
 
@@ -1575,7 +1659,7 @@ impl ReconnectPolicy {
 		self.not_ready = 0;
 		self.no_login = 0;
 		self.gave_up = false;
-		if end == SessionEnd::Requested || uptime >= STABLE_SESSION_UPTIME {
+		if end != SessionEnd::Lost || uptime >= STABLE_SESSION_UPTIME {
 			self.connect.reset();
 		}
 		self.connect.next_delay()
@@ -3244,6 +3328,263 @@ mod tests {
 				"{name}: status/led"
 			);
 			session.abort();
+		}
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn the_first_detection_of_mains_moves_a_session_to_tcp_if_the_address_answers() {
+		use crate::config::DiscoveryMethod;
+		use SessionPath::{Local, Relay, Tcp};
+		use std::sync::atomic::AtomicUsize;
+
+		#[derive(Clone, Copy, PartialEq)]
+		enum Address {
+			Answers,
+			Refuses,
+			/// For longer than a UDP session lives without an answer from the camera
+			Silent,
+			/// The check panics.
+			NotAsked,
+			Unset,
+		}
+		use Address::*;
+
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum End {
+			BeforeConnected,
+			/// After so many seconds
+			Later(u64),
+			Stays,
+		}
+
+		struct Row {
+			name: &'static str,
+			known: Power,
+			configured: Option<PowerSource>,
+			discovery: DiscoveryMethod,
+			address: Address,
+			/// The first requests that get a 400
+			refused: usize,
+			/// From and to which second somebody watches
+			watched: [u64; 2],
+			battery: Option<u32>,
+			path: SessionPath,
+			end: End,
+		}
+		let base = Row {
+			name: "mains over the relay",
+			known: Power::Unknown,
+			configured: None,
+			discovery: DiscoveryMethod::Relay,
+			address: Answers,
+			refused: 0,
+			watched: [0, 60],
+			battery: Some(0),
+			path: Relay,
+			end: End::BeforeConnected,
+		};
+		let stays = Row {
+			address: NotAsked,
+			end: End::Stays,
+			..base
+		};
+		let rows = [
+			Row {
+				name: "local UDP session",
+				path: Local,
+				..base
+			},
+			Row {
+				name: "cloud camera",
+				discovery: DiscoveryMethod::Cloud,
+				..base
+			},
+			Row {
+				name: "address refuses",
+				address: Refuses,
+				..stays
+			},
+			Row {
+				name: "address refuses, cloud camera",
+				discovery: DiscoveryMethod::Cloud,
+				address: Refuses,
+				..stays
+			},
+			Row {
+				name: "address is silent",
+				address: Silent,
+				..stays
+			},
+			Row {
+				name: "400 at first, nobody watches",
+				refused: 1,
+				watched: [0, 0],
+				end: End::Later(7),
+				..base
+			},
+			Row {
+				name: "400 at first, somebody comes during the check",
+				refused: 1,
+				watched: [6, 100],
+				end: End::Later(102),
+				..base
+			},
+			Row {
+				name: "400 at first, somebody watches",
+				refused: 1,
+				end: End::Later(62),
+				..base
+			},
+			Row {
+				name: "400 at first, address refuses",
+				refused: 1,
+				watched: [0, 0],
+				address: Refuses,
+				..stays
+			},
+			Row {
+				name: "over TCP",
+				path: Tcp,
+				..stays
+			},
+			Row {
+				name: "no address",
+				address: Unset,
+				..stays
+			},
+			Row {
+				name: "mains by the config",
+				configured: Some(Mains),
+				..stays
+			},
+			Row {
+				name: "mains since an earlier session",
+				known: Power::Mains,
+				..stays
+			},
+			Row {
+				name: "mains, but battery in an earlier session",
+				known: Power::Battery,
+				..stays
+			},
+			Row {
+				name: "battery",
+				battery: Some(3),
+				..stays
+			},
+			Row {
+				name: "battery, 400 at first",
+				refused: 1,
+				battery: Some(3),
+				..stays
+			},
+			Row {
+				name: "power not told",
+				battery: None,
+				..stays
+			},
+			base,
+		];
+		for row in rows {
+			let name = row.name;
+			let handle = test_camera(None, |config| {
+				config.power = row.configured;
+				config.idle_disconnect = Some(false);
+				config.discovery = row.discovery;
+				config.uid = Some("9527000TESTCAM00".into());
+				config.address = (row.address != Unset).then(|| "192.0.2.7".into());
+			});
+			*handle.detected_power.lock_recover() = row.known;
+
+			let (asked, probes) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+			let mut fake = FakeCameraBuilder::new()
+				.with_session_path(row.path)
+				.with_support(move || {
+					if asked.fetch_add(1, Ordering::Relaxed) < row.refused {
+						return Err(Error::CameraServiceUnavailable { id: 199, code: 400 });
+					}
+					Ok(Support {
+						items: vec![SupportItem {
+							battery: row.battery,
+							..Default::default()
+						}],
+						..Default::default()
+					})
+				})
+				.with_linktype({
+					let probes = Arc::clone(&probes);
+					move || {
+						probes.fetch_add(1, Ordering::Relaxed);
+						Ok(Default::default())
+					}
+				});
+			let check = Duration::from_secs(match row.address {
+				Answers => 2,
+				Silent => 12,
+				_ => 0,
+			});
+			if matches!(row.address, Answers | Refuses | Silent) {
+				fake = fake.with_check_tcp(check, move |options| {
+					assert_eq!(options.addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
+					assert_eq!(options.uid, None, "{name}: could answer on another way");
+					match row.address {
+						Answers => Ok(()),
+						_ => Err(Error::CameraNotFound("192.0.2.7:9000: why".into())),
+					}
+				});
+			}
+			let driver: Arc<dyn CameraDriver> = fake.build();
+			let start = || {
+				let (handle, driver) = (Arc::clone(&handle), Arc::clone(&driver));
+				tokio::spawn(async move { handle.run_connected_session(driver, None, None).await })
+			};
+
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			let began = tokio::time::Instant::now();
+			let wake_lock = handle.wake_lock().clone();
+			let viewer = tokio::spawn(async move {
+				let [comes, leaves] = row.watched.map(|at| began + Duration::from_secs(at));
+				tokio::time::sleep_until(comes).await;
+				let _held = wake_lock.acquire(Linger::Viewer);
+				tokio::time::sleep_until(leaves).await;
+			});
+			let mut session = start();
+			let mut state = handle.state.subscribe();
+			let early = tokio::select! {
+				_ = state.wait_for(CameraState::is_connected) => None,
+				end = &mut session => Some(end.unwrap()),
+			};
+			let end = if let Some(end) = early {
+				assert_eq!(end, SessionEnd::Moved, "{name}");
+				End::BeforeConnected
+			} else {
+				let probed = probes.load(Ordering::Relaxed);
+				assert!(
+					probed >= began.elapsed().as_secs() as usize / 5,
+					"{name}: {probed}"
+				);
+				let ended = tokio::time::timeout(Duration::from_secs(300), &mut session).await;
+				ended.map_or(End::Stays, |end| {
+					assert_eq!(end.unwrap(), SessionEnd::Requested, "{name}");
+					End::Later(began.elapsed().as_secs())
+				})
+			};
+			assert_eq!(end, row.end, "{name}");
+			let warned = logs
+				.text()
+				.matches("does not answer at its address")
+				.count();
+			let fails = matches!(row.address, Refuses | Silent);
+			assert_eq!(warned, usize::from(fails), "{name}: {}", logs.text());
+			drop(logs);
+
+			if end != End::Stays {
+				session = start();
+				tokio::time::sleep(Duration::from_secs(300)).await;
+				assert!(handle.state().is_connected(), "{name}: ended again");
+			}
+			session.abort();
+			viewer.abort();
 		}
 	}
 

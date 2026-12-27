@@ -127,8 +127,13 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<Vec<IpAddr>> {
 	Ok(ips)
 }
 
-/// Does not resolve hostnames. A mains camera with an `address` is searched by its UID on the local
+/// A mains camera with an `address` is asked over TCP first, and searched by its UID on the local
 /// network only: while it is down, the search could end on the Reolink relay.
+pub fn prefers_tcp(cfg: &CameraConfig, power: Power) -> bool {
+	power == Power::Mains && cfg.address.is_some()
+}
+
+/// Does not resolve hostnames.
 pub fn build_bc_opts(cfg: &CameraConfig, power: Power, cloud: Option<&CloudLogin>) -> BcCameraOpt {
 	let mut addrs = vec![];
 	let mut port = None;
@@ -140,7 +145,7 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power, cloud: Option<&CloudLogin
 		port = parsed.port;
 	}
 
-	let lan_only = power == Power::Mains && cfg.address.is_some();
+	let lan_only = prefers_tcp(cfg, power);
 	let cloud_camera = cfg.discovery == config::DiscoveryMethod::Cloud;
 	let discovery = match cfg.discovery {
 		_ if lan_only && !cloud_camera => DiscoveryMethods::Local,

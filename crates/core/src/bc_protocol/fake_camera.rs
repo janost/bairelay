@@ -16,9 +16,10 @@ use crate::bc::xml::{
 };
 
 use super::camera_driver::CameraDriver;
-use super::{Direction, Error, LightState, MotionData, Result};
+use super::{BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath};
 
 type BoxFn<T> = Box<dyn Fn() -> Result<T> + Send + Sync>;
+type CheckTcpFn = Box<dyn Fn(&BcCameraOpt) -> Result<()> + Send + Sync>;
 
 /// The calls that change something on the camera, for assertions.
 #[derive(Default)]
@@ -84,6 +85,9 @@ struct FakeState {
 	led_writes_fail: bool,
 	abilities: Option<Vec<String>>,
 	camera_ip: Option<IpAddr>,
+	session_path: Option<SessionPath>,
+	check_tcp: Option<CheckTcpFn>,
+	check_tcp_lasts: Duration,
 	is_floodlight_tasks_enabled: Option<BoxFn<bool>>,
 	get_snapshot: Option<BoxFn<Vec<u8>>>,
 	get_snapshot_pending: bool,
@@ -437,6 +441,22 @@ impl FakeCameraBuilder {
 		self
 	}
 
+	/// Result of [`CameraDriver::session_path`]; `None` if unset.
+	pub fn with_session_path(mut self, path: SessionPath) -> Self {
+		self.state.session_path = Some(path);
+		self
+	}
+
+	/// Install the closure for [`CameraDriver::check_tcp`], which takes the time `lasts`.
+	pub fn with_check_tcp<F>(mut self, lasts: Duration, f: F) -> Self
+	where
+		F: Fn(&BcCameraOpt) -> Result<()> + Send + Sync + 'static,
+	{
+		self.state.check_tcp = Some(Box::new(f));
+		self.state.check_tcp_lasts = lasts;
+		self
+	}
+
 	/// `led_light_set` and `irled_light_set` record the call and fail.
 	pub fn with_led_writes_failing(mut self) -> Self {
 		self.state.led_writes_fail = true;
@@ -669,6 +689,18 @@ impl CameraDriver for FakeCamera {
 
 	fn camera_ip(&self) -> Option<IpAddr> {
 		self.inner.camera_ip
+	}
+
+	fn session_path(&self) -> Option<SessionPath> {
+		self.inner.session_path
+	}
+
+	async fn check_tcp(&self, options: &BcCameraOpt) -> Result<()> {
+		tokio::time::sleep(self.inner.check_tcp_lasts).await;
+		match self.inner.check_tcp.as_ref() {
+			Some(f) => f(options),
+			None => unset("check_tcp"),
+		}
 	}
 
 	async fn get_ledstate(&self) -> Result<LedState> {

@@ -517,11 +517,6 @@ impl BcCamera {
 		self.camera_ip
 	}
 
-	/// How this session reaches the camera; `None` only for the test mock
-	pub fn session_path(&self) -> Option<SessionPath> {
-		self.path
-	}
-
 	fn get_connection(&self) -> Arc<BcConnection> {
 		self.connection.clone()
 	}
