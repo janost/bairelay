@@ -365,7 +365,7 @@ mod tests {
 
 		play.open(Some(VideoBurst {
 			codec: VideoCodec::H264,
-			iframe_nals: vec![vec![0x65, 0xaa, 0xbb, 0xcc]],
+			iframe_nals: vec![Bytes::from_static(&[0x65, 0xaa, 0xbb, 0xcc])],
 			captured_pts_90khz: 12_345,
 		}));
 		yield_many(8).await;
@@ -485,7 +485,7 @@ mod tests {
 			big.extend(vec![0xaa; 5000]);
 			let burst = VideoBurst {
 				codec,
-				iframe_nals: vec![big],
+				iframe_nals: vec![big.into()],
 				captured_pts_90khz: 0,
 			};
 			let res = replay_burst(&burst, &mut failing_track(), &CancellationToken::new()).await;

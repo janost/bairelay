@@ -723,7 +723,6 @@ fn emit_replay_frame_if_bridging(
 	if *lock_recover(gap_state) != GapState::Bridging {
 		return;
 	}
-	// The snapshot copies the whole keyframe: skip it when nobody listens.
 	if tx.receiver_count() == 0 {
 		return;
 	}
@@ -731,13 +730,7 @@ fn emit_replay_frame_if_bridging(
 		return;
 	};
 
-	let nals: Vec<Bytes> = burst
-		.iframe_nals
-		.iter()
-		.filter(|n| !is_parameter_set_nal(n, burst.codec) && is_decodable_nal(n, burst.codec))
-		.map(|n| Bytes::copy_from_slice(n))
-		.collect();
-	if nals.is_empty() {
+	if burst.iframe_nals.is_empty() {
 		return;
 	}
 
@@ -765,7 +758,7 @@ fn emit_replay_frame_if_bridging(
 
 	let frame = Frame::Video {
 		codec: burst.codec,
-		nals,
+		nals: burst.iframe_nals,
 		pts_90khz: synth_pts,
 		keyframe: true,
 		access_unit_end: true,
@@ -1219,22 +1212,12 @@ fn handle_iframe(
 		state.detected_codec = Some(codec);
 	}
 
-	let nals: Vec<&[u8]> = nals
-		.into_iter()
-		.filter(|n| is_decodable_nal(n, codec))
-		.collect();
+	let mut nals = decodable_nals(&nals, codec);
 	if nals.is_empty() {
 		return None;
 	}
 
-	// Slices last: the packetizer puts the marker bit on the last NAL, and strict decoders need it
-	// on a slice.
-	let (mut non_slice, mut slice): (Vec<&[u8]>, Vec<&[u8]>) =
-		nals.iter().partition(|n| !is_slice_nal(n, codec));
-	non_slice.append(&mut slice);
-	let reordered: Vec<&[u8]> = non_slice;
-
-	let (iframe_nals, sps_bytes, pps_bytes, vps_bytes) = extract_iframe_parts(codec, &reordered);
+	let (iframe_nals, sps_bytes, pps_bytes, vps_bytes) = extract_iframe_parts(codec, &nals);
 
 	if let (Some(sps), Some(pps)) = (sps_bytes.as_ref(), pps_bytes.as_ref()) {
 		let profile_level_id = if sps.len() >= 4 {
@@ -1258,19 +1241,15 @@ fn handle_iframe(
 	let burst_pts = state.video_pts_90khz(iframe.microseconds);
 	let burst = VideoBurst {
 		codec,
-		iframe_nals: iframe_nals.clone(),
+		iframe_nals,
 		captured_pts_90khz: burst_pts,
 	};
 	last_frame.replace_video(burst);
 
 	// The parameter sets go out in the SDP only. In-band, Home Assistant's `ffmpeg:` re-publish
 	// packs them into an HEVC AP (type 48), which go2rtc cannot take apart.
-	let nals_bytes: Vec<Bytes> = reordered
-		.iter()
-		.filter(|n| !is_parameter_set_nal(n, codec))
-		.map(|n| Bytes::copy_from_slice(n))
-		.collect();
-	if nals_bytes.is_empty() {
+	nals.retain(|n| !is_parameter_set_nal(n, codec));
+	if nals.is_empty() {
 		tracing::debug!(
 			"I-frame access unit had no slice NALs after parameter-set strip; dropping"
 		);
@@ -1280,7 +1259,7 @@ fn handle_iframe(
 	let pts_90khz = burst_pts;
 	let frame = Frame::Video {
 		codec,
-		nals: nals_bytes,
+		nals,
 		pts_90khz,
 		keyframe: true,
 		access_unit_end: true,
@@ -1288,6 +1267,18 @@ fn handle_iframe(
 	let duration = video_frame_duration(state, pts_90khz);
 	dispatch_paced_video(video_pace_tx, tx, frame, duration);
 	Some(pts_90khz)
+}
+
+/// Slices come last: the packetizer puts the marker bit on the last NAL, and strict decoders need it
+/// on a slice. Copies each NAL, so that a kept one does not hold the memory of a dropped one.
+fn decodable_nals(nals: &[&[u8]], codec: VideoCodec) -> Vec<Bytes> {
+	let (mut ordered, slices): (Vec<Bytes>, Vec<Bytes>) = nals
+		.iter()
+		.filter(|n| is_decodable_nal(n, codec))
+		.map(|n| Bytes::copy_from_slice(n))
+		.partition(|n| !is_slice_nal(n, codec));
+	ordered.extend(slices);
+	ordered
 }
 
 /// H.265 goes first: its parameter-set header bytes (0x40, 0x42, 0x44) never read as H.264 ones,
@@ -1344,14 +1335,14 @@ fn is_slice_nal(nal: &[u8], codec: VideoCodec) -> bool {
 #[allow(clippy::type_complexity)]
 fn extract_iframe_parts(
 	codec: VideoCodec,
-	nals: &[&[u8]],
+	nals: &[Bytes],
 ) -> (
-	Vec<Vec<u8>>,    // iframe_nals
+	Vec<Bytes>,      // iframe_nals
 	Option<Vec<u8>>, // sps
 	Option<Vec<u8>>, // pps
 	Option<Vec<u8>>, // vps (H.265 only)
 ) {
-	let mut iframe_nals: Vec<Vec<u8>> = Vec::new();
+	let mut iframe_nals = Vec::new();
 	let mut sps: Option<Vec<u8>> = None;
 	let mut pps: Option<Vec<u8>> = None;
 	let mut vps: Option<Vec<u8>> = None;
@@ -1360,43 +1351,39 @@ fn extract_iframe_parts(
 		if nal.is_empty() {
 			continue;
 		}
-		let owned: Vec<u8> = (*nal).to_vec();
 		match codec {
 			VideoCodec::H264 => {
-				let ty = H264NalType::from_header_byte(owned[0]);
+				let ty = H264NalType::from_header_byte(nal[0]);
 				match ty {
 					H264NalType::SPS => {
-						sps = Some(owned.clone());
+						sps = Some(nal.to_vec());
 					}
 					H264NalType::PPS => {
-						pps = Some(owned.clone());
+						pps = Some(nal.to_vec());
 					}
 					H264NalType::IDR_SLICE => {
-						iframe_nals.push(owned);
+						iframe_nals.push(nal.clone());
 					}
 					_ => {}
 				}
 			}
 			VideoCodec::H265 => {
-				if owned.is_empty() {
-					continue;
-				}
-				let ty = H265NalType::from_header_byte(owned[0]);
+				let ty = H265NalType::from_header_byte(nal[0]);
 				match ty {
 					H265NalType::VPS => {
-						vps = Some(owned.clone());
+						vps = Some(nal.to_vec());
 					}
 					H265NalType::SPS => {
-						sps = Some(owned.clone());
+						sps = Some(nal.to_vec());
 					}
 					H265NalType::PPS => {
-						pps = Some(owned.clone());
+						pps = Some(nal.to_vec());
 					}
 					H265NalType::IDR_W_RADL
 					| H265NalType::IDR_N_LP
 					| H265NalType::CRA
 					| H265NalType::BLA_W_LP => {
-						iframe_nals.push(owned);
+						iframe_nals.push(nal.clone());
 					}
 					_ => {}
 				}
@@ -1424,32 +1411,15 @@ fn handle_pframe(
 		tracing::debug!("P-frame has too many NAL units; dropping");
 		return None;
 	};
+	let nals = decodable_nals(&nals, codec);
 	if nals.is_empty() {
 		return None;
 	}
 
-	let nals: Vec<&[u8]> = nals
-		.into_iter()
-		.filter(|n| is_decodable_nal(n, codec))
-		.collect();
-	if nals.is_empty() {
-		return None;
-	}
-
-	// Slices last, as in `handle_iframe`.
-	let (mut non_slice, mut slice): (Vec<&[u8]>, Vec<&[u8]>) =
-		nals.iter().partition(|n| !is_slice_nal(n, codec));
-	non_slice.append(&mut slice);
-	let reordered: Vec<&[u8]> = non_slice;
-
-	let nals_bytes: Vec<Bytes> = reordered
-		.iter()
-		.map(|n| Bytes::copy_from_slice(n))
-		.collect();
 	let pts_90khz = state.video_pts_90khz(pframe.microseconds);
 	let frame = Frame::Video {
 		codec,
-		nals: nals_bytes,
+		nals,
 		pts_90khz,
 		keyframe: false,
 		access_unit_end: true,
@@ -1964,7 +1934,7 @@ mod tests {
 	fn fake_burst_with_pts_90khz(pts: u32) -> VideoBurst {
 		VideoBurst {
 			codec: VideoCodec::H265,
-			iframe_nals: vec![vec![0x26, 0x01, 0xaf, 0x08, 0x46]],
+			iframe_nals: vec![Bytes::from_static(&[0x26, 0x01, 0xaf, 0x08, 0x46])],
 			captured_pts_90khz: pts,
 		}
 	}
@@ -3262,11 +3232,11 @@ mod tests {
 
 	#[test]
 	fn extract_iframe_parts_h264_splits_sps_pps_idr_and_skips_sei() {
-		let sps = [0x67u8, 0x42, 0x00, 0x1F];
-		let pps = [0x68u8, 0xCE, 0x3C, 0x80];
-		let sei = [0x06u8, 0x00];
-		let idr = [0x65u8, 0xAA, 0xBB];
-		let nals: Vec<&[u8]> = vec![&sps, &pps, &sei, &idr];
+		let sps = Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F]);
+		let pps = Bytes::from_static(&[0x68, 0xCE, 0x3C, 0x80]);
+		let sei = Bytes::from_static(&[0x06, 0x00]);
+		let idr = Bytes::from_static(&[0x65, 0xAA, 0xBB]);
+		let nals = [sps, pps, sei, idr];
 		let (iframes, out_sps, out_pps, out_vps) = extract_iframe_parts(VideoCodec::H264, &nals);
 		assert_eq!(iframes.len(), 1);
 		assert!(out_sps.is_some() && out_pps.is_some() && out_vps.is_none());
@@ -3274,11 +3244,11 @@ mod tests {
 
 	#[test]
 	fn extract_iframe_parts_h265_collects_vps_sps_pps_and_idr() {
-		let vps = [0x40u8, 0x01, 0x0C, 0x01];
-		let sps = [0x42u8, 0x01, 0x02];
-		let pps = [0x44u8, 0x01, 0xC0];
-		let idr = [0x26u8, 0x01, 0xAF];
-		let nals: Vec<&[u8]> = vec![&vps, &sps, &pps, &idr];
+		let vps = Bytes::from_static(&[0x40, 0x01, 0x0C, 0x01]);
+		let sps = Bytes::from_static(&[0x42, 0x01, 0x02]);
+		let pps = Bytes::from_static(&[0x44, 0x01, 0xC0]);
+		let idr = Bytes::from_static(&[0x26, 0x01, 0xAF]);
+		let nals = [vps, sps, pps, idr];
 		let (iframes, out_sps, out_pps, out_vps) = extract_iframe_parts(VideoCodec::H265, &nals);
 		assert_eq!(iframes.len(), 1);
 		assert!(out_vps.is_some() && out_sps.is_some() && out_pps.is_some());
@@ -3286,10 +3256,10 @@ mod tests {
 
 	#[test]
 	fn extract_iframe_parts_skips_empty_nals() {
-		let empty: &[u8] = &[];
-		let sps = [0x67u8, 0x42];
-		let idr = [0x65u8, 0xAA];
-		let (iframes, _, _, _) = extract_iframe_parts(VideoCodec::H264, &[empty, &sps, &idr]);
+		let empty = Bytes::new();
+		let sps = Bytes::from_static(&[0x67, 0x42]);
+		let idr = Bytes::from_static(&[0x65, 0xAA]);
+		let (iframes, _, _, _) = extract_iframe_parts(VideoCodec::H264, &[empty, sps, idr]);
 		assert_eq!(iframes.len(), 1);
 	}
 
@@ -3514,12 +3484,12 @@ mod tests {
 
 	#[test]
 	fn extract_iframe_parts_h265_skips_empty_nal_and_non_parameter() {
-		let empty: &[u8] = &[];
-		let trail = [0x02u8, 0x01, 0x00]; // type=1 (TRAIL_N)
-		let vps = [0x40u8, 0x01, 0xaa];
-		let idr = [0x26u8, 0x01, 0xbb]; // IDR_W_RADL
+		let empty = Bytes::new();
+		let trail = Bytes::from_static(&[0x02, 0x01, 0x00]); // type=1 (TRAIL_N)
+		let vps = Bytes::from_static(&[0x40, 0x01, 0xaa]);
+		let idr = Bytes::from_static(&[0x26, 0x01, 0xbb]); // IDR_W_RADL
 		let (iframes, _, _, out_vps) =
-			extract_iframe_parts(VideoCodec::H265, &[empty, &trail, &vps, &idr]);
+			extract_iframe_parts(VideoCodec::H265, &[empty, trail, vps, idr]);
 		assert_eq!(iframes.len(), 1);
 		assert!(out_vps.is_some());
 	}

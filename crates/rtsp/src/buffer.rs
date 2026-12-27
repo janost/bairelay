@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::sync::RwLock;
 
 use crate::codec::VideoCodec;
@@ -7,7 +8,7 @@ use crate::codec::VideoCodec;
 #[derive(Debug, Clone)]
 pub struct VideoBurst {
 	pub codec: VideoCodec,
-	pub iframe_nals: Vec<Vec<u8>>,
+	pub iframe_nals: Vec<Bytes>,
 	/// The camera's own timestamp, so that the replay and the live stream share one clock.
 	pub captured_pts_90khz: u32,
 }
@@ -52,7 +53,7 @@ mod tests {
 	fn sample_burst() -> VideoBurst {
 		VideoBurst {
 			codec: VideoCodec::H264,
-			iframe_nals: vec![vec![0x65, 0xaa]],
+			iframe_nals: vec![Bytes::from_static(&[0x65, 0xaa])],
 			captured_pts_90khz: 0,
 		}
 	}

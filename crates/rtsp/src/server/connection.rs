@@ -2023,7 +2023,7 @@ mod tests {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		*provider.burst.lock().unwrap() = Some(crate::buffer::VideoBurst {
 			codec: crate::codec::VideoCodec::H264,
-			iframe_nals: vec![vec![0x65, 0xaa, 0xbb]],
+			iframe_nals: vec![bytes::Bytes::from_static(&[0x65, 0xaa, 0xbb])],
 			captured_pts_90khz: 12_345,
 		});
 		let (mut client, cancel, task) = spawn_connection(provider);

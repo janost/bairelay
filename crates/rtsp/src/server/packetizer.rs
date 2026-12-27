@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use crate::codec::{DEFAULT_MTU, VideoCodec, h264, h265};
 use crate::provider::{AudioPayload, Frame};
 use crate::rtp::RtpCounters;
@@ -18,9 +20,9 @@ pub fn dispatch(frame: &Frame, counters: &mut RtpCounters) -> Vec<Vec<u8>> {
 
 /// The marker bit goes on the last packet when `access_unit_end` is set (RFC 3550 §5.1). Without it
 /// ffmpeg never passes the frame on.
-pub(crate) fn packetize_video<N: AsRef<[u8]>>(
+pub(crate) fn packetize_video(
 	codec: VideoCodec,
-	nals: &[N],
+	nals: &[Bytes],
 	pts_90khz: u32,
 	access_unit_end: bool,
 	counters: &mut RtpCounters,
@@ -29,7 +31,6 @@ pub(crate) fn packetize_video<N: AsRef<[u8]>>(
 	let last_index = nals.len().saturating_sub(1);
 	for (i, nal) in nals.iter().enumerate() {
 		let marker = access_unit_end && i == last_index;
-		let nal = nal.as_ref();
 		let fits = nal.len() + 12 <= DEFAULT_MTU;
 		match (codec, fits) {
 			(VideoCodec::H264, true) => {
@@ -94,7 +95,6 @@ fn dispatch_audio(payload: &AudioPayload, pts: u32, counters: &mut RtpCounters) 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bytes::Bytes;
 
 	#[test]
 	fn dispatch_h264_single_nal_produces_one_packet() {

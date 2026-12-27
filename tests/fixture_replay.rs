@@ -1932,17 +1932,12 @@ async fn fixture_replay_bridges_injected_gap() {
 	let burst = last_frame
 		.video_snapshot()
 		.expect("seed IDR populated the burst in step 2");
-	let live_nals: Vec<bytes::Bytes> = burst
-		.iframe_nals
-		.iter()
-		.map(|n| bytes::Bytes::copy_from_slice(n))
-		.collect();
 	let mut pts_90khz: u32 = burst.captured_pts_90khz.max(1);
 	for _ in 0..30u32 {
 		pts_90khz = pts_90khz.wrapping_add(3000); // ~33 ms @ 90 kHz
 		injector.broadcast_live_video_frame(Frame::Video {
 			codec: burst.codec,
-			nals: live_nals.clone(),
+			nals: burst.iframe_nals.clone(),
 			pts_90khz,
 			keyframe: true,
 			access_unit_end: true,
@@ -1957,7 +1952,7 @@ async fn fixture_replay_bridges_injected_gap() {
 		pts_90khz = pts_90khz.wrapping_add(3000);
 		injector.broadcast_live_video_frame(Frame::Video {
 			codec: burst.codec,
-			nals: live_nals.clone(),
+			nals: burst.iframe_nals.clone(),
 			pts_90khz,
 			keyframe: true,
 			access_unit_end: true,

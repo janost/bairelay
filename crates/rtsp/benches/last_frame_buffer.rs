@@ -1,4 +1,5 @@
 use bairelay_rtsp::buffer::{LastFrameBuffer, VideoBurst};
+use bytes::Bytes;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -7,7 +8,7 @@ fn video_replace_snapshot(c: &mut Criterion) {
 	let buf = LastFrameBuffer::new();
 	let burst = VideoBurst {
 		codec: bairelay_rtsp::codec::VideoCodec::H264,
-		iframe_nals: vec![vec![0x65u8; 16 * 1024]; 4],
+		iframe_nals: vec![Bytes::from(vec![0x65u8; 16 * 1024]); 4],
 		captured_pts_90khz: 0,
 	};
 

@@ -308,7 +308,7 @@ mod tests {
 				.last_frame()
 				.replace_video(bairelay_rtsp::buffer::VideoBurst {
 					codec: bairelay_rtsp::codec::VideoCodec::H264,
-					iframe_nals: vec![vec![0x65, 0xaa]],
+					iframe_nals: vec![vec![0x65, 0xaa].into()],
 					captured_pts_90khz: 0,
 				});
 			handle.set_driver_for_test(driver());
