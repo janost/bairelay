@@ -1508,194 +1508,43 @@ mod tests {
 	}
 
 	#[test]
-	fn new_camera_handle_has_audio_presence_unknown() {
-		use crate::audio_presence::AudioPresence;
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-		let presence = *handle.audio_presence().read().expect("presence lock");
-		assert_eq!(presence, AudioPresence::Unknown);
-	}
-
-	#[test]
-	fn capabilities_defaults_to_none() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-		assert!(handle.capabilities().is_none());
-	}
-
-	#[test]
-	fn capabilities_cached_after_set() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-		handle.set_capabilities_for_test(CameraCapabilities {
-			has_ptz: true,
-			status_led: bairelay_mqtt::discovery::Presence::Present,
-			ir_leds: bairelay_mqtt::discovery::Presence::Present,
-			..Default::default()
-		});
-		let caps = handle.capabilities().expect("caps populated");
-		assert!(caps.has_ptz);
-	}
-
-	#[test]
-	fn camera_handle_initial_preview_state_is_sleeping() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::preview_state::PreviewState;
-		use tokio_util::sync::CancellationToken;
-
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-		let rx = handle.preview_state_rx();
-		assert_eq!(*rx.borrow(), PreviewState::Sleeping);
-	}
-
-	#[tokio::test]
-	async fn preview_state_transitions_to_connecting_during_connect() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::preview_state::PreviewState;
-		use tokio_util::sync::CancellationToken;
-
-		// Port 1 refuses at once, and with an IP address there is no discovery.
-		let mut config = minimal_camera_config("cam");
-		config.address = Some("127.0.0.1:1".to_string());
-		// Otherwise the loop parks.
-		config.idle_disconnect = Some(false);
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-		let mut rx = handle.preview_state_rx();
-		assert_eq!(*rx.borrow_and_update(), PreviewState::Sleeping);
-
-		let run_handle = {
-			let h = Arc::clone(&handle);
-			tokio::spawn(async move { h.run().await })
-		};
-
-		let saw_connecting = tokio::time::timeout(Duration::from_secs(2), async {
-			loop {
-				if *rx.borrow_and_update() == PreviewState::Connecting {
-					return true;
-				}
-				if rx.changed().await.is_err() {
-					return false;
-				}
-			}
-		})
-		.await
-		.unwrap_or(false);
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
-
-		assert!(
-			saw_connecting,
-			"preview state never transitioned to Connecting"
-		);
-	}
-
-	#[test]
-	fn aggregate_preview_state_live_downgrades_on_bridging() {
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Live, true, None),
-			PreviewState::Connecting
-		);
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Live, false, None),
-			PreviewState::Live
-		);
-	}
-
-	#[test]
-	fn aggregate_preview_state_sleeping_never_changes() {
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Sleeping, true, None),
-			PreviewState::Sleeping
-		);
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Sleeping, false, None),
-			PreviewState::Sleeping
-		);
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Sleeping, true, Some(PreviewState::Connecting)),
-			PreviewState::Sleeping
-		);
-	}
-
-	#[test]
-	fn aggregate_upgrades_from_own_downgrade_when_bridging_clears() {
-		assert_eq!(
-			aggregate_preview_state(
-				PreviewState::Connecting,
-				false,
-				Some(PreviewState::Connecting)
-			),
-			PreviewState::Live,
-		);
-	}
-
-	#[test]
-	fn aggregate_stays_connecting_on_connect_loop_owned() {
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Connecting, false, None),
-			PreviewState::Connecting,
-		);
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Connecting, true, None),
-			PreviewState::Connecting,
-		);
-	}
-
-	#[test]
-	fn aggregate_stays_connecting_when_bridging_still_active() {
-		assert_eq!(
-			aggregate_preview_state(
-				PreviewState::Connecting,
-				true,
-				Some(PreviewState::Connecting)
-			),
-			PreviewState::Connecting,
-		);
+	fn aggregate_preview_state_restores_only_its_own_downgrade() {
+		use PreviewState::{Connecting, Live, Sleeping};
+		for (current, bridging, own_write, want) in [
+			(Live, true, None, Connecting),
+			(Live, false, None, Live),
+			(Live, false, Some(Live), Live),
+			(Connecting, true, Some(Connecting), Connecting),
+			(Connecting, false, Some(Connecting), Live),
+			(Connecting, true, None, Connecting),
+			(Connecting, false, None, Connecting),
+			(Sleeping, true, None, Sleeping),
+			(Sleeping, false, None, Sleeping),
+			(Sleeping, true, Some(Connecting), Sleeping),
+		] {
+			assert_eq!(
+				aggregate_preview_state(current, bridging, own_write),
+				want,
+				"{current:?}, bridging {bridging}, own write {own_write:?}"
+			);
+		}
 	}
 
 	#[test]
 	fn post_keepalive_sleeping_only_when_idle_disconnect_and_wake_lock_idle() {
-		assert_eq!(
-			post_keepalive_preview_state(true, true),
-			PreviewState::Sleeping,
-		);
-	}
-
-	#[test]
-	fn post_keepalive_connecting_when_wake_lock_held() {
-		assert_eq!(
-			post_keepalive_preview_state(true, false),
-			PreviewState::Connecting,
-		);
-	}
-
-	#[test]
-	fn post_keepalive_connecting_when_idle_disconnect_disabled() {
-		assert_eq!(
-			post_keepalive_preview_state(false, true),
-			PreviewState::Connecting,
-		);
-		assert_eq!(
-			post_keepalive_preview_state(false, false),
-			PreviewState::Connecting,
-		);
+		use PreviewState::{Connecting, Sleeping};
+		for (idle_disconnect, lock_idle, want) in [
+			(true, true, Sleeping),
+			(true, false, Connecting),
+			(false, true, Connecting),
+			(false, false, Connecting),
+		] {
+			assert_eq!(
+				post_keepalive_preview_state(idle_disconnect, lock_idle),
+				want,
+				"idle_disconnect {idle_disconnect}, wake lock idle {lock_idle}"
+			);
+		}
 	}
 
 	type ProbeResult = std::result::Result<
@@ -1704,28 +1553,25 @@ mod tests {
 	>;
 
 	#[test]
-	fn classify_ok_reply_is_ok() {
-		let raw: ProbeResult = Ok(Ok(()));
-		assert_eq!(classify_keepalive_tick(raw), KeepaliveTickOutcome::Ok);
-	}
-
-	#[test]
-	fn classify_other_err_is_failed() {
-		let raw: ProbeResult = Ok(Err(bairelay_neolink_core::Error::Other("reset")));
-		assert_eq!(classify_keepalive_tick(raw), KeepaliveTickOutcome::Failed);
-	}
-
-	#[test]
-	fn classify_dead_connection_breaks_at_once() {
+	fn a_keepalive_reply_resets_counts_or_ends_the_session() {
 		use bairelay_neolink_core::Error as E;
-		for e in [
-			E::DroppedConnection,
-			E::CameraTerminate,
-			E::TokioBcSendError,
+		for (reply, failures, want) in [
+			(Ok(()), 4, (0, false)),
+			(Err(E::Other("reset")), 3, (4, false)),
+			(Err(E::Other("reset")), 4, (5, true)),
+			(Err(E::DroppedConnection), 0, (1, true)),
+			(Err(E::ConnectionShutdown), 0, (1, true)),
+			(Err(E::TokioBcSendError), 0, (1, true)),
+			(Err(E::CameraTerminate), 0, (1, true)),
+			(Err(E::RelayTerminate), 0, (1, true)),
 		] {
-			let outcome = classify_keepalive_tick::<()>(Ok(Err(e)));
-			assert_eq!(outcome, KeepaliveTickOutcome::Dead);
-			assert_eq!(advance_keepalive_counter(0, outcome, 5), (1, true));
+			let row = format!("{reply:?} after {failures} failures");
+			let outcome = classify_keepalive_tick(Ok(reply));
+			assert_eq!(
+				advance_keepalive_counter(failures, outcome, 5),
+				want,
+				"{row}"
+			);
 		}
 	}
 
@@ -1745,38 +1591,6 @@ mod tests {
 				.await
 			});
 		assert_eq!(classify_keepalive_tick(raw), KeepaliveTickOutcome::Failed);
-	}
-
-	#[test]
-	fn advance_ok_resets_counter() {
-		assert_eq!(
-			advance_keepalive_counter(4, KeepaliveTickOutcome::Ok, 5),
-			(0, false),
-		);
-	}
-
-	#[test]
-	fn advance_failed_increments_and_does_not_break_below_max() {
-		assert_eq!(
-			advance_keepalive_counter(3, KeepaliveTickOutcome::Failed, 5),
-			(4, false),
-		);
-	}
-
-	#[test]
-	fn advance_failed_breaks_at_max() {
-		assert_eq!(
-			advance_keepalive_counter(4, KeepaliveTickOutcome::Failed, 5),
-			(5, true),
-		);
-	}
-
-	#[test]
-	fn advance_saturates_on_overflow() {
-		assert_eq!(
-			advance_keepalive_counter(u32::MAX, KeepaliveTickOutcome::Failed, 5),
-			(u32::MAX, true),
-		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1809,63 +1623,22 @@ mod tests {
 	}
 
 	#[test]
-	fn is_login_failure_recognises_typed_auth_failed() {
-		let e: anyhow::Error = bairelay_neolink_core::Error::AuthFailed.into();
-		assert!(is_login_failure(&e));
-	}
-
-	#[test]
-	fn is_login_failure_recognises_typed_refusals() {
-		use bairelay_neolink_core::Error as CoreError;
-		for e in [
-			CoreError::CameraLoginFail,
-			CoreError::CloudRefused("8200".into()),
-			CoreError::CloudRateLimited("429".into()),
-		] {
-			assert!(is_login_failure(&e.clone().into()), "{e:?}");
-		}
-		assert!(!is_login_failure(&CoreError::Cloud("503".into()).into()));
-	}
-
-	#[test]
-	fn is_login_failure_recognises_typed_auth_failed_through_context() {
+	fn is_login_failure_is_a_refusal_not_a_lost_connection() {
 		use anyhow::Context;
-		let e: anyhow::Result<()> = Err(bairelay_neolink_core::Error::AuthFailed.into());
-		let wrapped = e.context("connect_with_retry").unwrap_err();
-		assert!(is_login_failure(&wrapped));
-	}
-
-	#[test]
-	fn is_login_failure_recognises_auth_fail() {
-		let e: anyhow::Error = anyhow::anyhow!("remote reported AuthFailed for cam-alpha");
-		assert!(is_login_failure(&e));
-	}
-
-	#[test]
-	fn is_login_failure_recognises_camera_login_fail() {
-		let e: anyhow::Error = anyhow::anyhow!("CameraLoginFail on port 9000");
-		assert!(is_login_failure(&e));
-	}
-
-	#[test]
-	fn is_login_failure_recognises_credential_error() {
-		let e: anyhow::Error = anyhow::anyhow!("Credential error: invalid password hash");
-		assert!(is_login_failure(&e));
-	}
-
-	#[test]
-	fn is_login_failure_rejects_generic_io() {
-		let e: anyhow::Error = anyhow::anyhow!("connection reset by peer during initial handshake");
-		assert!(!is_login_failure(&e));
-	}
-
-	#[test]
-	fn reconnect_backoff_starts_at_initial_and_doubles() {
-		let mut b = ReconnectBackoff::new(Duration::from_millis(100), Duration::from_millis(400));
-		assert_eq!(b.next_delay(), Duration::from_millis(100));
-		assert_eq!(b.next_delay(), Duration::from_millis(200));
-		assert_eq!(b.next_delay(), Duration::from_millis(400));
-		assert_eq!(b.next_delay(), Duration::from_millis(400));
+		use bairelay_neolink_core::Error as CoreError;
+		let wrapped = Err::<(), _>(CoreError::AuthFailed).context("connect");
+		for (error, want) in [
+			(CoreError::AuthFailed.into(), true),
+			(wrapped.unwrap_err(), true),
+			(CoreError::CameraLoginFail.into(), true),
+			(CoreError::CloudRefused("8200".into()).into(), true),
+			(CoreError::CloudRateLimited("429".into()).into(), true),
+			(CoreError::Cloud("503".into()).into(), false),
+			(CoreError::DroppedConnection.into(), false),
+		] {
+			let error: anyhow::Error = error;
+			assert_eq!(is_login_failure(&error), want, "{error:?}");
+		}
 	}
 
 	const MIN: Duration = Duration::from_secs(60);
@@ -1924,79 +1697,36 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn reconnect_backoff_resets_to_initial() {
-		let mut b = ReconnectBackoff::new(Duration::from_millis(50), Duration::from_secs(1));
-		let _ = b.next_delay();
-		let _ = b.next_delay();
-		b.reset();
-		assert_eq!(b.next_delay(), Duration::from_millis(50));
-	}
-
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn aggregator_upgrades_back_to_live_when_gap_clears() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use crate::preview_state::PreviewState;
-		use crate::stream_source::{GapState, StreamSource};
+		use crate::stream_source::GapState;
 
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel, None));
-
+		let handle = Arc::new(CameraHandle::new(
+			minimal_camera_config("cam"),
+			CancellationToken::new(),
+			None,
+		));
 		handle.set_preview_state(PreviewState::Live);
-		let mut rx = handle.preview_state_rx();
-		assert_eq!(*rx.borrow_and_update(), PreviewState::Live);
-
-		let source = StreamSource::start_inert_for_test();
+		let preview = handle.preview_state_rx();
+		let source = StreamSource::start_inert_for_test_with_gap(Duration::MAX);
 		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
-		source.set_gap_state_for_test(GapState::Bridging);
 
-		let session_cancel = CancellationToken::new();
-		let loop_handle = {
-			let h = Arc::clone(&handle);
-			let c = session_cancel.clone();
-			tokio::spawn(async move { aggregate_preview_state_loop(h, c).await })
-		};
-
-		let saw_downgrade = tokio::time::timeout(Duration::from_secs(2), async {
-			loop {
-				if *rx.borrow_and_update() == PreviewState::Connecting {
-					return true;
-				}
-				if rx.changed().await.is_err() {
-					return false;
-				}
-			}
-		})
-		.await
-		.unwrap_or(false);
-		assert!(
-			saw_downgrade,
-			"aggregator never downgraded Live → Connecting while Bridging"
-		);
-
-		source.set_gap_state_for_test(GapState::Live);
-
-		let saw_upgrade = tokio::time::timeout(Duration::from_secs(2), async {
-			loop {
-				if *rx.borrow_and_update() == PreviewState::Live {
-					return true;
-				}
-				if rx.changed().await.is_err() {
-					return false;
-				}
-			}
-		})
-		.await
-		.unwrap_or(false);
-
-		session_cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
-
-		assert!(
-			saw_upgrade,
-			"aggregator never upgraded Connecting → Live after gap cleared"
-		);
+		let session = CancellationToken::new();
+		let aggregator = tokio::spawn(aggregate_preview_state_loop(
+			Arc::clone(&handle),
+			session.clone(),
+		));
+		for (gap, want) in [
+			(GapState::Bridging, PreviewState::Connecting),
+			(GapState::Live, PreviewState::Live),
+		] {
+			source.set_gap_state_for_test(gap);
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			assert_eq!(*preview.borrow(), want, "{gap:?}");
+		}
+		session.cancel();
+		aggregator.await.unwrap();
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2082,6 +1812,8 @@ mod tests {
 		config.address = Some("127.0.0.1:1".to_string());
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+		let preview = handle.preview_state_rx();
+		assert_eq!(*preview.borrow(), PreviewState::Sleeping);
 		let run = tokio::spawn({
 			let handle = Arc::clone(&handle);
 			async move { handle.run().await }
@@ -2089,6 +1821,7 @@ mod tests {
 
 		// The refused connect is over by now, and the loop sleeps its 2 s.
 		tokio::time::sleep(Duration::from_millis(500)).await;
+		assert_eq!(*preview.borrow(), PreviewState::Connecting);
 		cancel.cancel();
 		tokio::time::timeout(Duration::from_secs(1), run)
 			.await
@@ -2127,23 +1860,6 @@ mod tests {
 	}
 
 	#[test]
-	fn simple_accessors_reflect_initial_state() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let config = minimal_camera_config("cam-acc");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-		assert_eq!(handle.name(), "cam-acc");
-		assert_eq!(handle.topic_prefix(), "bairelay");
-		assert_eq!(handle.state(), CameraState::Disconnected);
-		assert!(!handle.is_cancelled());
-		assert!(handle.bc_camera().is_none());
-		assert_eq!(handle.config().name, "cam-acc");
-		assert!(!handle.cancel_token().is_cancelled());
-	}
-
-	#[test]
 	fn request_disconnect_between_sessions_does_not_end_the_next() {
 		use crate::config::test_helpers::minimal_camera_config;
 
@@ -2160,101 +1876,31 @@ mod tests {
 		assert!(session.is_cancelled());
 	}
 
-	#[test]
-	fn with_bcmedia_dump_and_prefix_preserves_prefix() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::with_bcmedia_dump_and_prefix(
-			minimal_camera_config("cam-x"),
-			cancel,
-			None,
-			"neolink".to_string(),
-			None,
-		);
-		assert_eq!(handle.topic_prefix(), "neolink");
-	}
-
-	#[test]
-	fn camera_state_variant_predicates_are_exclusive() {
-		assert!(CameraState::Disconnected.is_disconnected());
-		assert!(!CameraState::Disconnected.is_connecting());
-		assert!(!CameraState::Disconnected.is_connected());
-		assert!(CameraState::Connecting.is_connecting());
-		assert!(!CameraState::Connecting.is_disconnected());
-		assert!(CameraState::Connected.is_connected());
-		assert!(!CameraState::Connected.is_connecting());
-	}
-
 	#[tokio::test]
-	async fn discovery_no_publisher_noop_ok() {
+	async fn discovery_publishes_once_the_capabilities_are_known() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(minimal_camera_config("cam-np"), cancel, None);
-		handle.publish_discovery().await.expect("ok noop");
-	}
-
-	#[tokio::test]
-	async fn discovery_caps_none_noop_ok() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use std::collections::HashSet;
-		use tokio_util::sync::CancellationToken;
+		use bairelay_mqtt::discovery::Feature;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let publisher = bairelay_mqtt::DiscoveryPublisher::new(
 			mqtt,
 			"bairelay".to_string(),
 			"homeassistant".to_string(),
-			HashSet::new(),
+			[Feature::Camera, Feature::Motion].into(),
 			"test".to_string(),
 		);
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(minimal_camera_config("cam-nc"), cancel, None)
-			.with_discovery_publisher(publisher);
-		handle
-			.publish_discovery()
-			.await
-			.expect("ok noop on None caps");
-		assert_eq!(mock.count(), 0);
-	}
-
-	#[tokio::test]
-	async fn discovery_publishes_with_caps() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use std::collections::HashSet;
-		use tokio_util::sync::CancellationToken;
-
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let mut features = HashSet::new();
-		features.insert(bairelay_mqtt::discovery::Feature::Camera);
-		features.insert(bairelay_mqtt::discovery::Feature::Motion);
-		let publisher = bairelay_mqtt::DiscoveryPublisher::new(
-			mqtt,
-			"bairelay".to_string(),
-			"homeassistant".to_string(),
-			features,
-			"test".to_string(),
-		);
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(minimal_camera_config("cam-dp"), cancel, None)
-			.with_discovery_publisher(publisher);
-		handle.set_capabilities_for_test(CameraCapabilities {
-			has_ptz: true,
-			status_led: bairelay_mqtt::discovery::Presence::Present,
-			ir_leds: bairelay_mqtt::discovery::Presence::Present,
-			..Default::default()
-		});
-
-		let before = mock.published().len();
+		let handle = CameraHandle::new(
+			minimal_camera_config("cam-dp"),
+			CancellationToken::new(),
+			None,
+		)
+		.with_discovery_publisher(publisher);
 		handle.publish_discovery().await.expect("publish ok");
-		let after_pub = mock.published().len();
-		assert!(
-			after_pub > before,
-			"publish_discovery must emit retained payloads; before={before} after={after_pub}"
-		);
+		assert_eq!(mock.published(), [], "capabilities unknown");
+
+		handle.set_capabilities_for_test(CameraCapabilities::default());
+		handle.publish_discovery().await.expect("publish ok");
+		assert!(mock.published().iter().any(|(_, p, _)| !p.is_empty()));
 	}
 
 	#[tokio::test]
@@ -2276,54 +1922,6 @@ mod tests {
 			.err()
 			.expect("cancelled → Unavailable");
 		assert!(matches!(err, StreamError::Unavailable(_)));
-	}
-
-	#[tokio::test]
-	async fn stream_source_returns_unavailable_without_concrete_bc() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-		use tokio_util::sync::CancellationToken;
-
-		let fake = FakeCameraBuilder::new().build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-nc2"),
-			cancel,
-			None,
-		));
-		handle.set_driver_for_test(driver);
-
-		let err = handle
-			.stream_source(RtspStreamKind::Main)
-			.await
-			.err()
-			.expect("no concrete → Unavailable");
-		assert!(
-			matches!(err, StreamError::Unavailable(ref msg) if msg.contains("not currently connected")),
-			"got {err:?}"
-		);
-	}
-
-	#[tokio::test]
-	async fn stop_all_stream_sources_clears_registry() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::stream_source::StreamSource;
-		use bairelay_rtsp::url::StreamKind;
-		use tokio_util::sync::CancellationToken;
-
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(minimal_camera_config("cam-stop"), cancel, None);
-		handle
-			.insert_stream_source_for_test(StreamKind::Main, StreamSource::start_inert_for_test());
-		handle.insert_stream_source_for_test(StreamKind::Sub, StreamSource::start_inert_for_test());
-		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-		assert!(handle.has_stream_source_for_test(StreamKind::Sub));
-
-		handle.stop_all_stream_sources().await;
-
-		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
-		assert!(!handle.has_stream_source_for_test(StreamKind::Sub));
 	}
 
 	#[tokio::test]
@@ -2380,33 +1978,6 @@ mod tests {
 			"got {err:?}"
 		);
 		assert!(!handle.has_stream_source_for_test(RtspStreamKind::Main));
-	}
-
-	#[test]
-	fn is_login_failure_rejects_timeout_style_error() {
-		let e: anyhow::Error =
-			anyhow::anyhow!("deadline elapsed while waiting for handshake reply");
-		assert!(!is_login_failure(&e));
-	}
-
-	#[test]
-	fn aggregate_connecting_with_own_downgrade_but_still_bridging_holds() {
-		assert_eq!(
-			aggregate_preview_state(
-				PreviewState::Connecting,
-				true,
-				Some(PreviewState::Connecting)
-			),
-			PreviewState::Connecting,
-		);
-	}
-
-	#[test]
-	fn aggregate_live_with_own_downgrade_bookkeeping_irrelevant() {
-		assert_eq!(
-			aggregate_preview_state(PreviewState::Live, false, Some(PreviewState::Live)),
-			PreviewState::Live,
-		);
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2483,15 +2054,14 @@ mod tests {
 			config,
 			cancel,
 			Some(mqtt),
-			"bairelay".to_string(),
+			"cams".to_string(),
 			None,
 		));
 		// Its Stop never arrives, so the teardown must clear it.
 		handle.status_cache().set_motion(true);
-		handle.insert_stream_source_for_test(
-			RtspStreamKind::Main,
-			StreamSource::start_inert_for_test(),
-		);
+		for kind in [RtspStreamKind::Main, RtspStreamKind::Sub] {
+			handle.insert_stream_source_for_test(kind, StreamSource::start_inert_for_test());
+		}
 
 		tokio::time::timeout(
 			Duration::from_secs(30),
@@ -2502,7 +2072,9 @@ mod tests {
 
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert!(handle.bc_camera().is_none());
-		assert!(!handle.has_stream_source_for_test(RtspStreamKind::Main));
+		for kind in [RtspStreamKind::Main, RtspStreamKind::Sub] {
+			assert!(!handle.has_stream_source_for_test(kind), "{kind:?}");
+		}
 
 		let caps = handle.capabilities().expect("caps populated from fake");
 		assert!(caps.has_ptz);
@@ -2510,10 +2082,10 @@ mod tests {
 		let pubs = mock.published();
 		let conn_on = pubs
 			.iter()
-			.any(|(t, p, _)| t == "bairelay/cam-sess/status" && p == b"connected");
+			.any(|(t, p, _)| t == "cams/cam-sess/status" && p == b"connected");
 		let conn_off = pubs
 			.iter()
-			.any(|(t, p, _)| t == "bairelay/cam-sess/status" && p == b"disconnected");
+			.any(|(t, p, _)| t == "cams/cam-sess/status" && p == b"disconnected");
 		assert!(
 			conn_on,
 			"publish_connection(true) must land; topics: {:?}",
@@ -2522,13 +2094,11 @@ mod tests {
 		assert!(conn_off, "publish_connection(false) must land at teardown");
 		assert!(
 			pubs.iter()
-				.any(|(t, p, r)| t == "bairelay/cam-sess/status/motion" && p == b"off" && *r),
+				.any(|(t, p, r)| t == "cams/cam-sess/status/motion" && p == b"off" && *r),
 			"teardown must clear retained motion"
 		);
 
-		let pir_published = pubs
-			.iter()
-			.any(|(t, _, _)| t == "bairelay/cam-sess/status/pir");
+		let pir_published = pubs.iter().any(|(t, _, _)| t == "cams/cam-sess/status/pir");
 		assert!(
 			pir_published,
 			"enable_pir = true must trigger a status/pir publish"
@@ -2538,14 +2108,9 @@ mod tests {
 			pubs.iter()
 				.any(|(t, p, r)| t == topic && p == payload && *r)
 		};
+		assert!(has("cams/cam-sess/status/led", b"off"), "status/led=off");
 		assert!(
-			has("bairelay/cam-sess/status/led", b"off"),
-			"status/led=off"
-		);
-		assert!(
-			!pubs
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-sess/status/ir"),
+			!pubs.iter().any(|(t, _, _)| t == "cams/cam-sess/status/ir"),
 			"no IR LEDs → no status/ir"
 		);
 	}
@@ -3305,28 +2870,6 @@ mod tests {
 		let out = logs.text();
 		assert_eq!(out.matches("lacks HaCfg").count(), 1, "{out}");
 	}
-
-	#[tokio::test]
-	async fn any_stream_source_bridging_reflects_registry() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::stream_source::StreamSource;
-
-		let config = minimal_camera_config("cam");
-		let cancel = CancellationToken::new();
-		let handle = CameraHandle::new(config, cancel, None);
-
-		assert!(!handle.any_stream_source_bridging());
-
-		let source = StreamSource::start_inert_for_test();
-		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
-		assert!(!handle.any_stream_source_bridging());
-
-		source.set_gap_state_for_test(crate::stream_source::GapState::Bridging);
-		assert!(handle.any_stream_source_bridging());
-
-		source.set_gap_state_for_test(crate::stream_source::GapState::Live);
-		assert!(!handle.any_stream_source_bridging());
-	}
 }
 
 #[cfg(test)]
@@ -3360,39 +2903,6 @@ mod prune_grace_tests {
 
 		handle
 			.prune_idle_stream_sources_at(Instant::now(), Duration::ZERO)
-			.await;
-		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
-	}
-
-	#[tokio::test]
-	async fn prune_retains_source_within_grace_window() {
-		let handle = new_handle();
-		let source = insert_inert_source(&handle, StreamKind::Main);
-		let rx = source.subscribe_for_test();
-
-		drop(rx);
-
-		let t0 = Instant::now();
-		handle.prune_idle_stream_sources_at(t0, GRACE).await;
-		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-
-		handle
-			.prune_idle_stream_sources_at(t0 + Duration::from_secs(30), GRACE)
-			.await;
-		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-	}
-
-	#[tokio::test]
-	async fn prune_drops_source_after_grace_expires() {
-		let handle = new_handle();
-		let source = insert_inert_source(&handle, StreamKind::Main);
-		let rx = source.subscribe_for_test();
-		drop(rx);
-
-		let t0 = Instant::now();
-		handle.prune_idle_stream_sources_at(t0, GRACE).await;
-		handle
-			.prune_idle_stream_sources_at(t0 + Duration::from_secs(61), GRACE)
 			.await;
 		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
 	}

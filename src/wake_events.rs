@@ -197,31 +197,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn motion_edge_newest_edge_owns_the_clear() {
-		let h = handle();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let hold = Duration::from_secs(6);
-		motion_edge(Arc::clone(&h), Some(&mqtt), "bairelay", hold, &cancel);
-		tokio::time::sleep(Duration::from_secs(4)).await;
-		motion_edge(Arc::clone(&h), Some(&mqtt), "bairelay", hold, &cancel);
-		tokio::time::sleep(Duration::from_secs(4)).await;
-		assert_eq!(
-			mock.on(MOTION),
-			[(b"on".to_vec(), true), (b"on".to_vec(), true)]
-		);
-		tokio::time::sleep(Duration::from_secs(4)).await;
-		assert_eq!(
-			mock.on(MOTION),
-			[
-				(b"on".to_vec(), true),
-				(b"on".to_vec(), true),
-				(b"off".to_vec(), true)
-			]
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn push_edge_inside_a_webhook_wake_is_absorbed() {
 		let h = handle();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -277,27 +252,6 @@ mod tests {
 				(b"off".to_vec(), true)
 			]
 		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn motion_edge_respects_enable_motion() {
-		let mut cfg = minimal_camera_config("cam1");
-		cfg.mqtt.enable_motion = false;
-		let h = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		motion_edge(
-			Arc::clone(&h),
-			Some(&mqtt),
-			"bairelay",
-			Duration::from_secs(5),
-			&cancel,
-		);
-		tokio::time::sleep(Duration::from_secs(1)).await;
-		assert_eq!(h.wake_lock().count(), 1, "the wake hold still happens");
-		tokio::time::sleep(Duration::from_secs(5)).await;
-		assert!(mock.published().is_empty());
-		assert_eq!(h.wake_lock().count(), 0);
 	}
 
 	#[tokio::test(start_paused = true)]

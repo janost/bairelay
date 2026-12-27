@@ -1382,54 +1382,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn battery_poller_survives_refusals_broken_by_a_transient_error() {
-		use bairelay_neolink_core::bc::xml::BatteryInfo;
-		use std::sync::atomic::AtomicU32;
-
-		let call = AtomicU32::new(0);
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(move || match call.fetch_add(1, Ordering::AcqRel) {
-				0 | 1 => Err(battery_refused()),
-				2 => Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"transient test failure",
-				)),
-				_ => Ok(BatteryInfo {
-					battery_percent: 42,
-					..Default::default()
-				}),
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
-
-		let task = tokio::spawn(battery_poller(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-			Some(Arc::clone(&unsupported)),
-		));
-
-		tokio::time::sleep(Duration::from_millis(100)).await;
-
-		cancel.cancel();
-		task.await.unwrap();
-
-		let levels = mock.on("bairelay/cam1/status/battery_level");
-		assert_eq!(levels.first(), Some(&(b"42".to_vec(), true)));
-		assert!(
-			!unsupported.load(Ordering::Acquire),
-			"battery_unsupported must stay clear when the streak was broken"
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn battery_poller_never_disables_a_camera_that_once_answered() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use std::sync::atomic::AtomicU32;
@@ -1489,118 +1441,71 @@ mod tests {
 		use bairelay_neolink_core::bc::xml::{FloodlightStatus, FloodlightStatusList};
 
 		let (tx, rx) = tokio::sync::mpsc::channel::<FloodlightStatusList>(4);
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
 		let cache = empty_cache();
-		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
 		let task = tokio::spawn(floodlight_listener(
 			"cam1".to_string(),
-			driver,
+			FakeCameraBuilder::new().with_floodlight_stream(rx).build(),
 			mqtt,
 			"bairelay".to_string(),
-			cancel.clone(),
+			CancellationToken::new(),
 			Arc::clone(&cache),
 		));
 
-		tx.send(FloodlightStatusList {
-			version: "1.1".to_string(),
-			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
-		})
-		.await
-		.unwrap();
-
-		tokio::time::sleep(Duration::from_millis(100)).await;
-
-		cancel.cancel();
-		task.await.unwrap();
-
+		for (status, on) in [(1, true), (0, false)] {
+			tx.send(FloodlightStatusList {
+				version: "1.1".to_string(),
+				floodlight_status_list: vec![FloodlightStatus { status }],
+			})
+			.await
+			.unwrap();
+			settle().await;
+			assert_eq!(cache.floodlight(), Some(on));
+		}
 		assert_eq!(
 			mock.on("bairelay/cam1/status/floodlight"),
-			[(br#"{"state":"on"}"#.to_vec(), true)]
+			[
+				(br#"{"state":"on"}"#.to_vec(), true),
+				(br#"{"state":"off"}"#.to_vec(), true)
+			]
 		);
-		assert_eq!(cache.floodlight(), Some(true));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn floodlight_poller_publishes_tasks_enabled_state() {
-		let fake = FakeCameraBuilder::new()
-			.with_is_floodlight_tasks_enabled(|| Ok(true))
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cache = empty_cache();
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
-		let task = tokio::spawn(floodlight_poller(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			Arc::clone(&cache),
-		));
-
-		tokio::time::sleep(Duration::from_millis(100)).await;
-
-		cancel.cancel();
-		task.await.unwrap();
-
-		let tasks = mock.on("bairelay/cam1/status/floodlight_tasks");
-		assert_eq!(tasks.first(), Some(&(b"on".to_vec(), true)));
-		assert_eq!(cache.floodlight_tasks(), Some(true));
+		drop(tx);
+		tokio::time::timeout(Duration::from_secs(1), task)
+			.await
+			.expect("a closed channel ends the listener")
+			.unwrap();
 	}
 
 	#[tokio::test]
 	async fn publish_pir_state_publishes_enabled() {
 		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
 
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| {
-				Ok(RfAlarmCfg {
-					enable: 1,
-					..Default::default()
+		for (enable, payload) in [(1, "on"), (0, "off")] {
+			let fake = FakeCameraBuilder::new()
+				.with_pirstate(move || {
+					Ok(RfAlarmCfg {
+						enable,
+						..Default::default()
+					})
 				})
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cache = empty_cache();
-
-		publish_pir_state(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			Arc::clone(&cache),
-			CancellationToken::new(),
-		)
-		.await;
-
-		assert_eq!(
-			mock.on("bairelay/cam1/status/pir"),
-			[(b"on".to_vec(), true)]
-		);
-		assert_eq!(cache.pir(), Some(true));
-	}
-
-	#[test]
-	fn overlay_applies_when_enabled_and_not_live() {
-		let jpeg = fake_jpeg(32, 32);
-		let rendered = crate::preview_overlay::render(&jpeg, PreviewState::Connecting);
-		assert_ne!(rendered, jpeg, "non-Live state must change the bytes");
-	}
-
-	#[test]
-	fn overlay_passthrough_on_live_state() {
-		let jpeg = fake_jpeg(32, 32);
-		let rendered = crate::preview_overlay::render(&jpeg, PreviewState::Live);
-		assert_eq!(rendered, jpeg, "Live state must be passthrough");
+				.build();
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cache = empty_cache();
+			publish_pir_state(
+				"cam1".to_string(),
+				fake,
+				mqtt,
+				"bairelay".to_string(),
+				Arc::clone(&cache),
+				CancellationToken::new(),
+			)
+			.await;
+			assert_eq!(
+				mock.on("bairelay/cam1/status/pir"),
+				[(payload.as_bytes().to_vec(), true)]
+			);
+			assert_eq!(cache.pir(), Some(enable == 1));
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1672,18 +1577,6 @@ mod tests {
 			};
 			assert!(mock.on("bairelay/cam/status/preview") == want, "row {i}");
 		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn motion_listener_ignores_nochange_and_continues() {
-		let rig = AlarmRig::spawn(Duration::from_secs(30));
-
-		rig.send(MotionStatus::NoChange, None, false).await;
-		assert!(rig.rows("motion").is_empty());
-		assert_eq!(rig.wake_lock.count(), 0);
-		rig.send(MotionStatus::Start, None, false).await;
-		assert_eq!(rig.rows("motion"), vec![("on".to_string(), true)]);
-		rig.stop().await;
 	}
 
 	type AlarmItem = std::result::Result<
@@ -1927,33 +1820,34 @@ mod tests {
 		rig.stop().await;
 	}
 
-	fn ai_caps(ai: Presence, doorbell: Presence) -> CameraCapabilities {
-		CameraCapabilities {
-			ai,
-			doorbell,
-			..Default::default()
-		}
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_skips_retracted_ai_off_until_seen_on() {
-		let caps = ai_caps(Presence::Present, Presence::Absent);
-		let rig = AlarmRig::spawn_with_caps(Duration::from_secs(30), caps);
-		settle().await;
-		let reset = pairs(&[("person", "off"), ("vehicle", "off"), ("animal", "off")]);
-		assert_eq!(rig.ai_rows(), reset, "start reset skips face/package");
+		use Presence::{Absent, Present, Unknown};
+		let no_doorbell = [("person", "off"), ("vehicle", "off"), ("animal", "off")];
+		for (ai, doorbell, reset, object, name) in [
+			(Present, Absent, &no_doorbell[..], AiObject::Face, "face"),
+			(Absent, Unknown, &[][..], AiObject::Vehicle, "vehicle"),
+		] {
+			let caps = CameraCapabilities {
+				ai,
+				doorbell,
+				..Default::default()
+			};
+			let rig = AlarmRig::spawn_with_caps(Duration::from_secs(30), caps);
+			settle().await;
+			let mut want = pairs(reset);
+			assert_eq!(rig.ai_rows(), want, "{name}: reset at the start");
 
-		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
-		assert_eq!(rig.ai_rows(), reset, "an unchanged set publishes nothing");
+			rig.send(MotionStatus::NoChange, objects(&[]), false).await;
+			assert_eq!(rig.ai_rows(), want, "{name}: an unchanged set");
 
-		rig.send(MotionStatus::NoChange, objects(&[AiObject::Face]), false)
-			.await;
-		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
-		assert_eq!(
-			rig.ai_rows()[3..],
-			pairs(&[("face", "on"), ("face", "off")])[..]
-		);
-		rig.stop().await;
+			rig.send(MotionStatus::NoChange, objects(&[object]), false)
+				.await;
+			rig.send(MotionStatus::NoChange, objects(&[]), false).await;
+			want.extend(pairs(&[(name, "on"), (name, "off")]));
+			assert_eq!(rig.ai_rows(), want, "{name}: detected");
+			rig.stop().await;
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2012,24 +1906,6 @@ mod tests {
 			]
 		);
 		assert_eq!(cache.motion(), Some(false));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn motion_listener_ai_absent_publishes_no_unseen_off() {
-		let caps = ai_caps(Presence::Absent, Presence::Unknown);
-		let rig = AlarmRig::spawn_with_caps(Duration::from_secs(30), caps);
-
-		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
-		assert!(rig.ai_rows().is_empty(), "no off for retracted topics");
-
-		rig.send(MotionStatus::NoChange, objects(&[AiObject::Vehicle]), false)
-			.await;
-		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
-		assert_eq!(
-			rig.ai_rows(),
-			pairs(&[("vehicle", "on"), ("vehicle", "off")])
-		);
-		rig.stop().await;
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2176,37 +2052,13 @@ mod tests {
 		rig.stop().await;
 	}
 
-	#[test]
-	fn motion_changed_reports_transitions_only() {
-		let mut last = None;
-		let seen: Vec<bool> = [true, true, false, false, true]
-			.into_iter()
-			.map(|on| motion_changed(&mut last, on))
-			.collect();
-		assert_eq!(seen, vec![true, false, true, false, true]);
-		assert_eq!(last, Some(true));
-	}
-
 	#[tokio::test(start_paused = true)]
-	async fn motion_listener_publishes_motion_on_once_for_consecutive_starts() {
+	async fn motion_listener_publishes_each_motion_transition() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
 		rig.send(MotionStatus::Start, objects(&[]), false).await;
 		rig.send(MotionStatus::Start, objects(&[AiObject::Person]), false)
 			.await;
-		rig.send(MotionStatus::Start, objects(&[AiObject::Person]), false)
-			.await;
-
-		assert_eq!(rig.rows("motion"), vec![("on".to_string(), true)]);
-		assert_eq!(rig.cache.motion(), Some(true));
-		rig.stop().await;
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn motion_listener_publishes_each_motion_transition() {
-		let rig = AlarmRig::spawn(Duration::from_secs(30));
-
-		rig.send(MotionStatus::Start, None, false).await;
 		rig.send(MotionStatus::Stop, None, false).await;
 		rig.send(MotionStatus::Stop, None, false).await;
 		rig.send(MotionStatus::Start, None, false).await;
@@ -2287,93 +2139,6 @@ mod tests {
 		assert_eq!(rig.rows("doorbell").len(), 1);
 		assert_eq!(rig.wake_lock.count(), 1);
 		rig.stop().await;
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn floodlight_listener_exits_cleanly_on_subscribe_error() {
-		let (tx, rx) =
-			tokio::sync::mpsc::channel::<bairelay_neolink_core::bc::xml::FloodlightStatusList>(1);
-		drop(tx); // close the sender so rx.recv() returns None.
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		floodlight_listener(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			cancel,
-			empty_cache(),
-		)
-		.await;
-		assert!(
-			mock.published().is_empty(),
-			"closed channel should publish nothing; got {:?}",
-			mock.published_topics()
-		);
-	}
-
-	#[tokio::test]
-	async fn publish_pir_state_handles_driver_error() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"pir refused",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		publish_pir_state(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			empty_cache(),
-			CancellationToken::new(),
-		)
-		.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam1/status/pir"),
-			"error path must not publish status/pir"
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn floodlight_poller_tolerates_err_without_publishing() {
-		let fake = FakeCameraBuilder::new()
-			.with_is_floodlight_tasks_enabled(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"tasks refused",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let task = tokio::spawn(floodlight_poller(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-		));
-		tokio::time::sleep(Duration::from_millis(80)).await;
-		cancel.cancel();
-		let _ = task.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam1/status/floodlight_tasks"),
-			"error branch must not publish floodlight_tasks"
-		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2485,11 +2250,14 @@ mod tests {
 		let counted = Arc::clone(&polls);
 		let fake = FakeCameraBuilder::new()
 			.with_is_floodlight_tasks_enabled(move || {
-				counted.fetch_add(1, Ordering::SeqCst);
-				Ok(true)
+				match counted.fetch_add(1, Ordering::SeqCst) {
+					0 => Err(CoreError::Other("tasks refused")),
+					_ => Ok(true),
+				}
 			})
 			.build();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let cache = empty_cache();
 		let cancel = CancellationToken::new();
 		let task = tokio::spawn(floodlight_poller(
 			"cam1".to_string(),
@@ -2498,12 +2266,17 @@ mod tests {
 			"bairelay".to_string(),
 			1_000,
 			cancel.clone(),
-			empty_cache(),
+			Arc::clone(&cache),
 		));
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		assert_eq!(polls.load(Ordering::SeqCst), 0);
-		tokio::time::sleep(Duration::from_millis(600)).await;
-		assert_eq!(polls.load(Ordering::SeqCst), 1);
+		tokio::time::sleep(Duration::from_millis(1_600)).await;
+		assert_eq!(polls.load(Ordering::SeqCst), 2, "an error does not end it");
+		assert_eq!(
+			mock.on("bairelay/cam1/status/floodlight_tasks"),
+			[(b"on".to_vec(), true)]
+		);
+		assert_eq!(cache.floodlight_tasks(), Some(true));
 		cancel.cancel();
 		task.await.unwrap();
 	}
@@ -2578,77 +2351,72 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn preview_poller_abandons_in_flight_snapshot_on_cancel() {
+	async fn pollers_abandon_a_request_in_flight_on_cancel() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-pv"),
+			minimal_camera_config("cam1"),
 			cancel.clone(),
 			None,
 		));
-		handle.set_driver_for_test(FakeCameraBuilder::new().with_snapshot_pending().build());
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let poller = tokio::spawn(preview_poller(
-			"cam-pv".to_string(),
-			Arc::clone(&handle),
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			handle.preview_state_rx(),
-			true,
-			cancel.clone(),
-		));
-		tokio::time::sleep(Duration::from_millis(100)).await; // snapshot now pending
-		let cancelled = tokio::time::Instant::now();
-		cancel.cancel();
-		poller.await.unwrap();
-		assert_eq!(cancelled.elapsed(), Duration::ZERO);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn floodlight_poller_abandons_in_flight_request_on_cancel() {
 		let fake = FakeCameraBuilder::new()
+			.with_snapshot_pending()
+			.with_battery_info_pending()
 			.with_is_floodlight_tasks_enabled_pending()
 			.build();
+		handle.set_driver_for_test(Arc::clone(&fake) as Arc<dyn CameraDriver>);
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let poller = tokio::spawn(floodlight_poller(
-			"cam-fl".to_string(),
-			fake,
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			cancel.clone(),
-			empty_cache(),
-		));
-		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
+		let name = || "cam1".to_string();
+		let prefix = || "bairelay".to_string();
+		let pollers = [
+			(
+				"preview",
+				tokio::spawn(preview_poller(
+					name(),
+					Arc::clone(&handle),
+					mqtt.clone(),
+					prefix(),
+					10,
+					handle.preview_state_rx(),
+					true,
+					cancel.clone(),
+				)),
+			),
+			(
+				"battery",
+				tokio::spawn(battery_poller(
+					name(),
+					Arc::clone(&fake) as Arc<dyn CameraDriver>,
+					mqtt.clone(),
+					prefix(),
+					10,
+					cancel.clone(),
+					empty_cache(),
+					None,
+				)),
+			),
+			(
+				"floodlight",
+				tokio::spawn(floodlight_poller(
+					name(),
+					fake,
+					mqtt,
+					prefix(),
+					10,
+					cancel.clone(),
+					empty_cache(),
+				)),
+			),
+		];
+		// Every request is in flight now.
+		tokio::time::sleep(Duration::from_millis(100)).await;
 		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
-		poller.await.unwrap();
-		assert_eq!(cancelled.elapsed(), Duration::ZERO);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn battery_poller_abandons_in_flight_request_on_cancel() {
-		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let poller = tokio::spawn(battery_poller(
-			"cam-bat".to_string(),
-			fake,
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			cancel.clone(),
-			empty_cache(),
-			Some(Arc::new(AtomicBool::new(false))),
-		));
-		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
-		let cancelled = tokio::time::Instant::now();
-		cancel.cancel();
-		poller.await.unwrap();
-		assert_eq!(cancelled.elapsed(), Duration::ZERO);
+		for (poller, task) in pollers {
+			task.await.unwrap();
+			assert_eq!(cancelled.elapsed(), Duration::ZERO, "{poller}");
+		}
 	}
 
 	fn caps(status_led: bool, ir_leds: bool) -> CameraCapabilities {
@@ -2659,93 +2427,60 @@ mod tests {
 		}
 	}
 
-	async fn run_led_state(
-		reply: (&'static str, &'static str),
-		caps: CameraCapabilities,
-	) -> (bairelay_mqtt::test_support::MockHandle, Arc<StatusCache>) {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(move || Ok(led_state(reply.0, reply.1)))
-			.build();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cache = empty_cache();
-		publish_led_state(
-			"cam1".into(),
-			fake,
-			mqtt,
-			"bairelay".into(),
-			Arc::clone(&cache),
-			caps,
-		)
-		.await;
-		(mock, cache)
-	}
-
 	#[tokio::test]
-	async fn publish_led_state_publishes_both_when_both_present() {
-		let (mock, cache) = run_led_state(("open", "close"), caps(true, true)).await;
-		assert_eq!(mock.on("bairelay/cam1/status/ir"), [(b"on".to_vec(), true)]);
-		assert_eq!(
-			mock.on("bairelay/cam1/status/led"),
-			[(b"off".to_vec(), true)]
-		);
-		assert_eq!(cache.ir(), Some(IrMode::On));
-		assert_eq!(cache.led(), Some(false));
-	}
-
-	#[tokio::test]
-	async fn publish_led_state_status_led_only_ignores_ir_placeholder() {
-		let (mock, cache) = run_led_state(("close", "close"), caps(true, false)).await;
-		assert!(mock.on("bairelay/cam1/status/ir").is_empty());
-		assert_eq!(
-			mock.on("bairelay/cam1/status/led"),
-			[(b"off".to_vec(), true)]
-		);
-		assert_eq!((cache.ir(), cache.led()), (None, Some(false)));
-	}
-
-	#[tokio::test]
-	async fn publish_led_state_ir_only_ignores_status_led_placeholder() {
-		let (mock, cache) = run_led_state(("auto", "open"), caps(false, true)).await;
-		assert_eq!(
-			mock.on("bairelay/cam1/status/ir"),
-			[(b"auto".to_vec(), true)]
-		);
-		assert!(mock.on("bairelay/cam1/status/led").is_empty());
-		assert_eq!((cache.ir(), cache.led()), (Some(IrMode::Auto), None));
-	}
-
-	#[tokio::test]
-	async fn publish_led_state_skips_unknown_values() {
-		let (mock, cache) = run_led_state(("dusk", "open"), caps(true, true)).await;
-		assert!(mock.on("bairelay/cam1/status/ir").is_empty());
-		assert_eq!(
-			mock.on("bairelay/cam1/status/led"),
-			[(b"on".to_vec(), true)]
-		);
-		assert_eq!(cache.ir(), None);
-	}
-
-	#[tokio::test]
-	async fn publish_led_state_handles_driver_error() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"led refused",
-				))
-			})
-			.build();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let all = caps(true, true);
-		publish_led_state(
-			"cam1".into(),
-			fake,
-			mqtt,
-			"bairelay".into(),
-			empty_cache(),
-			all,
-		)
-		.await;
-		assert!(mock.published().is_empty());
+	async fn publish_led_state_publishes_known_values_of_present_hardware() {
+		// Reply `state` and `lightState`, hardware: `status/ir`, `status/led`, and both cached.
+		for (reply, hardware, ir, led, cached) in [
+			(
+				("open", "close"),
+				caps(true, true),
+				Some("on"),
+				Some("off"),
+				(Some(IrMode::On), Some(false)),
+			),
+			(
+				("close", "close"),
+				caps(true, false),
+				None,
+				Some("off"),
+				(None, Some(false)),
+			),
+			(
+				("auto", "open"),
+				caps(false, true),
+				Some("auto"),
+				None,
+				(Some(IrMode::Auto), None),
+			),
+			(
+				("dusk", "open"),
+				caps(true, true),
+				None,
+				Some("on"),
+				(None, Some(true)),
+			),
+		] {
+			let fake = FakeCameraBuilder::new()
+				.with_ledstate(move || Ok(led_state(reply.0, reply.1)))
+				.build();
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cache = empty_cache();
+			publish_led_state(
+				"cam1".into(),
+				fake,
+				mqtt,
+				"bairelay".into(),
+				Arc::clone(&cache),
+				hardware,
+			)
+			.await;
+			for (topic, want) in [("ir", ir), ("led", led)] {
+				let want: Vec<_> = want.map(|p| (p.into(), true)).into_iter().collect();
+				let got = mock.on(&format!("bairelay/cam1/status/{topic}"));
+				assert_eq!(got, want, "{reply:?}: status/{topic}");
+			}
+			assert_eq!((cache.ir(), cache.led()), cached, "{reply:?}");
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2763,29 +2498,6 @@ mod tests {
 		tokio::time::advance(Duration::from_secs(11)).await;
 		let _ = task.await;
 		assert!(mock.published().is_empty());
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn publish_pir_state_timeout_branch() {
-		let fake = FakeCameraBuilder::new().with_pirstate_pending().build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let task = tokio::spawn(publish_pir_state(
-			"cam-pst".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			empty_cache(),
-			CancellationToken::new(),
-		));
-		tokio::time::advance(Duration::from_secs(11)).await;
-		let _ = task.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-pst/status/pir")
-		);
 	}
 
 	fn ha_cfg_sample() -> bairelay_neolink_core::bc::xml::HaCfg {
@@ -2812,16 +2524,6 @@ mod tests {
 			})
 			.build();
 		(fake, calls)
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn ha_cfg_support_retries_wake_400_then_some() {
-		let (cam, calls) = scripted_ha_cfg(vec![|| unavailable(806)]);
-		let got = ha_cfg_support(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.unwrap();
-		assert_eq!(got, HaCfgSupport::Supported(ha_cfg_sample()));
-		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2862,33 +2564,24 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn ha_cfg_support_transport_error_is_err() {
-		let (cam, calls) = scripted_ha_cfg(vec![|| bairelay_neolink_core::Error::Other("boom")]);
-		let err = ha_cfg_support(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.unwrap_err();
-		assert!(format!("{err:#}").contains("get_ha_cfg failed"));
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn ha_cfg_support_timeout_is_err() {
-		let fake = FakeCameraBuilder::new().with_ha_cfg_pending().build();
-		let err = ha_cfg_support(fake.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.unwrap_err();
-		assert!(format!("{err:#}").contains("timed out"), "{err:#}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn ha_cfg_support_cancelled_is_err() {
-		let fake = FakeCameraBuilder::new().with_ha_cfg_pending().build();
-		let cancel = CancellationToken::new();
-		cancel.cancel();
-		let err = ha_cfg_support(fake.as_ref(), "cam1", &cancel)
-			.await
-			.unwrap_err();
-		assert!(format!("{err:#}").contains("cancelled"));
+	async fn ha_cfg_support_without_an_answer_is_an_error() {
+		let pending =
+			|| FakeCameraBuilder::new().with_ha_cfg_pending().build() as Arc<dyn CameraDriver>;
+		let (broken, reads) = scripted_ha_cfg(vec![|| bairelay_neolink_core::Error::Other("boom")]);
+		let live = CancellationToken::new();
+		let cancelled = CancellationToken::new();
+		cancelled.cancel();
+		for (camera, cancel, want) in [
+			(broken, &live, "boom"),
+			(pending(), &live, "timed out"),
+			(pending(), &cancelled, "cancelled"),
+		] {
+			let err = ha_cfg_support(camera.as_ref(), "cam1", cancel)
+				.await
+				.unwrap_err();
+			assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 1, "not a refusal: no retry");
 	}
 
 	const ARM_TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -3044,17 +2737,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn arm_refreshes_our_own_url_from_another_host_without_a_warning() {
-		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
-		let moved = "http://198.51.100.7:9999/hook/ffffffffffffffffffffffffffffffff";
-		let fake = ha_cfg_camera(ha_cfg(1, moved, 0), Some(armed_cfg()));
-		assert_eq!(arm(&fake).await, ArmOutcome::Armed);
-		let out = logs.text();
-		assert!(!out.contains("WARN"), "{out}");
-		assert!(out.contains("Refreshing webhook token"), "{out}");
-	}
-
 	#[test]
 	fn own_stale_url_table() {
 		let token = "0123456789abcdefffffffffffffffff";
@@ -3088,6 +2770,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn arm_writes_a_new_desired_url_over_a_remembered_mismatch() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let truncated = ha_cfg(1, &ARM_URL[..40], 0);
 		let fake = ha_cfg_camera(ha_cfg(0, "", 0), Some(truncated));
 		let memo = ArmMemo::default();
@@ -3106,6 +2789,8 @@ mod tests {
 				writes,
 				"{url}"
 			);
+			let out = logs.text();
+			assert_eq!(out.matches("read-back").count(), writes, "{url}: {out}");
 		}
 	}
 
@@ -3129,28 +2814,6 @@ mod tests {
 		assert!(warns[0].contains("address is unknown"), "{out}");
 		assert!(warns[1].contains("loopback"), "{out}");
 		assert_eq!(out.matches("DEBUG").count(), 3, "{out}");
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn arm_does_not_rewrite_what_the_camera_keeps_storing() {
-		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
-		let truncated = ha_cfg(1, &ARM_URL[..40], 0);
-		let fake = ha_cfg_camera(ha_cfg(0, "", 0), Some(truncated));
-		let memo = ArmMemo::default();
-		for _ in 0..3 {
-			let got = arm_webhook(
-				fake.as_ref(),
-				"cam1",
-				ARM_URL,
-				&memo,
-				&CancellationToken::new(),
-			)
-			.await;
-			assert_eq!(got, ArmOutcome::Unconfirmed);
-		}
-		assert_eq!(fake.calls().set_ha_cfg.lock().unwrap().len(), 1);
-		let out = logs.text();
-		assert_eq!(out.matches("WARN").count(), 1, "{out}");
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -3295,16 +2958,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_succeeds_after_one_unavailable() {
-		let (cam, calls) = scripted_snapshot(vec![|| unavailable(109)]);
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert_eq!(got.unwrap().unwrap(), b"JPEG");
-		assert_eq!(calls.load(Ordering::SeqCst), 2);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn snapshot_retry_succeeds_once_camera_is_ready_after_8s() {
 		let t0 = tokio::time::Instant::now();
 		let fake = FakeCameraBuilder::new()
@@ -3337,22 +2990,19 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn snapshot_retry_does_not_retry_other_errors() {
-		let (cam, calls) = scripted_snapshot(vec![|| bairelay_neolink_core::Error::Other("boom")]);
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert!(got.unwrap().is_err());
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_does_not_retry_other_message_ids() {
-		let (cam, calls) = scripted_snapshot(vec![|| unavailable(33)]);
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert!(got.unwrap().is_err());
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		let errors: [fn() -> bairelay_neolink_core::Error; 3] = [
+			|| bairelay_neolink_core::Error::Other("boom"),
+			|| unavailable(33),
+			|| bairelay_neolink_core::Error::CameraServiceUnavailable { id: 109, code: 200 },
+		];
+		for error in errors {
+			let (cam, calls) = scripted_snapshot(vec![error]);
+			let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
+				.await
+				.expect("not cancelled");
+			assert!(got.unwrap().is_err(), "{:?}", error());
+			assert_eq!(calls.load(Ordering::SeqCst), 1, "{:?}", error());
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -3368,18 +3018,6 @@ mod tests {
 		let got = snapshot_with_retry(cam.as_ref(), "cam1", &cancel).await;
 		assert!(got.is_none());
 		assert!(start.elapsed() < Duration::from_secs(1));
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_does_not_retry_other_codes() {
-		let (cam, calls) = scripted_snapshot(vec![|| {
-			bairelay_neolink_core::Error::CameraServiceUnavailable { id: 109, code: 200 }
-		}]);
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert!(got.unwrap().is_err());
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 	}
 

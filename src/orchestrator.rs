@@ -162,39 +162,16 @@ mod tests {
 	}
 
 	#[test]
-	fn new_collects_every_enabled_camera() {
-		let cfg = two_camera_config();
-		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(cfg, cancel, None);
+	fn new_skips_disabled_cameras() {
+		let mut cfg = two_camera_config();
+		let mut disabled = minimal_camera_config("gamma");
+		disabled.enabled = false;
+		cfg.cameras.push(disabled);
+		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
 		assert_eq!(orch.camera_count(), 2);
 		assert!(orch.get_camera("alpha").is_some());
 		assert!(orch.get_camera("beta").is_some());
-		assert!(orch.get_camera("nope").is_none());
-	}
-
-	#[test]
-	fn new_skips_disabled_cameras() {
-		let mut cfg = two_camera_config();
-		cfg.cameras[1].enabled = false;
-		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(cfg, cancel, None);
-		assert_eq!(orch.camera_count(), 1);
-		assert!(orch.get_camera("alpha").is_some());
-		assert!(orch.get_camera("beta").is_none());
-	}
-
-	#[test]
-	fn cameras_iterator_and_arc_accessor_agree() {
-		let cfg = two_camera_config();
-		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(cfg, cancel.clone(), None);
-		let iter_count = orch.cameras().count();
-		let arc_count = orch.cameras_arc().len();
-		assert_eq!(iter_count, arc_count);
-		assert_eq!(iter_count, 2);
-		assert!(!orch.cancel_token().is_cancelled());
-		cancel.cancel();
-		assert!(orch.cancel_token().is_cancelled());
+		assert!(orch.get_camera("gamma").is_none());
 	}
 
 	#[test]

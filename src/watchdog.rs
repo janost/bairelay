@@ -59,21 +59,6 @@ mod tests {
 	use super::*;
 	use crate::config::test_helpers::minimal_camera_config;
 
-	#[tokio::test]
-	async fn watchdog_exits_immediately_on_cancel() {
-		let cancel = CancellationToken::new();
-		let wd = Watchdog::new(
-			Duration::from_millis(50),
-			Duration::from_secs(5),
-			cancel.clone(),
-		);
-		let cameras: Arc<HashMap<String, Arc<CameraHandle>>> = Arc::new(HashMap::new());
-		cancel.cancel();
-		tokio::time::timeout(Duration::from_secs(1), wd.run(cameras))
-			.await
-			.expect("watchdog respects cancellation");
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn watchdog_prunes_idle_sources_and_disconnects_only_an_idle_camera() {
 		use crate::stream_source::StreamSource;

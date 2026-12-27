@@ -113,30 +113,22 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn ptz_mode_pt_is_ptz() {
-		assert!(ptz_mode_indicates_ptz(Some("pt"), None));
-		assert!(ptz_mode_indicates_ptz(Some("PTZ"), None));
-		assert!(ptz_mode_indicates_ptz(Some(" 3d "), None));
-	}
-
-	#[test]
-	fn ptz_mode_none_is_not_ptz() {
-		assert!(!ptz_mode_indicates_ptz(Some("none"), None));
-		assert!(!ptz_mode_indicates_ptz(Some("None"), None));
-		assert!(!ptz_mode_indicates_ptz(Some(" NONE "), None));
-		assert!(!ptz_mode_indicates_ptz(Some("0"), None));
-		assert!(!ptz_mode_indicates_ptz(Some(""), None));
-		assert!(!ptz_mode_indicates_ptz(None, None));
-	}
-
-	#[test]
-	fn ptz_cfg_nonzero_is_ptz_even_when_mode_says_none() {
-		assert!(ptz_mode_indicates_ptz(Some("none"), Some(1)));
-	}
-
-	#[test]
-	fn ptz_cfg_zero_is_not_ptz() {
-		assert!(!ptz_mode_indicates_ptz(None, Some(0)));
+	fn ptz_mode_or_ptz_cfg_indicates_ptz() {
+		for (mode, cfg, want) in [
+			(Some("pt"), None, true),
+			(Some("PTZ"), None, true),
+			(Some(" 3d "), None, true),
+			(Some("none"), None, false),
+			(Some("None"), None, false),
+			(Some(" NONE "), None, false),
+			(Some("0"), None, false),
+			(Some(""), None, false),
+			(None, None, false),
+			(Some("none"), Some(1), true),
+			(None, Some(0), false),
+		] {
+			assert_eq!(ptz_mode_indicates_ptz(mode, cfg), want, "{mode:?}, {cfg:?}");
+		}
 	}
 
 	fn support_with_led_ctrl(chn_id: u32, led_ctrl: Option<u32>) -> Support {
@@ -152,11 +144,18 @@ mod tests {
 
 	#[test]
 	fn led_ctrl_bit0_marks_status_led() {
-		// Captured from: Argus, IR camera without a status LED, E1 Zoom.
-		let at = |bits| support_status_led(&support_with_led_ctrl(0, Some(bits)), 0);
-		assert_eq!(at(0x4047), Presence::Present);
-		assert_eq!(at(0x40), Presence::Absent);
-		assert_eq!(at(1), Presence::Present);
+		use Presence::*;
+		for (support, want) in [
+			// Captured from: Argus, IR camera without a status LED, E1 Zoom.
+			(support_with_led_ctrl(0, Some(0x4047)), Present),
+			(support_with_led_ctrl(0, Some(0x40)), Absent),
+			(support_with_led_ctrl(0, Some(1)), Present),
+			(support_with_led_ctrl(0, None), Unknown),
+			(support_with_led_ctrl(1, Some(1)), Unknown),
+			(Support::default(), Unknown),
+		] {
+			assert_eq!(support_status_led(&support, 0), want, "{support:?}");
+		}
 	}
 
 	/// Account cameras send no ability report: IR stays unknown, not absent.
@@ -276,19 +275,5 @@ mod tests {
 		assert!(view.has_ptz);
 		assert_eq!((view.status_led, view.ir_leds), (Present, Absent));
 		assert_eq!((view.ai, view.doorbell), (Absent, Present));
-	}
-
-	#[test]
-	fn missing_led_ctrl_or_channel_is_unknown_not_absent() {
-		let unknown = Presence::Unknown;
-		assert_eq!(
-			support_status_led(&support_with_led_ctrl(0, None), 0),
-			unknown
-		);
-		assert_eq!(
-			support_status_led(&support_with_led_ctrl(1, Some(1)), 0),
-			unknown
-		);
-		assert_eq!(support_status_led(&Support::default(), 0), unknown);
 	}
 }

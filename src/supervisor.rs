@@ -87,21 +87,6 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn shutdown_times_out_on_wedged_service() {
-		let mut sup = Supervisor::new(CancellationToken::new());
-		sup.spawn("wedged", move |_cancel| async move {
-			tokio::time::sleep(Duration::from_secs(86_400)).await;
-		});
-		let start = tokio::time::Instant::now();
-		sup.shutdown(Duration::from_millis(50)).await;
-		let elapsed = start.elapsed();
-		assert!(
-			elapsed < Duration::from_secs(1),
-			"shutdown must not block past the timeout, took {elapsed:?}"
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn wedged_services_share_one_shutdown_budget() {
 		let mut sup = Supervisor::new(CancellationToken::new());
 		for name in ["a", "b", "c"] {
@@ -114,19 +99,27 @@ mod tests {
 		assert_eq!(start.elapsed(), Duration::from_secs(2));
 	}
 
-	#[tokio::test]
-	async fn shutdown_logs_panicking_service_via_join_error() {
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_logs_a_panicking_service_and_waits_for_the_next() {
 		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let mut sup = Supervisor::new(CancellationToken::new());
 		sup.spawn("panicker", move |_cancel| async move {
 			panic!("intentional");
 		});
-		sup.shutdown(Duration::from_secs(1)).await;
+		let ended = Arc::new(AtomicUsize::new(0));
+		let count = Arc::clone(&ended);
+		sup.spawn("worker", move |cancel| async move {
+			cancel.cancelled().await;
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			count.fetch_add(1, Ordering::SeqCst);
+		});
+		sup.shutdown(Duration::from_secs(2)).await;
 		let text = logs.text();
 		assert!(
 			text.lines()
 				.any(|l| l.contains("service panicked") && l.contains("panicker")),
 			"{text}"
 		);
+		assert_eq!(ended.load(Ordering::SeqCst), 1);
 	}
 }
