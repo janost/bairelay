@@ -91,6 +91,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - PLAY response is written before media; RTP-Info carries the track URL and the SETUP-chosen seq
 - sound and picture start in step in ffmpeg-based players (Home Assistant, Frigate, mpv); they were apart by up to the keyframe interval of the camera, by a different amount on each connect
 - a new viewer gets each keyframe once, and a player that sends PLAY some seconds after SETUP gets live video; it got one picture and then nothing
+- one address holds at most 64 of the 256 connections of an RTSP port, and a reached limit is in the log; one device could lock out all viewers without a password
+- without free file descriptors the RTSP server waits 100 ms before it accepts again; it ran at full CPU load and wrote several MB of log per second
 - a SETUP that is repeated before PLAY moves the stream to the new ports, and each connection has at most two sessions with one video and one audio track; one player could take all 500 UDP port pairs and the file descriptors that the cameras need
 - SETUP answers 404 for a track that the camera does not have
 - PAUSE stops the media until the next PLAY, which goes on with a keyframe; it had no effect, and a player that did not read during the pause lost its session

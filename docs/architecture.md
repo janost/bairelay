@@ -37,7 +37,7 @@ Owns the application lifecycle:
 - `run_event_loop` (`src/mqtt_loop.rs`) — polls the MQTT event loop, reconnects to the broker after 1, 2, 4, 8, 16, then every 30 s, and logs one connection error a minute. Only a connection that lasted 60 s restarts at 1 s.
 - `sleep_or_cancel` (`src/run_support.rs`) — shared sleep+cancel primitive used by every retry / backoff path.
 - All listener sockets bind synchronously in `main.rs` before any "started" log line; bind failures halt startup.
-- RTSP `max_connections` semaphore (default 256 in the binary) caps concurrent client handlers.
+- RTSP `max_connections` semaphore (256 per port in the binary) caps concurrent client handlers; one address holds at most 64 of them.
 - Graceful shutdown on Ctrl+C or SIGTERM (`src/shutdown_signal/`; SIGTERM is Unix-only) via `CancellationToken` + supervisor-orchestrated task joins sharing one 2 s budget. With cameras connected a clean exit takes well under 1 s; a second signal force-exits.
 
 ### `crates/core/` — `bairelay_neolink_core`
@@ -66,8 +66,8 @@ Pure-Rust RTSP server:
 - PLAY writes its response (with `RTP-Info` built from the SETUP-chosen first seq, the timestamps of picture and sound at the replayed keyframe and each track's SETUP URL) before releasing media.
 - Unsupported methods get 501 and keep the connection; empty-body SET_PARAMETER is a keepalive.
 - Per-session keepalive watchdog; digest auth (qop=auth and RFC 2069 no-qop for live555 clients) with 5 min nonce TTL, valid only for the camera and stream it was signed for; Basic challenge offered only over TLS (preemptive Basic on plain TCP is still verified).
-- 30 s slow-loris timer on every fresh connection (disarmed once a complete request dispatches).
-- `max_connections` semaphore (default unlimited at the crate boundary, `Some(256)` set by the binary) caps concurrent client handlers.
+- 30 s slow-loris timer on every connection without a session. Each request renews it, also OPTIONS without a login, so the cap per address is what keeps one client from holding every slot.
+- `max_connections` semaphore (default unlimited at the crate boundary, `Some(256)` set by the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
 - `Content-Length` capped at the request buffer maximum (64 KiB) with `checked_add` arithmetic.
 - `RtspServer::serve_with_listener` accepts a pre-bound `TcpListener` so `main.rs` binds synchronously at startup; `serve` is the thin wrapper that binds + delegates.
 - `StreamProvider` trait — the binary implements via `CameraProvider`.

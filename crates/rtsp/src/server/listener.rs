@@ -1,8 +1,10 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -12,6 +14,23 @@ use crate::server::tls::TlsConfig;
 use crate::server::udp_pool::UdpPortPool;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A lasting error, e.g. no free file descriptors, must not spin the loop.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Keeps one client from taking every slot. go2rtc and Frigate open one or two for each stream.
+const MAX_CONNECTIONS_PER_PEER: usize = 64;
+
+/// A client can reach a limit many times per second.
+const LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+fn warning_due(last: &mut Option<Instant>) -> bool {
+	let due = last.is_none_or(|t| t.elapsed() >= LIMIT_WARNING_INTERVAL);
+	if due {
+		*last = Some(Instant::now());
+	}
+	due
+}
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -39,7 +58,7 @@ impl RtspServer {
 	/// Takes a bound listener, so that a port in use stops the daemon at startup.
 	#[expect(
 		clippy::disallowed_methods,
-		reason = "does not wait after an error yet"
+		reason = "waits ACCEPT_ERROR_BACKOFF after an error"
 	)]
 	pub async fn serve_with_listener(
 		listener: TcpListener,
@@ -66,8 +85,17 @@ impl RtspServer {
 			.max_connections
 			.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS);
 		let conn_sem = Arc::new(tokio::sync::Semaphore::new(conn_capacity));
+		// Each connection of an address holds a clone, so its strong count is their number.
+		let mut peers: HashMap<IpAddr, Weak<()>> = HashMap::new();
+		let (mut full_warned_at, mut peer_warned_at) = (None, None);
 
 		loop {
+			if conn_sem.available_permits() == 0 && warning_due(&mut full_warned_at) {
+				tracing::warn!(
+					scheme,
+					"all {conn_capacity} connections are taken; new players wait until one closes"
+				);
+			}
 			// Take the slot before `accept`, so that excess clients stay in the OS backlog.
 			let permit = tokio::select! {
 				_ = cancel.cancelled() => {
@@ -89,18 +117,34 @@ impl RtspServer {
 						Ok(pair) => pair,
 						Err(e) => {
 							tracing::warn!(error = %e, "accept failed");
-							continue;
+							tokio::select! {
+								_ = cancel.cancelled() => return Ok(()),
+								_ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+							}
 						}
 					};
-					let _ = stream.set_nodelay(true);
 					// Read these before the TLS wrap, which hides them.
-					let peer_ip = peer.ip();
+					let peer_ip = peer.ip().to_canonical();
+					peers.retain(|_, held| held.strong_count() > 0);
+					let held = peers.get(&peer_ip).and_then(Weak::upgrade).unwrap_or_default();
+					if Arc::strong_count(&held) > MAX_CONNECTIONS_PER_PEER {
+						if warning_due(&mut peer_warned_at) {
+							tracing::warn!(
+								peer = %peer_ip,
+								scheme,
+								"refused: this address already holds {MAX_CONNECTIONS_PER_PEER} connections"
+							);
+						}
+						continue;
+					}
+					peers.insert(peer_ip, Arc::downgrade(&held));
+					let _ = stream.set_nodelay(true);
 					let local_ip = stream
 						.local_addr()
 						.map(|a| a.ip())
 						.unwrap_or_else(|e| {
 							tracing::warn!(error = %e, "local_addr() failed; falling back to loopback");
-							std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+							IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
 						});
 					let provider = Arc::clone(&provider);
 					let users = config.users.clone();
@@ -124,7 +168,7 @@ impl RtspServer {
 									conn_cancel,
 								)
 								.await;
-								drop(permit);
+								drop((permit, held));
 							});
 						}
 						Some(acc) => {
@@ -159,7 +203,7 @@ impl RtspServer {
 										tracing::warn!(peer = %peer, "TLS handshake timed out");
 									}
 								}
-								drop(permit);
+								drop((permit, held));
 							});
 						}
 					}
@@ -176,6 +220,7 @@ mod tests {
 	use crate::sdp::{SdpParams, VideoParams};
 	use crate::url::StreamKind;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::TcpStream;
 
 	struct NoopProvider;
 
@@ -210,99 +255,125 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn serve_with_listener_accepts_prebound_socket() {
-		let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+	type Served = tokio::task::JoinHandle<std::io::Result<()>>;
+
+	async fn serve(max_connections: Option<usize>) -> (SocketAddr, CancellationToken, Served) {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let cfg = ServerConfig {
-			bind: addr,
-			realm: "bairelay-test".into(),
+		let cancel = CancellationToken::new();
+		let server = tokio::spawn(RtspServer::serve_with_listener(
+			listener,
+			config(addr, max_connections),
+			Arc::new(NoopProvider),
+			cancel.clone(),
+		));
+		(addr, cancel, server)
+	}
+
+	fn config(bind: SocketAddr, max_connections: Option<usize>) -> ServerConfig {
+		ServerConfig {
+			bind,
+			realm: "test".into(),
 			users: vec![],
 			tls: None,
-			max_connections: None,
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let task = tokio::spawn(async move {
-			RtspServer::serve_with_listener(
-				listener,
-				cfg,
-				Arc::new(NoopProvider) as Arc<dyn StreamProvider>,
-				cancel_for_server,
-			)
-			.await
-		});
-		let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-		client
+			max_connections,
+		}
+	}
+
+	/// `false` when the server has closed the connection.
+	async fn is_served(client: &mut TcpStream) -> bool {
+		let _ = client
 			.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut status = [0u8; 12];
-		client.read_exact(&mut status).await.unwrap();
-		assert_eq!(&status, b"RTSP/1.0 200");
+			.await;
+		let mut reply = [0u8; 1024];
+		let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut reply));
+		let n = read.await.expect("neither a reply nor a closed connection");
+		n.is_ok_and(|n| reply[..n].starts_with(b"RTSP/1.0 200"))
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_limit_is_logged_once_a_minute() {
+		let mut last = None;
+		for (secs_later, due) in [(0, true), (59, false), (1, true), (1, false)] {
+			tokio::time::advance(Duration::from_secs(secs_later)).await;
+			assert_eq!(warning_due(&mut last), due, "{secs_later} s later");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_cancel_ends_the_server() {
+		let (addr, cancel, server) = serve(None).await;
+		assert!(is_served(&mut TcpStream::connect(addr).await.unwrap()).await);
 		cancel.cancel();
-		let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
-			.await
-			.expect("task joined within deadline")
-			.expect("task panic-free");
-		assert!(res.is_ok(), "graceful cancel must return Ok, got {res:?}");
+		let res = tokio::time::timeout(Duration::from_secs(2), server).await;
+		assert!(matches!(res, Ok(Ok(Ok(())))), "{res:?}");
 	}
 
 	#[tokio::test]
 	async fn max_connections_caps_concurrent_handlers() {
+		let (addr, cancel, _server) = serve(Some(1)).await;
+		let mut first = TcpStream::connect(addr).await.unwrap();
+		assert!(is_served(&mut first).await);
+
+		let mut second = TcpStream::connect(addr).await.unwrap();
+		let mut reply = [0u8; 1];
+		let read = tokio::time::timeout(Duration::from_millis(200), second.read(&mut reply)).await;
+		assert!(read.is_err(), "the second one must wait in the backlog");
+
+		drop(first);
+		assert!(is_served(&mut second).await);
+		cancel.cancel();
+	}
+
+	#[tokio::test]
+	async fn one_address_holds_at_most_64_connections() {
+		let (addr, cancel, _server) = serve(None).await;
+		let mut held = Vec::new();
+		for n in 1..=64 {
+			let mut client = TcpStream::connect(addr).await.unwrap();
+			assert!(is_served(&mut client).await, "connection {n}");
+			held.push(client);
+		}
+		let mut over = TcpStream::connect(addr).await.unwrap();
+		assert!(!is_served(&mut over).await, "connection 65");
+		assert!(is_served(&mut held[0]).await, "the others stay");
+
+		drop(held.pop());
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !is_served(&mut TcpStream::connect(addr).await.unwrap()).await {
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+		})
+		.await
+		.expect("a closed connection makes room for a new one");
+		cancel.cancel();
+	}
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_failing_accept_does_not_spin() {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let cfg = ServerConfig {
-			bind: addr,
-			realm: "test".into(),
-			users: vec![],
-			tls: None,
-			max_connections: Some(1),
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let server = tokio::spawn(async move {
-			let _ = RtspServer::serve_with_listener(
-				listener,
-				cfg,
-				Arc::new(NoopProvider) as Arc<dyn StreamProvider>,
-				cancel_for_server,
-			)
-			.await;
+		// After this each accept fails at once, as without free file descriptors.
+		let listener = listener.into_std().unwrap();
+		let socket = std::os::fd::OwnedFd::from(listener.try_clone().unwrap());
+		let socket = std::net::TcpStream::from(socket);
+		socket.shutdown(std::net::Shutdown::Both).unwrap();
+		let listener = TcpListener::from_std(listener).unwrap();
+
+		let mut server = std::pin::pin!(RtspServer::serve_with_listener(
+			listener,
+			config(addr, None),
+			Arc::new(NoopProvider),
+			CancellationToken::new(),
+		));
+		let mut polls = 0;
+		let counted = std::future::poll_fn(|cx| {
+			polls += 1;
+			server.as_mut().poll(cx)
 		});
-		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
-		let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
-		c1.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut buf1 = [0u8; 1024];
-		let n1 = tokio::time::timeout(std::time::Duration::from_secs(1), c1.read(&mut buf1))
-			.await
-			.expect("c1 read must complete")
-			.unwrap();
-		assert!(n1 > 0, "c1 must receive a response");
-
-		let mut c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
-		c2.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut buf2 = [0u8; 1024];
-		let res =
-			tokio::time::timeout(std::time::Duration::from_millis(200), c2.read(&mut buf2)).await;
-		assert!(
-			res.is_err(),
-			"c2 must wait — semaphore at capacity should defer accept"
-		);
-
-		drop(c1);
-		let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), c2.read(&mut buf2))
-			.await
-			.expect("c2 read must complete after slot frees")
-			.unwrap();
-		assert!(n2 > 0, "c2 must receive a response once c1 closes");
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+		let ended = tokio::time::timeout(Duration::from_millis(250), counted).await;
+		assert!(ended.is_err(), "{ended:?}");
+		assert!((2..10).contains(&polls), "polled {polls} times in 250 ms");
 	}
 }
