@@ -59,7 +59,7 @@ A command sends its requests through `BcCamera::request` (`bc_protocol/request.r
 
 **Shutdown sequence (per session, inside `CameraHandle::teardown_session_tasks`):**
 
-`run_connected_session` is the per-session lifecycle coordinator: it installs a session token (a child of the camera token, cancelled by `request_disconnect`), fetches `<Support>` and detects the power source before setting `Connected`, sets up via `spawn_session_tasks`, runs the keepalive loop, then on connection loss / shutdown clears the token, leaves `Connected`, clears `bc_camera` + `bc_camera_concrete` so that a late command waits for the next session, cancels the session and hands off to `teardown_session_tasks`, which performs:
+`run_connected_session` is the per-session lifecycle coordinator: it installs a session token (a child of the camera token, cancelled by `request_disconnect`), starts the keepalive loop, fetches `<Support>` and detects the power source before setting `Connected`, sets up via `spawn_session_tasks`, waits for the end of the keepalive loop, then on connection loss / shutdown clears the token, leaves `Connected`, clears `bc_camera` + `bc_camera_concrete` so that a late command waits for the next session, cancels the session and hands off to `teardown_session_tasks`, which performs:
 
 1. Wait up to **2 seconds** for `JoinSet` tasks (motion / battery / floodlight / PIR) to exit gracefully.
 2. After the deadline, call `abort_all()` on the `JoinSet`.
@@ -224,6 +224,8 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 ## Keepalive
 
 `CameraDriver::keepalive_probe` asks `get_linktype()`, as neolink does. Some cameras answer with an `UnintelligibleReply`: that counts as success, because the camera is alive and only does not support the query.
+
+The loop starts with the session, beside the question for `<Support>`: a camera that answers neither this question nor the one for its abilities would otherwise be silent for longer than a UDP session lives (14 s).
 
 Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
 

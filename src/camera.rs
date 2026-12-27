@@ -818,8 +818,20 @@ impl CameraHandle {
 		let setup_hold = self.wake_lock.acquire(Linger::Command);
 		// Before `Connected`, so that the watchdog always finds a session to cancel.
 		let session = self.begin_session();
+		// From the start: a UDP session ends after 14 s without an answer, and the login can have used
+		// 12 of them.
+		let probes = self.keepalive_loop(&*driver, &session);
+		tokio::pin!(probes);
+		let mut ended = None;
 		// First: the power source decides the defaults of the streams that start once `Connected`.
-		let support = session.run_until_cancelled(driver.get_support()).await;
+		let support = tokio::select! {
+			biased;
+			support = driver.get_support() => Some(support),
+			end = &mut probes => {
+				ended = Some(end);
+				None
+			}
+		};
 		if let Some(Err(e)) = &support {
 			tracing::warn!(
 				camera = %self.config.name,
@@ -838,9 +850,8 @@ impl CameraHandle {
 			self.record_power(evidence);
 		}
 		if let Some(path) = self.path_to_leave(searched_as, &*driver) {
-			// Beside the probes: a UDP session ends after 14 s without an answer.
 			let end = tokio::select! {
-				end = self.keepalive_loop(&*driver, &session) => Some(end),
+				end = &mut probes => Some(end),
 				answers = self.answers_over_tcp(path, &*driver) => answers.then_some(SessionEnd::Moved),
 			};
 			if let Some(end) = end {
@@ -890,7 +901,10 @@ impl CameraHandle {
 		}
 		drop(setup_hold);
 
-		let end = self.keepalive_loop(&*driver, &session).await;
+		let end = match ended {
+			Some(end) => end,
+			None => probes.await,
+		};
 
 		// Before the teardown, which can take seconds: the watchdog and new SETUPs look at this.
 		*self.session_cancel.lock_recover() = None;
@@ -2461,7 +2475,7 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_push_during_a_session_does_not_shorten_the_pause_after_it() {
-		use bairelay_neolink_core::bc::model::MSG_ID_GET_SUPPORT;
+		use bairelay_neolink_core::bc::model::{MSG_ID_GET_SUPPORT, MSG_ID_PING};
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
 		let mut seen = vec![];
@@ -2481,9 +2495,11 @@ mod tests {
 							if !first {
 								return Err(SILENT());
 							}
-							// The link breaks at the second request, 10 s later.
+							// The link breaks at the third probe, after 10 s.
 							let mock = MockConnection::new();
 							let mock = mock.expect_msg(MSG_ID_GET_SUPPORT).reply_none();
+							let mock = mock.expect_msg(MSG_ID_PING).reply_ok();
+							let mock = mock.expect_msg(MSG_ID_PING).reply_ok();
 							let camera = mock.camera(&[]).await;
 							Ok((Arc::new(camera), None))
 						}
@@ -4102,8 +4118,10 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn disconnect_preempts_a_stalled_session_setup() {
-		let fake = FakeCameraBuilder::new().with_support_pending().build();
-		let driver: Arc<dyn CameraDriver> = fake;
+		let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+			.with_support_lasting(Duration::MAX)
+			.with_linktype(|| Ok(LinkType::default()))
+			.build();
 		let handle = test_camera(None, |_| {});
 
 		let started = tokio::time::Instant::now();
@@ -4124,6 +4142,109 @@ mod tests {
 
 		assert_eq!(started.elapsed(), Duration::from_secs(1));
 		assert_eq!(handle.state(), CameraState::Disconnected);
+	}
+
+	/// The login can have used 12 of the 14 s that a UDP session lives without an answer.
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn a_session_is_probed_from_its_start() {
+		struct Row {
+			name: &'static str,
+			battery: Option<u32>,
+			/// Seconds without an answer to `<Support>`
+			silent: u64,
+			/// From this second on the probes fail with this error.
+			fails: Option<(u64, fn() -> Error)>,
+			/// Seconds of the probes in half a minute
+			probed: &'static [u64],
+			ended: Option<u64>,
+		}
+		const REFUSED: fn() -> Error = || Error::CameraServiceUnavailable { id: 93, code: 400 };
+		let rows = [
+			Row {
+				name: "battery asleep, its UDP session ends",
+				battery: Some(3),
+				silent: 4,
+				fails: Some((4, || Error::DroppedConnection)),
+				probed: &[0, 5],
+				ended: Some(5),
+			},
+			Row {
+				name: "battery waking",
+				battery: Some(3),
+				silent: 0,
+				fails: Some((0, REFUSED)),
+				probed: &[0, 5, 10],
+				ended: Some(15),
+			},
+			Row {
+				name: "mains connected",
+				battery: Some(0),
+				silent: 0,
+				fails: None,
+				probed: &[0, 5, 10, 15, 20, 25],
+				ended: None,
+			},
+			Row {
+				name: "mains with a dropped link",
+				battery: Some(0),
+				silent: 10,
+				fails: Some((0, || Error::Other("no answer"))),
+				probed: &[0, 5, 10, 15, 20],
+				ended: Some(20),
+			},
+			Row {
+				name: "power unknown, silent",
+				battery: None,
+				silent: 10,
+				fails: None,
+				probed: &[0, 5, 10, 15, 20, 25],
+				ended: None,
+			},
+		];
+		for row in rows {
+			let name = row.name;
+			let handle = test_camera(None, |_| {});
+			let started = tokio::time::Instant::now();
+			let probed = Arc::new(Mutex::new(Vec::new()));
+			let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+				.with_support_lasting(Duration::from_secs(row.silent))
+				.with_support(move || match row.silent {
+					0 => Ok(Support {
+						items: vec![SupportItem {
+							battery: row.battery,
+							..Default::default()
+						}],
+						..Default::default()
+					}),
+					_ => Err(Error::Other("no answer")),
+				})
+				.with_linktype({
+					let probed = Arc::clone(&probed);
+					move || {
+						let now = started.elapsed().as_secs();
+						probed.lock_recover().push(now);
+						match row.fails {
+							Some((from, error)) if now >= from => Err(error()),
+							_ => Ok(LinkType::default()),
+						}
+					}
+				})
+				.build();
+			let session = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move {
+					handle.run_connected_session_for_test(driver, None).await;
+					started.elapsed().as_secs()
+				}
+			});
+			tokio::time::sleep(Duration::from_secs(29)).await;
+			assert_eq!(*probed.lock_recover(), row.probed, "{name}");
+			assert_eq!(session.is_finished(), row.ended.is_some(), "{name}");
+			if let Some(ended) = row.ended {
+				assert_eq!(session.await.unwrap(), ended, "{name}");
+			}
+			handle.cancel_token().cancel();
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]

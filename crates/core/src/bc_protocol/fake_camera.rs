@@ -134,6 +134,7 @@ struct FakeState {
 	session_path: Option<SessionPath>,
 	check_tcp: Option<CheckTcpFn>,
 	check_tcp_lasts: Duration,
+	support_lasts: Duration,
 	talk_lasts: Duration,
 	calls: FakeCalls,
 }
@@ -340,9 +341,9 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// `get_support` never returns.
-	pub fn with_support_pending(mut self) -> Self {
-		self.state.get_support = Script::Pending;
+	/// How long [`CameraDriver::get_support`] takes; it returns at once if unset.
+	pub fn with_support_lasting(mut self, wait: Duration) -> Self {
+		self.state.support_lasts = wait;
 		self
 	}
 
@@ -654,6 +655,7 @@ impl CameraDriver for FakeCamera {
 	}
 
 	async fn get_support(&self) -> Result<Support> {
+		tokio::time::sleep(self.state.support_lasts).await;
 		self.state.get_support.run("get_support").await
 	}
 

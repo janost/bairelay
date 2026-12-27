@@ -218,7 +218,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`
 - a refused pan, zoom, preset, reboot, clock, motion or talk request names the code of the camera too; the message said only `unexpected camera reply`
 - a request that the camera never answers fails after 10 s, so an MQTT command replies `FAIL` after 10 s and not after 30 s. When the camera does not answer the question for its abilities, the session starts without them; the login failed
-- UDP: a session without data from the camera ends after 14 s, no longer after 10 s, which is as long as a request waits. A battery camera that did not answer the question for its abilities, also after a refusal while it was waking up, was connected and woken again and again, and a one-shot without an answer could not log out
+- UDP: a session without data from the camera ends after 14 s, no longer after 10 s, which is as long as a request waits. A battery camera that did not answer the question for its abilities, also after a refusal while it was waking up, was connected and woken again and again, and a one-shot without an answer could not log out. A camera that also leaves the next question without an answer keeps its session too
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag
