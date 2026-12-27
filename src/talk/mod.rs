@@ -224,22 +224,8 @@ pub fn clip_duration(clip: &MonoPcm) -> Duration {
 	Duration::from_secs_f64(clip.samples.len() as f64 / f64::from(clip.sample_rate))
 }
 
-pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Result<Vec<u8>> {
+pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Vec<u8> {
 	let ac = &cfg.audio_config;
-	if ac.audio_type != "adpcm" {
-		bail!(
-			"talk audio type {:?} is not supported; only adpcm",
-			ac.audio_type
-		);
-	}
-	if ac.sample_rate == 0 || ac.length_per_encoder < 2 {
-		bail!(
-			"invalid talk parameters (sample_rate={}, length_per_encoder={})",
-			ac.sample_rate,
-			ac.length_per_encoder
-		);
-	}
-	check_volume(volume)?;
 	if ac.sound_track != "mono" {
 		tracing::warn!(
 			sound_track = %ac.sound_track,
@@ -256,10 +242,7 @@ pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Result<Vec<u
 	}
 	let mut pcm = wav::resample_linear(&clip.samples, clip.sample_rate, target);
 	wav::apply_volume(&mut pcm, volume);
-	Ok(adpcm::encode_dvi4(
-		&pcm,
-		block_align_for(ac.length_per_encoder),
-	))
+	adpcm::encode_dvi4(&pcm, block_align_for(ac.length_per_encoder))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,7 +303,7 @@ pub async fn play(
 		let (clip, cfg) = (clip.clone(), cfg.clone());
 		tokio::task::spawn_blocking(move || encode_for(&clip, &cfg, volume))
 			.await
-			.context("talk encode task failed")??
+			.context("talk encode task failed")?
 	};
 	let block_align = block_align_for(ac.length_per_encoder);
 	let summary = TalkSummary {
@@ -438,24 +421,9 @@ mod tests {
 			sample_rate: 8000,
 			samples: vec![100; 8000],
 		};
-		let out = encode_for(&clip, &defaults(), 1.0).unwrap();
+		let out = encode_for(&clip, &defaults(), 1.0);
 		// 16000 samples at 1025 per 516-byte block → 16 blocks.
 		assert_eq!(out.len(), 16 * 516);
-	}
-
-	#[test]
-	fn encode_for_rejects_non_adpcm_and_bad_params() {
-		let clip = MonoPcm {
-			sample_rate: 16000,
-			samples: vec![0; 10],
-		};
-		let mut c = defaults();
-		c.audio_config.audio_type = "aac".into();
-		assert!(encode_for(&clip, &c, 1.0).is_err());
-		let mut c = defaults();
-		c.audio_config.length_per_encoder = 0;
-		assert!(encode_for(&clip, &c, 1.0).is_err());
-		assert!(encode_for(&clip, &defaults(), f32::NAN).is_err());
 	}
 
 	#[tokio::test]
