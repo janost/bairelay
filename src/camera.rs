@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -107,6 +107,8 @@ pub struct CameraHandle {
 	cancel: CancellationToken,
 	wake_lock: WakeLockCounter,
 	state: watch::Sender<CameraState>,
+	/// See [`Self::try_now`].
+	try_now: Notify,
 	bc_camera: std::sync::RwLock<Option<Arc<dyn CameraDriver>>>,
 	/// The same camera as `bc_camera`: `StreamSource::start` needs the concrete type.
 	bc_camera_concrete: std::sync::RwLock<Option<Arc<BcCamera>>>,
@@ -196,6 +198,7 @@ impl CameraHandle {
 			cancel: parent_cancel.child_token(),
 			wake_lock: WakeLockCounter::new(viewer_linger),
 			state: watch::Sender::new(CameraState::Disconnected),
+			try_now: Notify::new(),
 			bc_camera: std::sync::RwLock::new(None),
 			bc_camera_concrete: std::sync::RwLock::new(None),
 			mqtt_client,
@@ -545,6 +548,13 @@ impl CameraHandle {
 
 	pub fn wake_lock(&self) -> &WakeLockCounter {
 		&self.wake_lock
+	}
+
+	/// Ends a pause of the connect loop, but not the one after a refused login. Take the wake lock
+	/// first.
+	pub(crate) fn try_now(&self) {
+		// Not `notify_one`: its permit would shorten a later pause.
+		self.try_now.notify_waiters();
 	}
 
 	pub fn is_cancelled(&self) -> bool {
@@ -1334,8 +1344,7 @@ impl CameraHandle {
 				tokio::select! {
 					_ = self.cancel.cancelled() => break,
 					_ = self.wake_lock.wait_for_acquire() => {
-						// It has slept, so it can refuse again while it wakes up.
-						policy.not_ready = 0;
+						policy.woken();
 						tracing::info!(camera = %self.config.name, "Wake lock acquired, connecting...");
 					}
 				}
@@ -1348,7 +1357,7 @@ impl CameraHandle {
 				_ = self.cancel.cancelled() => break,
 				result = connect() => result,
 			};
-			let delay = match connect_result {
+			let (delay, refused) = match connect_result {
 				Ok((camera, device_type)) => {
 					let driver: Arc<dyn CameraDriver> =
 						Arc::clone(&camera) as Arc<dyn CameraDriver>;
@@ -1360,13 +1369,14 @@ impl CameraHandle {
 							device_type.as_deref(),
 						)
 						.await;
-					policy.after_session(end, started.elapsed())
+					(policy.after_session(end, started.elapsed()), false)
 				}
 				Err(ConnectFailure { error: e, found }) => {
 					self.set_state(CameraState::Disconnected);
 					let had_given_up = policy.gave_up;
 					let delay = policy.after_connect_error(&e, found);
-					if is_login_failure(&e) {
+					let refused = is_login_failure(&e);
+					if refused {
 						tracing::error!(
 							camera = %self.config.name,
 							error = %format!("{:#}", e),
@@ -1397,11 +1407,17 @@ impl CameraHandle {
 							"No login so far; the camera is left asleep until a viewer, a command or a push needs it"
 						);
 					}
-					delay
+					(delay, refused)
 				}
 			};
 
-			if !crate::run_support::sleep_or_cancel(delay, &self.cancel).await {
+			let go_on = if refused {
+				// To its end: more tries can lock the account.
+				crate::run_support::sleep_or_cancel(delay, &self.cancel).await
+			} else {
+				self.pause(delay, &mut policy).await
+			};
+			if !go_on {
 				break;
 			}
 		}
@@ -1414,6 +1430,22 @@ impl CameraHandle {
 		// Bounded, because the task may still wait for the broker.
 		if let Some(task) = preview_task {
 			let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+		}
+	}
+
+	/// [`Self::try_now`] can end it early. `false` once the camera's task is cancelled.
+	async fn pause(&self, delay: Duration, policy: &mut ReconnectPolicy) -> bool {
+		let slept = crate::run_support::sleep_or_cancel(delay, &self.cancel);
+		tokio::pin!(slept);
+		loop {
+			tokio::select! {
+				slept = &mut slept => return slept,
+				_ = self.try_now.notified() => {
+					if policy.try_early(delay) {
+						return true;
+					}
+				}
+			}
 		}
 	}
 }
@@ -1493,16 +1525,21 @@ const NOT_READY_TRIES: u32 = 4;
 /// more than one.
 const NO_LOGIN_TRIES: u32 = 5;
 
+/// While motion goes on, a push can come every few seconds, and each would start the quick tries again.
+const EARLY_TRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Login failures climb their own ladder of 5 to 30 min: more tries can lock the account, and
 /// corrected credentials must work without a restart.
 pub(crate) struct ReconnectPolicy {
 	connect: ReconnectBackoff,
 	login: ReconnectBackoff,
-	/// Since the last session or the last sleep.
+	/// Since the last session or [`Self::woken`].
 	not_ready: u32,
 	no_login: u32,
 	/// More tries would wake a battery camera for nothing.
 	gave_up: bool,
+	/// Before this time no wake ends a pause.
+	no_early_try_before: tokio::time::Instant,
 }
 
 impl ReconnectPolicy {
@@ -1513,7 +1550,29 @@ impl ReconnectPolicy {
 			not_ready: 0,
 			no_login: 0,
 			gave_up: false,
+			no_early_try_before: tokio::time::Instant::now(),
 		}
+	}
+
+	/// The camera is woken or says that it is awake: it can refuse again while it wakes up, and
+	/// a try each minute could miss the time that it stays awake.
+	fn woken(&mut self) {
+		self.connect.reset();
+		self.not_ready = 0;
+		self.no_early_try_before = tokio::time::Instant::now() + EARLY_TRY_INTERVAL;
+	}
+
+	/// Whether a wake ends the pause `delay`.
+	fn try_early(&mut self, delay: Duration) -> bool {
+		if tokio::time::Instant::now() < self.no_early_try_before {
+			return false;
+		}
+		self.woken();
+		// After a 400. Pushes would otherwise climb to 30 min within some minutes.
+		if delay >= self.login.initial {
+			self.login.current = delay;
+		}
+		true
 	}
 
 	/// A session lost within [`STABLE_SESSION_UPTIME`] climbs the ladder, so that a camera that
@@ -1797,6 +1856,21 @@ mod tests {
 	}
 
 	#[test]
+	fn a_pause_that_a_wake_ends_does_not_climb_the_login_ladder() {
+		let mut p = ReconnectPolicy::new();
+		let mut pauses = vec![];
+		for _ in 0..2 {
+			for _ in 0..NOT_READY_TRIES {
+				p.after_connect_error(&refused_login(Some(400)), true);
+			}
+			let pause = p.after_connect_error(&refused_login(Some(400)), true);
+			pauses.push(pause);
+			p.try_early(pause);
+		}
+		assert_eq!(pauses, [5 * MIN, 5 * MIN]);
+	}
+
+	#[test]
 	fn login_failures_climb_the_long_ladder_without_touching_connect() {
 		let mut p = ReconnectPolicy::new();
 		p.after_connect_error(&refused_login(Some(401)), true);
@@ -1916,35 +1990,69 @@ mod tests {
 		}
 	}
 
+	type Failure = fn() -> ConnectFailure;
+	const NOT_FOUND: Failure = || ConnectFailure {
+		error: bairelay_neolink_core::Error::CameraNotFound("no answer in time".into()).into(),
+		found: false,
+	};
+	const NOT_READY: Failure = || ConnectFailure {
+		error: refused_login(Some(400)),
+		found: true,
+	};
+	const REFUSED: Failure = || ConnectFailure {
+		error: refused_login(Some(401)),
+		found: true,
+	};
+	const CLOUD_REFUSED: Failure = || ConnectFailure {
+		error: bairelay_neolink_core::Error::CloudRefused("8200".into()).into(),
+		found: false,
+	};
+	const SILENT: Failure = || ConnectFailure {
+		error: bairelay_neolink_core::Error::BcUdpTimeout.into(),
+		found: true,
+	};
+
+	/// Starts the connect loop and the 30 s of the startup wake. Collects when each try came, in
+	/// seconds after the start.
+	fn run_without_success(
+		config: &CameraConfig,
+		mqtt: &bairelay_mqtt::SharedMqttClient,
+		failure: Failure,
+	) -> (
+		Arc<CameraHandle>,
+		Arc<Mutex<Vec<u64>>>,
+		tokio::task::JoinHandle<()>,
+	) {
+		let cancel = CancellationToken::new();
+		let handle = CameraHandle::new(config.clone(), cancel, Some(mqtt.clone()));
+		let handle = Arc::new(handle);
+		let started = tokio::time::Instant::now();
+		let tries = Arc::new(Mutex::new(Vec::new()));
+		let run = {
+			let (handle, tries) = (Arc::clone(&handle), Arc::clone(&tries));
+			tokio::spawn(async move {
+				let connect = || {
+					tries.lock_recover().push(started.elapsed().as_secs());
+					std::future::ready(Err(failure()))
+				};
+				handle.run_with(connect).await;
+			})
+		};
+		let startup_wake = handle.wake_lock().acquire(Linger::Viewer);
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_secs(30)).await;
+			drop(startup_wake);
+		});
+		(handle, tries, run)
+	}
+
 	/// The camera never lets bairelay in. The startup wake needs it for 30 s, nobody after that.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_battery_camera_without_a_login_is_left_asleep_until_somebody_needs_it() {
 		use crate::config::PowerSource::{self, Battery, Mains};
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::Error as CoreError;
 
 		const HOUR: Duration = Duration::from_secs(3600);
-		type Failure = fn() -> ConnectFailure;
-		let not_found: Failure = || ConnectFailure {
-			error: CoreError::CameraNotFound("no answer in time".into()).into(),
-			found: false,
-		};
-		let waking: Failure = || ConnectFailure {
-			error: refused_login(Some(400)),
-			found: true,
-		};
-		let refused: Failure = || ConnectFailure {
-			error: refused_login(Some(401)),
-			found: true,
-		};
-		let cloud_refused: Failure = || ConnectFailure {
-			error: CoreError::CloudRefused("8200".into()).into(),
-			found: false,
-		};
-		let silent: Failure = || ConnectFailure {
-			error: CoreError::BcUdpTimeout.into(),
-			found: true,
-		};
 		struct Row {
 			name: &'static str,
 			power: Option<PowerSource>,
@@ -1960,7 +2068,7 @@ mod tests {
 			name: "battery, wrong password",
 			power: Some(Battery),
 			idle_disconnect: None,
-			failure: refused,
+			failure: REFUSED,
 			tries: &[0],
 			then_asleep: true,
 			later_tries: 1,
@@ -1968,27 +2076,28 @@ mod tests {
 		let rows = [
 			Row {
 				name: "battery asleep, not found",
-				failure: not_found,
+				failure: NOT_FOUND,
 				tries: &[0, 2, 6, 14, 30, 62, 122],
 				then_asleep: false,
 				..base
 			},
 			Row {
 				name: "battery waking, never ready",
-				failure: waking,
+				failure: NOT_READY,
 				tries: &[0, 2, 6, 14, 30],
 				later_tries: 4,
 				..base
 			},
 			Row {
 				name: "battery that does not answer the login",
-				failure: silent,
+				failure: SILENT,
 				tries: &[0, 2, 6, 14, 30],
+				later_tries: 4,
 				..base
 			},
 			Row {
 				name: "battery, Reolink refuses the account",
-				failure: cloud_refused,
+				failure: CLOUD_REFUSED,
 				tries: &[0, 300, 900, 2100],
 				then_asleep: false,
 				..base
@@ -2016,7 +2125,7 @@ mod tests {
 			Row {
 				name: "mains with a dropped link",
 				power: Some(Mains),
-				failure: silent,
+				failure: SILENT,
 				tries: &[0, 2, 6, 14, 30, 62, 122],
 				then_asleep: false,
 				..base
@@ -2031,7 +2140,7 @@ mod tests {
 			Row {
 				name: "power unknown, no answer to the login",
 				power: None,
-				failure: silent,
+				failure: SILENT,
 				tries: &[0, 2, 6, 14, 30, 62, 122],
 				then_asleep: false,
 				..base
@@ -2046,29 +2155,7 @@ mod tests {
 			config.idle_disconnect = row.idle_disconnect;
 			config.mqtt.enable_preview = false;
 			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-			let start = || {
-				let cancel = CancellationToken::new();
-				let handle = CameraHandle::new(config.clone(), cancel, Some(mqtt.clone()));
-				let handle = Arc::new(handle);
-				let started = tokio::time::Instant::now();
-				let tries = Arc::new(Mutex::new(Vec::new()));
-				let run = {
-					let (handle, tries) = (Arc::clone(&handle), Arc::clone(&tries));
-					tokio::spawn(async move {
-						let connect = || {
-							tries.lock_recover().push(started.elapsed().as_secs());
-							std::future::ready(Err((row.failure)()))
-						};
-						handle.run_with(connect).await;
-					})
-				};
-				let startup_wake = handle.wake_lock().acquire(Linger::Viewer);
-				tokio::spawn(async move {
-					tokio::time::sleep(Duration::from_secs(30)).await;
-					drop(startup_wake);
-				});
-				(handle, tries, run)
-			};
+			let start = || run_without_success(&config, &mqtt, row.failure);
 			let (handle, tries, run) = start();
 			tokio::time::sleep(HOUR).await;
 			let seen = tries.lock_recover().clone();
@@ -2103,6 +2190,155 @@ mod tests {
 			handle.cancel_token().cancel();
 			run.await.unwrap();
 		}
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn a_sign_of_life_ends_the_pause_before_the_next_try() {
+		use crate::config::PowerSource::{self, Battery, Mains};
+		use crate::config::test_helpers::minimal_camera_config;
+
+		type Row = (
+			&'static str,
+			Option<PowerSource>,
+			Failure,
+			// In milliseconds after the start.
+			&'static [(u64, &'static str)],
+			// In seconds, until 190 s.
+			&'static [u64],
+		);
+		let rows: [Row; 9] = [
+			(
+				"battery asleep, push",
+				Some(Battery),
+				NOT_FOUND,
+				&[(150_000, "PIR push")],
+				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
+			),
+			(
+				"battery asleep, a viewer and a command do not say that it is awake",
+				Some(Battery),
+				NOT_FOUND,
+				&[(140_000, "viewer"), (150_000, "LED command")],
+				&[0, 2, 6, 14, 30, 62, 122, 182],
+			),
+			(
+				"battery waking, never ready, doorbell pressed twice",
+				Some(Battery),
+				NOT_READY,
+				&[(150_000, "doorbell press"), (160_000, "doorbell press")],
+				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
+			),
+			(
+				"battery waking, never ready, wakeup command",
+				Some(Battery),
+				NOT_READY,
+				&[(150_000, "wakeup command")],
+				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
+			),
+			(
+				"mains with a dropped link, two pushes within a second",
+				Some(Mains),
+				SILENT,
+				&[(150_000, "PIR push"), (150_500, "PIR push")],
+				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
+			),
+			(
+				"mains with a dropped link, wakeup command",
+				Some(Mains),
+				SILENT,
+				&[(150_000, "wakeup command")],
+				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
+			),
+			(
+				"power unknown, not found, push",
+				None,
+				NOT_FOUND,
+				&[(150_000, "PIR push")],
+				&[0, 2, 6, 14, 30, 62, 122, 150, 152, 156, 164, 180],
+			),
+			(
+				"battery, wrong password",
+				Some(Battery),
+				REFUSED,
+				&[
+					(60_000, "PIR push"),
+					(100_000, "doorbell press"),
+					(140_000, "wakeup command"),
+				],
+				&[0],
+			),
+			(
+				"power unknown, wrong password",
+				None,
+				REFUSED,
+				&[(60_000, "PIR push")],
+				&[0],
+			),
+		];
+		for (name, power, failure, wakes, want) in rows {
+			let mut config = minimal_camera_config("cam");
+			config.power = power;
+			config.mqtt.enable_preview = false;
+			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+			let start = tokio::time::Instant::now();
+			let (handle, tries, run) = run_without_success(&config, &mqtt, failure);
+			for &(at, who) in wakes {
+				tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+				need_camera(who, &handle, &mqtt);
+			}
+			tokio::time::sleep_until(start + Duration::from_secs(190)).await;
+			assert_eq!(*tries.lock_recover(), want, "{name}");
+			handle.cancel_token().cancel();
+			run.await.unwrap();
+		}
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn a_push_during_a_session_does_not_shorten_the_pause_after_it() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::model::MSG_ID_GET_SUPPORT;
+		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
+
+		let mut seen = vec![];
+		for push in [true, false] {
+			let mut config = minimal_camera_config("cam");
+			config.power = Some(crate::config::PowerSource::Mains);
+			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let tries = Arc::new(Mutex::new(vec![]));
+			let run = {
+				let (handle, tries) = (Arc::clone(&handle), Arc::clone(&tries));
+				tokio::spawn(async move {
+					let started = tokio::time::Instant::now();
+					let connect = || {
+						let mut tries = tries.lock_recover();
+						tries.push(started.elapsed());
+						let first = tries.len() == 1;
+						async move {
+							if !first {
+								return Err(SILENT());
+							}
+							// The link breaks at the second request, 10 s later.
+							let mock = MockConnection::new();
+							let mock = mock.expect_msg(MSG_ID_GET_SUPPORT).reply_none();
+							let camera = BcCamera::from_mock_connection(mock.build().await).await;
+							Ok((Arc::new(camera), None))
+						}
+					};
+					handle.run_with(connect).await;
+				})
+			};
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			if push {
+				let cancel = handle.cancel_token();
+				crate::wake_events::spawn_wake_hold(Arc::clone(&handle), EVENT_HOLD, cancel);
+			}
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			handle.cancel_token().cancel();
+			run.await.unwrap();
+			seen.push(tries.lock_recover().clone());
+		}
+		assert!(seen[1].len() > 1, "{seen:?}");
+		assert_eq!(seen[0], seen[1]);
 	}
 
 	#[tokio::test]
@@ -3443,6 +3679,7 @@ mod tests {
 		let command = match what {
 			"battery query" => ControlCommand::QueryBattery,
 			"LED command" => ControlCommand::Led { state: true },
+			"wakeup command" => ControlCommand::Wakeup { minutes: 1 },
 			"PIR push" => {
 				push_edge(handle, Some(mqtt), "p", EVENT_HOLD, &cancel);
 				return;

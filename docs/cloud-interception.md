@@ -442,10 +442,10 @@ The implementation drops the socket the instant `accept()` returns. There's no T
    - acquires a wake-lock for `motion_wake_hold_secs` (default 30 s)
    - drops the TCP socket (camera RSTs us back, moves on)
 
-7. The wake-lock acquire kicks the camera handle's connect loop, which
-   sends C2R_C to the local wake server (Part I, §I.5). The wake server
-   forwards R2D_C to the camera (which is already awake from motion);
-   bairelay establishes a Baichuan TCP session.
+7. The push kicks the camera handle's connect loop, parked or in a pause
+   between two tries, which sends C2R_C to the local wake server (Part I,
+   §I.5). The wake server forwards R2D_C to the camera (which is already
+   awake from motion); bairelay establishes a Baichuan TCP session.
 
 8. The in-session `motion_listener` (src/camera_tasks.rs) subscribes to
    motion events. The camera reports MotionStatus::Start (motion is

@@ -86,6 +86,7 @@ fn spawn_motion_hold(
 	let cancel = cancel.clone();
 	tokio::spawn(async move {
 		let _guard = handle.wake_lock().acquire(Linger::Event);
+		handle.try_now();
 		let cache = handle.status_cache();
 		let publisher = mqtt
 			.as_ref()
@@ -136,6 +137,7 @@ pub(crate) fn spawn_wake_hold(
 	let cancel = cancel.clone();
 	tokio::spawn(async move {
 		let _guard = handle.wake_lock().acquire(Linger::Event);
+		handle.try_now();
 		crate::run_support::sleep_or_cancel(hold, &cancel).await;
 	});
 }

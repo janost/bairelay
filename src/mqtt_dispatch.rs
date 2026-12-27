@@ -138,6 +138,7 @@ pub async fn dispatch_control(
 	if let ControlCommand::Wakeup { minutes } = cmd {
 		tracing::info!(camera = %camera_name, minutes, "Wakeup requested");
 		let _guard = cam.wake_lock().acquire(Linger::Event);
+		cam.try_now();
 		let connected = cam
 			.wait_connected(arrived + WAKEUP_CONNECT_WAIT)
 			.await
