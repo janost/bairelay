@@ -57,7 +57,7 @@ fn build_runtime_for_kind(
 }
 
 /// Video and audio have a loop each: in a shared loop every 4K IDR held the audio back for up to
-/// 1.4 s. When one loop ends, the session ends.
+/// 1.4 s. When one loop ends by itself, the session ends and cancels `connection`.
 pub async fn run(
 	frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
@@ -65,6 +65,7 @@ pub async fn run(
 	session_id: String,
 	play: Arc<PlayGate>,
 	cancel: CancellationToken,
+	connection: CancellationToken,
 ) {
 	let replay = tokio::select! {
 		_ = cancel.cancelled() => {
@@ -93,10 +94,11 @@ pub async fn run(
 		});
 	}
 
+	// `cancel` is checked first, because it ends the loops too.
 	tokio::select! {
 		biased;
 		_ = cancel.cancelled() => {}
-		_ = joinset.join_next() => {}
+		_ = joinset.join_next() => connection.cancel(),
 	}
 	cancel.cancel();
 	while joinset.join_next().await.is_some() {}
@@ -264,6 +266,7 @@ mod tests {
 		play: Arc<PlayGate>,
 		/// Holds one session, "sess".
 		sessions: Arc<SessionRegistry>,
+		connection: CancellationToken,
 	}
 
 	impl Fixture {
@@ -281,6 +284,7 @@ mod tests {
 				cancel,
 				play,
 				sessions,
+				connection: CancellationToken::new(),
 			}
 		}
 
@@ -293,6 +297,7 @@ mod tests {
 				"sess".to_string(),
 				self.play,
 				self.cancel,
+				self.connection,
 			));
 			(self.tx, handle)
 		}
@@ -326,11 +331,13 @@ mod tests {
 		let fx = Fixture::new(vec![track(TrackKind::Video, 0xdead_beef)], 32);
 		fx.play.open(None);
 		let cancel = fx.cancel.clone();
+		let connection = fx.connection.clone();
 		let (tx, handle) = fx.spawn();
 		tx.send(video_frame(true, 90_000)).unwrap();
 		yield_many(8).await;
 		cancel.cancel();
 		join(handle, "cancel").await;
+		assert!(!connection.is_cancelled(), "TEARDOWN keeps the connection");
 	}
 
 	#[tokio::test]

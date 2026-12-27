@@ -25,6 +25,9 @@ pub(crate) struct ConnectionState {
 	pub local_ip: std::net::IpAddr,
 	pub is_tls: bool,
 	pub writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
+	/// Closes the connection. A send loop that ends by itself cancels it, so that the player
+	/// reconnects.
+	pub closing: CancellationToken,
 }
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -71,6 +74,7 @@ pub async fn handle_connection<S>(
 		local_ip: local_ip.to_canonical(),
 		is_tls,
 		writer: Arc::clone(&writer),
+		closing: cancel.child_token(),
 	});
 
 	let mut buf = Vec::with_capacity(4096);
@@ -94,8 +98,8 @@ pub async fn handle_connection<S>(
 					tracing::debug!(session = %id, "session timed out");
 				}
 			}
-			_ = cancel.cancelled() => {
-				tracing::debug!("connection cancelled by server shutdown");
+			_ = state.closing.cancelled() => {
+				tracing::debug!("closing connection: a stream ended or the server shuts down");
 				break;
 			}
 			result = read_once_or_more(&mut read_half, &mut buf) => {
@@ -739,6 +743,7 @@ async fn handle_setup(
 		session_id.clone(),
 		play,
 		cancel,
+		state.closing.clone(),
 	));
 
 	let resp = crate::rtsp::message::build_response(
@@ -1118,6 +1123,7 @@ mod tests {
 			local_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
 			is_tls,
 			writer,
+			closing: CancellationToken::new(),
 		});
 		(state, client)
 	}
@@ -1463,6 +1469,32 @@ mod tests {
 		assert!(!task.is_finished());
 		cancel.cancel();
 		task.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn connection_closes_when_the_stream_ends() {
+		// MockProv drops its sender in `subscribe`, so the stream ends as soon as PLAY starts it.
+		use tokio::io::AsyncWriteExt;
+		let (mut client, _cancel, _task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+		let mut rr = ResponseReader::default();
+		client
+			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+			.await
+			.unwrap();
+		let sid = session_of(&rr.next(&mut client).await);
+		client
+			.write_all(
+				format!("PLAY rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 2\r\nSession: {sid}\r\n\r\n")
+					.as_bytes(),
+			)
+			.await
+			.unwrap();
+		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		let eof = client.read_to_end(&mut rr.buf);
+		tokio::time::timeout(std::time::Duration::from_secs(2), eof)
+			.await
+			.expect("the connection stays open")
+			.unwrap();
 	}
 
 	#[test]
@@ -1881,6 +1913,7 @@ mod tests {
 			local_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
 			is_tls: false,
 			writer,
+			closing: CancellationToken::new(),
 		});
 		assert_eq!(advertised_server_ip(&state), explicit);
 	}
@@ -1904,6 +1937,7 @@ mod tests {
 			local_ip: local,
 			is_tls: false,
 			writer,
+			closing: CancellationToken::new(),
 		});
 		assert_eq!(advertised_server_ip(&state), local);
 	}
