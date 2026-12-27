@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--ha-only) STOP_COLIMA=0; shift ;;
 		--colima-only) STOP_HA=0; shift ;;
-		--help|-h) sed -n '3,20p' "$0"; exit 0 ;;
+		--help|-h) sed -n '2,18p' "$0"; exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 done

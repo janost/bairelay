@@ -60,7 +60,7 @@ while [ $# -gt 0 ]; do
 		--go2rtc)        GO2RTC_BIN="$2"; shift 2 ;;
 		--go2rtc-port)   GO2RTC_PORT="$2"; shift 2 ;;
 		-h|--help)
-			grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'
+			sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
 			exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
