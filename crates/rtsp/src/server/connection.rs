@@ -36,6 +36,9 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Limits how long a captured `Authorization` can be replayed.
 const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Limits each connection to one password guess per second.
+const LOGIN_REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Time that a connection without a session has for each next request, so that a silent client does
 /// not hold an accept slot.
 const INITIAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -370,21 +373,16 @@ async fn handle_describe(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	let Some(resolved) = crate::url::resolve(crate::url::uri_path(&parsed.uri)) else {
+	let path = crate::url::uri_path(&parsed.uri);
+	let Some(resolved) = crate::url::resolve(path) else {
+		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
 		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
-	let authenticated_user: Option<String> = if state.users.is_empty() {
-		None
-	} else {
-		match authenticate(state, parsed, "DESCRIBE").await {
-			AuthOutcome::Ok(user) => Some(user),
-			AuthOutcome::Challenge(headers) => {
-				return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
-			}
-			AuthOutcome::Forbidden => {
-				return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
-			}
+	let user = match require_user(state, parsed).await {
+		Ok(user) => user,
+		Err(headers) => {
+			return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 		}
 	};
 
@@ -393,17 +391,14 @@ async fn handle_describe(
 		state,
 		&resolved.camera,
 		resolved.stream,
-		authenticated_user.as_deref(),
+		user.as_deref(),
 	)
 	.await
 	{
 		Ok(s) => s,
-		Err(crate::provider::StreamError::UnknownCamera) => {
-			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
-		}
 		Err(e) => {
-			tracing::warn!(error = %e, "provider error during DESCRIBE");
-			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
+			let status = stream_error_status(&e, &resolved.camera, user.as_deref());
+			return respond(state, cseq, status, &[], None).await;
 		}
 	};
 
@@ -464,25 +459,49 @@ pub(crate) fn scheme_matches_transport(uri: &str, is_tls: bool) -> bool {
 	}
 }
 
-enum AuthOutcome {
-	/// The user name, for the per-camera `permitted_users` check.
-	Ok(String),
-	Challenge(Vec<(&'static str, String)>), // 401 with WWW-Authenticate
-	Forbidden,                              // 403
+/// Shortens text from the client for the log.
+fn clip(text: &str) -> String {
+	text.chars().take(64).collect()
 }
 
-async fn authenticate(
+/// Logs the reason, which the player does not show.
+fn stream_error_status(
+	error: &crate::provider::StreamError,
+	camera: &str,
+	user: Option<&str>,
+) -> StatusCode {
+	use crate::provider::StreamError;
+	match error {
+		StreamError::UnknownCamera => {
+			tracing::info!(camera = ?clip(camera), "no camera with this name (names are case-sensitive)");
+			StatusCode::NotFound
+		}
+		StreamError::AccessDenied => {
+			tracing::info!(user, camera, "user may not view this camera");
+			StatusCode::Forbidden
+		}
+		StreamError::Unavailable(_) | StreamError::Internal(_) => {
+			tracing::warn!(camera, error = %error, "provider error");
+			StatusCode::ServiceUnavailable
+		}
+	}
+}
+
+/// `None` when no users are configured. The error is the headers of the 401.
+async fn require_user(
 	state: &Arc<ConnectionState>,
 	parsed: &crate::rtsp::message::ParsedRequest,
-	method: &str,
-) -> AuthOutcome {
+) -> Result<Option<String>, Vec<(&'static str, String)>> {
 	use crate::rtsp::auth::{
 		AuthError, build_basic_challenge, build_digest_challenge, verify_basic, verify_digest,
 	};
+	if state.users.is_empty() {
+		return Ok(None);
+	}
 	let nonce = state.current_nonce.lock().await.clone();
 	// Offer Basic only under TLS. Basic that a client sends unasked over plain TCP is still
 	// checked: the password is already on the wire.
-	let challenge = |nonce: &crate::rtsp::auth::Nonce, stale: bool| {
+	let challenge = |nonce: &Nonce, stale: bool| {
 		let mut headers = vec![(
 			"WWW-Authenticate",
 			build_digest_challenge(&state.realm, nonce, stale),
@@ -490,34 +509,36 @@ async fn authenticate(
 		if state.is_tls {
 			headers.push(("WWW-Authenticate", build_basic_challenge(&state.realm)));
 		}
-		AuthOutcome::Challenge(headers)
+		headers
 	};
 	let Some(authz) = parsed.authorization.as_deref() else {
-		return challenge(&nonce, false);
+		return Err(challenge(&nonce, false));
 	};
-	if authz.to_ascii_lowercase().starts_with("basic ") {
-		return match verify_basic(authz, &state.users) {
-			Ok(user) => AuthOutcome::Ok(user.to_string()),
-			Err(AuthError::BadCredentials) => AuthOutcome::Forbidden,
-			Err(_) => challenge(&nonce, false),
-		};
-	}
-	match verify_digest(
-		authz,
-		method,
-		&parsed.uri,
-		&state.users,
-		&state.realm,
-		|n| n == nonce.value && !nonce.is_stale(NONCE_TTL),
-	) {
-		Ok(user) => AuthOutcome::Ok(user.to_string()),
+	let verified = if authz.to_ascii_lowercase().starts_with("basic ") {
+		verify_basic(authz, &state.users)
+	} else {
+		verify_digest(
+			authz,
+			parsed.method.as_str(),
+			&parsed.uri,
+			&state.users,
+			&state.realm,
+			|n| n == nonce.value && !nonce.is_stale(NONCE_TTL),
+		)
+	};
+	match verified {
+		Ok(user) => Ok(Some(user.to_string())),
 		Err(AuthError::StaleNonce) => {
-			let fresh = crate::rtsp::auth::Nonce::random();
+			let fresh = Nonce::random();
 			*state.current_nonce.lock().await = fresh.clone();
-			challenge(&fresh, true)
+			Err(challenge(&fresh, true))
 		}
-		Err(AuthError::BadCredentials) => AuthOutcome::Forbidden,
-		Err(_) => challenge(&nonce, false),
+		Err(AuthError::BadCredentials(user)) => {
+			tracing::warn!(user = ?clip(&user), "RTSP login refused");
+			tokio::time::sleep(LOGIN_REFUSED_PAUSE).await;
+			Err(challenge(&nonce, false))
+		}
+		Err(_) => Err(challenge(&nonce, false)),
 	}
 }
 
@@ -532,20 +553,14 @@ async fn handle_setup(
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
+		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
 		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
-	let authenticated_user: Option<String> = if state.users.is_empty() {
-		None
-	} else {
-		match authenticate(state, parsed, "SETUP").await {
-			AuthOutcome::Ok(user) => Some(user),
-			AuthOutcome::Challenge(headers) => {
-				return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
-			}
-			AuthOutcome::Forbidden => {
-				return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
-			}
+	let user = match require_user(state, parsed).await {
+		Ok(user) => user,
+		Err(headers) => {
+			return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 		}
 	};
 
@@ -554,7 +569,8 @@ async fn handle_setup(
 	};
 	let transport_spec = match transport_mod::parse(transport_header) {
 		Ok(t) => t,
-		Err(_) => {
+		Err(e) => {
+			tracing::info!(reason = ?clip(&e.to_string()), "transport not supported");
 			return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
 		}
 	};
@@ -622,20 +638,14 @@ async fn handle_setup(
 		state,
 		&resolved.camera,
 		resolved.stream,
-		authenticated_user.as_deref(),
+		user.as_deref(),
 	)
 	.await
 	{
 		Ok(s) => s,
-		Err(crate::provider::StreamError::UnknownCamera) => {
-			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
-		}
-		Err(crate::provider::StreamError::AccessDenied) => {
-			return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
-		}
 		Err(e) => {
-			tracing::warn!(error = %e, "provider error during SETUP");
-			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
+			let status = stream_error_status(&e, &resolved.camera, user.as_deref());
+			return respond(state, cseq, status, &[], None).await;
 		}
 	};
 
@@ -701,6 +711,7 @@ async fn build_transport(
 		}
 		// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
 		transport_mod::TransportSpec::UdpUnicast { .. } if state.is_tls => {
+			tracing::info!(reason = "UDP on the TLS port", "transport not supported");
 			Err(StatusCode::UnsupportedTransport)
 		}
 		transport_mod::TransportSpec::UdpUnicast {
@@ -720,7 +731,10 @@ async fn build_transport(
 				client_rtp_addr,
 			)
 			.await
-			.map_err(|_| StatusCode::InternalServerError)?;
+			.map_err(|e| {
+				tracing::info!(error = %e, "no UDP port pair could be bound");
+				StatusCode::InternalServerError
+			})?;
 			let response = transport_mod::build_udp_response(
 				client_rtp_port,
 				client_rtcp_port,
@@ -1532,16 +1546,21 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn describe_provider_internal_error_returns_503() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		provider
-			.internal_error
-			.store(true, std::sync::atomic::Ordering::SeqCst);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 503);
+	async fn describe_maps_provider_errors_to_status() {
+		for (deny_access, status) in [(false, 503), (true, 403)] {
+			let provider = MockProv::with_cameras(&["cam1"]);
+			let flag = if deny_access {
+				&provider.deny_access
+			} else {
+				&provider.internal_error
+			};
+			flag.store(true, std::sync::atomic::Ordering::SeqCst);
+			let (state, mut client) = make_state(provider);
+			let req = b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
+			dispatch_request(&state, req).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), status);
+		}
 	}
 
 	#[tokio::test]
@@ -1605,8 +1624,8 @@ mod tests {
 		assert!(head.contains("Basic realm"), "{head}");
 	}
 
-	#[tokio::test]
-	async fn describe_bad_basic_creds_returns_403() {
+	#[tokio::test(start_paused = true)]
+	async fn describe_bad_basic_creds_returns_401_after_a_pause() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let users = vec![UserCred {
 			name: "alice".into(),
@@ -1618,9 +1637,12 @@ mod tests {
 		let req = format!(
 			"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\nAuthorization: Basic {bad}\r\n\r\n"
 		);
+		let started = tokio::time::Instant::now();
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
+		assert!(started.elapsed() >= std::time::Duration::from_secs(1));
 		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 403);
+		assert_eq!(status_of(&head), 401);
+		assert!(head.contains("WWW-Authenticate: Digest"), "{head}");
 	}
 
 	#[tokio::test]
@@ -1765,8 +1787,8 @@ mod tests {
 		assert_eq!(status_of(&head), 401);
 	}
 
-	#[tokio::test]
-	async fn setup_forbidden_auth_returns_403() {
+	#[tokio::test(start_paused = true)]
+	async fn setup_bad_basic_creds_returns_401_after_a_pause() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let users = vec![UserCred {
 			name: "alice".into(),
@@ -1778,9 +1800,12 @@ mod tests {
 		let req = format!(
 			"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nAuthorization: Basic {bad}\r\n\r\n"
 		);
+		let started = tokio::time::Instant::now();
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
+		assert!(started.elapsed() >= std::time::Duration::from_secs(1));
 		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 403);
+		assert_eq!(status_of(&head), 401);
+		assert!(head.contains("WWW-Authenticate: Digest"), "{head}");
 	}
 
 	#[tokio::test]

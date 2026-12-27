@@ -14,8 +14,9 @@ pub enum AuthError {
 	Malformed,
 	#[error("unknown auth scheme")]
 	UnknownScheme,
+	/// Carries the user name that the client sent.
 	#[error("bad credentials")]
-	BadCredentials,
+	BadCredentials(String),
 	#[error("stale nonce")]
 	StaleNonce,
 }
@@ -39,7 +40,7 @@ pub fn verify_basic<'a>(authz: &str, users: &'a [UserCred]) -> Result<&'a str, A
 			return Ok(&u.name);
 		}
 	}
-	Err(AuthError::BadCredentials)
+	Err(AuthError::BadCredentials(user.to_string()))
 }
 
 /// Constant time, so that timing does not show how much of a guess was right.
@@ -188,7 +189,7 @@ where
 	// The digest covers the URI (RFC 7616 §3.4). Compare path and query only: VLC and ffmpeg sign
 	// the absolute form, many embedded clients only the path.
 	if !digest_uri_paths_match(uri, request_uri) {
-		return Err(AuthError::BadCredentials);
+		return Err(AuthError::BadCredentials(username.clone()));
 	}
 
 	// Our hex digests are lowercase; normalise the client's before the
@@ -217,7 +218,7 @@ where
 			}
 		}
 	}
-	Err(AuthError::BadCredentials)
+	Err(AuthError::BadCredentials(username.clone()))
 }
 
 #[cfg(test)]
@@ -249,10 +250,11 @@ mod basic_tests {
 	#[test]
 	fn rejects_wrong_password() {
 		// base64("alice:wrong")
-		assert!(matches!(
+		// The name goes to the log and must not carry the password.
+		assert_eq!(
 			verify_basic("Basic YWxpY2U6d3Jvbmc=", &users()),
-			Err(AuthError::BadCredentials)
-		));
+			Err(AuthError::BadCredentials("alice".into()))
+		);
 	}
 
 	#[test]
@@ -425,7 +427,7 @@ mod digest_tests {
 			r#"Digest username="alice", realm="bairelay", nonce="n", uri="/", response="abcd""#;
 		assert_eq!(
 			verify_digest(authz, "OPTIONS", "/", &users, "bairelay", |_| true).err(),
-			Some(AuthError::BadCredentials)
+			Some(AuthError::BadCredentials("alice".into()))
 		);
 	}
 
@@ -456,7 +458,7 @@ mod digest_tests {
 		);
 		assert_eq!(
 			verify_digest(&authz, method, request_uri, &users, realm, |n| n == nonce).err(),
-			Some(AuthError::BadCredentials)
+			Some(AuthError::BadCredentials("alice".into()))
 		);
 	}
 
@@ -521,7 +523,7 @@ mod digest_tests {
 		] {
 			assert_eq!(
 				verify_digest(&authz, method, request_uri, &users, realm, |n| n == nonce).err(),
-				Some(AuthError::BadCredentials),
+				Some(AuthError::BadCredentials("alice".into())),
 				"{request_uri}"
 			);
 		}
@@ -622,7 +624,7 @@ mod digest_tests {
 		let err = verify_digest(&authz, "OPTIONS", "/", &alice(), "bairelay", |_| true)
 			.expect_err("must reject");
 		assert!(
-			matches!(err, AuthError::BadCredentials | AuthError::Malformed),
+			matches!(err, AuthError::BadCredentials(_) | AuthError::Malformed),
 			"got {err:?}"
 		);
 	}

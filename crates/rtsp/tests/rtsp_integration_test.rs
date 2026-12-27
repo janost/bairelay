@@ -548,11 +548,7 @@ async fn digest_auth_flow() {
 	);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;
-	assert!(
-		resp.status == 401 || resp.status == 403,
-		"DESCRIBE with bad password should be 401 or 403, got {}",
-		resp.status
-	);
+	assert_eq!(resp.status, 401, "DESCRIBE with a bad password");
 
 	drop(stream);
 	cancel.cancel();
