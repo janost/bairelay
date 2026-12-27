@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod error;
 pub mod status;
 pub mod system_ca;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 pub mod topics;
 

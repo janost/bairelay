@@ -22,6 +22,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tracing = "0.1"
 
+[features]
+# `test_support` for the tests of other crates; off in a release.
+test-util = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util", "test-util"] }
 

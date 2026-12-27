@@ -94,12 +94,7 @@ pub struct SharedMqttClient {
 }
 
 impl SharedMqttClient {
-	#[doc(hidden)]
-	pub fn for_test(client: AsyncClient) -> Self {
-		Self::new(client, None)
-	}
-
-	fn new(client: AsyncClient, capture: Option<CaptureSink>) -> Self {
+	pub(crate) fn new(client: AsyncClient, capture: Option<CaptureSink>) -> Self {
 		Self {
 			client,
 			link: Arc::default(),
@@ -107,24 +102,11 @@ impl SharedMqttClient {
 		}
 	}
 
-	/// For tests: makes a publish wait for a channel slot, so that they can fill the channel.
+	/// Makes a publish wait for a channel slot, so that a test can fill the channel.
+	#[cfg(any(test, feature = "test-util"))]
 	pub(crate) fn assume_connected(self) -> Self {
 		lock_link(&self.link).connected = true;
 		self
-	}
-
-	pub(crate) fn __test_new_with_capture(client: AsyncClient, capture: CaptureSink) -> Self {
-		Self::new(client, Some(capture))
-	}
-
-	/// Nothing polls the event loop, so code that waits for the broker hangs.
-	#[doc(hidden)]
-	pub fn for_test_stub(client_id: &str) -> Self {
-		// Leaked on purpose: every publish fails once the event loop is dropped.
-		let (client, event_loop) =
-			AsyncClient::new(MqttOptions::new(client_id, "127.0.0.1", 1883), 1024);
-		Box::leak(Box::new(event_loop));
-		Self::new(client, None)
 	}
 
 	pub async fn publish_retained(&self, topic: &str, payload: &[u8]) -> Result<(), MqttError> {
