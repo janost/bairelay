@@ -89,6 +89,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 - a watchdog disconnect request can no longer kill the next session
 - dead stream sources are replaced and their RTSP sessions closed; pruned readers are awaited
+- the cloud login token is fetched before the camera is woken, so a failing cloud login no longer wakes it every minute (a cloud camera that also has a `password` is still tried with it)
+- a cloud login that Reolink refuses is retried after 5–30 min, not every minute; one-shots exit with 4 instead of 5
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag

@@ -1399,8 +1399,10 @@ fn is_login_failure(err: &anyhow::Error) -> bool {
 	use bairelay_neolink_core::Error as CoreError;
 	for cause in err.chain() {
 		if let Some(core) = cause.downcast_ref::<CoreError>()
-			&& matches!(core, CoreError::AuthFailed | CoreError::CameraLoginFail)
-		{
+			&& matches!(
+				core,
+				CoreError::AuthFailed | CoreError::CameraLoginFail | CoreError::CloudRefused(_)
+			) {
 			return true;
 		}
 	}
@@ -1871,9 +1873,15 @@ mod tests {
 	}
 
 	#[test]
-	fn is_login_failure_recognises_typed_camera_login_fail() {
-		let e: anyhow::Error = bairelay_neolink_core::Error::CameraLoginFail.into();
-		assert!(is_login_failure(&e));
+	fn is_login_failure_recognises_typed_refusals() {
+		use bairelay_neolink_core::Error as CoreError;
+		for e in [
+			CoreError::CameraLoginFail,
+			CoreError::CloudRefused("8200".into()),
+		] {
+			assert!(is_login_failure(&e.clone().into()), "{e:?}");
+		}
+		assert!(!is_login_failure(&CoreError::Cloud("503".into()).into()));
 	}
 
 	#[test]

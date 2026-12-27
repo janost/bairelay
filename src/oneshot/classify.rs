@@ -40,6 +40,7 @@ fn classify_core(err: &CoreError) -> i32 {
 	match err {
 		CoreError::CameraLoginFail
 		| CoreError::AuthFailed
+		| CoreError::CloudRefused(_)
 		| CoreError::DiscoveryTimeout
 		| CoreError::DiscoveryIgnored
 		| CoreError::NoDmap
@@ -94,8 +95,12 @@ mod tests {
 
 	#[test]
 	fn classify_login_failure_is_connection() {
-		let e: anyhow::Error = CoreError::CameraLoginFail.into();
-		assert_eq!(classify(&e), EXIT_CONNECTION);
+		for e in [
+			CoreError::CameraLoginFail,
+			CoreError::CloudRefused("8200".into()),
+		] {
+			assert_eq!(classify(&e.into()), EXIT_CONNECTION);
+		}
 	}
 
 	#[test]

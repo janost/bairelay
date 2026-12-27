@@ -249,6 +249,10 @@ pub enum Error {
 	/// Cloud ("account camera") bundle minting against apis.reolink.com failed.
 	#[error("Cloud bundle mint failed: {0}")]
 	Cloud(String),
+
+	/// Reolink answered the cloud login with a refusal, which a quick retry does not change.
+	#[error("Reolink refused the cloud login: {0}")]
+	CloudRefused(String),
 }
 
 #[derive(Debug, Clone)]

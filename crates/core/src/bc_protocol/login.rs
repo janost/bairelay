@@ -37,14 +37,14 @@ impl BcCamera {
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
 		// After an lver=3 handshake the camera does not answer a LoginUpgrade: send the sigV3 login
 		// at once, with the nonce of the handshake.
-		let handshake_sigv3 = match &self.sigv3_handshake {
-			Some((nc, pl)) => {
-				super::login_sigv3::parse_pl(pl).map(|(cam_pub, iters)| (*nc, cam_pub, iters))
-			}
-			None => None,
-		};
-		if let Some((nc, cam_pub, iters)) = handshake_sigv3 {
-			let di = self.run_sigv3_direct(nc, &cam_pub, iters).await?;
+		if let Some(cloud) = &self.cloud
+			&& let Some((nonce, pl)) = &self.sigv3_handshake
+			&& let Some((cam_pub, iters)) = super::login_sigv3::parse_pl(pl)
+		{
+			let bundle = cloud.as_ref().map_err(Clone::clone)?;
+			let di = self
+				.run_sigv3_login(&nonce.to_string(), &cam_pub, iters, bundle)
+				.await?;
 			return Ok(self.finish_cloud_login(di).await);
 		}
 
@@ -58,8 +58,7 @@ impl BcCamera {
 			// The legacy message gets the Encryption details back, the modern one a DeviceInfo.
 
 			// Without a password the camera answers with a plain 401, which hides the config mistake.
-			// Test `is_cloud`, not cloud_account: the root config sets the account on every camera.
-			if !self.is_cloud {
+			if self.cloud.is_none() {
 				match max_encryption {
 					MaxEncryption::Aes | MaxEncryption::BcEncrypt => {
 						let pw_present = credentials
@@ -146,13 +145,13 @@ impl BcCamera {
 
 			// Discovery without the lver=3 handshake (remote, map, relay): the nonce and the key offer
 			// come with the Encryption reply instead.
-			if self.is_cloud {
-				// Only for `is_cloud`: other cameras advertise these methods too, but take the password.
+			if let Some(cloud) = &self.cloud {
+				// Other cameras advertise these methods too, but take the password.
 				if let Some((cam_pub, iters)) = sigv3.clone() {
 					drop(sub_login);
-					let bundle = self.mint_cloud_bundle().await?;
+					let bundle = cloud.as_ref().map_err(Clone::clone)?;
 					let di = self
-						.run_sigv3_login(&nonce, &cam_pub, iters, &bundle)
+						.run_sigv3_login(&nonce, &cam_pub, iters, bundle)
 						.await?;
 					return Ok(self.finish_cloud_login(di).await);
 				}
@@ -264,36 +263,6 @@ impl BcCamera {
 		Ok(device_info)
 	}
 
-	/// sigV3 login with the nonce and the key offer from the discovery handshake.
-	async fn run_sigv3_direct(&self, nc: i64, cam_pub: &str, iters: u32) -> Result<DeviceInfo> {
-		let bundle = self.mint_cloud_bundle().await?;
-		self.run_sigv3_login(&nc.to_string(), cam_pub, iters, &bundle)
-			.await
-	}
-
-	async fn mint_cloud_bundle(&self) -> Result<crate::cloud::Sigv3Bundle> {
-		let account = self
-			.cloud_account
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("cloud_account not set for a 'cloud' camera".into()))?;
-		let password = self
-			.cloud_password
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("cloud_password not set for a 'cloud' camera".into()))?;
-		let uid = self
-			.cloud_uid
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("camera uid required to mint the cloud bundle".into()))?;
-		crate::cloud::mint_bundle(
-			account,
-			password,
-			uid,
-			self.cloud_mfa_trust_token.as_deref(),
-			self.cloud_refresh_token.as_deref(),
-		)
-		.await
-	}
-
 	/// Account cameras answer the ability query right after the login with 421. The abilities are
 	/// advisory, so that must not fail the login.
 	async fn finish_cloud_login(&self, device_info: DeviceInfo) -> DeviceInfo {
@@ -303,7 +272,6 @@ impl BcCamera {
 		device_info
 	}
 
-	/// Separate from the mint, so that tests need no network.
 	async fn run_sigv3_login(
 		&self,
 		nonce: &str,
@@ -741,52 +709,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn non_cloud_camera_with_propagated_account_uses_normal_login() {
-		// The root config sets the account on every camera; that must not divert a password camera
-		// into the cloud login.
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce-xyz")))
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("7".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud_account = Some("you@example.com".into());
-		cam.cloud_password = Some("pw".into());
-		cam.cloud_uid = Some("UID".into());
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("normal login, not hijacked by the cloud branch");
-		assert_eq!(info.version.as_deref(), Some("7"));
-	}
-
-	#[tokio::test]
 	async fn non_cloud_camera_advertising_getaccesskey_uses_normal_login() {
 		// An advertised getAccesskey must not divert a password camera: authLogin would refuse this
 		// plain DeviceInfo as its challenge.
@@ -993,8 +915,7 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.is_cloud = true;
-		cam.cloud_account = Some("you@example.com".into());
+		cam.cloud = Some(Ok(test_bundle()));
 		let err = cam
 			.login()
 			.await
@@ -1004,19 +925,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn cloud_camera_logs_in_via_encryption_negotiation() {
-		// With a seeded cache the mint needs no network.
-		let uid = "9527000ENCNEGOTEST";
-		crate::cloud::seed_cache_for_test(
-			uid,
-			crate::cloud::Sigv3Bundle {
-				token_p: r#"{"exp":4102444800}"#.into(),
-				token_s: "SIG".into(),
-				token_k: "KEY".into(),
-				cert_chain: "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n".into(),
-			},
-			4102444800,
-		);
-
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply_sigv3("987654321", CAM_PUB)))
@@ -1049,33 +957,18 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.is_cloud = true;
-		cam.cloud_account = Some("you@example.com".into());
-		cam.cloud_password = Some("pw".into());
-		cam.cloud_uid = Some(uid.into());
+		cam.cloud = Some(Ok(test_bundle()));
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
 			.expect("cloud login over Encryption negotiation");
 		assert_eq!(info.version.as_deref(), Some("5"));
 		assert!(cam.logged_in.load(Ordering::Relaxed));
-		crate::cloud::drop_cache_for_test(uid);
 	}
 
 	#[tokio::test]
 	async fn cloud_camera_prefers_sigv3_over_getaccesskey() {
 		// authLogin would refuse the plain DeviceInfo as its challenge, so success proves sigV3.
-		let uid = "9527000SIGV3PRIORITY";
-		crate::cloud::seed_cache_for_test(
-			uid,
-			crate::cloud::Sigv3Bundle {
-				token_p: r#"{"exp":4102444800}"#.into(),
-				token_s: "SIG".into(),
-				token_k: "KEY".into(),
-				cert_chain: "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\n".into(),
-			},
-			4102444800,
-		);
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| {
@@ -1130,16 +1023,12 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.is_cloud = true;
-		cam.cloud_account = Some("you@example.com".into());
-		cam.cloud_password = Some("pw".into());
-		cam.cloud_uid = Some(uid.into());
+		cam.cloud = Some(Ok(test_bundle()));
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
 			.expect("sigV3 must win over getAccesskey");
 		assert_eq!(info.version.as_deref(), Some("5"));
-		crate::cloud::drop_cache_for_test(uid);
 	}
 
 	#[tokio::test]
@@ -1211,7 +1100,7 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		cam.is_cloud = true;
+		cam.cloud = Some(Err(Error::Cloud("no token".into())));
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
@@ -1239,7 +1128,7 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		cam.is_cloud = true;
+		cam.cloud = Some(Err(Error::Cloud("no token".into())));
 		let err = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
@@ -1248,14 +1137,15 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn run_sigv3_direct_errors_without_cloud_credentials() {
-		// Fails before the network call: no cloud_account and no uid.
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.run_sigv3_direct(1, CAM_PUB, 1000)
-			.await
-			.expect_err("no cloud_account -> Cloud err");
-		assert!(matches!(err, Error::Cloud(_)));
+	async fn sigv3_camera_without_a_token_reports_why_there_is_none() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_200_xml(req, encryption_reply_sigv3("1", CAM_PUB)))
+			.build()
+			.await;
+		let mut cam = BcCamera::from_mock_connection(mock).await;
+		cam.cloud = Some(Err(Error::CloudRefused("8208".into())));
+		let err = cam.login().await.expect_err("no token");
+		assert!(matches!(err, Error::CloudRefused(_)), "got {err:?}");
 	}
 }

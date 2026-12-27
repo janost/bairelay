@@ -2,6 +2,7 @@
 //! password or refresh grant, session grant, then `access-authorization`.
 
 use crate::{Error, Result};
+use reqwest::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -45,6 +46,15 @@ pub struct Sigv3Bundle {
 
 fn cloud<S: Into<String>>(msg: S) -> Error {
 	Error::Cloud(msg.into())
+}
+
+/// The error for an answer without a token. A 5xx is an outage at Reolink and not a refusal.
+fn refused(status: StatusCode, msg: String) -> Error {
+	if status.is_server_error() {
+		Error::Cloud(msg)
+	} else {
+		Error::CloudRefused(msg)
+	}
 }
 
 /// One client for all mints. Its timeouts stop a slow endpoint from blocking a camera connect.
@@ -103,21 +113,6 @@ pub async fn mint_bundle(
 	Ok(bundle)
 }
 
-/// Makes [`mint_bundle`] return `bundle` without a network call. Undo it with
-/// [`drop_cache_for_test`].
-#[cfg(test)]
-pub(crate) fn seed_cache_for_test(uid: &str, bundle: Sigv3Bundle, exp: i64) {
-	cache()
-		.lock()
-		.unwrap()
-		.insert(uid.to_owned(), (bundle, exp));
-}
-
-#[cfg(test)]
-pub(crate) fn drop_cache_for_test(uid: &str) {
-	cache().lock().unwrap().remove(uid);
-}
-
 async fn mint_uncached(
 	account: &str,
 	password: &str,
@@ -168,23 +163,26 @@ async fn mint_uncached(
 
 	// 3. access-authorization -> bundle (solving PoW once if challenged).
 	let body = serde_json::json!({ "uid": uid, "protocol": 3, "certChain": true });
-	let mut resp = access_authorization(client, bearer, &body, None).await?;
+	let (mut status, mut resp) = access_authorization(client, bearer, &body, None).await?;
 	if let Some(challenge) = pow_challenge(&resp) {
 		// The hashcash loop is pure CPU and the difficulty is cloud-supplied;
 		// keep it off the async worker threads.
 		let header = tokio::task::spawn_blocking(move || solve_pow(&challenge))
 			.await
 			.map_err(|e| cloud(format!("pow task: {e}")))??;
-		resp = access_authorization(client, bearer, &body, Some(&header)).await?;
+		(status, resp) = access_authorization(client, bearer, &body, Some(&header)).await?;
 	}
 
-	parse_bundle(&resp)
+	parse_bundle(status, &resp)
 }
 
 /// The token is at the top level or inside `data`; an error envelope is rejected.
-fn parse_bundle(resp: &Value) -> Result<Sigv3Bundle> {
+fn parse_bundle(status: StatusCode, resp: &Value) -> Result<Sigv3Bundle> {
 	if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
-		return Err(cloud(format!("access-authorization error: {}", short(err))));
+		return Err(refused(
+			status,
+			format!("access-authorization error: {}", short(err)),
+		));
 	}
 	let data = resp.get("data").filter(|d| d.is_object()).unwrap_or(resp);
 	let token = data.get("token").filter(|t| t.is_object()).ok_or_else(|| {
@@ -225,7 +223,7 @@ async fn oauth(client: &reqwest::Client, form: &[(&str, &str)]) -> Result<Value>
 		.send()
 		.await
 		.map_err(|e| cloud(format!("oauth request: {e}")))?;
-	let v = json(resp).await?;
+	let (status, v) = json(resp).await?;
 	// An error envelope can have a `data` key too, so look for the token itself.
 	let has_token = |o: &Value| {
 		o.get("access_token").and_then(Value::as_str).is_some()
@@ -234,19 +232,19 @@ async fn oauth(client: &reqwest::Client, form: &[(&str, &str)]) -> Result<Value>
 	if has_token(&v) || v.get("data").is_some_and(has_token) {
 		Ok(v)
 	} else {
-		Err(oauth_error(&v))
+		Err(oauth_error(status, &v))
 	}
 }
 
 /// 8208 means login verification: two-step is on, or Reolink does not know the IP. The operator
 /// then needs `cloud-authorise`. The raw envelope lists the methods of the account.
-fn oauth_error(v: &Value) -> Error {
+fn oauth_error(status: StatusCode, v: &Value) -> Error {
 	let code = v
 		.pointer("/error/code")
 		.or_else(|| v.pointer("/data/error/code"))
 		.and_then(Value::as_i64);
 	if code == Some(8208) {
-		return cloud(format!(
+		let msg = format!(
 			"Reolink account requires login verification (MFA) for this login — \
 			 two-step verification, or a risk-based check on an unfamiliar \
 			 device/IP (it fires from a new or datacenter IP even with two-step \
@@ -255,9 +253,10 @@ fn oauth_error(v: &Value) -> Error {
 			 later connects skip MFA); re-run it if the stored token has expired. \
 			 Or unbind the camera and use a local login. Server said: {}",
 			short(v)
-		));
+		);
+		return refused(status, msg);
 	}
-	cloud(format!("oauth failed: {}", short(v)))
+	refused(status, format!("oauth failed: {}", short(v)))
 }
 
 async fn access_authorization(
@@ -265,7 +264,7 @@ async fn access_authorization(
 	bearer: &str,
 	body: &Value,
 	challenge: Option<&str>,
-) -> Result<Value> {
+) -> Result<(StatusCode, Value)> {
 	let mut req = common(client.post(format!("{}/v2/devices/access-authorization", base())))
 		.bearer_auth(bearer)
 		.json(body);
@@ -279,7 +278,7 @@ async fn access_authorization(
 	json(resp).await
 }
 
-async fn json(resp: reqwest::Response) -> Result<Value> {
+async fn json(resp: reqwest::Response) -> Result<(StatusCode, Value)> {
 	let status = resp.status();
 	// The declared length is only a claim, so the read below is limited too.
 	if resp
@@ -300,12 +299,13 @@ async fn json(resp: reqwest::Response) -> Result<Value> {
 		}
 		buf.extend_from_slice(&chunk);
 	}
-	serde_json::from_slice(&buf).map_err(|_| {
+	let body = serde_json::from_slice(&buf).map_err(|_| {
 		cloud(format!(
 			"HTTP {status}: non-JSON body ({} bytes)",
 			buf.len()
 		))
-	})
+	})?;
+	Ok((status, body))
 }
 
 /// Cuts on a character boundary: the body comes from outside and can hold multi-byte text.
@@ -381,7 +381,7 @@ pub async fn mfa_create_code(method: &str, account: &str) -> Result<String> {
 		.send()
 		.await
 		.map_err(|e| cloud(format!("mfa/codes request: {e}")))?;
-	let v = json(resp).await?;
+	let (_, v) = json(resp).await?;
 	data_str(&v, "id").ok_or_else(|| cloud(format!("mfa/codes returned no id: {}", short(&v))))
 }
 
@@ -394,7 +394,7 @@ pub async fn mfa_create_session(id: &str, code: &str) -> Result<(String, String)
 		.send()
 		.await
 		.map_err(|e| cloud(format!("mfa/sessions request: {e}")))?;
-	let v = json(resp).await?;
+	let (_, v) = json(resp).await?;
 	let sid = data_str(&v, "id")
 		.ok_or_else(|| cloud(format!("mfa/sessions returned no id: {}", short(&v))))?;
 	let scode = data_str(&v, "code")
@@ -425,7 +425,7 @@ pub async fn mfa_verified_login(
 		.send()
 		.await
 		.map_err(|e| cloud(format!("verified-login request: {e}")))?;
-	let v = json(resp).await?;
+	let (_, v) = json(resp).await?;
 	let trust = v
 		.get("mfa_trust_token")
 		.and_then(Value::as_str)
@@ -607,7 +607,9 @@ mod tests {
 				"metadata": {"allowMethods": {"backup_email": {"enabled": true}}}
 			}
 		});
-		let msg = oauth_error(&v).to_string();
+		let err = oauth_error(StatusCode::BAD_REQUEST, &v);
+		assert!(matches!(err, Error::CloudRefused(_)), "got: {err:?}");
+		let msg = err.to_string();
 		assert!(
 			msg.contains("login verification") || msg.contains("MFA"),
 			"got: {msg}"
@@ -621,9 +623,27 @@ mod tests {
 		let v = serde_json::json!({
 			"error": {"code": 8200, "symbol": "incorrect_password"}
 		});
-		let msg = oauth_error(&v).to_string();
+		let msg = oauth_error(StatusCode::UNAUTHORIZED, &v).to_string();
 		assert!(msg.contains("oauth failed"), "got: {msg}");
 		assert!(msg.contains("incorrect_password"), "got: {msg}");
+	}
+
+	#[test]
+	fn an_error_answer_is_a_refusal_unless_the_server_is_down() {
+		let v = serde_json::json!({"error": {"code": 8200}});
+		for (status, refusal) in [(200, true), (401, true), (429, true), (503, false)] {
+			let status = StatusCode::from_u16(status).unwrap();
+			for err in [
+				oauth_error(status, &v),
+				parse_bundle(status, &v).expect_err("error envelope"),
+			] {
+				assert_eq!(
+					matches!(err, Error::CloudRefused(_)),
+					refusal,
+					"{status}: {err:?}"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -633,25 +653,34 @@ mod tests {
 			"token": {"p": "PP", "s": "SS", "k": "KK"},
 			"certChain": "a\r\nb\r\n"
 		});
-		let b = parse_bundle(&inner).unwrap();
+		let b = parse_bundle(StatusCode::OK, &inner).unwrap();
 		assert_eq!(
 			(b.token_p.as_str(), b.token_s.as_str(), b.token_k.as_str()),
 			("PP", "SS", "KK")
 		);
 		assert_eq!(b.cert_chain, "a\nb\n"); // \r\n normalised
 		let wrapped = serde_json::json!({ "data": inner });
-		assert_eq!(parse_bundle(&wrapped).unwrap().token_p, "PP");
+		assert_eq!(
+			parse_bundle(StatusCode::OK, &wrapped).unwrap().token_p,
+			"PP"
+		);
 	}
 
 	#[test]
 	fn parse_bundle_rejects_error_envelope_and_missing_fields() {
 		let err = serde_json::json!({"error": {"code": 8198, "symbol": "token_expired"}});
-		assert!(parse_bundle(&err).is_err());
-		assert!(parse_bundle(&serde_json::json!({"uid": "U", "certChain": "x"})).is_err());
+		assert!(parse_bundle(StatusCode::OK, &err).is_err());
+		assert!(
+			parse_bundle(
+				StatusCode::OK,
+				&serde_json::json!({"uid": "U", "certChain": "x"})
+			)
+			.is_err()
+		);
 		let bad_token = serde_json::json!({"token": {"p": "P", "s": "S"}, "certChain": "x"});
-		assert!(parse_bundle(&bad_token).is_err());
+		assert!(parse_bundle(StatusCode::OK, &bad_token).is_err());
 		let no_cert = serde_json::json!({"token": {"p": "P", "s": "S", "k": "K"}});
-		assert!(parse_bundle(&no_cert).is_err());
+		assert!(parse_bundle(StatusCode::OK, &no_cert).is_err());
 	}
 
 	#[test]
