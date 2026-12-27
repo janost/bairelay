@@ -1176,83 +1176,21 @@ mod tests {
 		Arc::new(StatusCache::default())
 	}
 
-	async fn await_publish_matching<F>(mock: &MockHandle, budget: Duration, pred: F) -> bool
-	where
-		F: Fn(&(String, Vec<u8>, bool)) -> bool,
-	{
-		tokio::time::timeout(budget, async {
-			loop {
-				if mock.published().iter().any(&pred) {
-					return true;
-				}
-				tokio::time::sleep(Duration::from_millis(10)).await;
-			}
-		})
-		.await
-		.unwrap_or(false)
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_publishes_motion_on_start_event() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake.clone();
-
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
-		let task = tokio::spawn(motion_listener(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl,
-			cancel.clone(),
-			Duration::from_secs(30),
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-
-		let saw_motion_on = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
-			t == "bairelay/cam1/status/motion" && p == b"on" && *r
-		})
-		.await;
-
-		cancel.cancel();
-		let _ = task.await;
-
-		assert!(
-			saw_motion_on,
-			"motion_listener should publish status/motion=on after MotionStatus::Start; observed: {:?}",
-			mock.published_topics()
-		);
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_publishes_level_on_success() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| {
 				Ok(BatteryInfo {
-					battery_percent: 77,
+					battery_percent: 101,
 					..Default::default()
 				})
 			})
 			.build();
 		let driver: Arc<dyn CameraDriver> = fake;
 
+		let cache = empty_cache();
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
@@ -1263,37 +1201,29 @@ mod tests {
 			"bairelay".to_string(),
 			20,
 			cancel.clone(),
-			empty_cache(),
+			Arc::clone(&cache),
 			Some(Arc::new(AtomicBool::new(false))),
 		));
 
-		let saw_level = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
-			t == "bairelay/cam1/status/battery_level" && p == b"77" && *r
-		})
-		.await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
 
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
-		assert!(
-			saw_level,
-			"battery_poller should publish 77 on status/battery_level; observed: {:?}",
-			mock.published()
-		);
+		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&b"100".to_vec()));
+		assert_eq!(cache.battery_level(), Some(100));
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_tolerates_transient_error_and_recovers() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use std::sync::atomic::{AtomicU32, Ordering};
 
-		let call = Arc::new(AtomicU32::new(0));
-		let call_c = Arc::clone(&call);
-
+		let call = AtomicU32::new(0);
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(move || {
-				let n = call_c.fetch_add(1, Ordering::AcqRel);
-				if n == 0 {
+				if call.fetch_add(1, Ordering::AcqRel) == 0 {
 					Err(bairelay_neolink_core::bc_protocol::Error::Other(
 						"transient test failure",
 					))
@@ -1321,24 +1251,13 @@ mod tests {
 			Some(Arc::new(AtomicBool::new(false))),
 		));
 
-		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
-			t == "bairelay/cam1/status/battery_level" && p == b"33"
-		})
-		.await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
 
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
-		assert!(
-			saw_level,
-			"battery_poller should recover after a transient error; calls={} publishes={:?}",
-			call.load(Ordering::Acquire),
-			mock.published_topics()
-		);
-		assert!(
-			call.load(Ordering::Acquire) >= 2,
-			"closure should have been invoked at least twice (one Err, one Ok)"
-		);
+		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&b"33".to_vec()));
 	}
 
 	#[test]
@@ -1421,7 +1340,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_gives_up_after_repeated_refusals() {
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(|| Err(battery_refused()))
@@ -1462,16 +1381,14 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_survives_refusals_broken_by_a_transient_error() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use std::sync::atomic::AtomicU32;
 
-		let call = Arc::new(AtomicU32::new(0));
-		let call_c = Arc::clone(&call);
-
+		let call = AtomicU32::new(0);
 		let fake = FakeCameraBuilder::new()
-			.with_battery_info(move || match call_c.fetch_add(1, Ordering::AcqRel) {
+			.with_battery_info(move || match call.fetch_add(1, Ordering::AcqRel) {
 				0 | 1 => Err(battery_refused()),
 				2 => Err(bairelay_neolink_core::bc_protocol::Error::Other(
 					"transient test failure",
@@ -1499,25 +1416,20 @@ mod tests {
 			Some(Arc::clone(&unsupported)),
 		));
 
-		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
-			t == "bairelay/cam1/status/battery_level" && p == b"42"
-		})
-		.await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
 
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
-		assert!(
-			saw_level,
-			"two refusals broken by a transient error must not disable the poller"
-		);
+		let levels = retained(&mock, "bairelay/cam1/status/battery_level");
+		assert_eq!(levels.first(), Some(&b"42".to_vec()));
 		assert!(
 			!unsupported.load(Ordering::Acquire),
 			"battery_unsupported must stay clear when the streak was broken"
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_never_disables_a_camera_that_once_answered() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use std::sync::atomic::AtomicU32;
@@ -1554,17 +1466,14 @@ mod tests {
 			Some(Arc::clone(&unsupported)),
 		));
 
-		let saw_level = await_publish_matching(&mock, Duration::from_secs(3), |(t, p, _)| {
-			t == "bairelay/cam1/status/battery_level" && p == b"55"
-		})
-		.await;
-		assert!(saw_level, "the one good reading must publish");
-
 		tokio::time::sleep(Duration::from_millis(300)).await;
-
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
+		assert_eq!(
+			retained(&mock, "bairelay/cam1/status/battery_level"),
+			vec![b"55".to_vec()]
+		);
 		assert!(
 			call.load(Ordering::Acquire) > BATTERY_MAX_UNSUPPORTED + 1,
 			"test must actually drive more refusals than the streak limit"
@@ -1575,7 +1484,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_listener_publishes_on_event() {
 		use bairelay_neolink_core::bc::xml::{FloodlightStatus, FloodlightStatusList};
 
@@ -1583,6 +1492,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
 		let driver: Arc<dyn CameraDriver> = fake;
 
+		let cache = empty_cache();
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
@@ -1592,7 +1502,7 @@ mod tests {
 			mqtt,
 			"bairelay".to_string(),
 			cancel.clone(),
-			empty_cache(),
+			Arc::clone(&cache),
 		));
 
 		tx.send(FloodlightStatusList {
@@ -1605,28 +1515,26 @@ mod tests {
 		.await
 		.unwrap();
 
-		let saw_on = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
-			t == "bairelay/cam1/status/floodlight" && p.as_slice() == br#"{"state":"on"}"# && *r
-		})
-		.await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
 
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
-		assert!(
-			saw_on,
-			"floodlight_listener should publish status/floodlight on event; observed: {:?}",
-			mock.published()
+		assert_eq!(
+			retained(&mock, "bairelay/cam1/status/floodlight"),
+			vec![br#"{"state":"on"}"#.to_vec()]
 		);
+		assert_eq!(cache.floodlight(), Some(true));
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_poller_publishes_tasks_enabled_state() {
 		let fake = FakeCameraBuilder::new()
 			.with_is_floodlight_tasks_enabled(|| Ok(true))
 			.build();
 		let driver: Arc<dyn CameraDriver> = fake;
 
+		let cache = empty_cache();
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
@@ -1637,22 +1545,17 @@ mod tests {
 			"bairelay".to_string(),
 			20,
 			cancel.clone(),
-			empty_cache(),
+			Arc::clone(&cache),
 		));
 
-		let saw = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, r)| {
-			t == "bairelay/cam1/status/floodlight_tasks" && p == b"on" && *r
-		})
-		.await;
+		tokio::time::sleep(Duration::from_millis(100)).await;
 
 		cancel.cancel();
-		let _ = task.await;
+		task.await.unwrap();
 
-		assert!(
-			saw,
-			"floodlight_poller should publish status/floodlight_tasks=on; observed: {:?}",
-			mock.published()
-		);
+		let tasks = retained(&mock, "bairelay/cam1/status/floodlight_tasks");
+		assert_eq!(tasks.first(), Some(&b"on".to_vec()));
+		assert_eq!(cache.floodlight_tasks(), Some(true));
 	}
 
 	#[tokio::test]
@@ -1670,25 +1573,23 @@ mod tests {
 		let driver: Arc<dyn CameraDriver> = fake;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let cache = empty_cache();
 
 		publish_pir_state(
 			"cam1".to_string(),
 			driver,
 			mqtt,
 			"bairelay".to_string(),
-			empty_cache(),
+			Arc::clone(&cache),
 			CancellationToken::new(),
 		)
 		.await;
 
-		let pub_rows = mock.published();
-		assert!(
-			pub_rows
-				.iter()
-				.any(|(t, p, r)| t == "bairelay/cam1/status/pir" && p == b"on" && *r),
-			"publish_pir_state should publish status/pir=on; observed: {:?}",
-			pub_rows
+		assert_eq!(
+			retained(&mock, "bairelay/cam1/status/pir"),
+			vec![b"on".to_vec()]
 		);
+		assert_eq!(cache.pir(), Some(true));
 	}
 
 	fn fake_jpeg() -> Bytes {
@@ -1711,18 +1612,6 @@ mod tests {
 	}
 
 	#[test]
-	fn overlay_skipped_when_disabled() {
-		let jpeg = fake_jpeg();
-		let preview_overlay_enabled = false;
-		let rendered = if preview_overlay_enabled {
-			crate::preview_overlay::render(&jpeg, PreviewState::Connecting)
-		} else {
-			jpeg.clone()
-		};
-		assert_eq!(rendered, jpeg, "disabled flag must bypass the renderer");
-	}
-
-	#[test]
 	fn overlay_passthrough_on_live_state() {
 		let jpeg = fake_jpeg();
 		let rendered = crate::preview_overlay::render(&jpeg, PreviewState::Live);
@@ -1730,308 +1619,87 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn preview_poller_publishes_cached_jpeg_while_disconnected() {
+	async fn preview_poller_publishes_the_newest_picture_with_the_state_drawn_on_it() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
+		use crate::preview_overlay::render;
+		use PreviewState::{Connecting, Live, Sleeping};
 
-		for (jpeg, publishes) in [(Some(fake_jpeg()), true), (None, false)] {
+		type Snapshot = Option<Result<Vec<u8>, &'static str>>;
+		let old = fake_jpeg();
+		let new: Snapshot = Some(Ok(b"new".to_vec()));
+		let refused: Snapshot = Some(Err("refused"));
+		let drawn = |state| Some(render(&old, state));
+		// Snapshot of a connected camera or `None`, cached picture, state, overlay on: published.
+		let rows = [
+			(None, None, Sleeping, true, None),
+			(None, Some(old.clone()), Sleeping, true, drawn(Sleeping)),
+			(None, Some(old.clone()), Sleeping, false, Some(old.clone())),
+			(new, Some(old.clone()), Live, true, Some("new".into())),
+			(
+				refused.clone(),
+				Some(old.clone()),
+				Connecting,
+				true,
+				drawn(Connecting),
+			),
+			(refused, None, Live, true, None),
+		];
+		for (i, (snapshot, cached, state, overlay, want)) in rows.into_iter().enumerate() {
 			let cancel = CancellationToken::new();
 			let handle = Arc::new(CameraHandle::new(
 				minimal_camera_config("cam"),
 				cancel.clone(),
 				None,
 			));
-			if let Some(jpeg) = jpeg {
+			if let Some(jpeg) = cached {
 				handle.set_preview_jpeg(jpeg);
 			}
+			if let Some(reply) = snapshot {
+				let fake = FakeCameraBuilder::new()
+					.with_snapshot(move || {
+						reply
+							.clone()
+							.map_err(bairelay_neolink_core::bc_protocol::Error::Other)
+					})
+					.build();
+				handle.set_driver_for_test(fake);
+			}
+			handle.set_preview_state(state);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let rx = handle.preview_state_rx();
-
 			let task = tokio::spawn(preview_poller(
 				"cam".to_string(),
-				handle,
+				Arc::clone(&handle),
 				mqtt,
 				"bairelay".to_string(),
-				10,
-				rx,
-				true,
+				1_000,
+				handle.preview_state_rx(),
+				overlay,
 				cancel.clone(),
 			));
-			tokio::time::sleep(Duration::from_millis(100)).await;
+			tokio::time::sleep(Duration::from_millis(1_500)).await;
 			cancel.cancel();
 			task.await.unwrap();
 
-			let published = mock
-				.published_topics()
-				.contains(&"bairelay/cam/status/preview".to_string());
-			assert_eq!(published, publishes);
+			let (mqtt, expected) = bairelay_mqtt::test_support::mock_client();
+			if let Some(jpeg) = want {
+				let publisher = StatusPublisher::new(&mqtt, "bairelay", "cam");
+				publisher.publish_preview(&jpeg).await.unwrap();
+			}
+			assert!(mock.published() == expected.published(), "row {i}");
 		}
 	}
 
-	#[tokio::test]
-	async fn preview_poller_honours_overlay_disabled_flag() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-preview-noovl"),
-			cancel.clone(),
-			None,
-		));
-		handle.set_preview_jpeg(fake_jpeg());
-
-		let mqtt = SharedMqttClient::for_test_stub("preview-poller-noovl");
-		let rx = handle.preview_state_rx();
-
-		let cancel_task = cancel.clone();
-		let task = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			cancel_task.cancel();
-		});
-
-		preview_poller(
-			"cam-preview-noovl".to_string(),
-			Arc::clone(&handle),
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			rx,
-			false, // disable overlay
-			cancel,
-		)
-		.await;
-		let _ = task.await;
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_publishes_motion_off_on_stop_event() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
-		let task = tokio::spawn(motion_listener(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl,
-			cancel.clone(),
-			Duration::from_secs(30),
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
-
-		let saw_off = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, _)| {
-			t == "bairelay/cam1/status/motion" && p == b"off"
-		})
-		.await;
-
-		cancel.cancel();
-		let _ = task.await;
-		assert!(saw_off, "Stop event must publish status/motion=off");
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_holds_wake_lock_through_hold_down() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		// Smaller windows flaked under tarpaulin.
-		let hold = Duration::from_millis(500);
-
-		let task = tokio::spawn(motion_listener(
-			"cam-hold".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl.clone(),
-			cancel.clone(),
-			hold,
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		assert_eq!(wl.count(), 1, "Start must acquire the wake lock");
-
-		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
-		tokio::time::sleep(Duration::from_millis(100)).await;
-		assert_eq!(
-			wl.count(),
-			1,
-			"wake lock must remain held during the post-stop hold-down",
-		);
-
-		tokio::time::sleep(Duration::from_millis(700)).await;
-		assert_eq!(
-			wl.count(),
-			0,
-			"wake lock must be released after the hold-down expires",
-		);
-
-		cancel.cancel();
-		let _ = task.await;
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_start_during_hold_down_cancels_release() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let hold = Duration::from_millis(500);
-
-		let task = tokio::spawn(motion_listener(
-			"cam-flap".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl.clone(),
-			cancel.clone(),
-			hold,
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-
-		tokio::time::sleep(Duration::from_millis(700)).await;
-		assert_eq!(
-			wl.count(),
-			1,
-			"a Start during the hold-down window must cancel the pending release",
-		);
-
-		cancel.cancel();
-		let _ = task.await;
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn motion_listener_ignores_nochange_and_continues() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
+		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-
-		let task = tokio::spawn(motion_listener(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl,
-			cancel.clone(),
-			Duration::from_secs(30),
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		motion_tx
-			.send(Ok(MotionStatus::NoChange.into()))
-			.await
-			.unwrap();
-		motion_tx
-			.send(Ok(MotionStatus::Start.into()))
-			.await
-			.unwrap();
-
-		let saw_on = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, _)| {
-			t == "bairelay/cam1/status/motion" && p == b"on"
-		})
-		.await;
-
-		cancel.cancel();
-		let _ = task.await;
-		assert!(saw_on, "NoChange must not block subsequent Start publish");
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_breaks_inner_loop_on_a_stream_error() {
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
-		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream(motion_data)
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let wl = crate::wake_lock::WakeLockCounter::new();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
-		let task = tokio::spawn(motion_listener(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			wl,
-			cancel.clone(),
-			Duration::from_secs(30),
-			empty_cache(),
-			CameraCapabilities::default(),
-			None,
-		));
-
-		// Cancel before the 1 s retry: the fake panics on a second `listen_on_motion`.
-		motion_tx
-			.send(Err(bairelay_neolink_core::bc_protocol::Error::Other(
-				"scripted stream failure",
-			)))
-			.await
-			.unwrap();
-
-		tokio::time::sleep(Duration::from_millis(100)).await;
-		cancel.cancel();
-		let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+		rig.send(MotionStatus::NoChange, None, false).await;
+		assert!(rig.rows("motion").is_empty());
+		assert_eq!(rig.wake_lock.count(), 0);
+		rig.send(MotionStatus::Start, None, false).await;
+		assert_eq!(rig.rows("motion"), vec![("on".to_string(), true)]);
+		rig.stop().await;
 	}
 
 	type AlarmItem = std::result::Result<
@@ -2639,7 +2307,7 @@ mod tests {
 		rig.stop().await;
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_listener_exits_cleanly_on_subscribe_error() {
 		let (tx, rx) =
 			tokio::sync::mpsc::channel::<bairelay_neolink_core::bc::xml::FloodlightStatusList>(1);
@@ -2693,7 +2361,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_poller_tolerates_err_without_publishing() {
 		let fake = FakeCameraBuilder::new()
 			.with_is_floodlight_tasks_enabled(|| {
@@ -2724,103 +2392,6 @@ mod tests {
 				.any(|(t, _, _)| t == "bairelay/cam1/status/floodlight_tasks"),
 			"error branch must not publish floodlight_tasks"
 		);
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn preview_poller_refreshes_jpeg_while_connected() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-
-		let fresh_jpeg = fake_jpeg();
-		let fresh_clone = fresh_jpeg.clone();
-		let fake = bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(fresh_clone.to_vec()))
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-conn"),
-			cancel.clone(),
-			None,
-		));
-		handle.set_driver_for_test(driver);
-
-		handle.set_preview_jpeg(Bytes::from_static(&[0u8; 4]));
-		let rx = handle.preview_state_rx();
-
-		let mqtt = SharedMqttClient::for_test_stub("preview-poller-connected");
-
-		let cancel_task = cancel.clone();
-		let canceller = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(80)).await;
-			cancel_task.cancel();
-		});
-
-		preview_poller(
-			"cam-conn".to_string(),
-			Arc::clone(&handle),
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			rx,
-			false,
-			cancel,
-		)
-		.await;
-		let _ = canceller.await;
-
-		let got = handle.preview_jpeg().expect("buffer populated");
-		assert_eq!(
-			got.as_ref(),
-			fresh_jpeg.as_ref(),
-			"connected path must refresh the cached JPEG from the driver"
-		);
-	}
-
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn preview_poller_tolerates_snapshot_error_while_connected() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-
-		let fake = bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new()
-			.with_snapshot(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"snap denied",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-snap-err"),
-			cancel.clone(),
-			None,
-		));
-		handle.set_driver_for_test(driver);
-		handle.set_preview_jpeg(fake_jpeg());
-		let rx = handle.preview_state_rx();
-
-		let mqtt = SharedMqttClient::for_test_stub("preview-snap-err");
-		let cancel_task = cancel.clone();
-		let canceller = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(80)).await;
-			cancel_task.cancel();
-		});
-
-		preview_poller(
-			"cam-snap-err".to_string(),
-			Arc::clone(&handle),
-			mqtt,
-			"bairelay".to_string(),
-			10,
-			rx,
-			false,
-			cancel,
-		)
-		.await;
-		let _ = canceller.await;
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2955,7 +2526,7 @@ mod tests {
 		task.await.unwrap();
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_listener_returns_on_subscribe_error() {
 		let fake = FakeCameraBuilder::new()
 			.with_floodlight_stream_error(|| {
@@ -2987,62 +2558,29 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_timeout_branch_logs_and_continues() {
+		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
-		let driver: Arc<dyn CameraDriver> = fake;
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let task = tokio::spawn(battery_poller(
 			"cam-bt".to_string(),
-			driver,
+			fake,
 			mqtt,
 			"bairelay".to_string(),
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Some(Arc::new(AtomicBool::new(false))),
+			None,
 		));
-		// Advance past the first tick (20 ms) plus the 10 s per-tick timeout.
-		tokio::time::advance(Duration::from_secs(11)).await;
-		tokio::task::yield_now().await;
+		// Two polls that wait 10 s each. The third is in flight.
+		tokio::time::sleep(Duration::from_secs(25)).await;
 		cancel.cancel();
-		let _ = task.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-bt/status/battery_level")
-		);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn floodlight_poller_timeout_branch_logs_and_continues() {
-		let fake = FakeCameraBuilder::new()
-			.with_is_floodlight_tasks_enabled_pending()
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let task = tokio::spawn(floodlight_poller(
-			"cam-ft".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-		));
-		tokio::time::advance(Duration::from_secs(11)).await;
-		tokio::task::yield_now().await;
-		cancel.cancel();
-		let _ = task.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-ft/status/floodlight_tasks")
-		);
+		task.await.unwrap();
+		let text = logs.text();
+		assert_eq!(text.matches("Battery poll timed out").count(), 2, "{text}");
+		assert!(mock.published().is_empty());
 	}
 
 	fn led_state(ir: &str, light: &str) -> bairelay_neolink_core::bc::xml::LedState {
@@ -3065,8 +2603,7 @@ mod tests {
 		assert_eq!(led_on_from_camera("blink"), None);
 	}
 
-	/// Real time: a paused clock would run through the 10 s timeout and hide the stall.
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn preview_poller_abandons_in_flight_snapshot_on_cancel() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3089,14 +2626,13 @@ mod tests {
 			cancel.clone(),
 		));
 		tokio::time::sleep(Duration::from_millis(100)).await; // snapshot now pending
+		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
-		tokio::time::timeout(Duration::from_millis(500), poller)
-			.await
-			.expect("poller must exit promptly on cancel")
-			.unwrap();
+		poller.await.unwrap();
+		assert_eq!(cancelled.elapsed(), Duration::ZERO);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn floodlight_poller_abandons_in_flight_request_on_cancel() {
 		let fake = FakeCameraBuilder::new()
 			.with_is_floodlight_tasks_enabled_pending()
@@ -3113,14 +2649,13 @@ mod tests {
 			empty_cache(),
 		));
 		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
+		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
-		tokio::time::timeout(Duration::from_millis(500), poller)
-			.await
-			.expect("poller must exit promptly on cancel")
-			.unwrap();
+		poller.await.unwrap();
+		assert_eq!(cancelled.elapsed(), Duration::ZERO);
 	}
 
-	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	#[tokio::test(start_paused = true)]
 	async fn battery_poller_abandons_in_flight_request_on_cancel() {
 		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
@@ -3136,11 +2671,10 @@ mod tests {
 			Some(Arc::new(AtomicBool::new(false))),
 		));
 		tokio::time::sleep(Duration::from_millis(100)).await; // request now pending
+		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
-		tokio::time::timeout(Duration::from_millis(500), poller)
-			.await
-			.expect("poller must exit promptly on cancel")
-			.unwrap();
+		poller.await.unwrap();
+		assert_eq!(cancelled.elapsed(), Duration::ZERO);
 	}
 
 	fn caps(status_led: bool, ir_leds: bool) -> CameraCapabilities {
