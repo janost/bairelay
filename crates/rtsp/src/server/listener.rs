@@ -199,6 +199,7 @@ mod tests {
 			camera: &str,
 			_kind: StreamKind,
 			_user: Option<&str>,
+			_peer: IpAddr,
 		) -> Result<SubscriptionHandle, StreamError> {
 			let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(1);
 			Ok(SubscriptionHandle {

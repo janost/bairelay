@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -64,5 +65,6 @@ pub trait StreamProvider: Send + Sync + 'static {
 		camera: &str,
 		kind: StreamKind,
 		authenticated_user: Option<&str>,
+		peer: IpAddr,
 	) -> Result<SubscriptionHandle, StreamError>;
 }

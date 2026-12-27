@@ -1,5 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use bairelay_rtsp::buffer::LastFrameBuffer;
@@ -62,6 +62,7 @@ impl StreamProvider for MockCamera {
 		camera: &str,
 		_kind: StreamKind,
 		_user: Option<&str>,
+		_peer: IpAddr,
 	) -> Result<SubscriptionHandle, StreamError> {
 		if camera != "cam1" {
 			return Err(StreamError::UnknownCamera);

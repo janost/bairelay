@@ -905,15 +905,14 @@ async fn subscribe_with_extern_fallback(
 	kind: crate::url::StreamKind,
 	user: Option<&str>,
 ) -> Result<crate::provider::SubscriptionHandle, crate::provider::StreamError> {
-	match state.server.provider.subscribe(camera, kind, user).await {
+	let (provider, peer) = (&state.server.provider, state.peer.ip());
+	match provider.subscribe(camera, kind, user, peer).await {
 		Err(crate::provider::StreamError::Unavailable(_))
 			if kind == crate::url::StreamKind::Extern =>
 		{
 			tracing::debug!(camera, "Extern stream unavailable, falling back to Sub");
-			state
-				.server
-				.provider
-				.subscribe(camera, crate::url::StreamKind::Sub, user)
+			provider
+				.subscribe(camera, crate::url::StreamKind::Sub, user, peer)
 				.await
 		}
 		other => other,
@@ -1019,6 +1018,7 @@ mod tests {
 			camera: &str,
 			kind: crate::url::StreamKind,
 			user: Option<&str>,
+			_peer: IpAddr,
 		) -> Result<SubscriptionHandle, StreamError> {
 			let mut requested = self.requested.lock().unwrap();
 			requested.push((kind, user.map(str::to_string)));

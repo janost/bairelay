@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
+use bairelay_rtsp::log_limit::LogLimit;
+use bairelay_rtsp::log_limited;
 use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::url::StreamKind;
 
@@ -12,11 +15,15 @@ use crate::wake_lock::{Linger, WakeLockGuard};
 
 pub struct CameraProvider {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
+	log_limit: LogLimit,
 }
 
 impl CameraProvider {
 	pub fn new(cameras: Arc<HashMap<String, Arc<CameraHandle>>>) -> Self {
-		Self { cameras }
+		Self {
+			cameras,
+			log_limit: LogLimit::default(),
+		}
 	}
 }
 
@@ -27,6 +34,7 @@ impl StreamProvider for CameraProvider {
 		camera: &str,
 		kind: StreamKind,
 		authenticated_user: Option<&str>,
+		peer: IpAddr,
 	) -> Result<SubscriptionHandle, StreamError> {
 		let handle = self.cameras.get(camera).ok_or(StreamError::UnknownCamera)?;
 
@@ -46,7 +54,9 @@ impl StreamProvider for CameraProvider {
 			)));
 		}
 
-		tracing::info!(
+		log_limited!(
+			self.log_limit.due(peer, &format!("{camera} {kind}")),
+			info,
 			camera = %camera,
 			stream = %kind,
 			user = authenticated_user,
@@ -98,6 +108,8 @@ mod tests {
 	use crate::config::test_helpers::minimal_camera_config;
 	use crate::stream_source::StreamSource;
 
+	const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 	fn provider_for(cfg: crate::config::CameraConfig) -> (CameraProvider, Arc<CameraHandle>) {
 		let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
 		let cameras = HashMap::from([("cam".to_string(), Arc::clone(&handle))]);
@@ -144,7 +156,9 @@ mod tests {
 
 			let row = format!("{presence:?}, audio comes: {audio_comes}");
 			let started = tokio::time::Instant::now();
-			let sub = provider.subscribe("cam", StreamKind::Main, None).await;
+			let sub = provider
+				.subscribe("cam", StreamKind::Main, None, PEER)
+				.await;
 			let sub = sub.unwrap_or_else(|e| panic!("{row}: {e}"));
 			let elapsed = started.elapsed().as_secs_f64();
 			assert!(waited.contains(&elapsed), "{row}: waited {elapsed} s");
@@ -156,7 +170,9 @@ mod tests {
 
 			// A SETUP after the DESCRIBE, or the next viewer.
 			let started = tokio::time::Instant::now();
-			let again = provider.subscribe("cam", StreamKind::Main, None).await;
+			let again = provider
+				.subscribe("cam", StreamKind::Main, None, PEER)
+				.await;
 			assert!(again.is_ok(), "{row}");
 			let elapsed = started.elapsed().as_secs_f64();
 			assert!(elapsed < 0.2, "{row}: waited {elapsed} s again");
@@ -184,7 +200,7 @@ mod tests {
 			source.set_sdp_params_for_test(sdp(true, true));
 		};
 		let (sub, ()) = tokio::join!(
-			provider.subscribe("cam", StreamKind::Main, None),
+			provider.subscribe("cam", StreamKind::Main, None, PEER),
 			keyframe_after_1_s
 		);
 		let first = sub.unwrap_or_else(|e| panic!("{e}")).frames.try_recv();
@@ -203,7 +219,7 @@ mod tests {
 		map.insert("registered".to_string(), handle);
 		let provider = CameraProvider::new(Arc::new(map));
 		let err = provider
-			.subscribe("nope", StreamKind::Main, None)
+			.subscribe("nope", StreamKind::Main, None, PEER)
 			.await
 			.err()
 			.expect("unknown camera");
@@ -218,13 +234,13 @@ mod tests {
 		let (provider, handle) = provider_for(cfg);
 
 		let bob = provider
-			.subscribe("cam", StreamKind::Main, Some("bob"))
+			.subscribe("cam", StreamKind::Main, Some("bob"), PEER)
 			.await;
 		assert!(matches!(bob.err(), Some(StreamError::AccessDenied)));
 		assert!(handle.wake_lock().idle_deadline().is_none());
 
 		let alice = provider
-			.subscribe("cam", StreamKind::Main, Some("alice"))
+			.subscribe("cam", StreamKind::Main, Some("alice"), PEER)
 			.await;
 		let alice = alice.err().unwrap().to_string();
 		assert!(alice.contains("does not serve"), "{alice}");
@@ -249,7 +265,11 @@ mod tests {
 			let handle = Arc::new(CameraHandle::new(cfg, cancel, None));
 			let provider = CameraProvider::new(Arc::new(HashMap::from([("cam".into(), handle)])));
 			for kind in [Main, Sub, Extern] {
-				let err = provider.subscribe("cam", kind, None).await.err().unwrap();
+				let err = provider
+					.subscribe("cam", kind, None, PEER)
+					.await
+					.err()
+					.unwrap();
 				assert_eq!(
 					!err.to_string().contains("does not serve"),
 					served.contains(&kind),
@@ -260,11 +280,16 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn each_refusal_of_an_address_is_in_the_log_once() {
+	async fn an_address_gets_one_line_in_the_log_for_each_reason() {
 		let mut cfg = minimal_camera_config("cam");
 		cfg.stream = StreamConfig::Sub;
-		let (provider, _handle) = provider_for(cfg);
-		let provider = Arc::new(provider);
+		let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
+		let (source, _camera) = StreamSource::start_fed_for_test(Duration::MAX);
+		source.set_sdp_params_for_test(sdp(true, true));
+		handle.insert_stream_source_for_test(StreamKind::Sub, source);
+		handle.set_driver_for_test(FakeCameraBuilder::new().build());
+		let cameras = ["cam", "cam2"].map(|name| (name.to_string(), Arc::clone(&handle)));
+		let provider = Arc::new(CameraProvider::new(Arc::new(HashMap::from(cameras))));
 		let cancel = CancellationToken::new();
 		let _guard = cancel.clone().drop_guard();
 		let certificate = rcgen::generate_simple_self_signed(["bairelay".into()]).unwrap();
@@ -313,6 +338,12 @@ mod tests {
 			(open, describe("cam/nosuch"), "no stream at this path"),
 			(open, describe("nosuch"), "no camera with this name"),
 			(open, describe("cam"), "does not serve main"),
+			(open, describe("cam/sub"), "RTSP client asks for the stream"),
+			(
+				open,
+				describe("cam2/sub"),
+				"RTSP client asks for the stream",
+			),
 			(open, setup(9, ""), "no such track"),
 			(open, setup(0, "x"), "transport not supported"),
 			(rtsps, "junk\r\n".into(), "TLS handshake failed"),

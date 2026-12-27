@@ -4277,7 +4277,12 @@ mod tests {
 				let provider = crate::camera_provider::CameraProvider::new(Arc::new(cameras));
 				tokio::spawn(async move {
 					let _ = provider
-						.subscribe(&camera, RtspStreamKind::Main, None)
+						.subscribe(
+							&camera,
+							RtspStreamKind::Main,
+							None,
+							std::net::Ipv4Addr::LOCALHOST.into(),
+						)
 						.await;
 				});
 				return;
