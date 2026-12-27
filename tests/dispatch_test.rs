@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use bairelay::camera::CameraHandle;
@@ -31,7 +32,7 @@ async fn dispatch_unknown_camera_does_not_panic() {
 		.unwrap()
 		.expect("valid control message");
 
-	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
+	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
 }
 
 #[tokio::test]
@@ -49,9 +50,9 @@ async fn dispatch_disconnected_camera_does_not_panic() {
 		.unwrap()
 		.expect("valid control message");
 
-	// Cancelled first, or dispatch waits 15 s for a connection.
+	// Cancelled first, or dispatch waits 30 s for a connection.
 	cancel.cancel();
-	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
+	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
 }
 
 #[tokio::test]
@@ -63,7 +64,7 @@ async fn dispatch_to_unknown_does_not_leak_wake_lock() {
 		.unwrap()
 		.expect("valid control message");
 
-	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
+	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
 }
 
 #[tokio::test]
@@ -96,7 +97,7 @@ async fn dispatch_multiple_commands_to_disconnected() {
 		let cmd = parse_control_message(PREFIX, topic, payload)
 			.unwrap()
 			.unwrap_or_else(|| panic!("valid control message for {topic}"));
-		dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
+		dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
 	}
 
 	assert!(

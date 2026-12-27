@@ -49,7 +49,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, skipped when none came at startup. The last two end with the stream |
 | Media stall       | 30 s without video ends the reader when gap bridging is off |
-| Control commands  | 30 s     |
+| Control commands  | 30 s; the wait for `Connected` before it 30 s, 15 s for mains, 120 s for `control/wakeup` |
 | Talk `TalkAbility` query | 5 s (falls back to defaults) |
 | Talk WAV load     | 10 s     |
 | Talk playback     | clip length + 30 s |
@@ -167,7 +167,13 @@ Subscribe to ALL camera topics on `ConnAck` (broker connect/reconnect), **not** 
 
 ### Event loop must not block
 
-Control dispatch is spawned as a separate `tokio::spawn` task from the event loop. Dispatching inline would let a 10-second PTZ command block all MQTT processing.
+The event loop never runs a command itself: a 10-second PTZ move would block all MQTT processing. `mqtt_dispatch::CommandQueues` has one worker and a queue of 32 commands per camera, so `on` followed by `off` reaches the camera in this order. `control/wakeup`, `control/talk` and `query/*` can take a minute or more and run beside the queue, each in its own task.
+
+A command waits for a sleeping camera until 30 s (15 s on mains) after it came in, however long it stood in the queue. So several commands share one wake, and an unreachable camera costs one wait:
+
+- **Camera not connected in time:** the command gets `FAIL`, and each one behind it does when its own time is over. A command whose time ran out in the queue does not wake the camera. It still runs if the camera is connected.
+- **Queue full:** the new command gets `FAIL` at once, with a warning.
+- **Shutdown:** the waiting commands get `FAIL` and do not run. A running PTZ move sends its `Stop` at once. Any other running command goes on until the event loop ends; if it is not done by then, it and those behind it get no reply.
 
 ConnAck handling (subscribe, discovery republish, cached-status replay) runs on its own task too (`mqtt_loop::ConnAckTask`). Its publishes wait (up to 10 s each, see below) on slots in the 256-slot rumqttc request channel, and only the event loop's `poll()` drains that channel: run inline, a channel filled during a broker outage would wedge the loop, and a replay waiting on `StatusCache::lock_ai_publish` behind a motion listener blocked on that channel would deadlock. A newer ConnAck aborts the previous run; the event loop's exit aborts one still in flight. `run_event_loop` also takes a shutdown token (`connack_stop` in `main.rs`, a child of the global token that the shutdown handler cancels before its fan-out): once it fires, a run in flight ends and a new ConnAck starts none, so a reconnect can't republish discovery or status after the fan-out's final `disconnected`, while the loop keeps polling until its own cancel.
 
@@ -254,8 +260,8 @@ Match neolink's wire behaviour exactly:
 - **Zoom.** MQTT payload and CLI argument are a float (e.g. `1.5`). Both call `zoom_to(crate::ptz::zoom_position(level))`: `level * 1000`, rounded, negative to 0.
 - **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0.
 - **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; `"off"` gets `"OK"` and does not wake the camera.
-- **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token.
-- **Reply convention.** After every control command, publish `"OK"` or `"FAIL"` (non-retained) to the same control topic. Enables HA automations to confirm command success. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.
+- **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token. The reply comes at the connect or at the timeout, not at the end of the hold.
+- **Reply convention.** Every control and query command is answered with `"OK"` or `"FAIL"` (non-retained) on its own topic. Enables HA automations to confirm command success. `parse_control_message` skips both words, so a reply never comes back as a command. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.
 - **Retained commands are ignored.** The broker replays a retained message on every subscribe, so a retained `control/reboot` or `control/siren` would fire on every start and reconnect. `mqtt_loop::RetainedFilter` drops every retained control/query publish and warns once per topic and connection; clear it with `mosquitto_pub -r -n -t <topic>`. The broker passes that empty message on as a live one; the filter takes it as the clearing and not as a command.
 - **Refused subscriptions.** A broker with access rules can accept the login and refuse a SUBSCRIBE. The loop then warns once per connection and names the topics to allow.
 - **Talk.** Payload is an absolute host path to a 16-bit PCM WAV. Refused with `disabled` unless top-level `talk_dir` is set. The path must lie under `talk_dir` by name with no `..` (`outside_talk_dir`, checked before any filesystem access); a path under it that does not canonicalise, or canonicalises outside it via a symlink, is `not_found`, so an MQTT client learns nothing about files outside `talk_dir`. Status goes to `status/talk` (non-retained): `playing`, then `done` or `error: <code>` with code `disabled`, `not_found`, `not_a_file`, `outside_talk_dir`, `decode`, `timeout`, `busy` or `camera` — never the path or OS error text.

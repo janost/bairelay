@@ -127,7 +127,7 @@ pub struct CameraHandle {
 	config: CameraConfig,
 	cancel: CancellationToken,
 	wake_lock: WakeLockCounter,
-	state: Arc<RwLock<CameraState>>,
+	state: watch::Sender<CameraState>,
 	bc_camera: std::sync::RwLock<Option<Arc<dyn CameraDriver>>>,
 	/// The same camera as `bc_camera`: `StreamSource::start` needs the concrete type.
 	bc_camera_concrete: std::sync::RwLock<Option<Arc<BcCamera>>>,
@@ -159,8 +159,6 @@ pub struct CameraHandle {
 	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
 	detected_power: Mutex<Power>,
 	stall_budget: Arc<StallBudget>,
-	/// `control/ir` and `control/led` both rewrite the camera's whole `<LedState>`.
-	led_write_lock: tokio::sync::Mutex<()>,
 	/// Only ever `try_lock`: the camera answers a second talk with 422, and the core's retry would
 	/// stop the first clip.
 	talk_lock: tokio::sync::Mutex<()>,
@@ -214,7 +212,7 @@ impl CameraHandle {
 			config,
 			cancel: parent_cancel.child_token(),
 			wake_lock: WakeLockCounter::new(),
-			state: Arc::new(RwLock::new(CameraState::Disconnected)),
+			state: watch::Sender::new(CameraState::Disconnected),
 			bc_camera: std::sync::RwLock::new(None),
 			bc_camera_concrete: std::sync::RwLock::new(None),
 			mqtt_client,
@@ -234,7 +232,6 @@ impl CameraHandle {
 			battery_unsupported: Arc::new(AtomicBool::new(false)),
 			detected_power: Mutex::new(Power::Unknown),
 			stall_budget: Arc::new(StallBudget::default()),
-			led_write_lock: tokio::sync::Mutex::new(()),
 			talk_lock: tokio::sync::Mutex::new(()),
 			push_seq: AtomicU64::new(0),
 			camera_ip: std::sync::RwLock::new(None),
@@ -338,10 +335,6 @@ impl CameraHandle {
 	#[doc(hidden)]
 	pub fn set_capabilities_for_test(&self, caps: CameraCapabilities) {
 		*self.capabilities.write_recover() = Some(caps);
-	}
-
-	pub fn led_write_lock(&self) -> &tokio::sync::Mutex<()> {
-		&self.led_write_lock
 	}
 
 	pub fn talk_lock(&self) -> &tokio::sync::Mutex<()> {
@@ -507,7 +500,25 @@ impl CameraHandle {
 	}
 
 	pub fn state(&self) -> CameraState {
-		*self.state.read_recover()
+		*self.state.borrow()
+	}
+
+	/// `None` once the camera's task is cancelled, or at `deadline`; a deadline in the past still finds
+	/// a connected camera.
+	pub async fn wait_connected(
+		&self,
+		deadline: tokio::time::Instant,
+	) -> Option<Arc<dyn CameraDriver>> {
+		let mut state = self.state.subscribe();
+		tokio::select! {
+			biased;
+			_ = self.cancel.cancelled() => return None,
+			connected = tokio::time::timeout_at(deadline, state.wait_for(CameraState::is_connected)) => {
+				connected.ok()?.ok()?;
+			}
+		}
+		// Says nothing by itself: the teardown clears it some seconds after `Connected` has ended.
+		self.bc_camera()
 	}
 
 	pub fn wake_lock(&self) -> &WakeLockCounter {
@@ -556,7 +567,7 @@ impl CameraHandle {
 	}
 
 	fn set_state(&self, new: CameraState) {
-		*self.state.write_recover() = new;
+		self.state.send_replace(new);
 	}
 
 	/// Starts the stream on the first call. Waits for `Connected` before that.
@@ -564,28 +575,18 @@ impl CameraHandle {
 		&self,
 		kind: RtspStreamKind,
 	) -> Result<Arc<StreamSource>, StreamError> {
-		// Poll for Connected state. Scope guards tightly so no RwLock
-		// guard is held across `.await` (clippy::await_holding_lock).
-		const POLL_INTERVAL: Duration = Duration::from_millis(100);
 		let max_wait = self.power().timeouts().wait_connected;
 		let deadline = tokio::time::Instant::now() + max_wait;
-		loop {
-			if self.cancel.is_cancelled() {
-				return Err(StreamError::Unavailable(
-					"camera task shutting down".to_string(),
-				));
-			}
-			if self.state() == CameraState::Connected {
-				break;
-			}
-			if tokio::time::Instant::now() >= deadline {
-				return Err(StreamError::Unavailable(format!(
+		if self.wait_connected(deadline).await.is_none() {
+			return Err(StreamError::Unavailable(if self.cancel.is_cancelled() {
+				"camera task shutting down".to_string()
+			} else {
+				format!(
 					"camera '{}' did not reach Connected state within {}s",
 					self.config.name,
 					max_wait.as_secs()
-				)));
-			}
-			tokio::time::sleep(POLL_INTERVAL).await;
+				)
+			}));
 		}
 
 		if let Some(source) = self.live_stream_source(kind) {

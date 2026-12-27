@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::camera::{CameraHandle, ReconnectBackoff, STABLE_SESSION_UPTIME};
 use crate::config::Config;
-use crate::mqtt_dispatch::dispatch_control;
+use crate::mqtt_dispatch::CommandQueues;
 
 pub fn resolve_topic_prefix(config: &Config) -> String {
 	config
@@ -256,6 +256,7 @@ pub async fn run_event_loop<S: EventSource>(
 	let bridge_status = topics::bridge_status(&topic_prefix);
 	let mut connack = ConnAckTask::new(shutdown.clone());
 	let mut retained = RetainedFilter::default();
+	let commands = CommandQueues::new(Arc::clone(&cameras), mqtt.clone(), topic_prefix.clone());
 	loop {
 		let event = tokio::select! {
 			_ = cancel.cancelled() => break,
@@ -274,15 +275,8 @@ pub async fn run_event_loop<S: EventSource>(
 				}
 				let payload = String::from_utf8_lossy(&msg.payload);
 				tracing::debug!(topic = %msg.topic, payload = %payload, "MQTT message received");
-				let mqtt = mqtt.clone();
 				match parse_control_message(&topic_prefix, &msg.topic, &msg.payload) {
-					Ok(Some(cmd)) => {
-						let cameras = Arc::clone(&cameras);
-						let prefix = topic_prefix.clone();
-						tokio::spawn(async move {
-							dispatch_control(cmd, &cameras, &mqtt, &prefix).await;
-						});
-					}
+					Ok(Some(cmd)) => commands.dispatch(cmd),
 					Ok(None) => {}
 					Err(BadPayload) => {
 						let payload: String = payload.chars().take(64).collect();
@@ -291,6 +285,7 @@ pub async fn run_event_loop<S: EventSource>(
 							payload = ?payload,
 							"This MQTT command does not take such a payload; replying FAIL"
 						);
+						let mqtt = mqtt.clone();
 						tokio::spawn(async move { mqtt.publish(&msg.topic, b"FAIL").await });
 					}
 				}
@@ -336,6 +331,7 @@ pub async fn run_event_loop<S: EventSource>(
 mod tests {
 	use super::*;
 	use bairelay_mqtt::{ConnAck, ConnectReturnCode, Publish, QoS, SubAck};
+	use bairelay_neolink_core::bc_protocol::{Direction, FakeCamera, FakeCameraBuilder};
 
 	fn connack_event() -> Result<Event, &'static str> {
 		Ok(Event::Incoming(Packet::ConnAck(ConnAck {
@@ -678,6 +674,12 @@ mod tests {
 			tokio::time::sleep(Duration::from_millis(10)).await;
 		}
 
+		fn replies(&self, topic: &str) -> Vec<String> {
+			let rows = self.mock.on(topic).into_iter();
+			rows.map(|(reply, _)| String::from_utf8(reply).unwrap())
+				.collect()
+		}
+
 		/// The whole seconds between one poll and the next.
 		fn gaps(&self) -> Vec<u64> {
 			let polls = self.polls.lock().unwrap();
@@ -874,7 +876,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_runs_a_live_command_and_ignores_a_retained_one() {
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 		let rig = LoopRig::spawn();
 		let fake = FakeCameraBuilder::new().build();
 		rig.cam.set_driver_for_test(fake.clone());
@@ -894,6 +895,152 @@ mod tests {
 		rig.publish(topic, "", false).await;
 		assert_eq!(*fake.calls().reboot.lock().unwrap(), 2);
 		assert_eq!(rig.mock.on(topic), [ok.clone(), ok]);
+		rig.stop().await;
+	}
+
+	const LIGHT: &str = "bairelay/cam1/control/floodlight";
+
+	fn light_calls(fake: &FakeCamera) -> Vec<bool> {
+		let calls = fake.calls().set_floodlight_manual.lock().unwrap();
+		calls.iter().map(|(on, _)| *on).collect()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn commands_to_a_sleeping_camera_run_in_order_on_one_wake() {
+		for (off_after_ms, connect_after_ms) in [(0, 500), (3100, 885), (3200, 800)] {
+			let rig = LoopRig::spawn();
+			rig.publish(LIGHT, "on", false).await;
+			tokio::time::sleep(Duration::from_millis(off_after_ms)).await;
+			rig.publish(LIGHT, "off", false).await;
+			assert_eq!(rig.cam.wake_lock().count(), 1);
+
+			tokio::time::sleep(Duration::from_millis(connect_after_ms)).await;
+			let fake = FakeCameraBuilder::new().build();
+			rig.cam.set_driver_for_test(fake.clone());
+			tokio::time::sleep(Duration::from_millis(300)).await;
+			assert_eq!(light_calls(&fake), [true, false], "{off_after_ms} ms");
+			assert_eq!(rig.replies(LIGHT), ["OK", "OK"]);
+			assert_eq!(rig.cam.wake_lock().count(), 0);
+			rig.stop().await;
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn commands_to_an_unreachable_camera_share_one_wait_and_fail() {
+		let rig = LoopRig::spawn();
+		let start = Instant::now();
+		let at = |ms| tokio::time::sleep_until(start + Duration::from_millis(ms));
+		rig.publish(LIGHT, "on", false).await;
+		at(5_000).await;
+		rig.publish(LIGHT, "off", false).await;
+		for (ms, replies, awake) in [
+			(29_900, &[][..], 1),
+			(30_100, &["FAIL"], 1),
+			(34_900, &["FAIL"], 1),
+			(35_100, &["FAIL", "FAIL"], 0),
+		] {
+			at(ms).await;
+			assert_eq!(rig.replies(LIGHT), replies, "after {ms} ms");
+			assert_eq!(rig.cam.wake_lock().count(), awake, "after {ms} ms");
+		}
+
+		let fake = FakeCameraBuilder::new().build();
+		rig.cam.set_driver_for_test(fake.clone());
+		at(60_000).await;
+		assert!(
+			light_calls(&fake).is_empty(),
+			"a failed command must not run"
+		);
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_fails_the_waiting_commands_and_runs_none() {
+		for loop_ends in [false, true] {
+			let rig = LoopRig::spawn();
+			rig.publish(LIGHT, "on", false).await;
+			rig.publish(LIGHT, "off", false).await;
+			let (cam, mock) = (Arc::clone(&rig.cam), rig.mock.clone());
+			let replies = if loop_ends {
+				rig.stop().await;
+				0
+			} else {
+				cam.cancel_token().cancel();
+				2
+			};
+			let fake = FakeCameraBuilder::new().build();
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			let fail = (b"FAIL".to_vec(), false);
+			assert_eq!(mock.on(LIGHT), vec![fail; replies], "{loop_ends}");
+			cam.set_driver_for_test(fake.clone());
+			tokio::time::sleep(Duration::from_secs(60)).await;
+			assert!(light_calls(&fake).is_empty(), "{loop_ends}");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_stops_a_moving_camera() {
+		let rig = LoopRig::spawn();
+		let fake = FakeCameraBuilder::new().build();
+		rig.cam.set_driver_for_test(fake.clone());
+		let ptz = "bairelay/cam1/control/ptz";
+		// 10 s.
+		rig.publish(ptz, "left 320", false).await;
+		rig.publish(ptz, "up", false).await;
+		rig.cam.cancel_token().cancel();
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert_eq!(rig.replies(ptz), ["FAIL", "FAIL"]);
+		rig.stop().await;
+		assert_eq!(
+			*fake.calls().send_ptz.lock().unwrap(),
+			[(Direction::Left, 32.0), (Direction::Stop, 32.0)]
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_command_that_finds_the_queue_full_fails_at_once() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let rig = LoopRig::spawn();
+		// The first one waits for the camera, 32 wait for their turn.
+		for _ in 0..33 {
+			rig.publish(LIGHT, "on", false).await;
+		}
+		assert!(rig.replies(LIGHT).is_empty());
+		rig.publish(LIGHT, "off", false).await;
+		assert_eq!(rig.replies(LIGHT), ["FAIL"]);
+		assert!(logs.text().contains(LIGHT), "{}", logs.text());
+
+		let fake = FakeCameraBuilder::new().build();
+		rig.cam.set_driver_for_test(fake.clone());
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert_eq!(light_calls(&fake), [true; 33]);
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn only_commands_that_change_the_camera_wait_for_the_one_before() {
+		let rig = LoopRig::spawn();
+		let fake = FakeCameraBuilder::new()
+			.with_siren_pending()
+			.with_pirstate(|| Ok(Default::default()))
+			.build();
+		rig.cam.set_driver_for_test(fake.clone());
+		// 60 s: the time of the light command runs out, but the camera is connected.
+		let siren = "bairelay/cam1/control/siren";
+		rig.publish(siren, "on", false).await;
+		rig.publish(siren, "on", false).await;
+		rig.publish(LIGHT, "on", false).await;
+		for (topic, payload) in [
+			("bairelay/cam1/query/pir", ""),
+			("bairelay/cam1/control/wakeup", "1"),
+		] {
+			rig.publish(topic, payload, false).await;
+			assert_eq!(rig.replies(topic), ["OK"], "{topic}");
+		}
+		assert!(light_calls(&fake).is_empty());
+		tokio::time::sleep(Duration::from_secs(60)).await;
+		assert_eq!(rig.replies(siren), ["FAIL", "FAIL"]);
+		assert_eq!(light_calls(&fake), [true]);
 		rig.stop().await;
 	}
 
