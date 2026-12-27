@@ -1512,6 +1512,21 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn endless_request_header_closes_the_connection() {
+		use tokio::io::AsyncWriteExt;
+		let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+		client
+			.write_all(&vec![b'a'; MAX_REQUEST_BYTES + 1])
+			.await
+			.unwrap();
+		// Well below INITIAL_REQUEST_TIMEOUT, which would close the connection too.
+		tokio::time::timeout(std::time::Duration::from_secs(5), task)
+			.await
+			.expect("the connection stays open")
+			.unwrap();
+	}
+
+	#[tokio::test]
 	async fn unsupported_method_gets_501_and_connection_stays_open() {
 		use tokio::io::AsyncWriteExt;
 		let (mut client, cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
@@ -1722,6 +1737,50 @@ mod tests {
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
+	}
+
+	#[tokio::test]
+	async fn digest_login_needs_the_current_fresh_nonce() {
+		let uri = "rtsp://x/cam1/main";
+		for (case, status) in [("current", 200), ("other", 401), ("expired", 401)] {
+			let users = vec![UserCred {
+				name: "alice".into(),
+				password: "pw".into(),
+			}];
+			let (state, mut client) =
+				make_state_with_users(MockProv::with_cameras(&["cam1"]), users);
+			let current = state.current_nonce.lock().await.value.clone();
+			let nonce = match case {
+				"other" => Nonce::random().value,
+				_ => current.clone(),
+			};
+			if case == "expired" {
+				state.current_nonce.lock().await.created -= NONCE_TTL;
+			}
+			let response = crate::rtsp::auth::digest_response(
+				"alice",
+				"test-realm",
+				"pw",
+				"DESCRIBE",
+				uri,
+				&nonce,
+				"00000001",
+				"c",
+				"auth",
+			);
+			let req = format!(
+				"DESCRIBE {uri} RTSP/1.0\r\nCSeq: 4\r\nAuthorization: Digest username=\"alice\", realm=\"test-realm\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\", qop=auth, nc=00000001, cnonce=\"c\"\r\n\r\n"
+			);
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), status, "{case}");
+			if status == 401 {
+				assert!(head.contains("stale=true"), "{case}: {head}");
+				let fresh = state.current_nonce.lock().await.value.clone();
+				assert_ne!(fresh, current, "{case}");
+				assert!(head.contains(&fresh), "{case}: {head}");
+			}
+		}
 	}
 
 	#[tokio::test]
