@@ -64,20 +64,6 @@ fn parses_every_command() {
 		};
 		("control/ptz", payload, cmd)
 	};
-	let preset_id = |payload, preset_id| {
-		let cmd = ControlCommand::PtzPreset {
-			camera: camera(),
-			preset_id,
-		};
-		("control/ptz/preset", payload, cmd)
-	};
-	let preset_name = |name: &'static str| {
-		let cmd = ControlCommand::PtzPresetByName {
-			camera: camera(),
-			name: name.to_string(),
-		};
-		("control/ptz/preset", name, cmd)
-	};
 	let zoom = |payload, level| {
 		let camera = camera();
 		(
@@ -113,10 +99,14 @@ fn parses_every_command() {
 		ptz("down", PtzDirection::Down, 32.0),
 		ptz("left 64", PtzDirection::Left, 64.0),
 		ptz("right 0", PtzDirection::Right, 0.0),
-		preset_id("0", 0),
-		preset_id("255", 255),
-		preset_name("256"),
-		preset_name("Sky"),
+		(
+			"control/ptz/preset",
+			" Front door\n",
+			ControlCommand::PtzPreset {
+				camera: camera(),
+				preset: "Front door".to_string(),
+			},
+		),
 		(
 			"control/ptz/assign",
 			"7 Living Room",

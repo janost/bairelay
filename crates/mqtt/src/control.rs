@@ -58,14 +58,10 @@ pub enum ControlCommand {
 		direction: PtzDirection,
 		amount: f32,
 	},
+	/// `preset` is a name, which HA's `select` sends, or an id as in neolink.
 	PtzPreset {
 		camera: String,
-		preset_id: u8,
-	},
-	/// HA's preset `select` sends the option label, not the id.
-	PtzPresetByName {
-		camera: String,
-		name: String,
+		preset: String,
 	},
 	PtzAssign {
 		camera: String,
@@ -118,7 +114,6 @@ impl ControlCommand {
 			ControlCommand::Reboot { .. } => format!("{prefix}/{cam}/control/reboot"),
 			ControlCommand::Ptz { .. } => format!("{prefix}/{cam}/control/ptz"),
 			ControlCommand::PtzPreset { .. } => format!("{prefix}/{cam}/control/ptz/preset"),
-			ControlCommand::PtzPresetByName { .. } => format!("{prefix}/{cam}/control/ptz/preset"),
 			ControlCommand::PtzAssign { .. } => format!("{prefix}/{cam}/control/ptz/assign"),
 			ControlCommand::Zoom { .. } => format!("{prefix}/{cam}/control/zoom"),
 			ControlCommand::Siren { .. } => format!("{prefix}/{cam}/control/siren"),
@@ -141,7 +136,6 @@ impl ControlCommand {
 			ControlCommand::Reboot { camera, .. } => camera,
 			ControlCommand::Ptz { camera, .. } => camera,
 			ControlCommand::PtzPreset { camera, .. } => camera,
-			ControlCommand::PtzPresetByName { camera, .. } => camera,
 			ControlCommand::PtzAssign { camera, .. } => camera,
 			ControlCommand::Zoom { camera, .. } => camera,
 			ControlCommand::Siren { camera, .. } => camera,
@@ -320,19 +314,11 @@ fn parse_control_ptz_sub(
 	payload: &str,
 ) -> Result<Option<ControlCommand>, BadPayload> {
 	let cmd = match sub {
-		"preset" => {
-			if payload.is_empty() {
-				return Err(BadPayload);
-			}
-			// A number is a preset id (neolink's form). HA's `select` sends the option label.
-			match payload.parse::<u8>() {
-				Ok(preset_id) => ControlCommand::PtzPreset { camera, preset_id },
-				Err(_) => ControlCommand::PtzPresetByName {
-					camera,
-					name: payload.to_string(),
-				},
-			}
-		}
+		"preset" if payload.is_empty() => return Err(BadPayload),
+		"preset" => ControlCommand::PtzPreset {
+			camera,
+			preset: payload.to_string(),
+		},
 		"assign" => {
 			// Payload format: "{id} {name}" (space-separated)
 			let (id, name) = payload.split_once(' ').ok_or(BadPayload)?;

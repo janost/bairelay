@@ -252,7 +252,8 @@ Match neolink's wire behaviour exactly:
 
 - **PTZ.** Send the move command with speed = 32.0 (the CLI's `ptz control <amount> <dir> [speed]` may override it), sleep `amount / speed` seconds (clamped to 0–10 s), then **always** send `Direction::Stop`. Without the stop, the camera keeps moving forever. CLI and MQTT share `crate::ptz::ptz_move`.
 - **Zoom.** MQTT payload and CLI argument are a float (e.g. `1.5`). Both call `zoom_to(crate::ptz::zoom_position(level))`: `level * 1000`, rounded, negative to 0.
-- **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; ignore `"off"`.
+- **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0.
+- **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; `"off"` gets `"OK"` and does not wake the camera.
 - **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token.
 - **Reply convention.** After every control command, publish `"OK"` or `"FAIL"` (non-retained) to the same control topic. Enables HA automations to confirm command success. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.
 - **Retained commands are ignored.** The broker replays a retained message on every subscribe, so a retained `control/reboot` or `control/siren` would fire on every start and reconnect. `mqtt_loop::RetainedFilter` drops every retained control/query publish and warns once per topic and connection; clear it with `mosquitto_pub -r -n -t <topic>`. The broker passes that empty message on as a live one; the filter takes it as the clearing and not as a command.

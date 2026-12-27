@@ -18,6 +18,9 @@ Two-way audio (talk), ported from the neolink talk client:
 - mqtt: a command whose payload cannot be read gets the reply `FAIL` and a warning; it used to vanish
 - mqtt: a broker that refuses the subscriptions is named in the log, with the topics to allow
 - mqtt: a broker that accepts the connection and then drops it is tried after 1, 2, 4 ... 30 s; it used to get an attempt and a warning every second
+- mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to
+- mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
+- mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
 - snapshot, mqtt: `bairelay snapshot` and `query/preview` wait for a battery camera that has just woken up; `query/preview` replies `FAIL` when no picture was published
 - battery, mqtt: `bairelay battery` and `query/battery` wait for a battery camera that has just woken up; a camera without a battery now takes 12 s to fail, and `query/battery` then replies `FAIL`
 - camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
