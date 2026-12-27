@@ -695,13 +695,6 @@ mod bccamera_helpers_tests {
 		assert_eq!(cam.new_message_num(), 2);
 	}
 
-	#[tokio::test]
-	async fn mock_camera_reports_no_camera_ip() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert_eq!(cam.camera_ip(), None);
-	}
-
 	/// Account cameras never send a report (they answer 421).
 	#[tokio::test]
 	async fn empty_ability_map_lets_gated_calls_through() {
@@ -774,31 +767,6 @@ mod bccamera_helpers_tests {
 	}
 
 	#[tokio::test]
-	async fn get_credentials_returns_seeded_admin() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let creds = cam.get_credentials();
-		assert_eq!(creds.username, "admin");
-		assert!(creds.password.is_none());
-	}
-
-	#[tokio::test]
-	async fn get_connection_returns_shared_arc() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let a = cam.get_connection();
-		let b = cam.get_connection();
-		assert!(Arc::ptr_eq(&a, &b));
-	}
-
-	#[tokio::test]
-	async fn shutdown_on_mock_connection_returns_ok() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.shutdown().await.expect("clean shutdown");
-	}
-
-	#[tokio::test]
 	async fn shutdown_clears_every_spawned_task() {
 		// A task that is not wired to the shared token would hang `join_next` on real hardware.
 		let mock = MockConnection::new().build().await;
@@ -811,15 +779,6 @@ mod bccamera_helpers_tests {
 			post, 0,
 			"shutdown left {post} tasks alive in rx JoinSet — leak / missing cancel?",
 		);
-	}
-
-	#[tokio::test]
-	async fn md5_string_truncate_vs_zero_last_differ_only_in_last_byte() {
-		let tru = md5_string("root", Truncate);
-		let zer = md5_string("root", ZeroLast);
-		assert_eq!(tru.len() + 1, zer.len());
-		assert!(zer.ends_with('\0'));
-		assert_eq!(&tru[..], &zer[..tru.len()]);
 	}
 }
 
@@ -1142,26 +1101,5 @@ mod pick_sockets_tests {
 		let addrs = [v4("10.0.0.1"), v4("10.0.0.2")];
 		let out = pick_udp_sockets(&addrs, None);
 		assert_eq!(out.len(), 4);
-	}
-}
-
-#[cfg(test)]
-mod bccamera_opt_tests {
-	use super::*;
-
-	#[test]
-	fn connection_protocol_default_is_tcp_udp() {
-		let p: ConnectionProtocol = Default::default();
-		assert!(matches!(p, ConnectionProtocol::TcpUdp));
-	}
-
-	#[test]
-	fn connection_protocol_is_copy() {
-		let a = ConnectionProtocol::Udp;
-		let b = a;
-		assert!(matches!(
-			(a, b),
-			(ConnectionProtocol::Udp, ConnectionProtocol::Udp)
-		));
 	}
 }

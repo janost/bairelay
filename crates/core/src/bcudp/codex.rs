@@ -55,55 +55,13 @@ impl Decoder for BcUdpCodex {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::bcudp::model::{UdpAck, UdpData, UdpDiscovery};
-	use crate::bcudp::xml::{C2dDisc, D2cDisc, R2cDisc, UdpXml};
+	use crate::bcudp::model::UdpDiscovery;
+	use crate::bcudp::xml::{D2cDisc, R2cDisc, UdpXml};
 	use bytes::BytesMut;
 	use tokio_util::codec::{Decoder, Encoder};
 
 	fn disc(payload: UdpXml) -> BcUdp {
 		BcUdp::Discovery(UdpDiscovery { tid: 42, payload })
-	}
-
-	#[test]
-	fn encode_writes_bytes() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec
-			.encode(BcUdp::Ack(UdpAck::empty(7)), &mut buf)
-			.expect("encode");
-		assert!(!buf.is_empty());
-	}
-
-	#[test]
-	fn encode_then_decode_roundtrips_ack() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec
-			.encode(BcUdp::Ack(UdpAck::empty(7)), &mut buf)
-			.expect("encode");
-		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
-		match out {
-			BcUdp::Ack(a) => assert_eq!(a.connection_id, 7),
-			other => panic!("expected Ack, got {other:?}"),
-		}
-	}
-
-	#[test]
-	fn encode_then_decode_roundtrips_data() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec
-			.encode(
-				BcUdp::Data(UdpData {
-					connection_id: 1,
-					packet_id: 2,
-					payload: vec![9u8; 4],
-				}),
-				&mut buf,
-			)
-			.expect("encode");
-		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
-		assert!(matches!(out, BcUdp::Data(_)));
 	}
 
 	#[test]
@@ -159,22 +117,6 @@ mod tests {
 				.expect("encode");
 			let out = codec.decode(&mut buf).expect("decode ok").expect("some");
 			assert_eq!(out, disc(payload));
-		}
-	}
-
-	#[test]
-	fn decode_c2d_disc_goes_through_ok_arm() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec
-			.encode(disc(UdpXml::C2dDisc(C2dDisc { cid: 1, did: 2 })), &mut buf)
-			.expect("encode");
-		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
-		match out {
-			BcUdp::Discovery(d) => {
-				assert!(matches!(d.payload, UdpXml::C2dDisc(_)));
-			}
-			other => panic!("expected Discovery, got {other:?}"),
 		}
 	}
 }

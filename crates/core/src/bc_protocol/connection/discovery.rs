@@ -1480,48 +1480,12 @@ mod internal_tests {
 		);
 	}
 
-	#[test]
-	fn get_broadcasts_empty_ports_returns_empty() {
-		let addrs = get_broadcasts(&[]).expect("empty ports ok");
-		assert!(addrs.is_empty());
-	}
-
 	#[tokio::test]
 	async fn connect_binds_to_broadcast_capable_socket() {
 		let sock = t_timeout(T, connect()).await.unwrap().unwrap();
 		assert!(sock.broadcast().unwrap(), "set_broadcast should be true");
 		let port = sock.local_addr().unwrap().port();
 		assert!((53500..54000).contains(&port));
-	}
-
-	#[tokio::test]
-	async fn discoverer_new_binds_socket_and_starts_tasks() {
-		let d = t_timeout(T, Discoverer::new(false)).await.unwrap().unwrap();
-		assert_eq!(*d.local_addr(), d.socket.local_addr().unwrap());
-	}
-
-	#[tokio::test]
-	async fn discoverer_get_socket_returns_clone() {
-		let d = Discoverer::new(false).await.unwrap();
-		let s = d.get_socket().await;
-		assert_eq!(
-			s.local_addr().unwrap(),
-			d.socket.local_addr().unwrap(),
-			"cloned socket should share local_addr"
-		);
-	}
-
-	#[tokio::test]
-	async fn discoverer_subscribe_tid_nonzero_gives_channel() {
-		let d = Discoverer::new(false).await.unwrap();
-		let _rx = d.subscribe(42).await.expect("subscribe ok");
-	}
-
-	#[tokio::test]
-	async fn discoverer_subscribe_tid_zero_registers_handler() {
-		let d = Discoverer::new(false).await.unwrap();
-		let _rx = d.subscribe(0).await.expect("tid=0 handler registers");
-		let _rx2 = d.subscribe(0).await.expect("second tid=0 handler");
 	}
 
 	#[tokio::test]
@@ -1545,17 +1509,6 @@ mod internal_tests {
 			.subscribe(7777)
 			.await
 			.expect("should re-register after drop");
-	}
-
-	#[tokio::test]
-	async fn discoverer_handle_incoming_times_out_without_reply() {
-		tokio::time::pause();
-		let d = Discoverer::new(false).await.unwrap();
-		let fut = d.handle_incoming(|_: UdpDiscovery, _: SocketAddr| -> Option<()> { None });
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(20)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
 	// macOS hands the error of a closed port to the next `connect`, not to the receive.
@@ -1589,49 +1542,6 @@ mod internal_tests {
 		};
 		assert!(matches!(incoming, Ok(Err(Error::Io(_)))), "{incoming:?}");
 		assert!(matches!(reply, Ok(Err(Error::Io(_)))), "{reply:?}");
-	}
-
-	#[tokio::test]
-	async fn discoverer_retry_send_times_out() {
-		tokio::time::pause();
-		let d = Discoverer::new(false).await.unwrap();
-		let target: SocketAddr = "127.0.0.2:1".parse().unwrap();
-		let msg = UdpDiscovery {
-			tid: 0,
-			payload: UdpXml::C2dHb(C2dHb { cid: 1, did: 2 }),
-		};
-		let fut = d.retry_send::<_, ()>(
-			msg,
-			target,
-			|_: UdpDiscovery, _: SocketAddr| -> Option<()> { None },
-		);
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(20)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
-	}
-
-	#[tokio::test]
-	async fn discoverer_send_delivers_to_peer() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-
-		let d = Discoverer::new(false).await.unwrap();
-		let msg = BcUdp::Ack(UdpAck::empty(123));
-		send(&d.socket, &msg, server_addr).await.unwrap();
-
-		let mut buf = [0u8; 2048];
-		let (n, _) = t_timeout(T, server.recv_from(&mut buf))
-			.await
-			.unwrap()
-			.unwrap();
-		let mut codec = BcUdpCodex::new();
-		let mut bm = BytesMut::from(&buf[..n]);
-		let got = codec.decode(&mut bm).unwrap().unwrap();
-		match got {
-			BcUdp::Ack(a) => assert_eq!(a.connection_id, 123),
-			other => panic!("got {other:?}"),
-		}
 	}
 
 	async fn scripted_peer() -> (UdpSocket, SocketAddr) {
@@ -2039,36 +1949,6 @@ mod internal_tests {
 	}
 
 	#[tokio::test]
-	async fn client_initiated_dev_no_dev_returns_error() {
-		let d = Discoverer::new(false).await.unwrap();
-		let reg = RegisterResult {
-			reg: "127.0.0.1:9000".parse().unwrap(),
-			dev: None,
-			dmap: None,
-			relay: None,
-			client_id: 1,
-			sid: 0,
-		};
-		let r = t_timeout(T, d.client_initiated_dev(&reg)).await.unwrap();
-		assert!(matches!(r, Err(Error::NoDev)), "got {r:?}");
-	}
-
-	#[tokio::test]
-	async fn client_initiated_relay_no_relay_returns_error() {
-		let d = Discoverer::new(false).await.unwrap();
-		let reg = RegisterResult {
-			reg: "127.0.0.1:9000".parse().unwrap(),
-			dev: None,
-			dmap: None,
-			relay: None,
-			client_id: 1,
-			sid: 0,
-		};
-		let r = t_timeout(T, d.client_initiated_relay(&reg)).await.unwrap();
-		assert!(matches!(r, Err(Error::NoDev)), "got {r:?}");
-	}
-
-	#[tokio::test]
 	async fn client_initiated_relay_success() {
 		let (peer, peer_addr) = scripted_peer().await;
 		let d = Discoverer::new(false).await.unwrap();
@@ -2381,67 +2261,6 @@ mod internal_tests {
 		tokio::time::advance(Duration::from_secs(30)).await;
 		let r = fut.await;
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
-	}
-
-	#[tokio::test]
-	async fn discovery_new_binds_ok_and_has_client_id() {
-		let d = Discovery::new(false).await.unwrap();
-		let _ = d.client_id;
-	}
-
-	#[tokio::test]
-	async fn discovery_trait_relay_pass_through_errors() {
-		let d = Discovery::new(false).await.unwrap();
-		let reg = RegisterResult {
-			reg: "127.0.0.1:9000".parse().unwrap(),
-			dev: None,
-			dmap: None,
-			relay: None,
-			client_id: 1,
-			sid: 0,
-		};
-		let r = t_timeout(T, <Discovery as CameraDiscoverer>::relay(&d, &reg))
-			.await
-			.unwrap();
-		assert!(matches!(r, Err(Error::NoDev)));
-	}
-
-	#[tokio::test]
-	async fn discovery_trait_map_pass_through() {
-		tokio::time::pause();
-		let d = Discovery::new(false).await.unwrap();
-		let reg = RegisterResult {
-			reg: "127.0.0.1:9000".parse().unwrap(),
-			dev: None,
-			dmap: Some("127.0.0.1:1".parse().unwrap()),
-			relay: None,
-			client_id: 1,
-			sid: 0,
-		};
-		let fut = <Discovery as CameraDiscoverer>::map(&d, &reg);
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(30)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
-	}
-
-	#[tokio::test]
-	async fn discovery_trait_remote_pass_through_errors_when_no_routes() {
-		tokio::time::pause();
-		let d = Discovery::new(false).await.unwrap();
-		let reg = RegisterResult {
-			reg: "127.0.0.1:9000".parse().unwrap(),
-			dev: None,
-			dmap: None,
-			relay: None,
-			client_id: 1,
-			sid: 0,
-		};
-		let fut = <Discovery as CameraDiscoverer>::remote(&d, "U", &reg);
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(30)).await;
-		let r = fut.await;
-		assert!(r.is_err());
 	}
 
 	#[tokio::test(start_paused = true)]

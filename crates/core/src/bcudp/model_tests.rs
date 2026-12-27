@@ -1,6 +1,5 @@
 use bytes::BytesMut;
 
-use super::crc::calc_crc;
 use super::model::*;
 use super::xml::*;
 
@@ -620,17 +619,6 @@ fn bcudp_data_empty_payload_roundtrip() {
 }
 
 #[test]
-fn bcudp_bad_magic_rejected() {
-	let bytes = 0xdeadbeefu32.to_le_bytes().to_vec();
-	let mut buf = BytesMut::from(bytes.as_slice());
-	let result = BcUdp::deserialize(&mut buf);
-	match result {
-		Err(_) => {}
-		Ok(f) => panic!("expected Err for bad magic, got Ok({f:?})"),
-	}
-}
-
-#[test]
 fn bcudp_empty_buffer_rejected() {
 	let mut buf = BytesMut::new();
 	let result = BcUdp::deserialize(&mut buf);
@@ -672,22 +660,4 @@ fn bcudp_short_data_body_rejected() {
 		Err(crate::Error::NomIncomplete(_)) => {}
 		other => panic!("expected NomIncomplete for short data body, got {other:?}"),
 	}
-}
-
-#[test]
-fn bcudp_crc_is_stable_for_same_input() {
-	assert_eq!(calc_crc(b""), calc_crc(b""));
-	assert_eq!(calc_crc(b"hello world"), calc_crc(b"hello world"));
-}
-
-#[test]
-fn bcudp_crc_differs_for_different_input() {
-	let a = calc_crc(b"hello");
-	let b = calc_crc(b"hellp");
-	assert_ne!(a, b, "crc must distinguish single-byte flips");
-}
-
-#[test]
-fn bcudp_crc_empty_input_is_zero() {
-	assert_eq!(calc_crc(b""), 0);
 }

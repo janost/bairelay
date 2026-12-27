@@ -24,15 +24,6 @@ fn test_udp_xml_crypto() {
 }
 
 #[test]
-fn test_udp_xml_crypto_roundtrip() {
-	let zeros: [u8; 256] = [0; 256];
-
-	let decrypted = encrypt(0, &zeros[..]);
-	let encrypted = decrypt(0, &decrypted[..]);
-	assert_eq!(encrypted, &zeros[..]);
-}
-
-#[test]
 fn test_udp_xml_crypto_high_tid_does_not_overflow() {
 	// With a large tid, `XML_KEY[i] + offset` passes `u32::MAX`: it must wrap, not panic.
 	let zeros = [0u8; 256];

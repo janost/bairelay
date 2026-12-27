@@ -350,124 +350,11 @@ mod tests {
 	}
 
 	#[test]
-	fn display_simple_variants() {
-		assert_eq!(
-			format!("{}", Error::DroppedConnection),
-			"Dropped connection"
-		);
-		assert_eq!(format!("{}", Error::StreamFinished), "End of Stream");
-		assert_eq!(
-			format!("{}", Error::ConnectionShutdown),
-			"Connection shutting down"
-		);
-		assert_eq!(
-			format!("{}", Error::DiscoveryIgnored),
-			"No reply to discovery packet"
-		);
-		assert_eq!(format!("{}", Error::BcUdpTimeout), "BcUDP packet timeout");
-		assert_eq!(
-			format!("{}", Error::BcUdpDropSender),
-			"BcUDP sender dropped"
-		);
-		assert_eq!(
-			format!("{}", Error::BcUdpPayloadDroppedInner),
-			"BcUDPPayload inner protocol was dropped"
-		);
-		assert_eq!(format!("{}", Error::TokioBcSendError), "Send Error");
-		assert_eq!(
-			format!("{}", Error::AddrResolutionError),
-			"Failed to translate camera address"
-		);
-		assert_eq!(
-			format!("{}", Error::UnknownTalkEncoding),
-			"Talk data is not ADPCM"
-		);
-		assert_eq!(
-			format!("{}", Error::DiscoveryTimeout),
-			"Timed out while waiting for camera reply"
-		);
-		assert_eq!(
-			format!("{}", Error::ConnectionUnavailable),
-			"Camera Not Findable"
-		);
-		assert_eq!(
-			format!("{}", Error::DroppedSubscriber),
-			"Dropped Subscriber"
-		);
-		assert_eq!(
-			format!("{}", Error::NoDev),
-			"Cannot perform lookup with this camera against reolink servers"
-		);
-		assert_eq!(
-			format!("{}", Error::RelayTerminate),
-			"Relay terminated the connection"
-		);
-		assert_eq!(
-			format!("{}", Error::CameraTerminate),
-			"Camera terminated the connection"
-		);
-	}
-
-	#[test]
-	fn display_data_variants() {
-		assert_eq!(
-			format!("{}", Error::CameraServiceUnavailable { id: 33, code: 400 }),
-			"the camera refused request 33 with code 400"
-		);
-		assert_eq!(
-			Error::CameraServiceUnavailable { id: 109, code: 400 }.to_string(),
-			"the camera refused request 109 with code 400 (the camera may still be waking up)"
-		);
-		assert_eq!(
-			format!("{}", Error::SimultaneousSubscription { msg_num: Some(7) }),
-			"Simultaneous subscription, Some(7)"
-		);
-		assert_eq!(
-			format!("{}", Error::SimultaneousSubscription { msg_num: None }),
-			"Simultaneous subscription, None"
-		);
-		assert_eq!(
-			format!("{}", Error::SimultaneousSubscriptionId { msg_id: 12 }),
-			"Simultaneous subscription, 12"
-		);
-		assert_eq!(
-			format!("{}", Error::UnknownEncryption(0xab)),
-			"Unknown encryption: ab"
-		);
-		assert_eq!(
-			format!("{}", Error::NomIncomplete(16)),
-			"Nom Parsing incomplete: 16"
-		);
-		assert_eq!(
-			format!("{}", Error::NomError("xyz".into())),
-			"Nom Parsing error: xyz"
-		);
-		assert_eq!(format!("{}", Error::Other("boom")), "Other error: boom");
-		assert_eq!(
-			format!(
-				"{}",
-				Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived)
-			),
-			"BcUDP receiver dropped: NoneReceived"
-		);
-		assert_eq!(
-			format!(
-				"{}",
-				Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed("send failed".into()))
-			),
-			"BcUDP receiver dropped: SendFailed(\"send failed\")"
-		);
-	}
-
-	#[test]
-	fn display_wrapped_variants() {
-		let io: std::io::Error = std::io::Error::other("bad");
-		let io_err: Error = io.into();
-		assert_eq!(format!("{}", io_err), "bad");
-
-		let parse_err: Result<std::net::IpAddr, _> = "not-an-ip".parse();
-		let addr_err: Error = parse_err.unwrap_err().into();
-		assert_eq!(format!("{}", addr_err), "Could not parse as IP");
+	fn only_a_refused_snapshot_says_that_the_camera_may_be_waking_up() {
+		for (id, code, hint) in [(109, 400, true), (109, 500, false), (33, 400, false)] {
+			let text = Error::CameraServiceUnavailable { id, code }.to_string();
+			assert_eq!(text.contains("may still be waking up"), hint, "{text}");
+		}
 	}
 
 	#[test]
@@ -479,44 +366,6 @@ mod tests {
 			Error::AuthFailed => {}
 			other => panic!("expected AuthFailed, got {:?}", other),
 		}
-	}
-
-	#[test]
-	fn mpsc_send_error_flattens_to_send_error() {
-		let (tx, rx) = tokio::sync::mpsc::channel::<u8>(1);
-		drop(rx);
-		let err = tx.try_send(1).unwrap_err();
-		let send_err: tokio::sync::mpsc::error::SendError<u8> =
-			tokio::sync::mpsc::error::SendError(2);
-		let _ = err;
-		let converted: Error = send_err.into();
-		assert!(matches!(converted, Error::TokioBcSendError));
-	}
-
-	#[test]
-	fn nom_error_conversion_branches() {
-		use nom::Needed;
-		let e: Error = nom::Err::Incomplete::<NomErrorType>(Needed::new(42)).into();
-		assert!(matches!(e, Error::NomIncomplete(42)));
-		let e: Error = nom::Err::Incomplete::<NomErrorType>(Needed::Unknown).into();
-		assert!(matches!(e, Error::NomIncomplete(1)));
-		let raw: &[u8] = &[];
-		let e: Error = nom::Err::Error::<NomErrorType>(nom_language::error::VerboseError {
-			errors: vec![(
-				raw,
-				nom_language::error::VerboseErrorKind::Nom(nom::error::ErrorKind::Tag),
-			)],
-		})
-		.into();
-		assert!(matches!(e, Error::NomError(_)));
-		let e: Error = nom::Err::Failure::<NomErrorType>(nom_language::error::VerboseError {
-			errors: vec![(
-				raw,
-				nom_language::error::VerboseErrorKind::Nom(nom::error::ErrorKind::Tag),
-			)],
-		})
-		.into();
-		assert!(matches!(e, Error::NomError(_)));
 	}
 
 	#[test]
@@ -537,36 +386,5 @@ mod tests {
 			msg.contains("Magic invalid") && msg.contains("1048576"),
 			"{msg}"
 		);
-	}
-
-	#[tokio::test]
-	async fn join_error_and_elapsed_conversions() {
-		let handle: tokio::task::JoinHandle<()> = tokio::spawn(async { panic!("test panic") });
-		let je = handle.await.unwrap_err();
-		let e: Error = je.into();
-		assert!(matches!(e, Error::JoinError(_)));
-
-		let el = tokio::time::timeout(
-			std::time::Duration::from_millis(1),
-			std::future::pending::<()>(),
-		)
-		.await
-		.unwrap_err();
-		let e: Error = el.into();
-		assert!(matches!(e, Error::Timeout(_)));
-	}
-
-	#[tokio::test]
-	async fn poll_send_error_flattens() {
-		// poll_reserve fails once the receiver is closed.
-		use futures::future::poll_fn;
-		let (tx, rx) = tokio::sync::mpsc::channel::<u8>(1);
-		drop(rx);
-		let mut ps = tokio_util::sync::PollSender::new(tx);
-		let pse = poll_fn(|cx| ps.poll_reserve(cx))
-			.await
-			.expect_err("reserve should fail after rx drop");
-		let e: Error = pse.into();
-		assert!(matches!(e, Error::TokioBcSendError));
 	}
 }

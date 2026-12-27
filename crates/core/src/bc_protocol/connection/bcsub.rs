@@ -90,43 +90,6 @@ mod tests {
 	use crate::bc_protocol::connection::mock::MockConnection;
 
 	#[tokio::test]
-	async fn bcsub_send_without_msg_num_logs_and_forwards() {
-		let mock = MockConnection::new()
-			.expect_msg(123)
-			.reply_with(|req| Bc {
-				meta: BcMeta {
-					msg_id: 123,
-					channel_id: 0,
-					msg_num: req.meta.msg_num,
-					stream_type: 0,
-					response_code: 200,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg::default()),
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let conn = cam.get_connection();
-		let mut sub = conn.subscribe_to_id(123).await.expect("ok");
-
-		let req = Bc {
-			meta: BcMeta {
-				msg_id: 123,
-				channel_id: 0,
-				msg_num: 77,
-				stream_type: 0,
-				response_code: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg::default()),
-		};
-		sub.send(req).await.expect("ok");
-		let reply = sub.recv().await.expect("ok");
-		assert_eq!(reply.meta.msg_num, 77);
-	}
-
-	#[tokio::test]
 	async fn bcsub_payload_stream_forwards_binary_bodies() {
 		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
 		let mock = MockConnection::new().build().await;

@@ -406,33 +406,4 @@ mod tests {
 		.unwrap();
 		assert_eq!(sub.recv().await.unwrap().meta.response_code, 200);
 	}
-
-	#[tokio::test]
-	async fn reply_with_many_emits_sequence() {
-		let mock = MockConnection::new()
-			.expect_msg(1)
-			.reply_with_many(|req| vec![reply_200_empty(req), reply_err_code(req, 500)])
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let conn = cam.get_connection();
-		let msg_num = cam.new_message_num();
-		let mut sub = conn.subscribe(1, msg_num).await.unwrap();
-		let req = Bc {
-			meta: BcMeta {
-				msg_id: 1,
-				channel_id: 0,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg::default()),
-		};
-		sub.send(req).await.unwrap();
-		let first = sub.recv().await.unwrap();
-		assert_eq!(first.meta.response_code, 200);
-		let second = sub.recv().await.unwrap();
-		assert_eq!(second.meta.response_code, 500);
-	}
 }

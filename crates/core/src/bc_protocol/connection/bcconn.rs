@@ -421,6 +421,9 @@ mod tests {
 				.await
 				.expect("subscriber must not hang on EOF");
 			assert!(matches!(got, Err(Error::DroppedConnection)), "{got:?}");
+			// The keepalive takes this error for a dead link.
+			let late = lost.subscribe(6, 1).await.err();
+			assert!(matches!(late, Some(Error::TokioBcSendError)), "{late:?}");
 
 			// `select!` picks at random between our cancel and the end of the poller.
 			for _ in 0..20 {

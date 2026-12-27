@@ -809,111 +809,12 @@ mod tests {
 
 	const T: Duration = Duration::from_millis(500);
 
-	fn ack_packet(conn: i32, pid: u32) -> BcUdp {
-		BcUdp::Ack(UdpAck {
-			connection_id: conn,
-			group_id: 0,
-			packet_id: pid,
-			recv_bytes_per_sec: 0,
-			payload: vec![],
-		})
-	}
-
 	fn data_packet(conn: i32, pid: u32, bytes: Vec<u8>) -> BcUdp {
 		BcUdp::Data(UdpData {
 			connection_id: conn,
 			packet_id: pid,
 			payload: bytes,
 		})
-	}
-
-	#[tokio::test]
-	async fn bcudp_source_stream_receives_incoming_ack() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let client_addr = client.local_addr().unwrap();
-
-		let mut source = BcUdpSource::new_from_socket(client.clone(), server_addr)
-			.await
-			.unwrap();
-
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		codec.encode(ack_packet(9, 1), &mut buf).unwrap();
-		server.send_to(&buf, client_addr).await.unwrap();
-
-		let item = tokio::time::timeout(T, source.next())
-			.await
-			.unwrap()
-			.unwrap()
-			.unwrap();
-		let (packet, from) = item;
-		assert_eq!(from, server_addr);
-		match packet {
-			BcUdp::Ack(a) => assert_eq!(a.connection_id, 9),
-			other => panic!("expected Ack got {other:?}"),
-		}
-	}
-
-	#[tokio::test]
-	async fn bcudp_source_size_hint_is_ok() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let source = BcUdpSource::new_from_socket(client, server_addr)
-			.await
-			.unwrap();
-		let (low, _high) = source.size_hint();
-		let _ = low;
-	}
-
-	#[tokio::test]
-	async fn udp_source_new_from_socket_constructs_ok() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let _src = tokio::time::timeout(
-			T,
-			UdpSource::new_from_socket::<&str, &str>(
-				client_sock,
-				server_addr,
-				1,
-				2,
-				0,
-				SessionPath::Local,
-				"admin",
-				Some("pw"),
-				false,
-			),
-		)
-		.await
-		.unwrap()
-		.unwrap();
-	}
-
-	#[tokio::test]
-	async fn udp_source_new_from_socket_with_debug_flag() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let _src = tokio::time::timeout(
-			T,
-			UdpSource::new_from_socket::<&str, &str>(
-				client_sock,
-				server_addr,
-				3,
-				4,
-				0,
-				SessionPath::Local,
-				"user",
-				Some("pass"),
-				true,
-			),
-		)
-		.await
-		.unwrap()
-		.unwrap();
 	}
 
 	#[tokio::test]

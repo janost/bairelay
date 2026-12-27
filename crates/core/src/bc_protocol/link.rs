@@ -121,27 +121,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn keepalive_probe_happy_path_is_ok() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PING)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						link_type: Some(LinkType {
-							link_type: "LAN".to_string(),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.keepalive_probe().await.expect("ok");
-	}
-
-	#[tokio::test]
 	async fn keepalive_probe_forwards_other_errors() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PING)

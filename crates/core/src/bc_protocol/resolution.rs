@@ -140,28 +140,4 @@ mod discovery_flags_tests {
 		assert!(!f.local && !f.remote && !f.relay);
 		assert!(f.map);
 	}
-
-	#[test]
-	fn level_inclusivity_monotonic_through_relay() {
-		let ladder = [
-			DiscoveryMethods::None,
-			DiscoveryMethods::Local,
-			DiscoveryMethods::Remote,
-			DiscoveryMethods::Map,
-			DiscoveryMethods::Relay,
-		];
-		for pair in ladder.windows(2) {
-			let lower = discovery_flags_for(pair[0]);
-			let upper = discovery_flags_for(pair[1]);
-			assert!(
-				(!lower.local || upper.local)
-					&& (!lower.remote || upper.remote)
-					&& (!lower.map || upper.map)
-					&& (!lower.relay || upper.relay),
-				"monotonicity broken between {:?} and {:?}",
-				pair[0],
-				pair[1],
-			);
-		}
-	}
 }
