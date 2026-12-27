@@ -130,7 +130,7 @@ impl<T> MutexPoisonRecover<T> for Mutex<T> {
 /// `Bridging`: no video from the camera for longer than `gap_threshold`. The reader then replays
 /// the last keyframe and drops live audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GapState {
+enum GapState {
 	Live,
 	Bridging,
 }
@@ -147,7 +147,6 @@ pub struct StreamSource {
 	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's
 	// `stop_video`. `Drop` only cancels.
 	task: Mutex<Option<JoinHandle<()>>>,
-	gap_state: Arc<Mutex<GapState>>,
 }
 
 /// State that a [`StreamSource`] shares with its reader. `last_live_frame_at` starts at now, so a
@@ -193,7 +192,6 @@ impl StreamSourceParts {
 			audio_deadline: std::sync::OnceLock::new(),
 			cancel: self.cancel,
 			task: Mutex::new(Some(task)),
-			gap_state: self.gap_state,
 		})
 	}
 }
@@ -472,10 +470,6 @@ impl StreamSource {
 
 	pub fn last_frame(&self) -> Arc<LastFrameBuffer> {
 		Arc::clone(&self.last_frame)
-	}
-
-	pub fn gap_state(&self) -> GapState {
-		*lock_recover(&self.gap_state)
 	}
 
 	/// The reader still sends `stop_video` before it exits.
@@ -1873,18 +1867,14 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn the_reader_fills_a_gap_unless_that_is_off() {
-		for (threshold, state) in [
-			(Duration::from_secs(1), GapState::Bridging),
-			(Duration::MAX, GapState::Live),
-		] {
+		for (threshold, filled) in [(Duration::from_secs(1), true), (Duration::MAX, false)] {
 			let (src, packets) = StreamSource::start_fed_for_test(threshold);
 			let mut rx = src.subscribe();
 			packets.send(h264_iframe(1_000_000)).unwrap();
 			assert_eq!(must_recv_video(&mut rx).await, 90_000);
 			tokio::time::sleep(Duration::from_secs(3)).await;
-			assert_eq!(src.gap_state(), state);
 			let replay = rx.try_recv();
-			assert_eq!(replay.is_ok(), state == GapState::Bridging, "{replay:?}");
+			assert_eq!(replay.is_ok(), filled, "{replay:?}");
 		}
 	}
 
@@ -1993,19 +1983,22 @@ mod tests {
 			let replays = send(h264_pframe(camera_us - 40_000)).await;
 			assert!(replays.iter().all(|(key, _)| *key), "{replays:?}");
 			let last_replay = replays.last().unwrap().1;
-			assert_eq!(src.gap_state(), GapState::Bridging);
+			assert_eq!(
+				send(adpcm_packet()).await,
+				[],
+				"sound over a frozen picture"
+			);
 
 			let [(true, resumed)] = send(h264_iframe(camera_us)).await[..] else {
 				panic!("expected one keyframe");
 			};
-			assert_eq!(src.gap_state(), GapState::Live);
 			assert!(resumed > last_replay, "{last_replay} -> {resumed}");
 			let shift = resumed - camera_us / 100 * 9;
 			assert_eq!(shift > 0, backlog, "{shift}");
 			let next = send(h264_pframe(camera_us + 40_000)).await;
 			assert_eq!(next, [(false, resumed + 3_600)]);
 			let audio = send(adpcm_packet()).await;
-			assert_eq!(audio, [(false, 16 + hole + shift * 8 / 90)]);
+			assert_eq!(audio, [(false, 2 * 16 + hole + shift * 8 / 90)]);
 		}
 	}
 
