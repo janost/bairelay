@@ -236,6 +236,10 @@ Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `
 Floodlight and PIR default to **disabled**:
 
 ```toml
+[[cameras]]
+name = "driveway"
+
+[cameras.mqtt]
 enable_floodlight = false
 enable_pir = false
 ```

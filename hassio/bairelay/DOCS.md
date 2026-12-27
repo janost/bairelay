@@ -47,7 +47,7 @@ The full, editable configuration lives at `/config/bairelay/config.toml`. On the
 
 ## Worked example
 
-To enable the wake server and turn on the floodlight on a camera called `Hallway` (already configured in the form), add this to `/config/bairelay/config.toml`:
+To enable the wake server and add the floodlight entity for a camera called `Hallway` (already configured in the form), add this to `/config/bairelay/config.toml`:
 
 ```toml
 [wake_server]
@@ -55,6 +55,8 @@ enable = true
 
 [[cameras]]
 name = "Hallway"            # must match the form's `name` exactly
+
+[cameras.mqtt]
 enable_floodlight = true
 ```
 

@@ -27,6 +27,7 @@ Two-way audio (talk), ported from the neolink talk client:
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
 - mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
+- docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
 - set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
 
 - talk: `talk` one-shot and `control/talk` topic

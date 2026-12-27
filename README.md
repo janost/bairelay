@@ -154,6 +154,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
    ```toml
    [mqtt]
+   broker_addr = "192.168.1.10"
    topic_prefix = "neolink"
    ```
 
@@ -165,6 +166,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
    ```toml
    [[cameras]]
+   name = "driveway"
    idle_disconnect = true                   # default for detected battery cams
    idle_disconnect_timeout_secs = 45        # grace before sleep (default 45 s)
    ```
@@ -178,6 +180,9 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 6. **MQTT discovery is now top-level.** Neolink puts `[cameras.mqtt.discovery]` per camera; bairelay puts `[mqtt.discovery]` at the top level and emits per-camera discovery payloads automatically:
 
    ```toml
+   [mqtt]
+   broker_addr = "192.168.1.10"
+
    [mqtt.discovery]
    topic = "homeassistant"
    features = ["floodlight", "camera", "motion", "led", "ir", "reboot", "pt", "battery", "siren", "ai", "doorbell"]
@@ -190,6 +195,9 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
    The `TalkConfig` comes from an optional `[cameras.talk_config]` table, else the camera's `TalkAbility` reply (5 s timeout), else the Reolink ADPCM defaults. **A battery doorbell needs a `[cameras.talk_config]` table, even an empty one:** it neither answers `TalkAbility` nor advertises the `two_way_audio` ability, and without the table that ability check refuses talk. With the table, bairelay skips the query and the check. `check-config` validates the table (`audio_type = "adpcm"`, `sample_rate > 0`, `length_per_encoder >= 120` with `length_per_encoder / 2` a multiple of 4):
 
    ```toml
+   [[cameras]]
+   name = "doorbell"
+
    [cameras.talk_config]   # every field optional; these are the defaults
    duplex = "FDX"
    audio_stream_mode = "followVideoStream"
@@ -404,7 +412,7 @@ bairelay presets driveway                        # shorthand for `ptz preset`
 
 # Manage camera user accounts:
 bairelay users driveway                          # list (default action)
-bairelay users driveway add operator             # prompted for password on TTY
+bairelay users driveway add operator user        # prompted for password on TTY
 bairelay users driveway delete operator
 
 # Sync the camera clock to host (carries local TZ offset):
@@ -464,7 +472,7 @@ Battery cameras report motion to `pushx.reolink.com:443` over TLS. The TLS leaf 
 ```toml
 [push_listener]
 enable = true
-bind_port = 443                       # rebind if 443 is taken
+push_listener_port = 443              # rebind if 443 is taken
 motion_wake_hold_secs = 30
 ```
 

@@ -25,6 +25,7 @@ exclude = [
 	"/rustfmt.toml",
 	"/scripts/",
 	"/tarpaulin.toml",
+	"/tests/docs_match_the_code.rs",
 	"/tests/fixtures/",
 	"/tests/ha-token",
 	"/tests/logs/",
