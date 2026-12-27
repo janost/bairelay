@@ -225,30 +225,32 @@ mod tests {
 			}
 			for payload in payloads {
 				let cmd = crate::parse_control_message("bairelay", topic, payload.as_bytes());
-				sent.push(format!("{config}: {:?}", cmd.unwrap().unwrap()));
+				let (camera, cmd) = cmd.unwrap().unwrap();
+				assert_eq!(camera, "cam1");
+				sent.push(format!("{config}: {cmd:?}"));
 			}
 		}
 		assert_eq!(
 			sent,
 			[
-				r#"light/floodlight: Floodlight { camera: "cam1", state: true }"#,
-				r#"light/floodlight: Floodlight { camera: "cam1", state: false }"#,
-				r#"switch/floodlight_tasks: FloodlightTasks { camera: "cam1", state: true }"#,
-				r#"switch/floodlight_tasks: FloodlightTasks { camera: "cam1", state: false }"#,
-				r#"switch/led: Led { camera: "cam1", state: true }"#,
-				r#"switch/led: Led { camera: "cam1", state: false }"#,
-				r#"select/ir: Ir { camera: "cam1", mode: On }"#,
-				r#"select/ir: Ir { camera: "cam1", mode: Off }"#,
-				r#"select/ir: Ir { camera: "cam1", mode: Auto }"#,
-				r#"button/reboot: Reboot { camera: "cam1" }"#,
-				r#"button/pan_left: Ptz { camera: "cam1", direction: Left, amount: 32.0 }"#,
-				r#"button/pan_right: Ptz { camera: "cam1", direction: Right, amount: 32.0 }"#,
-				r#"button/pan_up: Ptz { camera: "cam1", direction: Up, amount: 32.0 }"#,
-				r#"button/pan_down: Ptz { camera: "cam1", direction: Down, amount: 32.0 }"#,
-				r#"select/preset: PtzPreset { camera: "cam1", preset: "Home" }"#,
-				r#"button/siren: Siren { camera: "cam1", state: true }"#,
-				r#"switch/pir: Pir { camera: "cam1", state: true }"#,
-				r#"switch/pir: Pir { camera: "cam1", state: false }"#,
+				r#"light/floodlight: Floodlight { state: true }"#,
+				r#"light/floodlight: Floodlight { state: false }"#,
+				r#"switch/floodlight_tasks: FloodlightTasks { state: true }"#,
+				r#"switch/floodlight_tasks: FloodlightTasks { state: false }"#,
+				r#"switch/led: Led { state: true }"#,
+				r#"switch/led: Led { state: false }"#,
+				r#"select/ir: Ir { mode: On }"#,
+				r#"select/ir: Ir { mode: Off }"#,
+				r#"select/ir: Ir { mode: Auto }"#,
+				r#"button/reboot: Reboot"#,
+				r#"button/pan_left: Ptz { direction: Left, amount: 32.0 }"#,
+				r#"button/pan_right: Ptz { direction: Right, amount: 32.0 }"#,
+				r#"button/pan_up: Ptz { direction: Up, amount: 32.0 }"#,
+				r#"button/pan_down: Ptz { direction: Down, amount: 32.0 }"#,
+				r#"select/preset: PtzPreset { preset: "Home" }"#,
+				r#"button/siren: Siren { state: true }"#,
+				r#"switch/pir: Pir { state: true }"#,
+				r#"switch/pir: Pir { state: false }"#,
 			]
 		);
 	}

@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use bairelay::camera::CameraHandle;
 use bairelay::config::test_helpers::minimal_camera_config;
-use bairelay::mqtt_dispatch::dispatch_control;
+use bairelay::mqtt_dispatch::{Request, dispatch_control};
 use bairelay_mqtt::control::parse_control_message;
 
 const PREFIX: &str = "bairelay";
@@ -50,10 +50,16 @@ async fn dispatch_multiple_commands_to_disconnected() {
 
 	cancel.cancel();
 	for (topic, payload) in &topics_and_payloads {
-		let cmd = parse_control_message(PREFIX, topic, payload)
+		let (camera, cmd) = parse_control_message(PREFIX, topic, payload)
 			.unwrap()
 			.unwrap_or_else(|| panic!("valid control message for {topic}"));
-		dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
+		let request = Request {
+			camera: camera.to_string(),
+			topic: topic.to_string(),
+			cmd,
+			arrived: Instant::now(),
+		};
+		dispatch_control(request, &cameras, &mqtt, PREFIX).await;
 	}
 
 	assert!(

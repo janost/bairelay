@@ -7,82 +7,40 @@ use bairelay_mqtt::topics::subscribe_topics;
 
 #[test]
 fn parses_every_command() {
-	let camera = || "cam1".to_string();
 	let on_off = |payload: &'static str, state| {
 		[
 			(
 				"control/floodlight",
 				payload,
-				ControlCommand::Floodlight {
-					camera: camera(),
-					state,
-				},
+				ControlCommand::Floodlight { state },
 			),
 			(
 				"control/floodlight_tasks",
 				payload,
-				ControlCommand::FloodlightTasks {
-					camera: camera(),
-					state,
-				},
+				ControlCommand::FloodlightTasks { state },
 			),
-			(
-				"control/led",
-				payload,
-				ControlCommand::Led {
-					camera: camera(),
-					state,
-				},
-			),
-			(
-				"control/pir",
-				payload,
-				ControlCommand::Pir {
-					camera: camera(),
-					state,
-				},
-			),
-			(
-				"control/siren",
-				payload,
-				ControlCommand::Siren {
-					camera: camera(),
-					state,
-				},
-			),
+			("control/led", payload, ControlCommand::Led { state }),
+			("control/pir", payload, ControlCommand::Pir { state }),
+			("control/siren", payload, ControlCommand::Siren { state }),
 		]
 	};
-	let ir = |payload, mode| {
-		let camera = camera();
-		("control/ir", payload, ControlCommand::Ir { camera, mode })
-	};
+	let ir = |payload, mode| ("control/ir", payload, ControlCommand::Ir { mode });
 	let ptz = |payload, direction, amount| {
-		let cmd = ControlCommand::Ptz {
-			camera: camera(),
-			direction,
-			amount,
-		};
-		("control/ptz", payload, cmd)
-	};
-	let zoom = |payload, level| {
-		let camera = camera();
 		(
-			"control/zoom",
+			"control/ptz",
 			payload,
-			ControlCommand::Zoom { camera, level },
+			ControlCommand::Ptz { direction, amount },
 		)
 	};
+	let zoom = |payload, level| ("control/zoom", payload, ControlCommand::Zoom { level });
 	let wakeup = |payload, minutes| {
-		let cmd = ControlCommand::Wakeup {
-			camera: camera(),
-			minutes,
-		};
-		("control/wakeup", payload, cmd)
+		(
+			"control/wakeup",
+			payload,
+			ControlCommand::Wakeup { minutes },
+		)
 	};
-	let reboot = |payload| {
-		let camera = camera();
-		("control/reboot", payload, ControlCommand::Reboot { camera })
-	};
+	let reboot = |payload| ("control/reboot", payload, ControlCommand::Reboot);
 
 	let mut rows: Vec<(&str, &str, ControlCommand)> = Vec::new();
 	for payload in ["on", "true", "1", "ON", " on\n"] {
@@ -103,7 +61,6 @@ fn parses_every_command() {
 			"control/ptz/preset",
 			" Front door\n",
 			ControlCommand::PtzPreset {
-				camera: camera(),
 				preset: "Front door".to_string(),
 			},
 		),
@@ -111,7 +68,6 @@ fn parses_every_command() {
 			"control/ptz/assign",
 			"7 Living Room",
 			ControlCommand::PtzAssign {
-				camera: camera(),
 				preset_id: 7,
 				name: "Living Room".to_string(),
 			},
@@ -128,30 +84,13 @@ fn parses_every_command() {
 			"control/talk",
 			" /srv/chime.wav\n",
 			ControlCommand::Talk {
-				camera: camera(),
 				path: "/srv/chime.wav".to_string(),
 			},
 		),
-		(
-			"query/battery",
-			"",
-			ControlCommand::QueryBattery { camera: camera() },
-		),
-		(
-			"query/preview",
-			"",
-			ControlCommand::QueryPreview { camera: camera() },
-		),
-		(
-			"query/pir",
-			"",
-			ControlCommand::QueryPir { camera: camera() },
-		),
-		(
-			"query/ptz/preset",
-			"",
-			ControlCommand::QueryPtzPreset { camera: camera() },
-		),
+		("query/battery", "", ControlCommand::QueryBattery),
+		("query/preview", "", ControlCommand::QueryPreview),
+		("query/pir", "", ControlCommand::QueryPir),
+		("query/ptz/preset", "", ControlCommand::QueryPtzPreset),
 	]);
 
 	for prefix in ["bairelay", "neolink"] {
@@ -159,9 +98,8 @@ fn parses_every_command() {
 		for (leaf, payload, want) in &rows {
 			let topic = format!("{prefix}/cam1/{leaf}");
 			let cmd = parse_control_message(prefix, &topic, payload.as_bytes());
-			assert_eq!(cmd, Ok(Some(want.clone())), "{topic} {payload:?}");
-			assert_eq!(want.camera_name(), "cam1");
-			assert_eq!(want.control_topic(prefix), topic);
+			let want = ("cam1", want.clone());
+			assert_eq!(cmd, Ok(Some(want)), "{topic} {payload:?}");
 			tested.insert(topic);
 		}
 		assert_eq!(tested, HashSet::from_iter(subscribe_topics(prefix, "cam1")));

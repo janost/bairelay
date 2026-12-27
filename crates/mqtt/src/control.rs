@@ -31,135 +31,64 @@ impl IrMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ControlCommand {
 	Floodlight {
-		camera: String,
 		state: bool,
 	},
 	FloodlightTasks {
-		camera: String,
 		state: bool,
 	},
 	Led {
-		camera: String,
 		state: bool,
 	},
 	Ir {
-		camera: String,
 		mode: IrMode,
 	},
 	Pir {
-		camera: String,
 		state: bool,
 	},
-	Reboot {
-		camera: String,
-	},
+	Reboot,
 	Ptz {
-		camera: String,
 		direction: PtzDirection,
 		amount: f32,
 	},
 	/// `preset` is a name, which HA's `select` sends, or an id as in neolink.
 	PtzPreset {
-		camera: String,
 		preset: String,
 	},
 	PtzAssign {
-		camera: String,
 		preset_id: u8,
 		name: String,
 	},
 	Zoom {
-		camera: String,
 		level: f32,
 	},
 	Siren {
-		camera: String,
 		state: bool,
 	},
 	Wakeup {
-		camera: String,
 		minutes: u32,
 	},
 	/// `path` is absolute, on the bairelay host.
 	Talk {
-		camera: String,
 		path: String,
 	},
-	QueryBattery {
-		camera: String,
-	},
-	QueryPreview {
-		camera: String,
-	},
-	QueryPir {
-		camera: String,
-	},
-	QueryPtzPreset {
-		camera: String,
-	},
-}
-
-impl ControlCommand {
-	/// The topic the command came in on, which is also where the `OK`/`FAIL` reply goes.
-	pub fn control_topic(&self, prefix: &str) -> String {
-		let cam = self.camera_name();
-		match self {
-			ControlCommand::Floodlight { .. } => format!("{prefix}/{cam}/control/floodlight"),
-			ControlCommand::FloodlightTasks { .. } => {
-				format!("{prefix}/{cam}/control/floodlight_tasks")
-			}
-			ControlCommand::Led { .. } => format!("{prefix}/{cam}/control/led"),
-			ControlCommand::Ir { .. } => format!("{prefix}/{cam}/control/ir"),
-			ControlCommand::Pir { .. } => format!("{prefix}/{cam}/control/pir"),
-			ControlCommand::Reboot { .. } => format!("{prefix}/{cam}/control/reboot"),
-			ControlCommand::Ptz { .. } => format!("{prefix}/{cam}/control/ptz"),
-			ControlCommand::PtzPreset { .. } => format!("{prefix}/{cam}/control/ptz/preset"),
-			ControlCommand::PtzAssign { .. } => format!("{prefix}/{cam}/control/ptz/assign"),
-			ControlCommand::Zoom { .. } => format!("{prefix}/{cam}/control/zoom"),
-			ControlCommand::Siren { .. } => format!("{prefix}/{cam}/control/siren"),
-			ControlCommand::Wakeup { .. } => format!("{prefix}/{cam}/control/wakeup"),
-			ControlCommand::Talk { .. } => format!("{prefix}/{cam}/control/talk"),
-			ControlCommand::QueryBattery { .. } => format!("{prefix}/{cam}/query/battery"),
-			ControlCommand::QueryPreview { .. } => format!("{prefix}/{cam}/query/preview"),
-			ControlCommand::QueryPir { .. } => format!("{prefix}/{cam}/query/pir"),
-			ControlCommand::QueryPtzPreset { .. } => format!("{prefix}/{cam}/query/ptz/preset"),
-		}
-	}
-
-	pub fn camera_name(&self) -> &str {
-		match self {
-			ControlCommand::Floodlight { camera, .. } => camera,
-			ControlCommand::FloodlightTasks { camera, .. } => camera,
-			ControlCommand::Led { camera, .. } => camera,
-			ControlCommand::Ir { camera, .. } => camera,
-			ControlCommand::Pir { camera, .. } => camera,
-			ControlCommand::Reboot { camera, .. } => camera,
-			ControlCommand::Ptz { camera, .. } => camera,
-			ControlCommand::PtzPreset { camera, .. } => camera,
-			ControlCommand::PtzAssign { camera, .. } => camera,
-			ControlCommand::Zoom { camera, .. } => camera,
-			ControlCommand::Siren { camera, .. } => camera,
-			ControlCommand::Wakeup { camera, .. } => camera,
-			ControlCommand::Talk { camera, .. } => camera,
-			ControlCommand::QueryBattery { camera } => camera,
-			ControlCommand::QueryPreview { camera } => camera,
-			ControlCommand::QueryPir { camera } => camera,
-			ControlCommand::QueryPtzPreset { camera } => camera,
-		}
-	}
+	QueryBattery,
+	QueryPreview,
+	QueryPir,
+	QueryPtzPreset,
 }
 
 /// The command topic does not take this payload.
 #[derive(Debug, PartialEq)]
 pub struct BadPayload;
 
-/// `Ok(None)` for a topic that is no command, for our own `OK`/`FAIL` reply, and for an empty payload
-/// that the command does not take: the empty one clears a retained message.
-pub fn parse_control_message(
+/// The camera's name and the command. `Ok(None)` for a topic that is no command, for our own
+/// `OK`/`FAIL` reply, and for an empty payload that the command does not take: the empty one clears a
+/// retained message.
+pub fn parse_control_message<'a>(
 	prefix: &str,
-	topic: &str,
+	topic: &'a str,
 	payload: &[u8],
-) -> Result<Option<ControlCommand>, BadPayload> {
+) -> Result<Option<(&'a str, ControlCommand)>, BadPayload> {
 	let parts: Vec<&str> = topic.split('/').collect();
 
 	// {prefix}/{cam}/{control|query}/{action}[/{sub}]
@@ -167,7 +96,7 @@ pub fn parse_control_message(
 		return Ok(None);
 	}
 
-	let camera = parts[1].to_string();
+	let camera = parts[1];
 
 	if camera.is_empty()
 		|| !camera
@@ -186,20 +115,21 @@ pub fn parse_control_message(
 	}
 
 	let parsed = if parts.len() == 5 && parts[2] == "control" && parts[3] == "ptz" {
-		parse_control_ptz_sub(camera, parts[4], payload_trimmed)
+		parse_control_ptz_sub(parts[4], payload_trimmed)
 	} else if parts.len() == 5 && parts[2] == "query" && parts[3] == "ptz" {
-		Ok(parse_query_ptz_sub(camera, parts[4]))
+		Ok(parse_query_ptz_sub(parts[4]))
 	} else if parts.len() == 4 && parts[2] == "control" {
-		parse_control_action(camera, parts[3], payload_trimmed)
+		parse_control_action(parts[3], payload_trimmed)
 	} else if parts.len() == 4 && parts[2] == "query" {
-		Ok(parse_query_action(camera, parts[3]))
+		Ok(parse_query_action(parts[3]))
 	} else {
 		Ok(None)
 	};
-	if payload.is_empty() {
-		return parsed.or(Ok(None));
-	}
-	parsed
+	let cmd = match parsed {
+		Err(BadPayload) if payload.is_empty() => None,
+		parsed => parsed?,
+	};
+	Ok(cmd.map(|cmd| (camera, cmd)))
 }
 
 fn is_reserved_reply_token(payload: &str) -> bool {
@@ -240,58 +170,45 @@ fn parse_amount(payload: &str) -> Result<f32, BadPayload> {
 	}
 }
 
-fn parse_control_action(
-	camera: String,
-	action: &str,
-	payload: &str,
-) -> Result<Option<ControlCommand>, BadPayload> {
+fn parse_control_action(action: &str, payload: &str) -> Result<Option<ControlCommand>, BadPayload> {
 	let cmd = match action {
 		"floodlight" => ControlCommand::Floodlight {
-			camera,
 			state: parse_on_off(payload)?,
 		},
 		"floodlight_tasks" => ControlCommand::FloodlightTasks {
-			camera,
 			state: parse_on_off(payload)?,
 		},
 		"led" => ControlCommand::Led {
-			camera,
 			state: parse_on_off(payload)?,
 		},
 		"ir" => ControlCommand::Ir {
-			camera,
 			mode: parse_ir_mode(payload)?,
 		},
 		"pir" => ControlCommand::Pir {
-			camera,
 			state: parse_on_off(payload)?,
 		},
-		"reboot" => ControlCommand::Reboot { camera },
+		"reboot" => ControlCommand::Reboot,
 		"ptz" => {
 			// Payload format: "{direction}" or "{direction} {amount}"
 			let mut parts = payload.split_whitespace();
 			ControlCommand::Ptz {
-				camera,
 				direction: parse_ptz_direction(parts.next().unwrap_or_default())?,
 				amount: parts.next().map_or(Ok(32.0), parse_amount)?,
 			}
 		}
 		"zoom" => ControlCommand::Zoom {
-			camera,
 			level: parse_amount(payload)?,
 		},
 		"siren" => ControlCommand::Siren {
-			camera,
 			state: parse_on_off(payload)?,
 		},
 		// A relative path would resolve against the service's working directory.
 		"talk" if payload.starts_with('/') && !payload.contains('\0') => ControlCommand::Talk {
-			camera,
 			path: payload.to_string(),
 		},
 		"talk" => return Err(BadPayload),
 		"wakeup" => match payload.parse() {
-			Ok(minutes @ 1..=1440) => ControlCommand::Wakeup { camera, minutes },
+			Ok(minutes @ 1..=1440) => ControlCommand::Wakeup { minutes },
 			_ => return Err(BadPayload),
 		},
 		_ => return Ok(None),
@@ -299,31 +216,25 @@ fn parse_control_action(
 	Ok(Some(cmd))
 }
 
-fn parse_query_action(camera: String, action: &str) -> Option<ControlCommand> {
+fn parse_query_action(action: &str) -> Option<ControlCommand> {
 	match action {
-		"battery" => Some(ControlCommand::QueryBattery { camera }),
-		"preview" => Some(ControlCommand::QueryPreview { camera }),
-		"pir" => Some(ControlCommand::QueryPir { camera }),
+		"battery" => Some(ControlCommand::QueryBattery),
+		"preview" => Some(ControlCommand::QueryPreview),
+		"pir" => Some(ControlCommand::QueryPir),
 		_ => None,
 	}
 }
 
-fn parse_control_ptz_sub(
-	camera: String,
-	sub: &str,
-	payload: &str,
-) -> Result<Option<ControlCommand>, BadPayload> {
+fn parse_control_ptz_sub(sub: &str, payload: &str) -> Result<Option<ControlCommand>, BadPayload> {
 	let cmd = match sub {
 		"preset" if payload.is_empty() => return Err(BadPayload),
 		"preset" => ControlCommand::PtzPreset {
-			camera,
 			preset: payload.to_string(),
 		},
 		"assign" => {
 			// Payload format: "{id} {name}" (space-separated)
 			let (id, name) = payload.split_once(' ').ok_or(BadPayload)?;
 			ControlCommand::PtzAssign {
-				camera,
 				preset_id: id.parse().map_err(|_| BadPayload)?,
 				name: name.trim().to_string(),
 			}
@@ -333,6 +244,6 @@ fn parse_control_ptz_sub(
 	Ok(Some(cmd))
 }
 
-fn parse_query_ptz_sub(camera: String, sub: &str) -> Option<ControlCommand> {
-	(sub == "preset").then_some(ControlCommand::QueryPtzPreset { camera })
+fn parse_query_ptz_sub(sub: &str) -> Option<ControlCommand> {
+	(sub == "preset").then_some(ControlCommand::QueryPtzPreset)
 }

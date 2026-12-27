@@ -29,12 +29,20 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_CONNECTED: CoreError = CoreError::Other("camera did not connect");
 const NOT_CHANGED: CoreError = CoreError::Other("the camera did not make the change");
 
+/// A command as it came in. The reply goes back to its `topic`.
+pub struct Request {
+	pub camera: String,
+	pub topic: String,
+	pub cmd: ControlCommand,
+	pub arrived: Instant,
+}
+
 /// Runs the commands of each camera in the order of their arrival. Dropping it ends the workers.
 pub(crate) struct CommandQueues {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
 	mqtt: SharedMqttClient,
 	topic_prefix: String,
-	queues: HashMap<String, mpsc::Sender<(Instant, ControlCommand)>>,
+	queues: HashMap<String, mpsc::Sender<Request>>,
 	_workers: JoinSet<()>,
 }
 
@@ -52,8 +60,8 @@ impl CommandQueues {
 			let (cameras, mqtt, prefix) =
 				(Arc::clone(&cameras), mqtt.clone(), topic_prefix.clone());
 			let worker = async move {
-				while let Some((arrived, cmd)) = rx.recv().await {
-					dispatch_control(cmd, arrived, &cameras, &mqtt, &prefix).await;
+				while let Some(request) = rx.recv().await {
+					dispatch_control(request, &cameras, &mqtt, &prefix).await;
 				}
 			};
 			workers.spawn(worker.instrument(camera_span(name)));
@@ -68,22 +76,21 @@ impl CommandQueues {
 	}
 
 	/// Does not wait, not even for the publish of `FAIL`: the caller polls the MQTT event loop.
-	pub(crate) fn dispatch(&self, cmd: ControlCommand) {
-		let arrived = Instant::now();
+	pub(crate) fn dispatch(&self, request: Request) {
 		let mqtt = self.mqtt.clone();
-		let queue = self.queues.get(cmd.camera_name());
-		let Some(queue) = queue.filter(|_| waits_for_its_turn(&cmd)) else {
+		let queue = self.queues.get(&request.camera);
+		let Some(queue) = queue.filter(|_| waits_for_its_turn(&request.cmd)) else {
 			let (cameras, prefix) = (Arc::clone(&self.cameras), self.topic_prefix.clone());
-			let span = camera_span(cmd.camera_name());
+			let span = camera_span(&request.camera);
 			let run = async move {
-				dispatch_control(cmd, arrived, &cameras, &mqtt, &prefix).await;
+				dispatch_control(request, &cameras, &mqtt, &prefix).await;
 			};
 			tokio::spawn(run.instrument(span));
 			return;
 		};
-		if let Err(e) = queue.try_send((arrived, cmd)) {
+		if let Err(e) = queue.try_send(request) {
 			let error = e.to_string();
-			let topic = e.into_inner().1.control_topic(&self.topic_prefix);
+			let topic = e.into_inner().topic;
 			tracing::warn!(command = %topic, error, "MQTT command does not fit in the queue of its camera; replying FAIL");
 			tokio::spawn(async move { mqtt.publish(&topic, b"FAIL").await });
 		}
@@ -96,10 +103,10 @@ fn waits_for_its_turn(cmd: &ControlCommand) -> bool {
 		cmd,
 		ControlCommand::Wakeup { .. }
 			| ControlCommand::Talk { .. }
-			| ControlCommand::QueryBattery { .. }
-			| ControlCommand::QueryPreview { .. }
-			| ControlCommand::QueryPir { .. }
-			| ControlCommand::QueryPtzPreset { .. }
+			| ControlCommand::QueryBattery
+			| ControlCommand::QueryPreview
+			| ControlCommand::QueryPir
+			| ControlCommand::QueryPtzPreset
 	)
 }
 
@@ -108,20 +115,23 @@ fn connect_deadline(cam: &CameraHandle, arrived: Instant) -> Instant {
 }
 
 pub async fn dispatch_control(
-	cmd: ControlCommand,
-	arrived: Instant,
+	request: Request,
 	cameras: &HashMap<String, Arc<CameraHandle>>,
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) {
-	let camera_name = cmd.camera_name().to_owned();
+	let Request {
+		camera: camera_name,
+		topic: reply_topic,
+		cmd,
+		arrived,
+	} = request;
 	let Some(cam) = cameras.get(&camera_name) else {
 		tracing::warn!(camera = %camera_name, "Control for unknown camera");
 		return;
 	};
-	let reply_topic = cmd.control_topic(topic_prefix);
 
-	if let ControlCommand::Wakeup { minutes, .. } = cmd {
+	if let ControlCommand::Wakeup { minutes } = cmd {
 		tracing::info!(camera = %camera_name, minutes, "Wakeup requested");
 		let _guard = cam.wake_lock().acquire();
 		let connected = cam
@@ -142,13 +152,13 @@ pub async fn dispatch_control(
 	}
 
 	// Loads the WAV before it takes the wake lock: a bad path must not wake a battery camera.
-	if let ControlCommand::Talk { path, .. } = &cmd {
-		dispatch_talk(cam, path, arrived, mqtt, topic_prefix).await;
+	if let ControlCommand::Talk { path } = &cmd {
+		dispatch_talk(cam, path, arrived, mqtt, topic_prefix, &reply_topic).await;
 		return;
 	}
 
 	// The camera has no command for `off`, so it must not wake a battery camera.
-	if let ControlCommand::Siren { state: false, .. } = &cmd {
+	if let ControlCommand::Siren { state: false } = &cmd {
 		reply(&camera_name, &reply_topic, Ok(()), mqtt).await;
 		return;
 	}
@@ -193,31 +203,28 @@ async fn run_command(
 	topic_prefix: &str,
 ) -> Result<(), CoreError> {
 	match cmd {
-		ControlCommand::Floodlight { ref camera, state } => {
+		ControlCommand::Floodlight { state } => {
 			let result =
 				timeout_to_result(timeout(CMD_TIMEOUT, bc.set_floodlight_manual(state, 30)).await);
 			// The camera's own message can come before the listener for it has started.
 			if result.is_ok() && cam.config().mqtt.enable_floodlight {
 				cam.status_cache().set_floodlight(state);
-				let publisher = StatusPublisher::new(mqtt, topic_prefix, camera);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_floodlight(state).await;
 			}
 			result
 		}
-		ControlCommand::FloodlightTasks { state, .. } => {
+		ControlCommand::FloodlightTasks { state } => {
 			timeout_to_result(timeout(CMD_TIMEOUT, bc.floodlight_tasks_enable(state)).await)
 		}
-		ControlCommand::Led {
-			camera: ref cam_name,
-			state,
-		} => {
+		ControlCommand::Led { state } => {
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.led_light_set(state)).await);
 			// Publish only for confirmed hardware: for missing hardware the re-read is a placeholder.
 			let present = cam
 				.capabilities()
 				.is_some_and(|c| c.status_led.is_present());
 			if result.is_ok() && present {
-				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let cache = cam.status_cache();
 				let written = LedWrite::Led(state);
 				if !publish_after_led_write(bc, &publisher, &cache, written).await {
@@ -226,10 +233,7 @@ async fn run_command(
 			}
 			result
 		}
-		ControlCommand::Ir {
-			camera: ref cam_name,
-			mode,
-		} => {
+		ControlCommand::Ir { mode } => {
 			let ls = match mode {
 				IrMode::On => LightState::On,
 				IrMode::Off => LightState::Off,
@@ -238,7 +242,7 @@ async fn run_command(
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.irled_light_set(ls)).await);
 			let present = cam.capabilities().is_some_and(|c| c.ir_leds.is_present());
 			if result.is_ok() && present {
-				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let cache = cam.status_cache();
 				let written = LedWrite::Ir(mode);
 				if !publish_after_led_write(bc, &publisher, &cache, written).await {
@@ -247,17 +251,14 @@ async fn run_command(
 			}
 			result
 		}
-		ControlCommand::Pir {
-			camera: ref cam_name,
-			state,
-		} => {
+		ControlCommand::Pir { state } => {
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.pir_set(state)).await);
 			if result.is_ok() {
 				// Read back, as a camera may ignore a write and still answer OK, or not answer at all.
 				let reread = timeout(Duration::from_secs(10), bc.get_pirstate()).await;
 				let reread = reread.ok().and_then(Result::ok);
 				let reported = reread.map_or(state, |pir| pir.enable == 1);
-				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_pir(reported).await;
 				cam.status_cache().set_pir(reported);
 				if reported != state {
@@ -266,10 +267,8 @@ async fn run_command(
 			}
 			result
 		}
-		ControlCommand::Reboot { .. } => timeout_to_result(timeout(CMD_TIMEOUT, bc.reboot()).await),
-		ControlCommand::Ptz {
-			direction, amount, ..
-		} => {
+		ControlCommand::Reboot => timeout_to_result(timeout(CMD_TIMEOUT, bc.reboot()).await),
+		ControlCommand::Ptz { direction, amount } => {
 			let dir = match direction {
 				PtzDirection::Up => Direction::Up,
 				PtzDirection::Down => Direction::Down,
@@ -286,49 +285,46 @@ async fn run_command(
 				}
 			}
 		}
-		ControlCommand::PtzPreset {
-			ref camera,
-			ref preset,
-		} => {
+		ControlCommand::PtzPreset { preset } => {
 			// Without the list a preset named `2` would pass as the id 2.
 			if cam.preset_cache().is_none() {
 				query_presets(cam, bc).await?;
 			}
-			let id = cam.preset_id_for_name(preset);
+			let id = cam.preset_id_for_name(&preset);
 			let Some(id) = id.or_else(|| preset.parse().ok()) else {
 				// A typo or a stale dashboard: the reply must be FAIL, as the camera does not move.
-				tracing::warn!(camera = %camera, preset = ?preset, "No PTZ preset has this name");
+				tracing::warn!(camera = %cam.name(), preset = ?preset, "No PTZ preset has this name");
 				return Err(CoreError::Other("unknown PTZ preset"));
 			};
 			timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await)?;
 			if let Some(name) = cam.preset_name_for_id(id) {
 				cam.status_cache().set_ptz_preset(&name);
-				let publisher = StatusPublisher::new(mqtt, topic_prefix, camera);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_ptz_preset(&name).await;
 			}
 			Ok(())
 		}
-		ControlCommand::PtzAssign {
-			preset_id, name, ..
-		} => timeout_to_result(timeout(CMD_TIMEOUT, bc.set_ptz_preset(preset_id, name)).await),
-		ControlCommand::Zoom { level, .. } => crate::ptz::zoom(bc, level).await,
+		ControlCommand::PtzAssign { preset_id, name } => {
+			timeout_to_result(timeout(CMD_TIMEOUT, bc.set_ptz_preset(preset_id, name)).await)
+		}
+		ControlCommand::Zoom { level } => crate::ptz::zoom(bc, level).await,
 		ControlCommand::Siren { .. } => timeout_to_result(timeout(CMD_TIMEOUT, bc.siren()).await),
 		ControlCommand::Wakeup { .. } | ControlCommand::Talk { .. } => {
 			// `dispatch_control` answers both.
 			unreachable!()
 		}
 		// Query replies are XML and not retained, as in neolink.
-		ControlCommand::QueryBattery { .. } => query_battery(cam, bc, mqtt, topic_prefix).await,
-		ControlCommand::QueryPreview { .. } => query_preview(cam, bc, mqtt, topic_prefix).await,
-		ControlCommand::QueryPir { ref camera } => {
+		ControlCommand::QueryBattery => query_battery(cam, bc, mqtt, topic_prefix).await,
+		ControlCommand::QueryPreview => query_preview(cam, bc, mqtt, topic_prefix).await,
+		ControlCommand::QueryPir => {
 			let pir = timeout_to_result(timeout(CMD_TIMEOUT, bc.get_pirstate()).await)?;
-			let topic = topics::status_pir(topic_prefix, camera);
+			let topic = topics::status_pir(topic_prefix, cam.name());
 			if let Ok(xml) = serialize_xml(&pir) {
 				let _ = mqtt.publish(&topic, xml.as_bytes()).await;
 			}
 			Ok(())
 		}
-		ControlCommand::QueryPtzPreset { .. } => query_presets(cam, bc).await,
+		ControlCommand::QueryPtzPreset => query_presets(cam, bc).await,
 	}
 }
 
@@ -392,21 +388,19 @@ async fn dispatch_talk(
 	arrived: Instant,
 	mqtt: &SharedMqttClient,
 	prefix: &str,
+	reply_topic: &str,
 ) {
-	let camera = cam.name().to_string();
-	let status_topic = topics::status_talk(prefix, &camera);
+	let status_topic = topics::status_talk(prefix, cam.name());
 	let result = run_talk(cam, path, arrived, mqtt, &status_topic).await;
 	let (status, reply) = match &result {
 		Ok(()) => ("done".to_string(), "OK"),
 		Err(e) => {
-			tracing::warn!(camera = %camera, code = e.code(), error = %e, "talk failed");
+			tracing::warn!(camera = %cam.name(), code = e.code(), error = %e, "talk failed");
 			(format!("error: {}", e.code()), "FAIL")
 		}
 	};
 	let _ = mqtt.publish(&status_topic, status.as_bytes()).await;
-	let _ = mqtt
-		.publish(&topics::control_talk(prefix, &camera), reply.as_bytes())
-		.await;
+	let _ = mqtt.publish(reply_topic, reply.as_bytes()).await;
 }
 
 async fn run_talk(
@@ -467,14 +461,25 @@ mod tests {
 	use std::sync::Arc as StdArc;
 	use tokio_util::sync::CancellationToken;
 
-	/// For a command that has just arrived.
-	async fn dispatch_control(
-		cmd: ControlCommand,
+	/// A command that arrives now.
+	fn request(topic: &str, payload: &str) -> Request {
+		let parsed = bairelay_mqtt::parse_control_message("bairelay", topic, payload.as_bytes());
+		let (camera, cmd) = parsed.unwrap().unwrap();
+		Request {
+			camera: camera.to_string(),
+			topic: topic.to_string(),
+			cmd,
+			arrived: Instant::now(),
+		}
+	}
+
+	async fn send(
+		topic: &str,
+		payload: &str,
 		cameras: &HashMap<String, Arc<CameraHandle>>,
 		mqtt: &SharedMqttClient,
-		topic_prefix: &str,
 	) {
-		super::dispatch_control(cmd, Instant::now(), cameras, mqtt, topic_prefix).await;
+		dispatch_control(request(topic, payload), cameras, mqtt, "bairelay").await;
 	}
 
 	fn test_cameras(name: &str) -> HashMap<String, Arc<CameraHandle>> {
@@ -502,11 +507,13 @@ mod tests {
 	async fn dispatch_unknown_camera_returns_early() {
 		let cameras = test_cameras("cam-known");
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::Floodlight {
-			camera: "cam-missing".to_string(),
-			state: true,
-		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		send(
+			"bairelay/cam-missing/control/floodlight",
+			"on",
+			&cameras,
+			&mqtt,
+		)
+		.await;
 		assert_eq!(mock.count(), 0);
 	}
 
@@ -588,16 +595,10 @@ mod tests {
 				// The driver of the last session is cleared some seconds after its end.
 				cam.set_driver_for_test(fake.clone());
 				cam.set_state_for_test(CameraState::Disconnected);
-				let camera = "cam".to_string();
-				let (cmd, topic) = if talk {
-					let path = wav.to_str().unwrap().to_string();
-					let topic = "bairelay/cam/control/talk";
-					(ControlCommand::Talk { camera, path }, topic)
+				let (topic, payload) = if talk {
+					("bairelay/cam/control/talk", wav.to_str().unwrap())
 				} else {
-					(
-						ControlCommand::QueryPir { camera },
-						"bairelay/cam/query/pir",
-					)
+					("bairelay/cam/query/pir", "")
 				};
 				let cameras = HashMap::from([("cam".to_string(), Arc::clone(&cam))]);
 				let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -609,7 +610,7 @@ mod tests {
 						cam.set_driver_for_test(fake);
 					}
 				};
-				tokio::join!(dispatch_control(cmd, &cameras, &mqtt, "bairelay"), connect);
+				tokio::join!(send(topic, payload, &cameras, &mqtt), connect);
 				let row = format!("{name}, talk {talk}");
 				assert_eq!(start.elapsed().as_secs(), secs, "{row}");
 				assert_eq!(mock.on(topic), [(reply.to_vec(), false)], "{row}");
@@ -624,13 +625,9 @@ mod tests {
 	async fn a_command_whose_time_ran_out_does_not_wake_the_camera() {
 		let cameras = test_cameras("cam");
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let arrived = Instant::now();
+		let request = request("bairelay/cam/control/pir", "on");
 		tokio::time::sleep(Duration::from_secs(30)).await;
-		let cmd = ControlCommand::Pir {
-			camera: "cam".to_string(),
-			state: true,
-		};
-		super::dispatch_control(cmd, arrived, &cameras, &mqtt, "bairelay").await;
+		dispatch_control(request, &cameras, &mqtt, "bairelay").await;
 		let fail = [(b"FAIL".to_vec(), false)];
 		assert_eq!(mock.on("bairelay/cam/control/pir"), fail);
 		assert!(cameras["cam"].wake_lock().idle_since().is_none());
@@ -643,11 +640,8 @@ mod tests {
 			let cam = Arc::clone(&cameras["cam-wake"]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let start = Instant::now();
-			let cmd = ControlCommand::Wakeup {
-				camera: "cam-wake".to_string(),
-				minutes: 1,
-			};
-			tokio::spawn(async move { dispatch_control(cmd, &cameras, &mqtt, "bairelay").await });
+			let topic = "bairelay/cam-wake/control/wakeup";
+			tokio::spawn(async move { send(topic, "1", &cameras, &mqtt).await });
 			if let Some(secs) = connects_after {
 				tokio::time::sleep(Duration::from_secs(secs)).await;
 				cam.set_driver_for_test(FakeCameraBuilder::new().build());
@@ -657,10 +651,7 @@ mod tests {
 			assert_eq!(cam.wake_lock().count(), 1, "{reply}");
 			tokio::time::sleep_until(end + Duration::from_secs(1)).await;
 			assert_eq!(cam.wake_lock().count(), 0, "{reply}");
-			assert_eq!(
-				mock.on("bairelay/cam-wake/control/wakeup"),
-				[(reply.as_bytes().to_vec(), false)]
-			);
+			assert_eq!(mock.on(topic), [(reply.as_bytes().to_vec(), false)]);
 		}
 	}
 
@@ -668,30 +659,21 @@ mod tests {
 	async fn a_failed_query_replies_fail_and_changes_nothing() {
 		let refused = || CoreError::Other("refused");
 		let fake = FakeCameraBuilder::new;
-		let camera = || "cam".to_string();
-		let battery = || ControlCommand::QueryBattery { camera: camera() };
-		let preview = || ControlCommand::QueryPreview { camera: camera() };
-		let pir = || ControlCommand::QueryPir { camera: camera() };
-		let preset = || ControlCommand::QueryPtzPreset { camera: camera() };
-		for (query, cmd, fake) in [
-			("battery", battery(), fake().with_battery_info_pending()),
-			("preview", preview(), fake().with_snapshot_pending()),
-			("pir", pir(), fake().with_pirstate_pending()),
-			("pir", pir(), fake().with_pirstate(move || Err(refused()))),
-			("ptz/preset", preset(), fake().with_ptz_preset_pending()),
-			(
-				"ptz/preset",
-				preset(),
-				fake().with_ptz_preset(move || Err(refused())),
-			),
+		for (query, fake) in [
+			("battery", fake().with_battery_info_pending()),
+			("preview", fake().with_snapshot_pending()),
+			("pir", fake().with_pirstate_pending()),
+			("pir", fake().with_pirstate(move || Err(refused()))),
+			("ptz/preset", fake().with_ptz_preset_pending()),
+			("ptz/preset", fake().with_ptz_preset(move || Err(refused()))),
 		] {
 			let (cameras, _fake) = test_cameras_with_fake("cam", fake.build());
 			let presets = vec![(7, "Front".to_string())];
 			cameras["cam"].set_preset_cache_for_test(presets.clone());
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-
 			let topic = format!("bairelay/cam/query/{query}");
+			send(&topic, "", &cameras, &mqtt).await;
+
 			assert_eq!(mock.published(), [(topic, b"FAIL".to_vec(), false)]);
 			assert_eq!(cameras["cam"].preset_cache(), Some(presets));
 		}
@@ -718,14 +700,11 @@ mod tests {
 		path: &str,
 	) -> bairelay_mqtt::test_support::MockHandle {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::Talk {
-				camera: cam.to_string(),
-				path: path.to_string(),
-			},
+		send(
+			&format!("bairelay/{cam}/control/talk"),
+			path,
 			cameras,
 			&mqtt,
-			"bairelay",
 		)
 		.await;
 		mock
@@ -830,43 +809,27 @@ mod tests {
 			format!("{:?}", calls.lock().unwrap())
 		}
 		type Sent = fn(&FakeCalls) -> String;
-		let camera = "cam".to_string();
-		let rows: [(ControlCommand, Sent, &str); 4] = [
+		let rows: [(&str, &str, Sent, &str); 4] = [
+			("reboot", "", |c| sent(&c.reboot), "1"),
 			(
-				ControlCommand::Reboot {
-					camera: camera.clone(),
-				},
-				|c| sent(&c.reboot),
-				"1",
-			),
-			(
-				ControlCommand::PtzAssign {
-					camera: camera.clone(),
-					preset_id: 1,
-					name: "Home".to_string(),
-				},
+				"ptz/assign",
+				"1 Home",
 				|c| sent(&c.set_ptz_preset),
 				r#"[(1, "Home")]"#,
 			),
 			(
-				ControlCommand::FloodlightTasks {
-					camera: camera.clone(),
-					state: true,
-				},
+				"floodlight_tasks",
+				"on",
 				|c| sent(&c.floodlight_tasks_enable),
 				"[true]",
 			),
-			(
-				ControlCommand::Zoom { camera, level: 0.5 },
-				|c| sent(&c.zoom_to),
-				"[500]",
-			),
+			("zoom", "0.5", |c| sent(&c.zoom_to), "[500]"),
 		];
-		for (command, calls, want) in rows {
-			let topic = command.control_topic("bairelay");
+		for (command, payload, calls, want) in rows {
+			let topic = format!("bairelay/cam/control/{command}");
 			let (cameras, fake) = test_cameras_with_fake("cam", FakeCameraBuilder::new().build());
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			send(&topic, payload, &cameras, &mqtt).await;
 			assert_eq!(calls(fake.calls()), want, "{topic}");
 			assert_eq!(mock.published(), [(topic, b"OK".to_vec(), false)]);
 		}
@@ -888,11 +851,14 @@ mod tests {
 			cam.set_driver_for_test(fake.clone());
 			let cameras = HashMap::from([("cam-fl".to_string(), Arc::clone(&cam))]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let cmd = ControlCommand::Floodlight {
-				camera: "cam-fl".to_string(),
-				state,
-			};
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			let payload = if state { "on" } else { "off" };
+			send(
+				"bairelay/cam-fl/control/floodlight",
+				payload,
+				&cameras,
+				&mqtt,
+			)
+			.await;
 
 			let calls = fake.calls().set_floodlight_manual.lock().unwrap().clone();
 			assert_eq!(calls, [(state, 30)]);
@@ -930,11 +896,8 @@ mod tests {
 		] {
 			let (cameras, fake) = test_cameras_with_fake("cam", fake.build());
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let cmd = ControlCommand::Pir {
-				camera: "cam".to_string(),
-				state,
-			};
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			let payload = if state { "on" } else { "off" };
+			send("bairelay/cam/control/pir", payload, &cameras, &mqtt).await;
 
 			assert_eq!(*fake.calls().pir_set.lock().unwrap(), [state], "{row}");
 			let got = mock.on("bairelay/cam/status/pir");
@@ -1002,11 +965,7 @@ mod tests {
 				cameras["cam-p"].set_preset_cache_for_test(presets.collect());
 			}
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let cmd = ControlCommand::PtzPreset {
-				camera: "cam-p".to_string(),
-				preset: preset.to_string(),
-			};
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			send("bairelay/cam-p/control/ptz/preset", preset, &cameras, &mqtt).await;
 
 			let row = format!("{preset}, {list:?}");
 			let calls = fake.calls().moveto_ptz_preset.lock().unwrap().clone();
@@ -1024,22 +983,17 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn dispatch_ptz_moves_in_each_direction_then_stops() {
-		for (direction, moved) in [
-			(PtzDirection::Up, Direction::Up),
-			(PtzDirection::Down, Direction::Down),
-			(PtzDirection::Left, Direction::Left),
-			(PtzDirection::Right, Direction::Right),
+		for (payload, moved) in [
+			("up 64", Direction::Up),
+			("down 64", Direction::Down),
+			("left 64", Direction::Left),
+			("right 64", Direction::Right),
 		] {
 			let fake = FakeCameraBuilder::new().build();
 			let (cameras, fake) = test_cameras_with_fake("cam-pd", fake);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let cmd = ControlCommand::Ptz {
-				camera: "cam-pd".to_string(),
-				direction,
-				amount: 64.0,
-			};
 			let start = tokio::time::Instant::now();
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			send("bairelay/cam-pd/control/ptz", payload, &cameras, &mqtt).await;
 			assert_eq!(start.elapsed(), Duration::from_secs(2));
 
 			let calls = fake.calls().send_ptz.lock().unwrap().clone();
@@ -1058,16 +1012,7 @@ mod tests {
 		with_led_hardware(&cameras["cam-led"]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
-		dispatch_control(
-			ControlCommand::Led {
-				camera: "cam-led".to_string(),
-				state: true,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
+		send("bairelay/cam-led/control/led", "on", &cameras, &mqtt).await;
 
 		assert_eq!(*fake.calls().led_light_set.lock().unwrap(), vec![true]);
 		assert_eq!(
@@ -1101,22 +1046,14 @@ mod tests {
 			let (cameras, fake) = test_cameras_with_fake("cam-ir", fake);
 			with_led_hardware(&cameras["cam-ir"]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(
-				ControlCommand::Ir {
-					camera: "cam-ir".to_string(),
-					mode,
-				},
-				&cameras,
-				&mqtt,
-				"bairelay",
-			)
-			.await;
+			let payload = mode.as_payload();
+			send("bairelay/cam-ir/control/ir", payload, &cameras, &mqtt).await;
 			let calls = fake.calls().irled_light_set.lock().unwrap().clone();
 			assert_eq!(calls.len(), 1, "one irled_light_set call per dispatch");
 			assert_eq!(calls[0], expected);
 			assert_eq!(
 				mock.on("bairelay/cam-ir/status/ir"),
-				[(mode.as_payload().as_bytes().to_vec(), true)]
+				[(payload.as_bytes().to_vec(), true)]
 			);
 			assert_eq!(cameras["cam-ir"].status_cache().ir(), Some(mode));
 		}
@@ -1135,23 +1072,14 @@ mod tests {
 	#[tokio::test]
 	async fn dispatch_led_and_ir_without_that_light_publish_no_state() {
 		use Presence::{Absent, Present, Unknown};
-		let camera = || "cam".to_string();
-		let led = || ControlCommand::Led {
-			camera: camera(),
-			state: true,
-		};
-		let ir = || ControlCommand::Ir {
-			camera: camera(),
-			mode: IrMode::Off,
-		};
 		for (command, status_led, ir_leds) in [
-			(led(), Unknown, Unknown),
-			(ir(), Unknown, Unknown),
-			(led(), Absent, Present),
-			(ir(), Present, Absent),
+			("led", Unknown, Unknown),
+			("ir", Unknown, Unknown),
+			("led", Absent, Present),
+			("ir", Present, Absent),
 		] {
-			let row = format!("{command:?} {status_led:?} {ir_leds:?}");
-			let topic = command.control_topic("bairelay");
+			let row = format!("{command} {status_led:?} {ir_leds:?}");
+			let topic = format!("bairelay/cam/control/{command}");
 			let fake = FakeCameraBuilder::new()
 				.with_ledstate(|| Ok(led_state("close", "open")))
 				.build();
@@ -1162,7 +1090,7 @@ mod tests {
 				..Default::default()
 			});
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			send(&topic, "off", &cameras, &mqtt).await;
 			let calls = fake.calls();
 			let writes = calls.led_light_set.lock().unwrap().len()
 				+ calls.irled_light_set.lock().unwrap().len();
@@ -1175,18 +1103,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_led_or_ir_write_that_the_camera_ignores_fails() {
-		let camera = || "cam".to_string();
-		let led = ControlCommand::Led {
-			camera: camera(),
-			state: true,
-		};
-		let ir = ControlCommand::Ir {
-			camera: camera(),
-			mode: IrMode::On,
-		};
-		for (cmd, light, reported, cached) in [
-			(led, "led", "off", (Some(false), None)),
-			(ir, "ir", "auto", (None, Some(IrMode::Auto))),
+		for (light, reported, cached) in [
+			("led", "off", (Some(false), None)),
+			("ir", "auto", (None, Some(IrMode::Auto))),
 		] {
 			let fake = FakeCameraBuilder::new()
 				.with_ledstate(|| Ok(led_state("auto", "close")))
@@ -1194,13 +1113,13 @@ mod tests {
 			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
 			with_led_hardware(&cameras["cam"]);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			let topic = format!("bairelay/cam/control/{light}");
+			send(&topic, "on", &cameras, &mqtt).await;
 			let got = mock.on(&format!("bairelay/cam/status/{light}"));
 			assert_eq!(got, [(reported.as_bytes().to_vec(), true)]);
 			let cache = cameras["cam"].status_cache();
 			assert_eq!((cache.led(), cache.ir()), cached);
-			let got = mock.on(&format!("bairelay/cam/control/{light}"));
-			assert_eq!(got, [(b"FAIL".to_vec(), false)]);
+			assert_eq!(mock.on(&topic), [(b"FAIL".to_vec(), false)]);
 		}
 	}
 
@@ -1216,11 +1135,7 @@ mod tests {
 		let (cameras, _fake) = test_cameras_with_fake("cam-led", fake);
 		with_led_hardware(&cameras["cam-led"]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::Led {
-			camera: "cam-led".to_string(),
-			state: false,
-		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		send("bairelay/cam-led/control/led", "off", &cameras, &mqtt).await;
 		assert_eq!(
 			mock.on("bairelay/cam-led/status/led"),
 			[(b"off".to_vec(), true)]
@@ -1233,16 +1148,8 @@ mod tests {
 		let fake = FakeCameraBuilder::new().with_led_writes_failing().build();
 		let (cameras, _fake) = test_cameras_with_fake("cam-x", fake);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let led = ControlCommand::Led {
-			camera: "cam-x".to_string(),
-			state: true,
-		};
-		let ir = ControlCommand::Ir {
-			camera: "cam-x".to_string(),
-			mode: IrMode::Off,
-		};
-		dispatch_control(led, &cameras, &mqtt, "bairelay").await;
-		dispatch_control(ir, &cameras, &mqtt, "bairelay").await;
+		send("bairelay/cam-x/control/led", "on", &cameras, &mqtt).await;
+		send("bairelay/cam-x/control/ir", "off", &cameras, &mqtt).await;
 		assert!(mock.on("bairelay/cam-x/status/led").is_empty());
 		assert!(mock.on("bairelay/cam-x/status/ir").is_empty());
 		let cache = cameras["cam-x"].status_cache();
@@ -1255,40 +1162,28 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn dispatch_siren_fires_on_on_and_lets_the_camera_sleep_on_off() {
-		let siren = |state| ControlCommand::Siren {
-			camera: "cam-siren".to_string(),
-			state,
-		};
+		let siren = "bairelay/cam-siren/control/siren";
 		let ok = [(b"OK".to_vec(), false)];
 		let fake = FakeCameraBuilder::new().build();
 		let (cameras, fake) = test_cameras_with_fake("cam-siren", fake);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(siren(true), &cameras, &mqtt, "bairelay").await;
+		send(siren, "on", &cameras, &mqtt).await;
 		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
-		assert_eq!(mock.on("bairelay/cam-siren/control/siren"), ok);
+		assert_eq!(mock.on(siren), ok);
 
 		let asleep = test_cameras("cam-siren");
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(siren(false), &asleep, &mqtt, "bairelay").await;
-		assert_eq!(mock.on("bairelay/cam-siren/control/siren"), ok);
+		send(siren, "off", &asleep, &mqtt).await;
+		assert_eq!(mock.on(siren), ok);
 		assert!(asleep["cam-siren"].wake_lock().idle_since().is_none());
 	}
 
 	#[tokio::test]
 	async fn dispatch_query_battery_and_pir_publish_xml() {
 		use bairelay_neolink_core::bc::xml::{BatteryInfo, RfAlarmCfg};
-		let camera = || "cam".to_string();
-		for (query, command, says) in [
-			(
-				"battery",
-				ControlCommand::QueryBattery { camera: camera() },
-				"<batteryPercent>42</batteryPercent>",
-			),
-			(
-				"pir",
-				ControlCommand::QueryPir { camera: camera() },
-				"<enable>1</enable>",
-			),
+		for (query, says) in [
+			("battery", "<batteryPercent>42</batteryPercent>"),
+			("pir", "<enable>1</enable>"),
 		] {
 			let fake = FakeCameraBuilder::new()
 				.with_battery_info(|| {
@@ -1306,7 +1201,7 @@ mod tests {
 				.build();
 			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+			send(&format!("bairelay/cam/query/{query}"), "", &cameras, &mqtt).await;
 			let status = mock.on(&format!("bairelay/cam/status/{query}"));
 			let [(xml, false)] = status.as_slice() else {
 				panic!("one publish, not retained: {status:?}");
@@ -1346,32 +1241,23 @@ mod tests {
 					}
 					Ok(())
 				};
-				let camera = "cam".to_string();
 				let fake = FakeCameraBuilder::new();
-				let (fake, command) = if query == "preview" {
+				let fake = if query == "preview" {
 					let picture = jpeg.clone();
-					(
-						fake.with_snapshot(move || answer(109).map(|()| picture.clone())),
-						ControlCommand::QueryPreview { camera },
-					)
+					fake.with_snapshot(move || answer(109).map(|()| picture.clone()))
 				} else {
-					(
-						fake.with_battery_info(move || {
-							answer(253).map(|()| BatteryInfo::default())
-						}),
-						ControlCommand::QueryBattery { camera },
-					)
+					fake.with_battery_info(move || answer(253).map(|()| BatteryInfo::default()))
 				};
 				let (cameras, _fake) = test_cameras_with_fake("cam", fake.build());
 				let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-				dispatch_control(command, &cameras, &mqtt, "bairelay").await;
+				let topic = format!("bairelay/cam/query/{query}");
+				send(&topic, "", &cameras, &mqtt).await;
 
 				assert_eq!(calls.load(Ordering::Relaxed), asked, "{query}, {name}");
 				let status = mock.on(&format!("bairelay/cam/status/{query}"));
 				assert_eq!(status.len(), usize::from(ok), "{query}, {name}");
-				let reply = mock.on(&format!("bairelay/cam/query/{query}"));
 				let want: &[u8] = if ok { b"OK" } else { b"FAIL" };
-				assert_eq!(reply, [(want.to_vec(), false)], "{query}, {name}");
+				assert_eq!(mock.on(&topic), [(want.to_vec(), false)], "{query}, {name}");
 				assert_eq!(
 					cameras["cam"].preview_jpeg().is_some(),
 					ok && query == "preview",
@@ -1390,10 +1276,7 @@ mod tests {
 			.build();
 		let (cameras, _fake) = test_cameras_with_fake("cam", fake);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::QueryPreview {
-			camera: "cam".to_string(),
-		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		send("bairelay/cam/query/preview", "", &cameras, &mqtt).await;
 
 		let published = mock.on("bairelay/cam/status/preview");
 		assert_eq!(published, preview_rows(&jpeg).await);
@@ -1432,15 +1315,7 @@ mod tests {
 			.unwrap()
 			.set_preset_cache_for_test(vec![(99, "stale".to_string())]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryPtzPreset {
-				camera: "cam-qptz".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
+		send("bairelay/cam-qptz/query/ptz/preset", "", &cameras, &mqtt).await;
 		assert_eq!(
 			cameras.get("cam-qptz").unwrap().preset_cache(),
 			Some(vec![
@@ -1460,15 +1335,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new().with_siren_pending().build();
 		let (cameras, fake) = test_cameras_with_fake("cam-st", fake);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let dispatch = dispatch_control(
-			ControlCommand::Siren {
-				camera: "cam-st".to_string(),
-				state: true,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		);
+		let dispatch = send("bairelay/cam-st/control/siren", "on", &cameras, &mqtt);
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});

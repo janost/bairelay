@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::camera::{CameraHandle, ReconnectBackoff, STABLE_SESSION_UPTIME};
 use crate::config::Config;
-use crate::mqtt_dispatch::CommandQueues;
+use crate::mqtt_dispatch::{CommandQueues, Request};
 
 pub fn resolve_topic_prefix(config: &Config) -> String {
 	config
@@ -276,7 +276,12 @@ pub async fn run_event_loop<S: EventSource>(
 				let payload = String::from_utf8_lossy(&msg.payload);
 				tracing::debug!(topic = %msg.topic, payload = %payload, "MQTT message received");
 				match parse_control_message(&topic_prefix, &msg.topic, &msg.payload) {
-					Ok(Some(cmd)) => commands.dispatch(cmd),
+					Ok(Some((camera, cmd))) => commands.dispatch(Request {
+						camera: camera.to_string(),
+						topic: msg.topic.clone(),
+						cmd,
+						arrived: Instant::now(),
+					}),
 					Ok(None) => {}
 					Err(BadPayload) => {
 						let payload: String = payload.chars().take(64).collect();
