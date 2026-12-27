@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -45,6 +45,8 @@ const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 /// A longer step of the camera's clock from one video frame to the next is lost media.
 const MEDIA_HOLE: Duration = Duration::from_secs(1);
 
+/// The reader and the pacers of a running stream take over each change.
+#[derive(Clone, Default)]
 pub struct SourceTuning {
 	/// `Duration::MAX` turns bridging off. Never add it to an `Instant`: that panics.
 	pub gap_threshold: Duration,
@@ -57,7 +59,7 @@ pub struct SourceTuning {
 
 /// Ends a reader without video for `timeout`, also when the camera never answered the start:
 /// subscribers see the channel close, and the next SETUP calls `start_video` again.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct StallGuard {
 	pub timeout: Duration,
 	/// Shared by every source of one camera.
@@ -130,13 +132,11 @@ struct Translator {
 	dumper: Option<FrameDumper>,
 	audio_presence: Arc<RwLock<AudioPresence>>,
 	state: StreamTranslatorState,
-	gap_threshold: Duration,
+	tuning: watch::Receiver<SourceTuning>,
 	gap_state: GapState,
 	last_live_frame_at: tokio::time::Instant,
 	/// When the last video frame or replay went out, and its PTS.
 	last_emitted: Option<(tokio::time::Instant, u32)>,
-	idle_grace: Duration,
-	stall: StallGuard,
 }
 
 impl Translator {
@@ -145,13 +145,12 @@ impl Translator {
 		rtsp_kind: RtspStreamKind,
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		audio_presence: Arc<RwLock<AudioPresence>>,
-		tuning: SourceTuning,
+		tuning: watch::Receiver<SourceTuning>,
 	) -> Self {
 		let (tx, _) = broadcast::channel::<Frame>(BROADCAST_CAPACITY);
 		let cancel = CancellationToken::new();
 		let last_frame = Arc::new(LastFrameBuffer::new());
-		let (audio_pace_tx, video_pace_tx) =
-			spawn_pacers(&tx, &last_frame, &cancel, tuning.stream_latency);
+		let (audio_pace_tx, video_pace_tx) = spawn_pacers(&tx, &last_frame, &cancel, &tuning);
 		let sdp_params = SdpParams {
 			session_name: format!("{camera_name}/{rtsp_kind}"),
 			video: None,
@@ -170,12 +169,10 @@ impl Translator {
 			dumper: None,
 			audio_presence,
 			state: StreamTranslatorState::default(),
-			gap_threshold: tuning.gap_threshold,
+			tuning,
 			gap_state: GapState::Live,
 			last_live_frame_at: tokio::time::Instant::now(),
 			last_emitted: None,
-			idle_grace: tuning.idle_grace,
-			stall: tuning.stall,
 		}
 	}
 }
@@ -298,7 +295,7 @@ impl StreamSource {
 		kind: RtspStreamKind,
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		audio_presence: Arc<RwLock<AudioPresence>>,
-		tuning: SourceTuning,
+		tuning: watch::Receiver<SourceTuning>,
 	) -> Arc<Self> {
 		let translator = Translator::new(camera_name, kind, bcmedia_dump, audio_presence, tuning);
 		Self::spawn(translator, |translator| reader_task(camera, translator))
@@ -439,15 +436,10 @@ impl Drop for StreamSource {
 impl Translator {
 	/// Without pacers, and never ends by itself.
 	fn for_test(gap_threshold: Duration) -> Self {
-		let tuning = SourceTuning {
-			gap_threshold,
-			stream_latency: Duration::ZERO,
-			idle_grace: Duration::MAX,
-			stall: StallGuard {
-				timeout: Duration::MAX,
-				budget: Arc::default(),
-			},
-		};
+		Self::for_test_with(SourceTuning::for_test(gap_threshold, Duration::ZERO).subscribe())
+	}
+
+	fn for_test_with(tuning: watch::Receiver<SourceTuning>) -> Self {
 		let audio_presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		Self::new(
 			"test".into(),
@@ -456,6 +448,21 @@ impl Translator {
 			audio_presence,
 			tuning,
 		)
+	}
+}
+
+#[cfg(test)]
+impl SourceTuning {
+	fn for_test(gap_threshold: Duration, stream_latency: Duration) -> watch::Sender<Self> {
+		watch::Sender::new(Self {
+			gap_threshold,
+			stream_latency,
+			idle_grace: Duration::MAX,
+			stall: StallGuard {
+				timeout: Duration::MAX,
+				budget: Arc::default(),
+			},
+		})
 	}
 }
 
@@ -605,26 +612,28 @@ fn spawn_pacers(
 	tx: &broadcast::Sender<Frame>,
 	last_frame: &Arc<LastFrameBuffer>,
 	cancel: &CancellationToken,
-	latency: Duration,
+	tuning: &watch::Receiver<SourceTuning>,
 ) -> (Option<PaceQueue>, Option<PaceQueue>) {
-	if latency.is_zero() {
+	if tuning.borrow().stream_latency.is_zero() {
 		return (None, None);
 	}
 	let (audio_queue, audio_rx) = PaceQueue::new(AUDIO_PACER_QUEUE);
-	let audio = PaceSchedule::new(latency.min(AUDIO_PACER_INITIAL_LATENCY), AUDIO_CATCH_UP);
+	let audio = PaceSchedule::new(AUDIO_PACER_INITIAL_LATENCY, AUDIO_CATCH_UP);
 	tokio::spawn(media_pacer_task(
 		audio_rx,
 		tx.clone(),
 		Arc::clone(last_frame),
+		tuning.clone(),
 		cancel.clone(),
 		audio,
 	));
 	let (video_queue, video_rx) = PaceQueue::new(VIDEO_PACER_QUEUE);
-	let video = PaceSchedule::new(latency, VIDEO_CATCH_UP);
+	let video = PaceSchedule::new(Duration::MAX, VIDEO_CATCH_UP);
 	tokio::spawn(media_pacer_task(
 		video_rx,
 		tx.clone(),
 		Arc::clone(last_frame),
+		tuning.clone(),
 		cancel.clone(),
 		video,
 	));
@@ -634,6 +643,7 @@ fn spawn_pacers(
 /// Each frame is due one PTS step after the one before. Argus cameras deliver a 2 s GOP in 0.9 s
 /// and then pause, which players would show as a stall.
 struct PaceSchedule {
+	max_latency: Duration,
 	latency: Duration,
 	catch_up: u32,
 	/// Arrival, due time and PTS of the last frame.
@@ -643,9 +653,10 @@ struct PaceSchedule {
 }
 
 impl PaceSchedule {
-	fn new(latency: Duration, catch_up: u32) -> Self {
+	fn new(max_latency: Duration, catch_up: u32) -> Self {
 		Self {
-			latency,
+			max_latency,
+			latency: max_latency,
 			catch_up,
 			last: None,
 			delays: std::collections::VecDeque::new(),
@@ -713,6 +724,7 @@ async fn media_pacer_task(
 	mut rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
 	last_frame: Arc<LastFrameBuffer>,
+	tuning: watch::Receiver<SourceTuning>,
 	cancel: CancellationToken,
 	mut schedule: PaceSchedule,
 ) {
@@ -725,6 +737,7 @@ async fn media_pacer_task(
 				None => return, // all senders dropped, source is winding down
 			},
 		};
+		schedule.latency = tuning.borrow().stream_latency.min(schedule.max_latency);
 		let due = schedule.due(&item);
 		if let Frame::Video { pts_90khz, .. } = item.frame {
 			last_frame.set_live_pts(due, pts_90khz);
@@ -826,28 +839,29 @@ async fn drive_translator_loop<S: VideoStream>(t: &mut Translator, source: &mut 
 				break;
 			}
 			_ = gap_ticker.tick() => {
+				let tuning = t.tuning.borrow().clone();
 				if t.tx.receiver_count() > 0 {
 					idle_since = None;
 				} else if idle_since.get_or_insert_with(tokio::time::Instant::now).elapsed()
-					>= t.idle_grace
+					>= tuning.idle_grace
 				{
-					tracing::debug!("no viewer for {}s; ending the stream", t.idle_grace.as_secs());
+					tracing::debug!("no viewer for {}s; ending the stream", tuning.idle_grace.as_secs());
 					break;
 				}
 				let now = tokio::time::Instant::now();
 				let silence = now.saturating_duration_since(t.last_live_frame_at);
-				if silence > t.gap_threshold {
+				if silence > tuning.gap_threshold {
 					t.gap_state = GapState::Bridging;
 				}
 				// Replays do not go through the pacer and would overtake the frames in it.
 				if t.video_pace_tx.as_ref().is_none_or(PaceQueue::is_empty) {
 					emit_replay_frame_if_bridging(t);
 				}
-				if silence >= t.stall.timeout {
-					if t.stall.budget.try_take(now) {
+				if silence >= tuning.stall.timeout {
+					if tuning.stall.budget.try_take(now) {
 						tracing::warn!(
 							"no video frame for {}s; ending the stream so clients reconnect to a fresh one",
-							t.stall.timeout.as_secs()
+							tuning.stall.timeout.as_secs()
 						);
 						break;
 					}
@@ -855,7 +869,7 @@ async fn drive_translator_loop<S: VideoStream>(t: &mut Translator, source: &mut 
 						stall_cap_logged = true;
 						tracing::warn!(
 							"no video frame for {}s, but this camera already had {} stall restarts in the last {}s; holding the stream until the limit frees up",
-							t.stall.timeout.as_secs(),
+							tuning.stall.timeout.as_secs(),
 							StallBudget::MAX,
 							StallBudget::WINDOW.as_secs()
 						);
@@ -1357,7 +1371,8 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let latency = Duration::from_millis(latency);
 		let last_frame = Arc::default();
-		let (audio_queue, video_queue) = spawn_pacers(&tx, &last_frame, &cancel, latency);
+		let tuning = SourceTuning::for_test(Duration::MAX, latency).subscribe();
+		let (audio_queue, video_queue) = spawn_pacers(&tx, &last_frame, &cancel, &tuning);
 		let start = tokio::time::Instant::now();
 		tokio::spawn(async move {
 			for (arrival, pts) in frames {
@@ -1492,6 +1507,7 @@ mod tests {
 				pace_rx,
 				tx.clone(),
 				Arc::default(),
+				SourceTuning::for_test(Duration::MAX, AUDIO_PACER_INITIAL_LATENCY).subscribe(),
 				cancel.clone(),
 				schedule,
 			));
@@ -1648,10 +1664,9 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn replays_do_not_overtake_the_backlog_of_the_gap_before() {
-		let (mut t, mut rx) = translator();
-		t.gap_threshold = Duration::from_secs(3);
-		let latency = Duration::from_millis(1_500);
-		t.video_pace_tx = spawn_pacers(&t.tx, &t.last_frame, &t.cancel, latency).1;
+		let tuning = SourceTuning::for_test(Duration::from_secs(3), Duration::from_millis(1_500));
+		let mut t = Translator::for_test_with(tuning.subscribe());
+		let mut rx = t.tx.subscribe();
 		let last_frame = Arc::clone(&t.last_frame);
 		let (camera, packets) = mpsc::unbounded_channel();
 		tokio::spawn(async move {
@@ -2296,11 +2311,14 @@ mod tests {
 		let budget = Arc::new(StallBudget::default());
 		let spawn_loop = |gap_threshold| {
 			let (mut t, rx) = translator();
-			t.gap_threshold = gap_threshold;
-			t.stall = StallGuard {
-				timeout: STALL,
-				budget: Arc::clone(&budget),
-			};
+			let tuning = SourceTuning::for_test(gap_threshold, Duration::ZERO);
+			tuning.send_modify(|tuning| {
+				tuning.stall = StallGuard {
+					timeout: STALL,
+					budget: Arc::clone(&budget),
+				}
+			});
+			t.tuning = tuning.subscribe();
 			let queue = [Ok(Ok(h264_iframe(0)))].into();
 			let mut source = ScriptedSource { queue };
 			let reader = tokio::spawn(async move {
@@ -2329,9 +2347,47 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn a_running_stream_takes_over_new_values() {
+		let ms = Duration::from_millis;
+		let tuning = SourceTuning::for_test(ms(3_000), ms(1_500));
+		let mut t = Translator::for_test_with(tuning.subscribe());
+		let mut rx = t.tx.subscribe();
+		let (camera, packets) = mpsc::unbounded_channel();
+		tokio::spawn(async move {
+			drive_translator_loop(&mut t, &mut PacketChannel(packets)).await;
+		});
+		let start = tokio::time::Instant::now();
+		tokio::spawn(async move {
+			for i in 0..400 {
+				tokio::time::sleep_until(start + ms(40) * i).await;
+				camera.send(h264_iframe(i * 40_000)).unwrap();
+				if i == 100 {
+					// The camera turns out to run on mains power.
+					let mains = SourceTuning::for_test(Duration::MAX, ms(200));
+					tuning.send_replace(mains.borrow().clone());
+				}
+			}
+		});
+
+		let mut delays = vec![];
+		for _ in 0..400 {
+			let Ok(Frame::Video { pts_90khz, .. }) = rx.recv().await else {
+				panic!("a viewer lost frames");
+			};
+			delays.push(start.elapsed().as_millis() - u128::from(pts_90khz / 90));
+		}
+		let repeat = tokio::time::timeout(ms(10_000), rx.recv()).await;
+		assert!(repeat.is_err(), "{repeat:?}");
+		assert_eq!((delays[0], delays[60]), (1_500, 1_500));
+		assert!((200..=450).contains(&delays[399]), "{}", delays[399]);
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_stream_ends_when_nobody_has_watched_for_the_grace() {
 		let (mut t, viewer) = translator();
-		t.idle_grace = Duration::from_secs(10);
+		let tuning = SourceTuning::for_test(Duration::MAX, Duration::ZERO);
+		tuning.send_modify(|tuning| tuning.idle_grace = Duration::from_secs(10));
+		t.tuning = tuning.subscribe();
 		let tx = t.tx.clone();
 		let reader = tokio::spawn(async move {
 			let queue = std::collections::VecDeque::new();
@@ -2518,7 +2574,8 @@ mod tests {
 		let (tx, _) = broadcast::channel(1);
 		assert!(dispatch_paced(Some(&full), &tx, video_frame(0)));
 		let cancel = CancellationToken::new();
-		let (none, _) = spawn_pacers(&tx, &Arc::default(), &cancel, Duration::ZERO);
+		let tuning = SourceTuning::for_test(Duration::MAX, Duration::ZERO).subscribe();
+		let (none, _) = spawn_pacers(&tx, &Arc::default(), &cancel, &tuning);
 		for (name, queue, taken, sent) in [
 			("full", Some(&full), false, false),
 			("closed", Some(&closed), true, false),
@@ -2535,8 +2592,9 @@ mod tests {
 	async fn video_that_a_viewer_does_not_read_takes_a_limited_number_of_bytes() {
 		const HALF: usize = MAX_VIDEO_BYTES / 2;
 		for latency in [Duration::ZERO, Duration::from_millis(200)] {
-			let (mut t, mut viewer) = translator();
-			t.video_pace_tx = spawn_pacers(&t.tx, &t.last_frame, &t.cancel, latency).1;
+			let tuning = SourceTuning::for_test(Duration::MAX, latency).subscribe();
+			let mut t = Translator::for_test_with(tuning);
+			let mut viewer = t.tx.subscribe();
 			let mut second = 0;
 			for (packets, received) in [
 				(&[(true, HALF), (false, HALF), (false, 1)][..], &[1, 2][..]),

@@ -22,7 +22,7 @@ Two-way audio (talk), ported from the neolink talk client:
 
 Per-camera `stream_latency_ms`: the pacer startup buffer, previously fixed at 1.5 s. Unset, it is 1500 ms, or 200 ms on mains power (below); `0` disables pacing.
 
-Per-camera power source. Bairelay was built for battery cameras and ran battery behaviour on every camera; it now reads the power source from the Support XML at connect (`battery > 0` battery, `0` mains, else a "battery" login ability) or takes `power = "battery" | "mains"`. Unset knobs follow it:
+Per-camera power source. Bairelay was built for battery cameras and ran battery behaviour on every camera; it now reads the power source from the Support XML at connect (`battery > 0` battery, `0` mains, else a "battery" login ability) or takes `power = "battery" | "mains"`. Unset knobs follow it, also those of a running stream when the camera tells it late:
 - `idle_disconnect` (now unset by default): on for battery, off for mains and unknown. A battery camera is detected in its startup-wake session and parks from the next one.
 - `stream_latency_ms`: 200 for mains, else 1500. `[cameras.pause] bridge_gaps`: off for mains, else on.
 - `[cameras.mqtt] preview_update`: 2000 for mains, else 30000 after a first picture early in each session. One motion event made a battery camera send about 37 pictures of 1 to 2 MB for one still in Home Assistant, now it sends 3

@@ -301,7 +301,7 @@ In addition to the whitelist, outbound `Frame::Video` strips VPS / SPS / PPS (H.
 
 ## Audio + video pacers
 
-`bairelay::stream_source::spawn_pacers` starts two `media_pacer_task`s per `StreamSource`, one for video and one for audio, each with its own `PaceSchedule`. The latency of the video is the camera's effective `stream_latency_ms` (1500 ms, or 200 ms for mains when unset), the latency of the audio is the same value capped at 500 ms. `stream_latency_ms = 0` starts no pacers; the handlers then broadcast frames directly.
+`bairelay::stream_source::spawn_pacers` starts two `media_pacer_task`s per `StreamSource`, one for video and one for audio, each with its own `PaceSchedule`. The latency of the video is the camera's effective `stream_latency_ms` (1500 ms, or 200 ms for mains when unset), the latency of the audio is the same value capped at 500 ms. The pacers read it for each frame, because the power source can be found while a stream runs. After a change to a shorter latency the catch-up below works off the difference, down to its 250 ms. `stream_latency_ms = 0` starts no pacers; the handlers then broadcast frames directly.
 
 Pacer contract, the same for audio and video:
 

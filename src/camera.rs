@@ -138,6 +138,8 @@ pub struct CameraHandle {
 	last_failure: Mutex<Option<String>>,
 	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
 	detected_power: Mutex<Power>,
+	/// [`Self::tune_streams`] sets it before the first stream starts.
+	stream_tuning: watch::Sender<SourceTuning>,
 	stall_budget: Arc<StallBudget>,
 	stream_prune_grace_secs: Option<u64>,
 	/// Only ever `try_lock`: the camera answers a second talk with 422, and the core's retry would
@@ -207,6 +209,7 @@ impl CameraHandle {
 			was_connected: AtomicBool::new(false),
 			last_failure: Mutex::new(None),
 			detected_power: Mutex::new(Power::Unknown),
+			stream_tuning: watch::Sender::default(),
 			stall_budget: Arc::new(StallBudget::default()),
 			stream_prune_grace_secs: None,
 			talk_lock: tokio::sync::Mutex::new(()),
@@ -420,6 +423,31 @@ impl CameraHandle {
 			.effective_power(*self.detected_power.lock_recover())
 	}
 
+	/// Also when the power source is found while streams run.
+	fn tune_streams(&self) {
+		self.stream_tuning.send_modify(|tuning| {
+			// In here, so that the last caller has read the latest power source.
+			let power = self.power();
+			let (gap_threshold, stall_timeout) = if self.config.effective_bridge_gaps(power) {
+				let gap_threshold = Duration::from_secs_f64(self.config.pause.gap_threshold_secs);
+				(gap_threshold, Duration::from_secs(60))
+			} else {
+				(Duration::MAX, Duration::from_secs(30))
+			};
+			*tuning = SourceTuning {
+				gap_threshold,
+				stream_latency: Duration::from_millis(
+					self.config.effective_stream_latency_ms(power).into(),
+				),
+				idle_grace: self.stream_prune_grace(),
+				stall: StallGuard {
+					timeout: stall_timeout,
+					budget: Arc::clone(&self.stall_budget),
+				},
+			};
+		});
+	}
+
 	pub(crate) fn stream_prune_grace(&self) -> Duration {
 		self.stream_prune_grace_secs
 			.map_or(self.power().timeouts().prune_grace, Duration::from_secs)
@@ -454,6 +482,7 @@ impl CameraHandle {
 		if detected == earlier {
 			return;
 		}
+		self.tune_streams();
 		match (power, detected) {
 			(Power::Mains, Power::Battery) => tracing::warn!(
 				camera = %self.config.name,
@@ -646,31 +675,14 @@ impl CameraHandle {
 				))
 			})?;
 
-		let power = self.power();
-		let (gap_threshold, stall_timeout) = if self.config.effective_bridge_gaps(power) {
-			let gap_threshold = Duration::from_secs_f64(self.config.pause.gap_threshold_secs);
-			(gap_threshold, Duration::from_secs(60))
-		} else {
-			(Duration::MAX, Duration::from_secs(30))
-		};
-		let tuning = SourceTuning {
-			gap_threshold,
-			stream_latency: Duration::from_millis(
-				self.config.effective_stream_latency_ms(power).into(),
-			),
-			idle_grace: self.stream_prune_grace(),
-			stall: StallGuard {
-				timeout: stall_timeout,
-				budget: Arc::clone(&self.stall_budget),
-			},
-		};
+		self.tune_streams();
 		let source = StreamSource::start(
 			camera,
 			self.config.name.clone(),
 			kind,
 			self.bcmedia_dump.clone(),
 			self.audio_presence(),
-			tuning,
+			self.stream_tuning.subscribe(),
 		);
 
 		{
@@ -3689,6 +3701,8 @@ mod tests {
 				config.mqtt.enable_pir = false;
 			});
 			*handle.detected_power.lock_recover() = row.known;
+			// A stream that runs from the start.
+			handle.tune_streams();
 
 			let asked = Arc::new(AtomicUsize::new(0));
 			let count = Arc::clone(&asked);
@@ -3733,6 +3747,9 @@ mod tests {
 
 			assert_eq!(session.is_finished(), row.ended, "{name}: session ended");
 			assert_eq!(handle.power(), row.power, "{name}");
+			let latency = handle.stream_tuning.borrow().stream_latency.as_millis();
+			let mains = row.power == Power::Mains;
+			assert_eq!(latency, if mains { 200 } else { 1_500 }, "{name}");
 			assert_eq!(asked.load(Ordering::Relaxed), row.asked, "{name}: requests");
 			let answered = row.power != Power::Unknown;
 			assert_eq!(handle.capabilities().is_some(), answered, "{name}");
