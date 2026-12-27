@@ -54,35 +54,16 @@ pub(crate) fn ai_object_publishes(
 		.map(|(_, object, detected)| (object, detected))
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum AiBaseline {
-	/// This set; `None` publishes every class.
-	Known(Option<AiObjects>),
-	/// The status cache's set, read under the AI publish lock.
-	Cache,
-}
-
-impl Default for AiBaseline {
-	fn default() -> Self {
-		AiBaseline::Known(None)
-	}
-}
-
-/// Holds the AI publish lock while it reads the baseline, caches and publishes, so a
-/// broker-reconnect replay never emits an older set after this one.
+/// Publishes every class while nothing is cached, else what differs from the cached set.
 async fn publish_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
 	caps: CameraCapabilities,
-	baseline: AiBaseline,
 	seen_on: &mut AiObjects,
 	next: AiObjects,
 ) {
 	let _serial = cache.lock_ai_publish().await;
-	let prev = match baseline {
-		AiBaseline::Known(prev) => prev,
-		AiBaseline::Cache => cache.ai_objects(),
-	};
+	let prev = cache.ai_objects();
 	cache.set_ai_objects(next);
 	for (object, detected) in ai_object_publishes(caps, prev, next, *seen_on) {
 		let _ = publisher.publish_ai_object(object, detected).await;
@@ -100,42 +81,29 @@ pub(crate) async fn clear_alarm_state(
 	cache: &StatusCache,
 	caps: CameraCapabilities,
 ) {
-	if cache.motion() == Some(true) {
-		let _ = publisher.publish_motion(false).await;
-		cache.set_motion(false);
+	{
+		let _serial = cache.lock_ai_publish().await;
+		if cache.motion() == Some(true) {
+			let _ = publisher.publish_motion(false).await;
+			cache.set_motion(false);
+		}
 	}
 	// Every cached object was published `on`, so its `off` may go out even where `caps` retracts it.
 	let mut seen_on = cache.ai_objects().unwrap_or_default();
-	publish_ai_objects(
-		publisher,
-		cache,
-		caps,
-		AiBaseline::Cache,
-		&mut seen_on,
-		AiObjects::default(),
-	)
-	.await;
+	publish_ai_objects(publisher, cache, caps, &mut seen_on, AiObjects::default()).await;
 }
 
 /// Session start: clears a retained `on` that an earlier session or process left.
-/// Returns the first `(last, seen_on)`.
+/// Returns the first `seen_on`.
 async fn reset_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
 	caps: CameraCapabilities,
-) -> (AiObjects, AiObjects) {
-	let reset = AiObjects::default();
+) -> AiObjects {
 	let mut seen_on = AiObjects::default();
-	publish_ai_objects(
-		publisher,
-		cache,
-		caps,
-		AiBaseline::Known(None),
-		&mut seen_on,
-		reset,
-	)
-	.await;
-	(reset, seen_on)
+	cache.clear_ai_objects();
+	publish_ai_objects(publisher, cache, caps, &mut seen_on, AiObjects::default()).await;
+	seen_on
 }
 
 /// A motion subscription that lasted this long resets the resubscribe backoff.
@@ -234,7 +202,9 @@ async fn report_motion(
 			tracing::info!(camera = %camera_name, "Motion stopped");
 		}
 	}
+	let _serial = status_cache.lock_ai_publish().await;
 	if changed || status_cache.motion() != Some(on) {
+		// Cached last: when the teardown aborts the publish, it still finds the `on` to clear.
 		let _ = publisher.publish_motion(on).await;
 		status_cache.set_motion(on);
 	}
@@ -244,7 +214,6 @@ async fn report_motion(
 #[derive(Debug, Default)]
 pub(crate) struct AlarmReport {
 	pub(crate) motion_on: Option<bool>,
-	pub(crate) ai_baseline: AiBaseline,
 	pub(crate) seen_on: AiObjects,
 }
 
@@ -297,18 +266,7 @@ pub(crate) async fn report_alarm_update(
 	}
 	if let Some(objects) = update.objects {
 		tracing::debug!(camera = %camera_name, ?objects, "AI objects");
-		publish_ai_objects(
-			publisher,
-			status_cache,
-			caps,
-			report.ai_baseline,
-			&mut report.seen_on,
-			objects,
-		)
-		.await;
-		if let AiBaseline::Known(last) = &mut report.ai_baseline {
-			*last = Some(objects);
-		}
+		publish_ai_objects(publisher, status_cache, caps, &mut report.seen_on, objects).await;
 	}
 	if update.doorbell_press {
 		report_doorbell_press(camera_name, publisher, status_cache).await;
@@ -333,9 +291,8 @@ pub async fn motion_listener(
 	let mut backoff = ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
 	let mut report = tokio::select! {
 		_ = cancel.cancelled() => return,
-		(last, seen_on) = reset_ai_objects(&publisher, &status_cache, caps) => AlarmReport {
+		seen_on = reset_ai_objects(&publisher, &status_cache, caps) => AlarmReport {
 			motion_on: None,
-			ai_baseline: AiBaseline::Known(Some(last)),
 			seen_on,
 		},
 	};
@@ -399,6 +356,8 @@ pub async fn motion_listener(
 							break;
 						}
 					};
+					// First: the publishes can wait for the broker longer than the camera stays up.
+					wake_hold.apply(&update);
 					report_alarm_update(
 						&camera_name,
 						&publisher,
@@ -408,7 +367,6 @@ pub async fn motion_listener(
 						&update,
 					)
 					.await;
-					wake_hold.apply(&update);
 				}
 			}
 		}
@@ -551,8 +509,8 @@ pub async fn battery_poller(
 						ever_succeeded = true;
 						let level = info.battery_percent.min(100) as u8;
 						tracing::debug!(camera = %camera_name, battery = level, "Battery level");
-						let _ = publisher.publish_battery_level(level).await;
 						status_cache.set_battery_level(level);
+						let _ = publisher.publish_battery_level(level).await;
 					}
 					Ok(Err(e)) => {
 						tracing::debug!(camera = %camera_name, error = %e, "Battery poll failed");
@@ -714,8 +672,8 @@ pub async fn floodlight_poller(
 				match result {
 					Ok(Ok(enabled)) => {
 						tracing::debug!(camera = %camera_name, enabled, "Floodlight tasks");
-						let _ = publisher.publish_floodlight_tasks_enabled(enabled).await;
 						status_cache.set_floodlight_tasks(enabled);
+						let _ = publisher.publish_floodlight_tasks_enabled(enabled).await;
 					}
 					Ok(Err(e)) => {
 						tracing::debug!(camera = %camera_name, error = %e, "Floodlight poll failed");
@@ -756,8 +714,8 @@ pub async fn floodlight_listener(
 						for flight in status_list.floodlight_status_list.iter() {
 							let on = flight.status != 0;
 							tracing::debug!(camera = %camera_name, on, "Floodlight state changed");
-							let _ = publisher.publish_floodlight(on).await;
 							status_cache.set_floodlight(on);
+							let _ = publisher.publish_floodlight(on).await;
 						}
 					}
 					None => break, // Channel closed
@@ -783,8 +741,8 @@ pub async fn publish_pir_state(
 	};
 	let enabled = pir_state.enable == 1;
 	tracing::debug!(camera = %camera_name, enabled, "PIR state");
-	let _ = publisher.publish_pir(enabled).await;
 	status_cache.set_pir(enabled);
+	let _ = publisher.publish_pir(enabled).await;
 }
 
 /// Asks at once, then after 5, 10, 20 s ... and at last every 10 min. `None` when `cancel` fires or
@@ -1157,13 +1115,13 @@ pub(crate) fn led_on_from_camera(light_state: &str) -> Option<bool> {
 }
 
 async fn publish_ir(publisher: &StatusPublisher<'_>, cache: &StatusCache, mode: IrMode) {
-	let _ = publisher.publish_ir(mode).await;
 	cache.set_ir(mode);
+	let _ = publisher.publish_ir(mode).await;
 }
 
 async fn publish_status_led(publisher: &StatusPublisher<'_>, cache: &StatusCache, on: bool) {
-	let _ = publisher.publish_led(on).await;
 	cache.set_led(on);
+	let _ = publisher.publish_led(on).await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2021,7 +1979,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn motion_listener_ai_reset_serialises_behind_replay() {
+	async fn motion_listener_publishes_behind_the_replay() {
 		let cache = empty_cache();
 		let held = Arc::clone(&cache);
 		let guard = held.lock_ai_publish().await;
@@ -2037,6 +1995,14 @@ mod tests {
 		settle().await;
 		assert_eq!(rig.ai_rows().len(), 5, "{:?}", rig.ai_rows());
 		assert!(rig.ai_rows().iter().all(|(_, p)| p == "off"));
+
+		let guard = held.lock_ai_publish().await;
+		rig.send(MotionStatus::Start, None, false).await;
+		assert!(rig.rows("motion").is_empty(), "motion waits for the lock");
+		assert_eq!(rig.wake_lock.count(), 1, "the wake hold does not");
+		drop(guard);
+		settle().await;
+		assert_eq!(rig.rows("motion"), [("on".to_string(), true)]);
 		rig.stop().await;
 	}
 
@@ -2116,6 +2082,12 @@ mod tests {
 		cache.set_motion(true);
 		cache.set_ai_objects([AiObject::Person].into_iter().collect());
 		let caps = CameraCapabilities::default();
+
+		let replay = cache.lock_ai_publish().await;
+		let clear = clear_alarm_state(&publisher, &cache, caps);
+		let waited = tokio::time::timeout(Duration::from_millis(1), clear).await;
+		assert!(waited.is_err() && mock.published().is_empty());
+		drop(replay);
 
 		clear_alarm_state(&publisher, &cache, caps).await;
 		clear_alarm_state(&publisher, &cache, caps).await;

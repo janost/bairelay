@@ -52,6 +52,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
 - mqtt: after `control/pir` the state that the camera reports is published, not the one that was asked for; `control/pir`, `control/led` and `control/ir` get `FAIL` when the camera reports another value
 - mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
+- mqtt: a floodlight that is on when the camera goes to sleep or its link drops is set to off, since nothing reports its end; Home Assistant showed it as on until the camera reported again
+- mqtt: motion that ends while the broker connection comes back no longer stays on in Home Assistant until the next motion
 - mqtt: two floodlight states that the camera sends together are published in their order; the second one was mostly handled first, so Home Assistant kept the old state
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
 - mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops

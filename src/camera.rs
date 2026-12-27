@@ -449,9 +449,6 @@ impl CameraHandle {
 		if let Some(level) = self.status_cache.battery_level() {
 			publisher.publish_battery_level(level).await?;
 		}
-		if let Some(motion) = self.status_cache.motion() {
-			publisher.publish_motion(motion).await?;
-		}
 		if let Some(on) = self.status_cache.floodlight() {
 			publisher.publish_floodlight(on).await?;
 		}
@@ -473,7 +470,10 @@ impl CameraHandle {
 		if let Some(name) = self.status_cache.ptz_preset() {
 			publisher.publish_ptz_preset(&name).await?;
 		}
-		let _ai_serial = self.status_cache.lock_ai_publish().await;
+		let _serial = self.status_cache.lock_ai_publish().await;
+		if let Some(motion) = self.status_cache.motion() {
+			publisher.publish_motion(motion).await?;
+		}
 		let caps = self.capabilities_or_unknown();
 		if let Some(objects) = self.status_cache.ai_objects() {
 			let replay = camera_tasks::ai_object_publishes(caps, None, objects, Default::default());
@@ -1200,14 +1200,18 @@ impl CameraHandle {
 			}
 		}
 
-		// The motion listener is gone, so a pending Stop never arrives.
-		if let Some(ref mqtt) = self.mqtt_client
-			&& self.config.mqtt.enable_motion
-		{
+		// The listeners are gone, so what turns a light or motion off never arrives.
+		if let Some(ref mqtt) = self.mqtt_client {
 			let publisher =
 				bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
-			let caps = self.capabilities_or_unknown();
-			camera_tasks::clear_alarm_state(&publisher, &self.status_cache, caps).await;
+			if self.status_cache.floodlight() == Some(true) {
+				self.status_cache.set_floodlight(false);
+				let _ = publisher.publish_floodlight(false).await;
+			}
+			if self.config.mqtt.enable_motion {
+				let caps = self.capabilities_or_unknown();
+				camera_tasks::clear_alarm_state(&publisher, &self.status_cache, caps).await;
+			}
 		}
 
 		// While the camera is still there: the readers send `stop_video`.
@@ -2320,6 +2324,69 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn a_new_state_is_cached_before_its_publish_waits_for_the_broker() {
+		use crate::capabilities::Presence::Present;
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::xml::{
+			BatteryInfo, FloodlightStatus, FloodlightStatusList, RfAlarmCfg,
+		};
+		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+
+		let mut config = minimal_camera_config("cam");
+		config.mqtt.enable_motion = false;
+		config.mqtt.enable_floodlight = true;
+		config.mqtt.enable_pir = true;
+		let (light, light_rx) = tokio::sync::mpsc::channel(1);
+		let fake: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+			.with_battery_info(|| {
+				Ok(BatteryInfo {
+					battery_percent: 42,
+					..Default::default()
+				})
+			})
+			.with_is_floodlight_tasks_enabled(|| Ok(true))
+			.with_floodlight_stream(light_rx)
+			.with_pirstate(|| {
+				Ok(RfAlarmCfg {
+					enable: 1,
+					..Default::default()
+				})
+			})
+			.with_ledstate(|| Ok(crate::test_values::led_state("open", "open")))
+			.build();
+		let mqtt = bairelay_mqtt::test_support::stalled_client();
+		let handle = Arc::new(CameraHandle::new(
+			config,
+			CancellationToken::new(),
+			Some(mqtt),
+		));
+		handle.set_capabilities_for_test(CameraCapabilities {
+			status_led: Present,
+			ir_leds: Present,
+			..Default::default()
+		});
+		let _tasks = handle
+			.spawn_session_tasks(&fake, &CancellationToken::new())
+			.await;
+		let on = FloodlightStatusList {
+			version: "1.1".to_string(),
+			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
+		};
+		light.send(on).await.unwrap();
+
+		let cache = handle.status_cache();
+		tokio::time::sleep(Duration::from_secs(5)).await;
+		assert_eq!(cache.battery_level(), Some(42));
+		assert_eq!(cache.floodlight(), Some(true));
+		assert_eq!(cache.floodlight_tasks(), Some(true));
+		assert_eq!(cache.pir(), Some(true));
+		assert_eq!(cache.ir(), Some(bairelay_mqtt::control::IrMode::On));
+		// Its turn comes when the publish of the IR mode has given up.
+		tokio::time::sleep(Duration::from_secs(6)).await;
+		assert_eq!(cache.led(), Some(true));
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_camera_known_to_have_no_battery_is_not_polled_again() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
@@ -2953,17 +3020,24 @@ mod tests {
 			let mut config = minimal_camera_config("cam-idle");
 			config.idle_disconnect = Some(true);
 			config.idle_disconnect_timeout_secs = Some(1.0);
+			config.mqtt.enable_motion = false;
 			let fake = FakeCameraBuilder::new()
 				.with_support(|| Ok(Support::default()))
 				.with_linktype(|| Ok(LinkType::default()))
 				.build();
-			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt));
+			let handle = Arc::new(handle);
+			handle.status_cache().set_floodlight(true);
 			let _lock = lock_held.then(|| handle.wake_lock().acquire());
 			let session = tokio::time::timeout(
 				Duration::from_secs(120),
 				handle.run_connected_session_for_test(fake, None),
 			);
 			assert_eq!(session.await.is_ok(), ends, "wake lock held: {lock_held}");
+			let light = mock.on("bairelay/cam-idle/status/floodlight");
+			let off = (br#"{"state":"off"}"#.to_vec(), true);
+			assert_eq!(light, vec![off; ends.into()], "wake lock held: {lock_held}");
 		}
 	}
 

@@ -85,30 +85,35 @@ fn spawn_motion_hold(
 	let cancel = cancel.clone();
 	tokio::spawn(async move {
 		let _guard = handle.wake_lock().acquire();
+		let cache = handle.status_cache();
 		let publisher = mqtt
 			.as_ref()
 			.map(|m| StatusPublisher::new(m, &prefix, handle.name()));
 		if let (Some(publisher), true) = (&publisher, publish_on) {
+			let _serial = cache.lock_ai_publish().await;
 			if let Err(e) = publisher.publish_motion(true).await {
 				tracing::warn!(camera = %handle.name(), error = %e, "wake motion: publish_motion(true) failed");
 			}
-			handle.status_cache().set_motion(true);
+			cache.set_motion(true);
 		}
 
 		crate::run_support::sleep_or_cancel(hold, &cancel).await;
 
-		if handle.push_seq().load(Ordering::SeqCst) != seq {
-			tracing::debug!(camera = %handle.name(), "wake motion: a later edge owns the fallback clear");
-			return;
-		}
 		let Some(publisher) = publisher else {
 			return;
 		};
-		match tokio::time::timeout(FALLBACK_PUBLISH_TIMEOUT, publisher.publish_motion(false)).await
-		{
-			Ok(Ok(())) => {
-				handle.status_cache().set_motion(false);
+		let clear = async {
+			let _serial = cache.lock_ai_publish().await;
+			if handle.push_seq().load(Ordering::SeqCst) != seq {
+				tracing::debug!(camera = %handle.name(), "wake motion: a later edge owns the fallback clear");
+				return Ok(());
 			}
+			publisher.publish_motion(false).await?;
+			cache.set_motion(false);
+			Ok::<_, bairelay_mqtt::MqttError>(())
+		};
+		match tokio::time::timeout(FALLBACK_PUBLISH_TIMEOUT, clear).await {
+			Ok(Ok(())) => {}
 			Ok(Err(e)) => {
 				tracing::warn!(camera = %handle.name(), error = %e, "wake motion: fallback publish_motion(false) failed");
 			}
@@ -175,15 +180,18 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn motion_edge_publishes_on_then_fallback_off() {
 		let h = handle();
+		let cache = h.status_cache();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let cancel = CancellationToken::new();
-		motion_edge(
-			Arc::clone(&h),
-			Some(&mqtt),
-			"bairelay",
-			Duration::from_secs(5),
-			&cancel,
-		);
+		let edge = || {
+			let hold = Duration::from_secs(5);
+			motion_edge(Arc::clone(&h), Some(&mqtt), "bairelay", hold, &cancel);
+		};
+		let replay = cache.lock_ai_publish().await;
+		edge();
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert!(mock.published().is_empty(), "`on` waits for the replay");
+		drop(replay);
 		tokio::time::sleep(Duration::from_secs(1)).await;
 		assert_eq!(mock.on(MOTION), [(b"on".to_vec(), true)]);
 		assert_eq!(h.wake_lock().count(), 1);
@@ -192,7 +200,15 @@ mod tests {
 			mock.on(MOTION),
 			[(b"on".to_vec(), true), (b"off".to_vec(), true)]
 		);
-		assert_eq!(h.status_cache().motion(), Some(false));
+		assert_eq!(cache.motion(), Some(false));
+		assert_eq!(h.wake_lock().count(), 0);
+
+		edge();
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		let _replay = cache.lock_ai_publish().await;
+		tokio::time::sleep(Duration::from_secs(6)).await;
+		assert_eq!(mock.on(MOTION).len(), 3, "`off` gives up after 1 s");
+		assert_eq!(cache.motion(), Some(true));
 		assert_eq!(h.wake_lock().count(), 0);
 	}
 

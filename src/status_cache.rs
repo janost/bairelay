@@ -125,8 +125,8 @@ impl StatusCache {
 	pub fn clear_ai_objects(&self) {
 		*self.ai_objects.write_recover() = None;
 	}
-	/// Held by the motion listener, capability detection and the reconnect replay, so a replay never
-	/// emits a stale set. Never await it on the MQTT event-loop task: holders wait for its drain.
+	/// Held while motion or the AI objects are read or changed and published, so that a replay never
+	/// emits a stale state. Never await it on the MQTT event-loop task: holders wait for its drain.
 	pub async fn lock_ai_publish(&self) -> tokio::sync::MutexGuard<'_, ()> {
 		self.ai_publish.lock().await
 	}

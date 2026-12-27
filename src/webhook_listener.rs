@@ -22,7 +22,7 @@ use bairelay_neolink_core::ha_webhook::{
 use bairelay_wake_server::route::advertise_ip;
 
 use crate::camera::CameraHandle;
-use crate::camera_tasks::{AiBaseline, AlarmReport, report_alarm_update, report_doorbell_press};
+use crate::camera_tasks::{AlarmReport, report_alarm_update, report_doorbell_press};
 use crate::config::{WebhookAdvertise, WebhookConfig, parse_webhook_advertise};
 use crate::status_cache::WakeSource;
 use crate::stream_source::MutexPoisonRecover as _;
@@ -181,22 +181,11 @@ enum Action {
 	Unrecognised,
 }
 
-/// Per camera. AI objects are compared with the status cache instead, which sessions also write.
+/// Per camera.
+#[derive(Default)]
 struct AlarmStream {
 	edge: VisitorEdge,
 	report: AlarmReport,
-}
-
-impl Default for AlarmStream {
-	fn default() -> Self {
-		Self {
-			edge: VisitorEdge::default(),
-			report: AlarmReport {
-				ai_baseline: AiBaseline::Cache,
-				..AlarmReport::default()
-			},
-		}
-	}
 }
 
 struct Shared {

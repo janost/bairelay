@@ -1,4 +1,4 @@
-//! An MQTT client that records its publishes and subscribes. Its event loop is leaked, so it never connects.
+//! MQTT clients without a broker. Their event loops are leaked, so they never connect.
 
 use std::sync::Arc;
 
@@ -50,6 +50,15 @@ impl MockHandle {
 	}
 }
 
+/// Its broker reads nothing: every publish waits for its time limit and fails.
+pub fn stalled_client() -> SharedMqttClient {
+	let (client, event_loop) =
+		AsyncClient::new(MqttOptions::new("stalled-client", "127.0.0.1", 1883), 0);
+	Box::leak(Box::new(event_loop));
+	SharedMqttClient::for_test(client).assume_connected()
+}
+
+/// Records its publishes and subscribes.
 pub fn mock_client() -> (SharedMqttClient, MockHandle) {
 	let buf = CaptureSink::default();
 	let (client, event_loop) =

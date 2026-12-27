@@ -723,6 +723,7 @@ mod tests {
 	async fn event_loop_keeps_polling_while_connack_handling_waits() {
 		let rig = LoopRig::spawn();
 		let cache = rig.cam.status_cache();
+		cache.set_motion(true);
 		let guard = cache.lock_ai_publish().await;
 
 		rig.tx.send(connack_event()).unwrap();
@@ -734,6 +735,8 @@ mod tests {
 			"ConnAck republishes discovery"
 		);
 
+		// The listener has sent its `off`.
+		cache.set_motion(false);
 		drop(guard);
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		assert_eq!(
@@ -741,6 +744,8 @@ mod tests {
 			5,
 			"replay completes once the lock frees"
 		);
+		let off = (b"off".to_vec(), true);
+		assert_eq!(rig.mock.on("bairelay/cam1/status/motion"), [off]);
 		rig.stop().await;
 	}
 

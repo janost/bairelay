@@ -107,8 +107,7 @@ impl SharedMqttClient {
 		}
 	}
 
-	/// Makes a publish wait for a channel slot, so that a test can fill the channel.
-	#[cfg(test)]
+	/// For tests: makes a publish wait for a channel slot, so that they can fill the channel.
 	pub(crate) fn assume_connected(self) -> Self {
 		lock_link(&self.link).connected = true;
 		self

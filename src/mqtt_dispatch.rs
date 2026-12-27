@@ -261,9 +261,9 @@ async fn run_command(
 				let reread = timeout(REREAD_TIMEOUT, bc.get_pirstate()).await;
 				let reread = reread.ok().and_then(Result::ok);
 				let reported = reread.map_or(state, |pir| pir.enable == 1);
+				cam.status_cache().set_pir(reported);
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam.name());
 				let _ = publisher.publish_pir(reported).await;
-				cam.status_cache().set_pir(reported);
 				if reported != state {
 					return Err(NOT_CHANGED);
 				}
