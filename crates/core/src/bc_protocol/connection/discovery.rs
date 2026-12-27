@@ -1364,6 +1364,8 @@ pub(crate) mod test_support {
 		pub on_remote: Outcome,
 		pub on_map: Outcome,
 		pub on_relay: Outcome,
+		/// `check_tcp` at the address of [`Outcome::discovery`]
+		pub on_tcp_again: Outcome,
 	}
 
 	fn dummy_socket() -> Arc<UdpSocket> {
@@ -1419,16 +1421,21 @@ pub(crate) mod test_support {
 	impl CameraDiscoverer for ScriptedDiscoverer {
 		async fn check_tcp(
 			&self,
-			_addr: SocketAddr,
+			addr: SocketAddr,
 			_channel_id: u8,
 			connect_limit: Duration,
 		) -> Result<()> {
+			let (method, outcome) = if addr.ip().is_loopback() {
+				("tcp_again", &self.on_tcp_again)
+			} else {
+				("check_tcp", &self.on_check_tcp)
+			};
 			self.log
 				.entries
 				.lock()
 				.unwrap()
-				.push(("check_tcp", String::new()));
-			timeout(connect_limit, self.on_check_tcp.resolve(())).await?
+				.push((method, addr.to_string()));
+			timeout(connect_limit, outcome.resolve(())).await?
 		}
 		async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
 			self.log

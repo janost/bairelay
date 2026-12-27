@@ -57,7 +57,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - `stream_latency_ms`: 200 for mains, else 1500. `[cameras.pause] bridge_gaps`: off for mains, else on.
 - mains: `start_video` timeout 10 s (was 30), SETUP wait for `Connected` 10 s (was 30), first SDP 5 s (was 15).
 - mains: no battery poller; the HA battery entity is not published, and one published earlier is retracted.
-- mains with an `address`: TCP only, no UID discovery fallback, so a down PoE camera never lands on the Reolink relay. Before the first detection only an explicit `power = "mains"` counts.
+- mains with an `address`: after TCP, the `uid` is searched on the local network only, and a camera found there is asked over TCP again. So a camera with a new IP address is found, and a down PoE camera never lands on the Reolink relay; a `cloud` camera uses TCP only. Before the first detection only an explicit `power = "mains"` counts.
 - without gap bridging, a stream with no video for 30 s is ended so clients reconnect, at most 3 times a minute per camera.
 - the `Connected` log line carries `power`, `power_from`, the Support `battery` value or why detection found nothing, `device_type` and the session `path`.
 

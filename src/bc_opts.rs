@@ -111,8 +111,8 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<Vec<IpAddr>> {
 	Ok(ips)
 }
 
-/// Does not resolve hostnames. A mains camera with an `address` connects over TCP only: when it is
-/// down, UID discovery could end on the Reolink relay.
+/// Does not resolve hostnames. A mains camera with an `address` is searched by its UID on the local
+/// network only: while it is down, the search could end on the Reolink relay.
 pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	let mut addrs = vec![];
 	let mut port = None;
@@ -124,7 +124,10 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 		port = parsed.port;
 	}
 
+	let lan_only = power == Power::Mains && cfg.address.is_some();
+	let cloud = cfg.discovery == config::DiscoveryMethod::Cloud;
 	let discovery = match cfg.discovery {
+		_ if lan_only && !cloud => DiscoveryMethods::Local,
 		config::DiscoveryMethod::Local => DiscoveryMethods::Local,
 		config::DiscoveryMethod::Remote => DiscoveryMethods::Remote,
 		config::DiscoveryMethod::Map => DiscoveryMethods::Map,
@@ -139,12 +142,14 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 		addrs,
 		uid: cfg.uid.clone(),
 		port,
-		protocol: if power == Power::Mains && cfg.address.is_some() {
+		// A cloud camera has to keep `Cloud`, which selects its login, so it gets no search at all.
+		protocol: if lan_only && cloud {
 			ConnectionProtocol::Tcp
 		} else {
 			ConnectionProtocol::TcpUdp
 		},
 		discovery,
+		prefer_tcp: lan_only,
 		credentials: Credentials {
 			username: cfg.username.clone(),
 			password: cfg.password.clone(),
@@ -157,8 +162,8 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	}
 }
 
-/// Resolves on every attempt, as the address may change. With a `uid` a failure is only warned about
-/// and discovery runs; without one it is returned.
+/// Resolves on every attempt, as the address may change. A failure is only warned about when the
+/// search by UID follows, else it is returned.
 pub async fn build_bc_opts_resolved(
 	cfg: &CameraConfig,
 	power: Power,
@@ -171,7 +176,7 @@ pub async fn build_bc_opts_resolved(
 	{
 		match resolve_host(&host).await {
 			Ok(ips) => opts.addrs = ips,
-			Err(e) if cfg.uid.is_some() => {
+			Err(e) if cfg.uid.is_some() && !matches!(opts.protocol, ConnectionProtocol::Tcp) => {
 				tracing::warn!(camera = %cfg.name, host = %host, "hostname resolution failed, trying UID discovery: {e:#}");
 			}
 			Err(e) => return Err(e),
@@ -229,26 +234,29 @@ mod tests {
 	}
 
 	#[test]
-	fn mains_with_address_connects_tcp_only() {
-		let cfg = sample_cfg();
-		assert!(matches!(
-			build_bc_opts(&cfg, Power::Mains).protocol,
-			ConnectionProtocol::Tcp
-		));
-		for power in [Power::Battery, Power::Unknown] {
-			assert!(matches!(
-				build_bc_opts(&cfg, power).protocol,
-				ConnectionProtocol::TcpUdp
-			));
+	fn mains_with_address_is_searched_on_the_lan_only() {
+		use config::DiscoveryMethod::{Cloud, Relay};
+		let address = sample_cfg().address;
+		let (none, lan) = (&None, DiscoveryMethods::Local);
+		let (relay, account) = (DiscoveryMethods::Relay, DiscoveryMethods::Cloud);
+		for (power, address, discovery, tcp_only, prefer_tcp, wanted) in [
+			(Power::Mains, &address, Relay, false, true, lan),
+			(Power::Mains, &address, Cloud, true, true, account),
+			(Power::Mains, none, Relay, false, false, relay),
+			(Power::Battery, &address, Relay, false, false, relay),
+			(Power::Unknown, &address, Relay, false, false, relay),
+		] {
+			let case = format!("{power:?} {address:?} {discovery:?}");
+			let cfg = CameraConfig {
+				address: address.clone(),
+				discovery,
+				..sample_cfg()
+			};
+			let opts = build_bc_opts(&cfg, power);
+			let tcp = matches!(opts.protocol, ConnectionProtocol::Tcp);
+			assert_eq!((tcp, opts.discovery), (tcp_only, wanted), "{case}");
+			assert_eq!(opts.prefer_tcp, prefer_tcp, "{case}");
 		}
-		let uid_only = CameraConfig {
-			address: None,
-			..sample_cfg()
-		};
-		assert!(matches!(
-			build_bc_opts(&uid_only, Power::Mains).protocol,
-			ConnectionProtocol::TcpUdp
-		));
 	}
 
 	#[test]
@@ -460,18 +468,22 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn build_bc_opts_resolved_fails_unresolvable_host_without_uid() {
-		let mut cfg = sample_cfg();
-		cfg.uid = None;
-		cfg.address = Some("nonexistent.invalid".into());
-		let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, Power::Unknown)).await;
-		let err = res.unwrap_err();
-		assert!(
-			format!("{err:#}").contains("nonexistent.invalid"),
-			"{err:#}"
-		);
-		assert_eq!(crate::oneshot::classify::classify(&err), 4);
-		assert!(logs.is_empty(), "no warn on the no-uid path, got: {logs}");
+	async fn build_bc_opts_resolved_fails_unresolvable_host_without_uid_search() {
+		let mut no_uid = sample_cfg();
+		no_uid.uid = None;
+		let mut cloud = sample_cfg();
+		cloud.discovery = config::DiscoveryMethod::Cloud;
+		for (mut cfg, power) in [(no_uid, Power::Unknown), (cloud, Power::Mains)] {
+			cfg.address = Some("nonexistent.invalid".into());
+			let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, power)).await;
+			let err = res.unwrap_err();
+			assert!(
+				format!("{err:#}").contains("nonexistent.invalid"),
+				"{err:#}"
+			);
+			assert_eq!(crate::oneshot::classify::classify(&err), 4);
+			assert!(logs.is_empty(), "no search follows, got: {logs}");
+		}
 	}
 
 	#[tokio::test]

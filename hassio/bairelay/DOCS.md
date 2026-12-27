@@ -32,7 +32,7 @@ Each camera entry:
 | `password` | yes | The camera account password. |
 | `idle_disconnect` | no | Drop the camera connection when no clients are streaming, letting battery cameras sleep. Unset follows the power source the camera reports: on for battery, off for mains. Set it to override. |
 
-Fill in `address`, `uid`, or both. With both, bairelay connects to `address` first and falls back to UID discovery when that fails, including when a hostname fails to resolve.
+Fill in `address`, `uid`, or both. With both, bairelay connects to `address` first and falls back to UID discovery when that fails, including when a hostname fails to resolve. For a mains-powered camera with an `address`, that search stays on the local network, and `discovery = "cloud"` leaves it out.
 
 ## Configuration: TOML file
 

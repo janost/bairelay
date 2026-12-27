@@ -35,7 +35,7 @@ Bairelay's primary design target is **Reolink battery cameras** — the Argus 3 
 
 **Battery-powered doorbells** (Reolink battery Video Doorbell class) are in scope for their event surface (doorbell press, AI objects: person, vehicle, animal, face, package), published to MQTT and Home Assistant. Presses and AI objects arrive on the camera's alarm push, which bairelay sees only while it holds a connected session: a press during a session publishes and extends the existing wake hold, and a press on a sleeping battery doorbell reaches bairelay through its [webhook](#battery-doorbell-webhook), or through the [push listener](#push-listener-tcp443), as a motion edge.
 
-**Mains-powered cameras** (PoE, wired, or WiFi on a power adapter) work too. Many of them also offer native RTSP, but bairelay gives them the same MQTT / Home Assistant surface and one config for a mixed fleet. Bairelay reads the power source from the camera's Support XML at connect (`battery` field) and picks defaults to match; set `power = "battery"` or `power = "mains"` per camera to skip detection. A mains camera stays connected (no idle disconnect), uses a 200 ms stream buffer, skips gap bridging in favour of a stall restart, has shorter stream-start timeouts, gets no battery poller or battery entity, and with an `address` set connects over TCP only, so a PoE camera that is down never falls back to the Reolink relay. See [Key recommended defaults](#from-scratch-config) for the table.
+**Mains-powered cameras** (PoE, wired, or WiFi on a power adapter) work too. Many of them also offer native RTSP, but bairelay gives them the same MQTT / Home Assistant surface and one config for a mixed fleet. Bairelay reads the power source from the camera's Support XML at connect (`battery` field) and picks defaults to match; set `power = "battery"` or `power = "mains"` per camera to skip detection. A mains camera stays connected (no idle disconnect), uses a 200 ms stream buffer, skips gap bridging in favour of a stall restart, has shorter stream-start timeouts, gets no battery poller or battery entity, and with an `address` set is searched by its `uid` on the local network only, so a PoE camera that is down never falls back to the Reolink relay. See [Key recommended defaults](#from-scratch-config) for the table.
 
 ---
 
@@ -252,7 +252,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 | `[cameras.pause] bridge_gaps` | `true` | `false` | `true` |
 | `start_video` / SETUP wait for connect / first SDP | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
 | battery poller + HA battery entity | yes | no (entity retracted) | yes |
-| UID discovery when `address` is set | fallback | off (TCP only) | fallback |
+| UID discovery when `address` is set | fallback | fallback, on the local network only (none with `discovery = "cloud"`) | fallback |
 
 
 - **`bind = "0.0.0.0"`** — listen on all interfaces. The advertise IP for the wake server is computed per peer at runtime, so you don't have to nail the LAN address.

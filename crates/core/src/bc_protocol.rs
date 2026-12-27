@@ -117,6 +117,9 @@ pub struct BcCameraOpt {
 	pub protocol: ConnectionProtocol,
 	/// Discovery method to allow
 	pub discovery: DiscoveryMethods,
+	/// For a camera that never sleeps: the address gets the full time to answer, and a camera that
+	/// the search finds on the local network is asked over TCP once more
+	pub prefer_tcp: bool,
 	/// Credentials for login
 	pub credentials: Credentials,
 	/// Reolink account e-mail, only used with [`DiscoveryMethods::Cloud`]
@@ -269,6 +272,29 @@ async fn first_found(ways: Vec<BoxFuture<'_, Search>>) -> Search {
 	Err(failures)
 }
 
+async fn attempt_tcp(
+	options: &BcCameraOpt,
+	discovery: &dyn CameraDiscoverer,
+	socket: SocketAddr,
+	connect_limit: Duration,
+) -> Search {
+	let name = &options.name;
+	info!("{name}: Trying TCP discovery at {socket}");
+	match discovery
+		.check_tcp(socket, options.channel_id, connect_limit)
+		.await
+	{
+		Ok(()) => {
+			info!("{name}: TCP discovery success at {socket}");
+			Ok(CameraLocation::Tcp(socket))
+		}
+		Err(e) => {
+			debug!("{name}: no camera at {socket}: {e}");
+			Err(vec![format!("{socket}: {e}")])
+		}
+	}
+}
+
 async fn attempt(
 	name: &str,
 	uid: &str,
@@ -385,25 +411,17 @@ impl BcCamera {
 		let mut failures = vec![];
 		let connect_limit = match options.protocol {
 			// A sleeping camera may not answer at all, and only the search by uid wakes it.
-			ConnectionProtocol::TcpUdp if options.uid.is_some() => Duration::from_secs(1),
+			ConnectionProtocol::TcpUdp if options.uid.is_some() && !options.prefer_tcp => {
+				Duration::from_secs(1)
+			}
 			_ => TCP_WAIT,
 		};
 
 		if let ConnectionProtocol::Tcp | ConnectionProtocol::TcpUdp = options.protocol {
 			for socket in pick_tcp_sockets(&options.addrs, options.port) {
-				info!("{name}: Trying TCP discovery at {socket}");
-				match discovery
-					.check_tcp(socket, options.channel_id, connect_limit)
-					.await
-				{
-					Ok(()) => {
-						info!("{name}: TCP discovery success at {socket}");
-						return Ok(CameraLocation::Tcp(socket));
-					}
-					Err(e) => {
-						debug!("{name}: no camera at {socket}: {e}");
-						failures.push(format!("{socket}: {e}"));
-					}
+				match attempt_tcp(options, &*discovery, socket, connect_limit).await {
+					Ok(location) => return Ok(location),
+					Err(mut why) => failures.append(&mut why),
 				}
 			}
 		}
@@ -423,7 +441,17 @@ impl BcCamera {
 				ways.push(through_servers(name, uid, flags, &reg_factory).boxed());
 			}
 			match first_found(ways).await {
-				Ok(location) => return Ok(location),
+				Ok(location) => {
+					// A mains camera keeps its session until the link drops, so UDP would stay.
+					if options.prefer_tcp
+						&& let Some(ip) = location.camera_ip()
+					{
+						let socket = SocketAddr::new(ip, options.port.unwrap_or(9000));
+						let tcp = attempt_tcp(options, &*discovery, socket, connect_limit).await;
+						return Ok(tcp.unwrap_or(location));
+					}
+					return Ok(location);
+				}
 				Err(mut why) => failures.append(&mut why),
 			}
 		}
@@ -853,6 +881,7 @@ mod find_camera_tests {
 			port: None,
 			protocol,
 			discovery,
+			prefer_tcp: false,
 			credentials: Credentials::new("admin", Some("pw")),
 			cloud_account: None,
 			cloud_password: None,
@@ -862,12 +891,14 @@ mod find_camera_tests {
 		}
 	}
 
-	/// One character each for TCP, local, registration, remote, map and relay: `+` succeeds, `-`
-	/// fails, `.` never answers, and `x` would succeed but must not be asked.
+	/// One character each for TCP, local, registration, remote, map, relay and TCP at the address
+	/// that the search found: `+` succeeds, `-` fails, `.` never answers, and `x`, also for those left
+	/// out, would succeed but must not be asked.
 	async fn search(
 		opts: &BcCameraOpt,
 		outcomes: &str,
 	) -> (Result<CameraLocation>, Vec<&'static str>) {
+		let outcomes = format!("{outcomes:x<7}");
 		let mut codes = outcomes.chars();
 		let mut next = |error| match codes.next().unwrap() {
 			'+' | 'x' => Outcome::Ok,
@@ -884,6 +915,7 @@ mod find_camera_tests {
 			on_remote: next(Error::NoDev),
 			on_map: next(Error::CameraTerminate),
 			on_relay: next(Error::RelayTerminate),
+			on_tcp_again: next(Error::DroppedConnection),
 		});
 		let same = disc.clone();
 		let factory: RegFactory = Arc::new(move || {
@@ -904,6 +936,7 @@ mod find_camera_tests {
 			"remote",
 			"map",
 			"relay",
+			"tcp_again",
 		];
 		for (method, code) in methods.iter().zip(outcomes.chars()) {
 			assert!(
@@ -990,6 +1023,25 @@ mod find_camera_tests {
 			let (found, _) = search(&opts, outcomes).await;
 			assert_eq!(found.is_ok(), secs < 4, "{case}");
 			assert_eq!(start.elapsed().as_secs(), secs, "{case}");
+		}
+	}
+
+	/// The camera came back during the search, or has a new address.
+	#[tokio::test(start_paused = true)]
+	async fn a_mains_camera_gets_time_and_a_second_try_over_tcp() {
+		for (outcomes, path, secs) in [
+			(".+xxxx+", SessionPath::Tcp, 4),
+			("-+xxxx-", SessionPath::Local, 0),
+			("-+xxxx.", SessionPath::Local, 4),
+		] {
+			let opts = BcCameraOpt {
+				prefer_tcp: true,
+				..opts(TcpUdp, Local)
+			};
+			let start = tokio::time::Instant::now();
+			let (found, _) = search(&opts, outcomes).await;
+			assert_eq!(found.unwrap().path(), path, "{outcomes}");
+			assert_eq!(start.elapsed().as_secs(), secs, "{outcomes}");
 		}
 	}
 
@@ -1154,6 +1206,7 @@ mod bccamera_opt_tests {
 			port: Some(9000),
 			protocol: ConnectionProtocol::Tcp,
 			discovery: resolution::DiscoveryMethods::Local,
+			prefer_tcp: false,
 			credentials: Credentials::new("admin".to_string(), None::<String>),
 			cloud_account: None,
 			cloud_password: None,
@@ -1175,6 +1228,7 @@ mod bccamera_opt_tests {
 			port: Some(9000),
 			protocol: ConnectionProtocol::Tcp,
 			discovery: resolution::DiscoveryMethods::Local,
+			prefer_tcp: false,
 			credentials: Credentials::new("admin".to_string(), Some("hunter2".to_string())),
 			cloud_account: None,
 			cloud_password: None,
