@@ -8,6 +8,7 @@ mod de;
 pub mod model;
 mod ser;
 /// Contains the udp related xml payloads
+#[allow(missing_docs)]
 pub mod xml;
 mod xml_crypto;
 

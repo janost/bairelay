@@ -11,13 +11,10 @@ pub enum UdpXml {
 	/// D2C_C_R xml Reply from discovery
 	#[serde(rename = "D2C_C_R")]
 	D2cCr(D2cCr),
-	/// D2C_T xml
 	#[serde(rename = "D2C_T")]
 	D2cT(D2cT),
-	/// C2D_T xml
 	#[serde(rename = "C2D_T")]
 	C2dT(C2dT),
-	/// D2C_CFM xml
 	#[serde(rename = "D2C_CFM")]
 	D2cCfm(D2cCfm),
 	/// C2D_DISC xml Disconnect
@@ -134,7 +131,6 @@ fn is_zero_u32_xml(v: &u32) -> bool {
 	*v == 0
 }
 
-/// Client List xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct ClientList {
 	/// Port to start udp communication with
@@ -159,7 +155,6 @@ pub struct D2cCr {
 	pub nc: Option<i64>,
 }
 
-/// C2D_DISC xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dDisc {
 	/// The client connection ID
@@ -168,7 +163,6 @@ pub struct C2dDisc {
 	pub did: i32,
 }
 
-/// D2C_DISC xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cDisc {
 	/// The client connection ID
@@ -177,14 +171,11 @@ pub struct D2cDisc {
 	pub did: i32,
 }
 
-/// R2C_DISC xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct R2cDisc {
-	/// The sid
 	pub sid: u32,
 }
 
-/// D2C_T xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cT {
 	/// The camera SID
@@ -197,7 +188,6 @@ pub struct D2cT {
 	pub did: i32,
 }
 
-/// C2D_T xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dT {
 	/// The camera SID
@@ -294,9 +284,7 @@ pub struct M2cQr {
 /// Address of the register, relay or log server
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct IpPort {
-	/// Ip of the service
 	pub ip: String,
-	/// Port of the service
 	pub port: u16,
 }
 
@@ -455,7 +443,6 @@ fn an_ip_port_becomes_a_socket_addr() {
 /// Sent by battery cameras about every 10 s
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2rHb {
-	/// Camera's unique identifier.
 	pub uid: String,
 	/// `Some(1)` when the camera wants an `R2D_HB_R` response; absent otherwise.
 	#[serde(skip_serializing_if = "Option::is_none")]

@@ -8,6 +8,7 @@ mod de;
 mod ser;
 mod settings;
 /// Contains the structs for the know xmls of payloads and extension
+#[allow(missing_docs)]
 pub mod xml;
 
 /// Contains the encryption protocols

@@ -7,7 +7,6 @@ use std::io::Write;
 #[cfg(test)]
 use indoc::indoc;
 
-/// There are two types of payloads xml and binary
 #[derive(PartialEq, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum BcPayloads {
@@ -167,7 +166,6 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub start_zoom_focus: Option<StartZoomFocus>,
-	/// Get the support xml
 	#[serde(default, rename = "Support", skip_serializing_if = "Option::is_none")]
 	pub support: Option<Support>,
 	/// Play a sound
@@ -279,10 +277,8 @@ impl Extension {
 	}
 }
 
-/// Encryption xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Encryption {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	#[serde(default, rename = "type")]
@@ -334,7 +330,6 @@ pub struct Ecdhe {
 /// LoginUser xml. `Debug` is written by hand: `password` is in plain text in the logout message.
 #[derive(PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct LoginUser {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// Username to login as
@@ -401,10 +396,8 @@ impl std::fmt::Debug for LoginUser {
 	}
 }
 
-/// LoginNet xml
 #[derive(PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub struct LoginNet {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// Type of connection usually LAN (even on wifi)
@@ -428,7 +421,6 @@ impl Default for LoginNet {
 /// DeviceInfo xml, only the elements that we read
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct DeviceInfo {
-	/// Version of device info
 	#[serde(default, rename = "@version")]
 	pub version: Option<String>,
 	/// Device class, e.g. `"wifi_solo_ipc"` (battery camera) or `"smart_bell"` (doorbell)
@@ -436,16 +428,13 @@ pub struct DeviceInfo {
 	pub device_type: Option<String>,
 }
 
-/// VersionInfo xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct VersionInfo {
 	/// Name assigned to the camera
 	#[serde(default)]
 	pub name: String,
-	/// Model Name
 	#[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
 	pub model: Option<String>,
-	/// Camera's serial number
 	#[serde(default)]
 	pub serialNumber: String,
 	/// The camera build day e.g. `"build 19110800"`
@@ -468,7 +457,6 @@ pub struct VersionInfo {
 /// Requests the start of a stream
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Preview {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 
@@ -491,7 +479,6 @@ pub struct Preview {
 #[derive(PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(default, rename = "Extension")]
 pub struct Extension {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// If the subsequent payload is binary this will be set to 1. Otherwise it is ommited
@@ -540,7 +527,6 @@ impl Default for Extension {
 /// that already includes DST makes the clock drift by `offset` hours.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct Dst {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// `1` = camera applies DST autonomously; `0` = off.
@@ -640,7 +626,6 @@ pub struct HaCfg {
 	pub verify_cert: u8,
 }
 
-/// FloodlightStatus xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct FloodlightStatus {
 	/// On or off
@@ -648,24 +633,18 @@ pub struct FloodlightStatus {
 	pub status: u8,
 }
 
-/// FloodlightStatusList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct FloodlightStatusList {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// List of events
 	#[serde(default, rename = "FloodlightStatus")]
 	pub floodlight_status_list: Vec<FloodlightStatus>,
 }
 
-/// FloodlightManual xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct FloodlightManual {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// Channel ID of floodlight
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// On or off
@@ -680,7 +659,6 @@ pub struct FloodlightManual {
 /// send must stay absent (`skip_serializing_if`).
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct RfAlarmCfg {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// Rfid (present in older firmware, absent in v1.1+)
@@ -729,7 +707,6 @@ pub struct RfAlarmCfg {
 	pub alarm_handle: Option<AlarmHandle>,
 }
 
-/// TimeBlockList XML
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename = "timeBlockList")]
 pub struct TimeBlockList {
@@ -748,27 +725,21 @@ pub struct TimeBlock {
 	/// The day of the week for this block, Monday, Tuesday, Etc
 	#[serde(default, rename = "weekDay")]
 	pub week_day: String,
-	/// Time to start this block
 	#[serde(default, rename = "beginHour")]
 	pub begin_hour: u8,
-	/// Time to end this block
 	#[serde(default, rename = "endHour")]
 	pub end_hour: u8,
 }
 
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
-/// AlarmHandle Xml
 pub struct AlarmHandle {
-	/// Items in the alarm handle
 	#[serde(default)]
 	pub item: Vec<AlarmHandleItem>,
 }
 
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
-/// An item in the alarm handle
 #[serde(default, rename = "item")]
 pub struct AlarmHandleItem {
-	/// The channel ID
 	#[serde(default)]
 	pub channel: u8,
 	/// The handle type: Known values, comma seperated list of snap,rec,push
@@ -776,10 +747,8 @@ pub struct AlarmHandleItem {
 	pub handle_type: String,
 }
 
-/// TalkConfig xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct TalkConfig {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// Channel ID of camera to set the TalkConfig
@@ -796,7 +765,6 @@ pub struct TalkConfig {
 	pub audio_config: AudioConfig,
 }
 
-/// audioConfig xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 #[serde(default, rename = "audioConfig")]
 pub struct AudioConfig {
@@ -820,10 +788,8 @@ pub struct AudioConfig {
 	pub sound_track: String,
 }
 
-/// TalkAbility xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct TalkAbility {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// Duplexes known values `"FDX"`
@@ -837,7 +803,6 @@ pub struct TalkAbility {
 	pub audio_config_list: Vec<AudioConfigList>,
 }
 
-/// duplexList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct DuplexList {
 	/// The supported duplexes, known values are `"FDX"`
@@ -845,7 +810,6 @@ pub struct DuplexList {
 	pub duplex: Vec<String>,
 }
 
-/// audioStreamModeList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AudioStreamModeList {
 	/// The supported audio stream modes; a battery doorbell sends two
@@ -853,10 +817,8 @@ pub struct AudioStreamModeList {
 	pub audio_stream_mode: Vec<String>,
 }
 
-/// audioConfigList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AudioConfigList {
-	/// The supported audio configs
 	#[serde(default, rename = "audioConfig")]
 	pub audio_config: Vec<AudioConfig>,
 }
@@ -864,10 +826,8 @@ pub struct AudioConfigList {
 /// An XML that desctibes a list of events such as motion detection
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AlarmEventList {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// List of events
 	#[serde(default, rename = "AlarmEvent")]
 	pub alarm_events: Vec<AlarmEvent>,
 }
@@ -875,7 +835,6 @@ pub struct AlarmEventList {
 /// An alarm event. Camera can send multiple per message as an array in AlarmEventList.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AlarmEvent {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// The channel the event occured on. Usually zero unless from an NVR
@@ -892,7 +851,6 @@ pub struct AlarmEvent {
 /// The Ptz messages used to move the camera
 #[derive(PartialEq, Default, Debug, Deserialize, Serialize)]
 pub struct PtzControl {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// The channel to move. Usually zero unless from an NVR
@@ -910,21 +868,17 @@ pub struct PtzControl {
 /// An XML that describes a list of available PTZ presets
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct PtzPreset {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// The channel ID. Usually zero unless from an NVR
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
-	/// List of presets
 	#[serde(default, rename = "presetList")]
 	pub preset_list: PresetList,
 }
 
-/// A preset list
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct PresetList {
-	/// List of Presets
 	#[serde(default)]
 	pub preset: Vec<Preset>,
 }
@@ -932,10 +886,8 @@ pub struct PresetList {
 /// A preset. Either contains the ID and the name or the ID and the command
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Preset {
-	/// The ID of the preset
 	#[serde(default)]
 	pub id: u8,
-	/// The preset name
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub name: Option<String>,
 	/// Known values: `"toPos"` and `"setPos"`. Newer Argus firmware omits it in the preset list.
@@ -946,15 +898,12 @@ pub struct Preset {
 /// Battery infos, sent by the camera as an event
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct BatteryList {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// Battery info items
 	#[serde(default, rename = "BatteryInfo")]
 	pub battery_info: Vec<BatteryInfo>,
 }
 
-/// The individual battery info
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct BatteryInfo {
 	/// The channel the for the camera usually 0
@@ -966,10 +915,8 @@ pub struct BatteryInfo {
 	/// Status of charging port known values: "solarPanel"
 	#[serde(default, rename = "adapterStatus")]
 	pub adapter_status: String,
-	/// Voltage
 	#[serde(default)]
 	pub voltage: i32,
-	/// Current
 	#[serde(default)]
 	pub current: i32,
 	/// Temperature in °C; `None` when the camera omits it
@@ -989,37 +936,26 @@ pub struct BatteryInfo {
 /// The permissions of a user, per area
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AbilityInfo {
-	/// Username with this ability
 	#[serde(default, rename = "userName")]
 	pub username: String,
-	/// System permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub system: Option<AbilityInfoToken>,
-	/// Network permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub network: Option<AbilityInfoToken>,
-	/// Alarm permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub alarm: Option<AbilityInfoToken>,
-	/// Image permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub image: Option<AbilityInfoToken>,
-	/// Video permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub video: Option<AbilityInfoToken>,
-	/// Secutiry permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub security: Option<AbilityInfoToken>,
-	/// Replay permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub replay: Option<AbilityInfoToken>,
-	/// PTZ permissions
 	#[serde(default, rename = "PTZ", skip_serializing_if = "Option::is_none")]
 	pub ptz: Option<AbilityInfoToken>,
-	/// IO permissions
 	#[serde(default, rename = "IO", skip_serializing_if = "Option::is_none")]
 	pub io: Option<AbilityInfoToken>,
-	/// Streaming permissions
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub streaming: Option<AbilityInfoToken>,
 }
@@ -1027,12 +963,10 @@ pub struct AbilityInfo {
 /// The permissions in one area
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AbilityInfoToken {
-	/// Submodule for this ability info token
 	#[serde(default, rename = "subModule")]
 	pub sub_module: Vec<AbilityInfoSubModule>,
 }
 
-/// Token submodule infomation
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 #[serde(default, rename = "subModule")]
 pub struct AbilityInfoSubModule {
@@ -1093,10 +1027,8 @@ pub struct Snap {
 	pub picture_size: Option<u32>,
 }
 
-/// PtzZoomFocus xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct PtzZoomFocus {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
 	/// The range of the zoom
@@ -1104,13 +1036,10 @@ pub struct PtzZoomFocus {
 	pub zoom: HelperPosition,
 }
 
-/// StartZoomFocus xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct StartZoomFocus {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// Channel ID
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// Command: Observed values: zoomPos. (Write Only)
@@ -1123,15 +1052,12 @@ pub struct StartZoomFocus {
 /// The highest and the lowest position of the zoom
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct HelperPosition {
-	/// Max value
 	#[serde(default, rename = "maxPos")]
 	pub max_pos: u32,
-	/// Min value
 	#[serde(default, rename = "minPos")]
 	pub min_pos: u32,
 }
 
-/// Support xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Support {
 	/// The supported PTZ Mode: pt
@@ -1148,16 +1074,12 @@ pub struct Support {
 /// Support Items for an individual channel
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct SupportItem {
-	/// Channel ID of the item
 	#[serde(default, rename = "chnID")]
 	pub chn_id: u32,
-	/// Has battery
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub battery: Option<u32>,
-	/// Supports LED control
 	#[serde(default, rename = "ledCtrl", skip_serializing_if = "Option::is_none")]
 	pub led_ctrl: Option<u32>,
-	/// AI Type
 	#[serde(default, rename = "aitype", skip_serializing_if = "Option::is_none")]
 	pub ai_type: Option<u32>,
 	/// Doorbell version; present and non-zero on doorbells (e.g. `16`)
@@ -1172,7 +1094,6 @@ pub struct SupportItem {
 /// Instruct camera to play an audio alarm, usually this is the siren
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AudioPlayInfo {
-	/// Channel ID
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// Playmode: 0
@@ -1189,13 +1110,10 @@ pub struct AudioPlayInfo {
 	pub on_off: u32,
 }
 
-/// List of users
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct UserList {
-	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// The actual user-list
 	#[serde(default, rename = "User", skip_serializing_if = "Option::is_none")]
 	pub user_list: Option<Vec<User>>,
 }
