@@ -316,19 +316,27 @@ mod tests {
 		);
 	}
 
+	/// A talk config with blocks of 8 bytes, so that a payload of 4 blocks lasts 2 ms
+	fn short_talk_config() -> TalkConfig {
+		let mut config = ok_talk_config();
+		config.audio_config.length_per_encoder = 8;
+		config
+	}
+
+	fn accept_config(req: &Bc, xml: &BcXml) -> Bc {
+		assert_eq!(xml.talk_config, Some(short_talk_config()));
+		reply_200_empty(req)
+	}
+
 	#[tokio::test]
 	async fn talk_retries_once_on_422_config_reply() {
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.length_per_encoder = 8;
-		cfg.audio_config.sample_rate = 16000;
-
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
 			.reply_with(|req| reply_err_code(req, 422))
 			.expect_msg(MSG_ID_TALKRESET)
 			.reply_with(reply_200_empty)
 			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(reply_200_empty)
+			.reply_with_xml(accept_config)
 			.expect_msg(MSG_ID_TALK)
 			.reply_none()
 			.expect_msg(MSG_ID_TALKRESET)
@@ -336,30 +344,51 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		let adpcm = vec![0u8; 32];
-		tokio::time::timeout(Duration::from_secs(2), cam.talk(&adpcm, cfg))
+		let talk = cam.talk(&[0u8; 32], short_talk_config());
+		tokio::time::timeout(Duration::from_secs(2), talk)
 			.await
 			.expect("no hang")
 			.expect("retry ok");
 	}
 
 	#[tokio::test]
-	async fn talk_runs_without_two_way_audio_ability() {
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.length_per_encoder = 8;
+	async fn talk_sends_the_config_the_audio_and_a_stop() {
+		let adpcm: Vec<u8> = (0..32).collect();
+		let sent = adpcm.clone();
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(reply_200_empty)
+			.reply_with_xml(accept_config)
 			.expect_msg(MSG_ID_TALK)
-			.reply_none()
+			.reply_with_opt(move |req| {
+				let BcBody::ModernMsg(ModernMsg {
+					extension:
+						Some(Extension {
+							channel_id: Some(0),
+							binary_data: Some(1),
+							..
+						}),
+					payload: Some(BcPayloads::Binary(payload)),
+				}) = &req.body
+				else {
+					panic!("no audio in {req:?}");
+				};
+				let mut payload = bytes::BytesMut::from(&payload[..]);
+				for block in sent.chunks(8) {
+					let frame = BcMedia::deserialize(&mut payload).expect("a frame");
+					let data = block.to_vec();
+					assert_eq!(frame, BcMedia::Adpcm(BcMediaAdpcm { data }));
+				}
+				assert!(payload.is_empty(), "{payload:?}");
+				None
+			})
 			.expect_msg(MSG_ID_TALKRESET)
 			.reply_with(reply_200_empty)
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
-		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 32], cfg))
+		let talk = cam.talk(&adpcm, short_talk_config());
+		tokio::time::timeout(Duration::from_secs(2), talk)
 			.await
 			.expect("no hang")
 			.expect("talk ok without the ability");
@@ -368,8 +397,6 @@ mod tests {
 	/// 100 payloads of 2.25 ms. With the 1 ms timer, relative sleeps would take 300 ms, not 225.
 	#[tokio::test(start_paused = true)]
 	async fn talk_pacing_does_not_drift() {
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.length_per_encoder = 8;
 		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
 			.reply_with(reply_200_empty);
@@ -383,7 +410,9 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let start = tokio::time::Instant::now();
-		cam.talk(&[0u8; 3200], cfg).await.expect("talk ok");
+		cam.talk(&[0u8; 3200], short_talk_config())
+			.await
+			.expect("talk ok");
 		let took = start.elapsed().as_millis();
 		assert!((225..=230).contains(&took), "took {took} ms");
 	}
@@ -391,8 +420,6 @@ mod tests {
 	/// One full payload of 32 bytes, then one block of 8.
 	#[tokio::test]
 	async fn talk_short_last_payload_does_not_underflow() {
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.length_per_encoder = 8; // 8-byte blocks
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
 			.reply_with(reply_200_empty)
@@ -406,9 +433,12 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("two_way_audio", true).await;
-		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 40], cfg))
-			.await
-			.expect("no hang")
-			.expect("talk ok");
+		tokio::time::timeout(
+			Duration::from_secs(2),
+			cam.talk(&[0u8; 40], short_talk_config()),
+		)
+		.await
+		.expect("no hang")
+		.expect("talk ok");
 	}
 }

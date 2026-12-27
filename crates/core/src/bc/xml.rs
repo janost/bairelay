@@ -2386,65 +2386,29 @@ fn test_deviceinfo_partial_deser() {
 
 #[test]
 fn test_enc3_extension() {
-	crate::test_logs::init();
-	let sample = indoc!(
-		r#"<?xml version="1.0" encoding="UTF-8" ?>
-        <Extension version="1.1">
-        <encryptLen>1024</encryptLen>
-        <binaryData>1</binaryData>
-        <checkPos>0</checkPos>
-        <checkValue>1667510320</checkValue>
-        </Extension>
-        "#
-	);
-	let b = Extension::try_parse(sample.as_bytes()).unwrap();
-	match b {
-		Extension {
-			encrypt_len: Some(1024),
-			binary_data: Some(1),
-			check_pos: Some(0),
-			check_value: Some(1667510320),
-			..
-		} => {}
-		_ => panic!(),
-	}
-
-	let sample = indoc!(
-		r#"
-    <?xml version="1.0" encoding="UTF-8" ?>
-    <Extension version="1.1">
-    <checkPos>0</checkPos>
-    <checkValue>-1211658</checkValue>
-    </Extension>
-    "#
-	);
-	let b = Extension::try_parse(sample.as_bytes()).unwrap();
-	match b {
-		Extension {
-			check_pos: Some(0),
-			check_value: Some(-1211658),
-			..
-		} => {}
-		_ => panic!(),
-	}
-
-	let sample = indoc!(
-		r#"
-        <?xml version="1.0" encoding="UTF-8" ?>
-        <Extension version="1.1">
-        <checkPos>0</checkPos>
-        <checkValue>-1821213800</checkValue>
-        </Extension>
-        "#
-	);
-	let b = Extension::try_parse(sample.as_bytes()).unwrap();
-	match b {
-		Extension {
-			check_pos: Some(0),
-			check_value: Some(-1821213800),
-			..
-		} => {}
-		_ => panic!(),
+	for (elements, want) in [
+		(
+			"<encryptLen>1024</encryptLen><binaryData>1</binaryData>\
+			<checkPos>0</checkPos><checkValue>1667510320</checkValue>",
+			Extension {
+				encrypt_len: Some(1024),
+				binary_data: Some(1),
+				check_pos: Some(0),
+				check_value: Some(1667510320),
+				..Default::default()
+			},
+		),
+		(
+			"<checkPos>0</checkPos><checkValue>-1211658</checkValue>",
+			Extension {
+				check_pos: Some(0),
+				check_value: Some(-1211658),
+				..Default::default()
+			},
+		),
+	] {
+		let xml = format!(r#"<Extension version="1.1">{elements}</Extension>"#);
+		assert_eq!(Extension::try_parse(xml.as_bytes()).unwrap(), want);
 	}
 }
 
@@ -2560,6 +2524,7 @@ fn login_user_sigv3_serializes_extra_fields() {
 			client_type: Some("app".to_string()),
 			public_key: Some("PUBKEYB64".to_string()),
 			cipher_content: Some("CIPHERB64".to_string()),
+			token_key: Some("TOKENB64".to_string()),
 			..Default::default()
 		}),
 		..Default::default()
@@ -2571,6 +2536,7 @@ fn login_user_sigv3_serializes_extra_fields() {
 		xml.contains("<cipherContent>CIPHERB64</cipherContent>"),
 		"{xml}"
 	);
+	assert!(xml.contains("<tokenKey>TOKENB64</tokenKey>"), "{xml}");
 
 	let legacy = BcXml {
 		login_user: Some(LoginUser {

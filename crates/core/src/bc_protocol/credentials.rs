@@ -51,12 +51,9 @@ mod tests {
 	}
 
 	#[test]
-	fn make_aeskey_is_deterministic_and_16_bytes() {
+	fn make_aeskey_is_the_start_of_the_md5_of_nonce_and_password() {
 		let c = Credentials::new("admin", Some("password"));
-		let k1 = c.make_aeskey("nonce-abc");
-		let k2 = c.make_aeskey("nonce-abc");
-		assert_eq!(k1, k2);
-		let k3 = c.make_aeskey("nonce-xyz");
-		assert_ne!(k1, k3);
+		// printf nonce-abc-password | md5sum
+		assert_eq!(&c.make_aeskey("nonce-abc"), b"24F5BC74EA5446E6");
 	}
 }

@@ -227,7 +227,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn set_floodlight_manual_no_reply_returns_ok() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
@@ -242,61 +242,61 @@ mod tests {
 
 	#[tokio::test]
 	async fn is_floodlight_tasks_enabled_true_and_false() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						floodlight_task: Some(FloodlightTask {
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert!(cam.is_floodlight_tasks_enabled().await.unwrap());
+		for (enable, want) in [(1, true), (0, false)] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
+				.reply_with(move |req| reply_task(req, enable))
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			assert_eq!(cam.is_floodlight_tasks_enabled().await.unwrap(), want);
+		}
+	}
 
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						floodlight_task: Some(FloodlightTask {
-							enable: 0,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert!(!cam.is_floodlight_tasks_enabled().await.unwrap());
+	fn task(enable: u32) -> FloodlightTask {
+		FloodlightTask {
+			version: "1.1".into(),
+			channel: 1,
+			alarm_mode: 2,
+			enable,
+			last_alarm_mode: 3,
+			preview_auto: 4,
+			duration: 300,
+			brightness_cur: 50,
+			brightness_max: Some(100),
+			brightness_min: Some(5),
+			schedule: ScheduleFloodLight {
+				start_hour: 18,
+				..Default::default()
+			},
+			light_sens_threshold: LightSensThreshold {
+				min: Some(1000),
+				..Default::default()
+			},
+			floodlight_schedule_list: FloodlightScheduleList { max_num: 32 },
+			night_long_view_multi_brightness: NightLongViewMultiBrightness {
+				enable: 1,
+				..Default::default()
+			},
+			detect_type: "people".into(),
+		}
+	}
+
+	fn reply_task(req: &Bc, enable: u32) -> Bc {
+		reply_200_xml(
+			req,
+			BcXml {
+				floodlight_task: Some(task(enable)),
+				..Default::default()
+			},
+		)
 	}
 
 	#[tokio::test]
 	async fn floodlight_tasks_enable_short_circuits_when_already_correct() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						floodlight_task: Some(FloodlightTask {
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_task(req, 1))
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
@@ -304,28 +304,13 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn floodlight_tasks_enable_drives_get_then_set() {
+	async fn floodlight_tasks_enable_writes_the_block_back_with_only_enable_changed() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						floodlight_task: Some(FloodlightTask {
-							enable: 0,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(|req| reply_task(req, 0))
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_WRITE)
 			.reply_with_xml(|req, xml| {
-				let task = xml
-					.floodlight_task
-					.as_ref()
-					.expect("floodlight_task on the WRITE round-trip");
-				assert_eq!(task.enable, 1);
+				assert_eq!(xml.floodlight_task, Some(task(1)));
 				reply_200_empty(req)
 			})
 			.build()
@@ -335,16 +320,19 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn listen_on_floodlight_registers_and_closure_forwards_payload() {
+	async fn listen_on_floodlight_forwards_the_pushes() {
 		let mock = MockConnection::new().build().await;
 		let injector = mock.injector();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let mut rx = cam.listen_on_floodlight().await.expect("register");
 
-		// Let the poller install the handler.
-		tokio::task::yield_now().await;
-		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+		let list = || FloodlightStatusList {
+			version: "1".into(),
+			floodlight_status_list: vec![FloodlightStatus {
+				channel_id: 0,
+				status: 1,
+			}],
+		};
 		let push = Bc::new_from_xml(
 			BcMeta {
 				msg_id: MSG_ID_FLOODLIGHT_STATUS_LIST,
@@ -355,10 +343,7 @@ mod tests {
 				class: 0x6414,
 			},
 			BcXml {
-				floodlight_status_list: Some(FloodlightStatusList {
-					version: "1".into(),
-					floodlight_status_list: vec![],
-				}),
+				floodlight_status_list: Some(list()),
 				..Default::default()
 			},
 		);
@@ -366,8 +351,7 @@ mod tests {
 
 		let got = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
 			.await
-			.expect("receives within timeout")
-			.expect("channel open");
-		assert_eq!(got.version, "1");
+			.expect("receives within timeout");
+		assert_eq!(got, Some(list()));
 	}
 }

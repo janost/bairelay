@@ -264,6 +264,13 @@ mod tests {
 			let got = std::mem::discriminant(codex.context.get_encrypted());
 			assert_eq!(got, std::mem::discriminant(&session), "{code:#x}");
 		}
+		// Without 0xdd the code offers no cipher.
+		let mut codex = BcCodex::new(credentials.clone());
+		codex.context.set_encrypted(EncryptionProtocol::BCEncrypt);
+		codex.decode(&mut encryption_reply(200)).expect("code 200");
+		let got = codex.context.get_encrypted();
+		assert!(matches!(got, EncryptionProtocol::BCEncrypt), "{got:?}");
+
 		let got = BcCodex::new(credentials).decode(&mut encryption_reply(0xdd0a));
 		assert!(
 			matches!(got, Err(Error::UnknownEncryption(0x0a))),
@@ -284,101 +291,65 @@ mod tests {
 	}
 
 	#[test]
-	fn encode_login_with_aes_context_substitutes_bcencrypt() {
-		let mut codex = BcCodex::new(empty_creds());
-		codex
-			.context
-			.set_encrypted(EncryptionProtocol::aes([0u8; 16]));
-		let bc = Bc::new_from_xml(
-			meta_login(0x6611),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "AB".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
+	fn login_is_always_sent_with_bcencrypt() {
+		let login = || {
+			let login_user = LoginUser {
+				user_name: "admin".to_string(),
 				..Default::default()
-			},
-		);
-		let mut dst = BytesMut::new();
-		codex.encode(bc, &mut dst).expect("encode ok");
-		assert!(!dst.is_empty());
-	}
-
-	#[test]
-	fn encode_login_with_full_aes_context_substitutes_bcencrypt() {
-		let mut codex = BcCodex::new(empty_creds());
-		codex
-			.context
-			.set_encrypted(EncryptionProtocol::full_aes([0u8; 16]));
-		let bc = Bc::new_from_xml(
-			meta_login(0x6611),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "AB".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
+			};
+			let xml = BcXml {
+				login_user: Some(login_user),
 				..Default::default()
-			},
-		);
-		let mut dst = BytesMut::new();
-		codex.encode(bc, &mut dst).expect("encode ok");
-		assert!(!dst.is_empty());
+			};
+			Bc::new_from_xml(meta_login(0), xml)
+		};
+		let want = login().serialize(vec![], &EncryptionProtocol::BCEncrypt);
+		let want = want.unwrap();
+		for session in [
+			EncryptionProtocol::BCEncrypt,
+			EncryptionProtocol::aes([7u8; 16]),
+			EncryptionProtocol::full_aes([7u8; 16]),
+		] {
+			let mut codex = BcCodex::new(empty_creds());
+			codex.context.set_encrypted(session.clone());
+			let mut wire = BytesMut::new();
+			codex.encode(login(), &mut wire).expect("encode ok");
+			assert_eq!(&wire[..], &want[..], "{session:?}");
+			// The camera answers it with the same cipher.
+			let got = codex.decode(&mut wire).expect("decode ok");
+			assert_eq!(got, Some(login()), "{session:?}");
+		}
 	}
 
 	#[test]
-	fn decode_extension_with_binary_data_zero_flips_binary_mode_off() {
+	fn binary_mode_follows_the_camera_and_ends_with_a_new_request() {
 		let mut codex = BcCodex::new(empty_creds());
-		let ext = Extension {
-			binary_data: Some(0),
-			..Default::default()
+		// Whether the push comes out as binary; `binaryData` is what its extension says.
+		let is_binary = |codex: &mut BcCodex, binary_data: Option<u32>| {
+			let extension = binary_data.map(|_| Extension {
+				binary_data,
+				..Default::default()
+			});
+			let wire = push(extension)
+				.serialize(vec![], &EncryptionProtocol::Unencrypted)
+				.unwrap();
+			let got = codex.decode(&mut BytesMut::from(wire.as_slice()));
+			let BcBody::ModernMsg(msg) = got.expect("decode ok").expect("some").body else {
+				panic!("legacy message");
+			};
+			matches!(msg.payload, Some(BcPayloads::Binary(_)))
 		};
-		let bc = Bc::new(
-			BcMeta {
-				msg_id: 100,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 200,
-				msg_num: 9,
-				class: 0x6414,
-			},
-			Some(ext),
-			None,
-		);
-		let bytes = bc
-			.serialize(vec![], &EncryptionProtocol::Unencrypted)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
-	}
+		assert!(!is_binary(&mut codex, None), "at the start");
 
-	#[test]
-	fn decode_extension_with_binary_data_one_flips_binary_mode_on() {
-		let mut codex = BcCodex::new(empty_creds());
-		let ext = Extension {
-			binary_data: Some(1),
-			..Default::default()
-		};
-		let bc = Bc::new(
-			BcMeta {
-				msg_id: 100,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 200,
-				msg_num: 7,
-				class: 0x6414,
-			},
-			Some(ext),
-			None,
-		);
-		let bytes = bc
-			.serialize(vec![], &EncryptionProtocol::Unencrypted)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
+		is_binary(&mut codex, Some(1));
+		assert!(is_binary(&mut codex, None), "after binaryData=1");
+		// A request with the id and the number of the push.
+		codex.encode(push(None), &mut BytesMut::new()).unwrap();
+		assert!(!is_binary(&mut codex, None), "after a new request");
+
+		is_binary(&mut codex, Some(1));
+		is_binary(&mut codex, Some(0));
+		assert!(!is_binary(&mut codex, None), "after binaryData=0");
 	}
 
 	fn signed_login(msg_num: u16, key: [u8; 16], iv: [u8; 16]) -> Bc {

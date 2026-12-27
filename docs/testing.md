@@ -595,9 +595,9 @@ If you don't have hardware, say so on the PR — a maintainer with cameras will 
 
 ## XML corpus snapshots
 
-`crates/core/src/xml_corpus_tests.rs` is a snapshot harness over a directory of real camera XML payloads. It is dormant unless `BAIRELAY_XML_CORPUS=<dir>` is set. Each `<dir>/*.xml` is parsed with the production parser chosen by its root element (`<body>` → `BcXml`, `<Extension>` → `Extension`, `<P2P>` → `UdpXml`) and re-serialised; the parsed structure plus the outbound bytes form the snapshot, stored beside the file as `<name>.xml.snap`.
+`crates/core/src/xml_corpus_tests.rs` is a snapshot harness over a directory of real camera XML payloads. `cargo test` ignores it, because it needs `BAIRELAY_XML_CORPUS=<dir>`; run it with `-- --ignored`. Each `<dir>/*.xml` is parsed with the production parser chosen by its root element (`<body>` → `BcXml`, `<Extension>` → `Extension`, `<P2P>` → `UdpXml`) and re-serialised; the parsed structure plus the outbound bytes form the snapshot, stored beside the file as `<name>.xml.snap`.
 
-- `BAIRELAY_XML_CORPUS=<dir>` — enables the test.
+- `BAIRELAY_XML_CORPUS=<dir>` — the corpus.
 - `BAIRELAY_XML_CORPUS_BLESS` — when set, writes or refreshes the `.snap` files. Any value (including an empty one) blesses. Without it the test fails listing every file whose snapshot changed and, separately, every `.xml` that has no snapshot ("no snapshot"), and writes the new output as `<name>.xml.snap.new` beside the `.snap`.
 
 The corpus lives in `tests/logs/xml-corpus/` (git-ignored). It holds decrypted camera payloads, including credential hashes and UIDs, so it stays local and is never committed or shared.
@@ -611,8 +611,8 @@ Capturing a corpus:
 Run it before and after any XML-stack upgrade (quick-xml, serde, or the `bc/xml.rs` / `bcudp/xml.rs` structs):
 
 ```
-BAIRELAY_XML_CORPUS=$PWD/tests/logs/xml-corpus/corpus BAIRELAY_XML_CORPUS_BLESS=1 cargo test -p bairelay-neolink-core --lib xml_corpus   # before: bless
-BAIRELAY_XML_CORPUS=$PWD/tests/logs/xml-corpus/corpus cargo test -p bairelay-neolink-core --lib xml_corpus                                # after: compare
+BAIRELAY_XML_CORPUS=$PWD/tests/logs/xml-corpus/corpus BAIRELAY_XML_CORPUS_BLESS=1 cargo test -p bairelay-neolink-core --lib xml_corpus -- --ignored   # before: bless
+BAIRELAY_XML_CORPUS=$PWD/tests/logs/xml-corpus/corpus cargo test -p bairelay-neolink-core --lib xml_corpus -- --ignored                                # after: compare
 ```
 
 Each `.snap.new` is a payload whose parsed or serialised form changed; review it against the `.snap` and either fix the regression or re-bless.

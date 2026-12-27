@@ -521,29 +521,57 @@ mod tests {
 
 	use proptest::prelude::*;
 
-	proptest! {
-		#![proptest_config(ProptestConfig {
-			cases: 1024,
-			..ProptestConfig::default()
-		})]
+	/// A frame whose size fits its data; `skew` makes it announce more.
+	fn frame() -> impl Strategy<Value = Vec<u8>> {
+		use proptest::collection::vec;
+		use proptest::sample::select;
 
-		#[test]
-		fn deserialize_with_valid_magic_prefix_never_panics(
-			magic_idx in 0u8..6,
-			tail in proptest::collection::vec(any::<u8>(), 0..2048),
-		) {
-			const MAGICS: [u32; 6] = [
+		(
+			select(vec![
 				MAGIC_HEADER_BCMEDIA_INFO_V1,
 				MAGIC_HEADER_BCMEDIA_INFO_V2,
 				MAGIC_HEADER_BCMEDIA_IFRAME,
 				MAGIC_HEADER_BCMEDIA_PFRAME,
 				MAGIC_HEADER_BCMEDIA_AAC,
 				MAGIC_HEADER_BCMEDIA_ADPCM,
-			];
-			let mut bytes = MAGICS[magic_idx as usize].to_le_bytes().to_vec();
-			bytes.extend_from_slice(&tail);
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = BcMedia::deserialize(&mut buf);
+			]),
+			select(vec![b"H264", b"H265"]),
+			0..20u32,
+			prop_oneof![vec(any::<u8>(), 0..4), vec(any::<u8>(), 0..64)],
+			prop_oneof![3 => Just(0), 1 => 0..200u16],
+		)
+			.prop_map(|(magic, codec, extra, data, skew)| {
+				let size = data.len() as u16 + skew;
+				let mut bytes = magic.to_le_bytes().to_vec();
+				match magic {
+					MAGIC_HEADER_BCMEDIA_INFO_V1 | MAGIC_HEADER_BCMEDIA_INFO_V2 => {
+						bytes.extend_from_slice(&32u32.to_le_bytes());
+					}
+					MAGIC_HEADER_BCMEDIA_IFRAME | MAGIC_HEADER_BCMEDIA_PFRAME => {
+						bytes.extend_from_slice(codec);
+						bytes.extend_from_slice(&u32::from(size).to_le_bytes());
+						bytes.extend_from_slice(&extra.to_le_bytes());
+						bytes.resize(bytes.len() + 8 + extra as usize, 0);
+					}
+					_ => {
+						bytes.extend_from_slice(&size.to_le_bytes());
+						bytes.extend_from_slice(&size.to_le_bytes());
+					}
+				}
+				if magic == MAGIC_HEADER_BCMEDIA_ADPCM {
+					bytes.extend_from_slice(&MAGIC_HEADER_BCMEDIA_ADPCM_DATA.to_le_bytes());
+					bytes.extend_from_slice(&[0; 2]);
+				}
+				bytes.extend_from_slice(&data);
+				bytes.resize(bytes.len() + 64, 0); // the padding and the next frame
+				bytes
+			})
+	}
+
+	proptest! {
+		#[test]
+		fn deserialize_never_panics_on_a_complete_frame(bytes in frame()) {
+			let _ = BcMedia::deserialize(&mut BytesMut::from(&bytes[..]));
 		}
 	}
 

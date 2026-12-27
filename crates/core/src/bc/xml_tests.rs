@@ -62,12 +62,28 @@ const BLOCKS: &[Block] = &[
 		r#"<SystemGeneral version="1.1"><timeZone>-25200</timeZone><year>2026</year><month>4</month>
 		<day>23</day><hour>14</hour><minute>30</minute><second>15</second><osdFormat>DMY</osdFormat>
 		<timeFormat>0</timeFormat><language>English</language><deviceName>FrontYard</deviceName>
-		</SystemGeneral>"#,
+		<loginLock>1</loginLock><lockTime>300</lockTime><allowedTimes>5</allowedTimes>
+		<deviceId>0</deviceId></SystemGeneral>"#,
 		|x| {
 			let g = x.system_general.as_ref().unwrap();
 			(g.time_zone, g.year, g.month, g.day) == (Some(-25200), Some(2026), Some(4), Some(23))
 				&& (g.hour, g.minute, g.second) == (Some(14), Some(30), Some(15))
 				&& g.device_name.as_deref() == Some("FrontYard")
+		},
+	),
+	(
+		r#"<Dst version="1.1"><enable>1</enable><offset>1</offset><startMonth>3</startMonth>
+		<startWeekIndex>5</startWeekIndex><startWeekday>Sunday</startWeekday><startHour>2</startHour>
+		<startMinute>10</startMinute><startSecond>20</startSecond><endMonth>10</endMonth>
+		<endWeekIndex>4</endWeekIndex><endWeekday>Monday</endWeekday><endHour>3</endHour>
+		<endMinute>30</endMinute><endSecond>40</endSecond></Dst>"#,
+		|x| {
+			let d = x.dst.as_ref().unwrap();
+			(d.enable, d.offset) == (Some(1), Some(1))
+				&& (d.start_month, d.start_week_index, d.start_hour) == (Some(3), Some(5), Some(2))
+				&& (d.start_weekday.as_deref(), d.end_weekday.as_deref())
+					== (Some("Sunday"), Some("Monday"))
+				&& (d.end_month, d.end_week_index, d.end_hour) == (Some(10), Some(4), Some(3))
 		},
 	),
 	(
@@ -231,7 +247,16 @@ const BLOCKS: &[Block] = &[
 	(
 		r#"<AbilityInfo><userName>admin</userName><system><subModule>
 		<abilityValue>general_rw, norm_rw, version_ro</abilityValue></subModule></system><PTZ><subModule>
-		<channelId>0</channelId><abilityValue>control_rw</abilityValue></subModule></PTZ></AbilityInfo>"#,
+		<channelId>0</channelId><abilityValue>control_rw</abilityValue></subModule></PTZ>
+		<network><subModule><abilityValue>port_rw</abilityValue></subModule></network>
+		<alarm><subModule><abilityValue>motion_rw</abilityValue></subModule></alarm>
+		<image><subModule><abilityValue>ledState_rw</abilityValue></subModule></image>
+		<video><subModule><abilityValue>snap_rw</abilityValue></subModule></video>
+		<security><subModule><abilityValue>user_rw</abilityValue></subModule></security>
+		<replay><subModule><abilityValue>playback_ro</abilityValue></subModule></replay>
+		<IO><subModule><abilityValue>rf_rw</abilityValue></subModule></IO>
+		<streaming><subModule><abilityValue>preview_rw</abilityValue></subModule></streaming>
+		</AbilityInfo>"#,
 		|x| {
 			let a = x.ability_info.as_ref().unwrap();
 			let system = &a.system.as_ref().unwrap().sub_module[0];
@@ -372,18 +397,11 @@ fn bcxml_blocks_survive_a_missing_element() {
 
 #[test]
 fn xml_extension_roundtrip_with_every_field() {
-	let ext = Extension {
-		version: "1.1".to_string(),
-		binary_data: Some(1),
-		user_name: Some("admin".to_string()),
-		token: Some("system, network".to_string()),
-		channel_id: Some(0),
-		rf_id: Some(0),
-		check_pos: Some(16),
-		check_value: Some(42),
-		encrypt_len: Some(256),
-	};
-	let bytes = ext.serialize(vec![]).expect("ser");
-	let reparsed = Extension::try_parse(bytes.as_slice()).expect("reparse");
-	assert_eq!(ext, reparsed);
+	let xml = r#"<?xml version="1.0" encoding="UTF-8" ?><Extension version="1.1">
+		<binaryData>1</binaryData><userName>admin</userName><token>system, network</token>
+		<channelId>2</channelId><rfId>3</rfId><checkPos>16</checkPos><checkValue>42</checkValue>
+		<encryptLen>256</encryptLen></Extension>"#;
+	let parsed = Extension::try_parse(xml.as_bytes()).expect("parse");
+	let written = String::from_utf8(parsed.serialize(vec![]).expect("write")).expect("UTF-8");
+	assert_eq!(elements(&written), elements(xml));
 }

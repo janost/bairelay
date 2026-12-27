@@ -1,4 +1,4 @@
-//! Snapshots of real camera XML payloads, dormant unless `BAIRELAY_XML_CORPUS=<dir>` is set.
+//! Snapshots of real camera XML payloads in the directory `BAIRELAY_XML_CORPUS`.
 //! See `docs/testing.md` § XML corpus snapshots.
 
 use crate::bc::xml::{BcXml, Extension};
@@ -43,11 +43,9 @@ fn render(xml: &[u8]) -> String {
 }
 
 #[test]
+#[ignore = "needs BAIRELAY_XML_CORPUS"]
 fn xml_corpus_snapshots() {
-	let Some(dir) = std::env::var_os("BAIRELAY_XML_CORPUS") else {
-		eprintln!("BAIRELAY_XML_CORPUS unset; skipping XML corpus snapshots");
-		return;
-	};
+	let dir = std::env::var_os("BAIRELAY_XML_CORPUS").expect("BAIRELAY_XML_CORPUS is not set");
 	let bless = std::env::var_os("BAIRELAY_XML_CORPUS_BLESS").is_some();
 	let mut files: Vec<_> = std::fs::read_dir(Path::new(&dir))
 		.expect("read BAIRELAY_XML_CORPUS dir")

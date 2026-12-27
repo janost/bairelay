@@ -577,25 +577,6 @@ mod tests {
 	}
 
 	#[test]
-	fn dst_offset_seconds_disabled_returns_zero() {
-		let dst = Dst {
-			version: "1.1".to_string(),
-			enable: Some(0),
-			offset: Some(1),
-			start_month: Some(3),
-			start_week_index: Some(5),
-			start_weekday: Some("Sunday".to_string()),
-			start_hour: Some(2),
-			..Default::default()
-		};
-		let inside = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::May, 3).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, inside), 0);
-	}
-
-	#[test]
 	fn dst_offset_seconds_follows_the_schedule() {
 		let north = eu_dst_one_hour;
 		let south = || Dst {
@@ -626,8 +607,15 @@ mod tests {
 	}
 
 	#[test]
-	fn dst_offset_seconds_of_an_unusable_schedule_is_zero() {
+	fn dst_offset_seconds_of_a_disabled_or_broken_schedule_is_zero() {
 		for (name, dst) in [
+			(
+				"disabled",
+				Dst {
+					enable: Some(0),
+					..eu_dst_one_hour()
+				},
+			),
 			(
 				"no start",
 				Dst {

@@ -197,25 +197,32 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_happy_path() {
-		let cam = mock_get_then_set_users_inspect(vec![make_user("admin")], |xml| {
-			let list = xml.user_list.as_ref().expect("user_list on SET request");
-			let users = list
-				.user_list
-				.as_ref()
-				.expect("user_list.user_list populated on SET");
-			assert_eq!(users.len(), 2, "must include existing + new user");
-			let guest = users
-				.iter()
-				.find(|u| u.user_name == "guest")
-				.expect("guest");
-			assert_eq!(guest.user_set_state, "add");
-			assert_eq!(guest.password.as_deref(), Some("pw"));
-			assert_eq!(guest.user_level, 0);
+		let cam = mock_get_then_set_users_inspect(admin_and_alice(), |xml| {
+			let [admin, alice] = [make_user("admin"), make_user("alice")];
+			let guest = User {
+				user_set_state: "add".to_string(),
+				user_name: "guest".to_string(),
+				password: Some("pw".to_string()),
+				user_level: 0,
+				user_id: None,
+				login_state: None,
+			};
+			assert_eq!(set_users(xml), [admin, alice, guest]);
 		})
 		.await;
 		cam.add_user("guest".to_string(), "pw".to_string(), 0)
 			.await
 			.expect("ok");
+	}
+
+	fn admin_and_alice() -> Vec<User> {
+		vec![make_user("admin"), make_user("alice")]
+	}
+
+	/// The list that a request writes; the camera takes it as the whole list.
+	fn set_users(xml: &BcXml) -> &[User] {
+		let list = xml.user_list.as_ref().expect("user_list on SET");
+		list.user_list.as_ref().expect("users on SET")
 	}
 
 	#[tokio::test]
@@ -247,17 +254,13 @@ mod tests {
 
 	#[tokio::test]
 	async fn modify_user_happy_path() {
-		let cam = mock_get_then_set_users_inspect(vec![make_user("admin")], |xml| {
-			let users = xml
-				.user_list
-				.as_ref()
-				.and_then(|l| l.user_list.as_ref())
-				.expect("user_list on SET");
-			assert_eq!(users.len(), 1);
-			let admin = &users[0];
-			assert_eq!(admin.user_name, "admin");
-			assert_eq!(admin.user_set_state, "modify");
-			assert_eq!(admin.password.as_deref(), Some("new_pw"));
+		let cam = mock_get_then_set_users_inspect(admin_and_alice(), |xml| {
+			let admin = User {
+				user_set_state: "modify".to_string(),
+				password: Some("new_pw".to_string()),
+				..make_user("admin")
+			};
+			assert_eq!(set_users(xml), [admin, make_user("alice")]);
 		})
 		.await;
 		cam.modify_user("admin".to_string(), "new_pw".to_string())
@@ -302,20 +305,16 @@ mod tests {
 
 	#[tokio::test]
 	async fn delete_user_happy_path() {
-		let cam = mock_get_then_set_users_inspect(vec![make_user("admin")], |xml| {
-			let users = xml
-				.user_list
-				.as_ref()
-				.and_then(|l| l.user_list.as_ref())
-				.expect("user_list on SET");
-			assert_eq!(users.len(), 1, "delete preserves the row, marks state");
-			let admin = &users[0];
-			assert_eq!(admin.user_name, "admin");
+		let cam = mock_get_then_set_users_inspect(admin_and_alice(), |xml| {
 			// With any other word the user silently stays on the camera.
-			assert_eq!(admin.user_set_state, "delete");
+			let alice = User {
+				user_set_state: "delete".to_string(),
+				..make_user("alice")
+			};
+			assert_eq!(set_users(xml), [make_user("admin"), alice]);
 		})
 		.await;
-		cam.delete_user("admin".to_string()).await.expect("ok");
+		cam.delete_user("alice".to_string()).await.expect("ok");
 	}
 
 	#[tokio::test]

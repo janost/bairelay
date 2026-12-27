@@ -155,6 +155,7 @@ mod tests {
 		cam.has_ability_rw("reboot").await.expect("rw ok");
 		cam.has_ability_ro("general").await.expect("ro ok");
 		cam.has_ability_rw("two_way_audio").await.expect("rw ok");
+		cam.has_ability_rw("general").await.expect_err("only ro");
 		assert_eq!(cam.ability_advertised("general").await, Some(true));
 		assert_eq!(cam.ability_advertised("nothing").await, Some(false));
 	}

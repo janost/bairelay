@@ -640,9 +640,17 @@ mod tests {
 
 	proptest! {
 		#[test]
-		fn http_parser_never_panics_after_a_valid_head(tail in proptest::collection::vec(any::<u8>(), 0..512)) {
+		fn http_parser_never_panics_on_any_header_line(
+			lines in proptest::collection::vec("Content-Length: ?[0-9]{0,25}|[!-~]{1,10}: ?\\PC{0,20}|\\PC{0,20}", 0..6),
+			body in proptest::collection::vec(any::<u8>(), 0..64),
+		) {
 			let mut buf = b"POST /h HTTP/1.1\r\n".to_vec();
-			buf.extend_from_slice(&tail);
+			for line in lines {
+				buf.extend_from_slice(line.as_bytes());
+				buf.extend_from_slice(CRLF);
+			}
+			buf.extend_from_slice(CRLF);
+			buf.extend_from_slice(&body);
 			let _ = parse_http_request(&buf);
 		}
 

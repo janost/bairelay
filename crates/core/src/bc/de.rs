@@ -391,13 +391,19 @@ mod tests {
 		assert_eq!(header.class, 0x0000);
 
 		// `payload_offset == 0` means no extension: all of the body is XML.
-		match body {
-			BcBody::ModernMsg(ModernMsg {
-				extension: None,
-				payload: Some(_),
-			}) => {}
-			_ => panic!(),
-		}
+		let BcBody::ModernMsg(ModernMsg {
+			extension: None,
+			payload: Some(BcPayloads::BcXml(BcXml {
+				device_info: Some(info),
+				..
+			})),
+		}) = body
+		else {
+			panic!("{body:?}");
+		};
+		assert_eq!(info.device_type.as_deref(), Some("ipc"));
+		let resolution = info.resolution.expect("resolution");
+		assert_eq!((resolution.width, resolution.height), (3840, 2160));
 	}
 
 	#[test]
@@ -491,52 +497,28 @@ mod tests {
 
 	#[test]
 	fn modern_msg_with_unparseable_payload_xml_becomes_binary() {
-		init();
-		let payload = b"abcde";
-		let mut buf = vec![];
-		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
-		buf.extend_from_slice(&1u32.to_le_bytes()); // msg_id
-		buf.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // body_len
-		buf.push(0); // channel_id
-		buf.push(0); // stream_type
-		buf.extend_from_slice(&0u16.to_le_bytes()); // msg_num
-		buf.extend_from_slice(&200u16.to_le_bytes()); // response_code
-		buf.extend_from_slice(&0x6414u16.to_le_bytes()); // class
-		buf.extend_from_slice(&0u32.to_le_bytes()); // payload_offset = 0
-		buf.extend_from_slice(payload);
-		buf.extend_from_slice(b"next");
+		let mut bytes = BytesMut::from(&modern_msg_bytes(b"abcde")[..]);
+		bytes.extend_from_slice(b"next");
 
 		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let mut bytes = BytesMut::from(&buf[..]);
 		let bc = Bc::deserialize(&context, &mut bytes).expect("frame survives");
 		assert_matches!(
 			bc.body,
 			BcBody::ModernMsg(ModernMsg {
 				extension: None,
 				payload: Some(BcPayloads::Binary(b)),
-			}) if b == payload
+			}) if b == b"abcde"
 		);
 		assert_eq!(&bytes[..], b"next");
 	}
 
 	#[test]
 	fn modern_msg_with_unparseable_extension_xml_drops_extension() {
-		init();
 		let ext = b"badext";
-		let mut buf = vec![];
-		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
-		buf.extend_from_slice(&1u32.to_le_bytes());
-		buf.extend_from_slice(&(ext.len() as u32).to_le_bytes());
-		buf.push(0);
-		buf.push(0);
-		buf.extend_from_slice(&0u16.to_le_bytes());
-		buf.extend_from_slice(&200u16.to_le_bytes());
-		buf.extend_from_slice(&0x6414u16.to_le_bytes());
-		buf.extend_from_slice(&(ext.len() as u32).to_le_bytes()); // payload_offset = ext_len
-		buf.extend_from_slice(ext);
+		let mut bytes = BytesMut::from(&modern_msg_bytes(ext)[..]);
+		bytes[PAYLOAD_OFFSET].copy_from_slice(&(ext.len() as u32).to_le_bytes());
 
 		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let mut bytes = BytesMut::from(&buf[..]);
 		let bc = Bc::deserialize(&context, &mut bytes).expect("frame survives");
 		assert_matches!(
 			bc.body,
@@ -650,23 +632,59 @@ mod tests {
 
 	use proptest::prelude::*;
 
-	proptest! {
-		#![proptest_config(ProptestConfig {
-			cases: 1024,
-			..ProptestConfig::default()
-		})]
+	/// A message whose lengths fit its body; `skew` moves the end of the extension.
+	fn message() -> impl Strategy<Value = (EncryptionProtocol, Vec<u8>)> {
+		use proptest::collection::vec;
+		use proptest::sample::select;
 
+		let extension = prop_oneof![
+			vec(any::<u8>(), 0..40),
+			(0..2u8, any::<u32>()).prop_map(|(binary, len)| format!(
+				"<Extension><binaryData>{binary}</binaryData><encryptLen>{len}</encryptLen></Extension>"
+			)
+			.into_bytes()),
+		];
+		(
+			select(vec![
+				EncryptionProtocol::Unencrypted,
+				EncryptionProtocol::BCEncrypt,
+				EncryptionProtocol::aes([7; 16]),
+				EncryptionProtocol::full_aes([7; 16]),
+			]),
+			select(vec![MAGIC_HEADER, MAGIC_HEADER_REV]),
+			select(vec![MSG_ID_LOGIN, MSG_ID_VIDEO, 26]),
+			select(vec![0, 200, 0xdd00, 0xdd02]),
+			select(vec![0, 0x6414, 0x6514, 0x6614]),
+			extension,
+			prop_oneof![3 => Just(0), 1 => 0..200u32],
+			vec(any::<u8>(), 0..64),
+		)
+			.prop_map(
+				|(cipher, magic, msg_id, response_code, class, extension, skew, payload)| {
+					let mut bytes = magic.to_le_bytes().to_vec();
+					bytes.extend_from_slice(&msg_id.to_le_bytes());
+					let body_len = (extension.len() + payload.len()) as u32;
+					bytes.extend_from_slice(&body_len.to_le_bytes());
+					bytes.extend_from_slice(&[0; 4]); // channel_id, stream_type, msg_num
+					bytes.extend_from_slice(&u16::to_le_bytes(response_code));
+					bytes.extend_from_slice(&u16::to_le_bytes(class));
+					if has_payload_offset(class) {
+						let payload_offset = extension.len() as u32 + skew;
+						bytes.extend_from_slice(&payload_offset.to_le_bytes());
+					}
+					bytes.extend_from_slice(&cipher.encrypt(0, &extension));
+					bytes.extend_from_slice(&payload);
+					bytes.extend_from_slice(&[0; 256]); // of the next message
+					(cipher, bytes)
+				},
+			)
+	}
+
+	proptest! {
 		#[test]
-		fn bc_deserialize_with_valid_magic_prefix_never_panics(
-			use_rev in any::<bool>(),
-			tail in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let magic = if use_rev { MAGIC_HEADER_REV } else { MAGIC_HEADER };
-			let mut bytes = magic.to_le_bytes().to_vec();
-			bytes.extend_from_slice(&tail);
-			let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = Bc::deserialize(&context, &mut buf);
+		fn bc_deserialize_never_panics_on_a_complete_message((cipher, bytes) in message()) {
+			let context = BcContext::new_with_encryption(cipher);
+			let _ = Bc::deserialize(&context, &mut BytesMut::from(&bytes[..]));
 		}
 	}
 
