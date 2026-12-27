@@ -386,35 +386,8 @@ impl Cli {
 		match &self.command {
 			Command::Rtsp { dump_bcmedia, .. } => dump_bcmedia.as_deref(),
 			Command::MqttRtsp { dump_bcmedia, .. } => dump_bcmedia.as_deref(),
-			Command::Mqtt
-			| Command::Reboot(_)
-			| Command::Snapshot { .. }
-			| Command::Battery(_)
-			| Command::Floodlight { .. }
-			| Command::Presets(_)
-			| Command::SetTime(_)
-			| Command::Version(_)
-			| Command::Siren(_)
-			| Command::Talk { .. }
-			| Command::Abilities(_)
-			| Command::Webhook(_)
-			| Command::Pir { .. }
-			| Command::StatusLight { .. }
-			| Command::Ptz { .. }
-			| Command::Services { .. }
-			| Command::Users { .. }
-			| Command::CheckConfig
-			| Command::CloudAuthorise { .. }
-			| Command::RenderHassioConfig { .. } => None,
+			_ => None,
 		}
-	}
-
-	pub fn is_check_config(&self) -> bool {
-		matches!(self.command, Command::CheckConfig)
-	}
-
-	pub fn is_cloud_authorise(&self) -> bool {
-		matches!(self.command, Command::CloudAuthorise { .. })
 	}
 
 	pub fn wants_mqtt(&self) -> bool {

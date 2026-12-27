@@ -70,6 +70,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the feature lists to copy from the README and the sample config left out the PTZ preset select and the PIR switch; without `features` Home Assistant gets all entities
 - HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts
+- mqtt: a camera with `enabled = false` no longer gets a retained `disconnected` status when bairelay stops
 - publishes never block on a dead broker; retained control messages are ignored
 - entity names carry only the feature; HA adds the device name (upstream #13)
 - the entities of a feature that is switched off, by `features` or an `enable_*` option, disappear from Home Assistant at the next connect of the camera, and so do the pan buttons and presets of a camera without PTZ; they used to stay for ever

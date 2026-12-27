@@ -13,11 +13,7 @@ use crate::oneshot::classify;
 use crate::oneshot::dispatch::{dispatch_oneshot, find_camera_config, snapshot_preflight};
 use crate::oneshot::output::{Mode, Outcome, format_failure, format_success};
 use crate::oneshot::{runner, snapshot};
-use crate::tls_load::{LoadedTls, load_rtsp_tls};
-
-pub fn cli_output_mode(cli: &Cli) -> Mode {
-	if cli.json { Mode::Json } else { Mode::Human }
-}
+use crate::tls_load::load_rtsp_tls;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -82,7 +78,7 @@ pub struct Prepared {
 	pub config: Config,
 	/// `None` also when `[mqtt]` is set but the mode runs no MQTT.
 	pub broker: Option<bairelay_mqtt::MqttConfig>,
-	pub rtsp_tls: Option<LoadedTls>,
+	pub rtsp_tls: Option<bairelay_rtsp::server::TlsConfig>,
 }
 
 /// Every check of the config that can stop the daemon, and its warnings. A mode does not fail over the
@@ -156,23 +152,15 @@ pub async fn bind_service_listener(
 		.with_context(|| format!("{name} bind failed on {addr}"))
 }
 
-pub fn on_shutdown_signal(token: &CancellationToken, signal: &str) {
-	tracing::info!(signal, "Shutdown requested, aborting one-shot");
-	token.cancel();
-}
-
 /// The signal handlers are installed when this returns.
 pub fn spawn_shutdown_cancel(token: CancellationToken) -> tokio::task::JoinHandle<()> {
 	let requested = crate::shutdown_signal::requested();
 	tokio::spawn(async move {
 		let signal = requested.await;
-		on_shutdown_signal(&token, signal);
+		tracing::info!(signal, "Shutdown requested, aborting one-shot");
+		token.cancel();
 		crate::shutdown_signal::force_exit_on_next(crate::oneshot::classify::EXIT_INTERRUPTED);
 	})
-}
-
-pub fn camera_names(config: &Config) -> Vec<String> {
-	config.cameras.iter().map(|c| c.name.clone()).collect()
 }
 
 pub fn emit_success_to<W1: std::io::Write, W2: std::io::Write>(
@@ -208,7 +196,7 @@ pub fn emit_failure_to<W1: std::io::Write, W2: std::io::Write>(
 	}
 }
 
-pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
+fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 	cli: &Cli,
 	mode: Mode,
 	stdout: &mut W1,
@@ -254,26 +242,22 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 ) -> i32 {
 	use futures::FutureExt;
 
-	let mode = cli_output_mode(cli);
+	let mode = if cli.json { Mode::Json } else { Mode::Human };
 
-	if cli.is_check_config() {
-		return run_check_config_to(cli, mode, stdout, stderr);
-	}
-
-	if cli.is_cloud_authorise() {
-		let method = match &cli.command {
-			crate::cli::Command::CloudAuthorise { method } => method.clone(),
-			_ => unreachable!("is_cloud_authorise gated the variant"),
-		};
-		let path = cli.config_path();
-		let config = match load_config(path) {
-			Ok(c) => c,
-			Err(e) => {
-				let _ = writeln!(stderr, "cloud-authorise: {e}");
-				return e.exit_code();
-			}
-		};
-		return crate::oneshot::cloud_authorise::run(path, &config, &method).await;
+	match &cli.command {
+		Command::CheckConfig => return run_check_config_to(cli, mode, stdout, stderr),
+		Command::CloudAuthorise { method } => {
+			let path = cli.config_path();
+			let config = match load_config(path) {
+				Ok(c) => c,
+				Err(e) => {
+					let _ = writeln!(stderr, "cloud-authorise: {e}");
+					return e.exit_code();
+				}
+			};
+			return crate::oneshot::cloud_authorise::run(path, &config, method).await;
+		}
+		_ => {}
 	}
 
 	let on_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -484,14 +468,6 @@ discovery = "cloud"
 		assert!(s.contains("boom"));
 	}
 
-	#[test]
-	fn on_shutdown_signal_cancels_token() {
-		let tok = CancellationToken::new();
-		assert!(!tok.is_cancelled());
-		on_shutdown_signal(&tok, "SIGTERM");
-		assert!(tok.is_cancelled());
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn sleep_or_cancel_says_whether_the_sleep_ended() {
 		let ms = Duration::from_millis;
@@ -648,11 +624,11 @@ discovery = "cloud"
 	}
 
 	fn check_config_capture(cli: &Cli) -> (i32, Vec<u8>, Vec<u8>) {
-		let mode = cli_output_mode(cli);
+		use futures::FutureExt;
 		let mut out = Vec::new();
 		let mut err = Vec::new();
-		let code = run_check_config_to(cli, mode, &mut out, &mut err);
-		(code, out, err)
+		let code = run_oneshot_to(cli, &mut out, &mut err).now_or_never();
+		(code.expect("nothing to wait for"), out, err)
 	}
 
 	#[test]

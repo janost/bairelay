@@ -64,11 +64,11 @@ pub fn build_broker_config(config: &Config) -> anyhow::Result<Option<bairelay_mq
 /// Discovery configs stay retained: without them Home Assistant would drop each entity and its
 /// settings on every restart.
 pub async fn publish_shutdown_fanout(
-	camera_names: &[String],
+	cameras: &HashMap<String, Arc<CameraHandle>>,
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) {
-	for name in camera_names {
+	for name in cameras.keys() {
 		let publisher = StatusPublisher::new(mqtt, topic_prefix, name);
 		let _ = publisher.publish_connection(false).await;
 	}
@@ -457,15 +457,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn publish_shutdown_fanout_publishes_one_disconnect_per_camera_name() {
+	async fn publish_shutdown_fanout_publishes_one_disconnect_per_camera() {
+		use crate::config::test_helpers::minimal_camera_config;
+
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		publish_shutdown_fanout(
-			&["cam-a".to_string(), "cam-b".to_string()],
-			&mqtt,
-			"bairelay",
-		)
-		.await;
+		let cameras = ["cam-a", "cam-b"].map(|name| {
+			let config = minimal_camera_config(name);
+			let cam = CameraHandle::new(config, CancellationToken::new(), Some(mqtt.clone()));
+			(name.to_string(), Arc::new(cam))
+		});
+		publish_shutdown_fanout(&cameras.into(), &mqtt, "bairelay").await;
 		let gone = |cam: &str| {
 			(
 				format!("bairelay/{cam}/status"),
@@ -473,7 +475,9 @@ mod tests {
 				true,
 			)
 		};
-		assert_eq!(mock.published(), [gone("cam-a"), gone("cam-b")]);
+		let mut published = mock.published();
+		published.sort();
+		assert_eq!(published, [gone("cam-a"), gone("cam-b")]);
 		// The mock has no broker, so a retained publish waits.
 		let shown = r#"topic="bairelay/cam-b/status" retain=true len=12 payload="disconnected" deferred=true"#;
 		assert!(logs.text().contains(shown), "{}", logs.text());

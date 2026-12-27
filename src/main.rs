@@ -18,7 +18,7 @@ use bairelay::mqtt_loop::{
 	run_event_loop,
 };
 use bairelay::orchestrator::Orchestrator;
-use bairelay::run_support::{Prepared, Services, bind_service_listener, camera_names, prepare};
+use bairelay::run_support::{Prepared, Services, bind_service_listener, prepare};
 use bairelay::watchdog::Watchdog;
 
 /// Caps the file descriptors that a flood of connections can use.
@@ -160,7 +160,6 @@ async fn async_main() -> Result<()> {
 		_ => None,
 	};
 
-	let camera_names_list: Vec<String> = camera_names(&config);
 	let orchestrator = Orchestrator::with_bcmedia_dump_and_discovery(
 		config,
 		token.clone(),
@@ -178,6 +177,7 @@ async fn async_main() -> Result<()> {
 		let shutdown_connack_stop = connack_stop.clone();
 		let shutdown_mqtt = mqtt_shared.clone();
 		let shutdown_prefix = topic_prefix.clone();
+		let shutdown_cameras = orchestrator.cameras_arc();
 		let shutdown_requested = bairelay::shutdown_signal::requested();
 		tokio::spawn(async move {
 			let signal = shutdown_requested.await;
@@ -191,7 +191,7 @@ async fn async_main() -> Result<()> {
 			if let Some(ref mqtt) = shutdown_mqtt {
 				let result = tokio::time::timeout(
 					SHUTDOWN_FANOUT_TIMEOUT,
-					publish_shutdown_fanout(&camera_names_list, mqtt, &shutdown_prefix),
+					publish_shutdown_fanout(&shutdown_cameras, mqtt, &shutdown_prefix),
 				)
 				.await;
 				if result.is_err() {
@@ -283,7 +283,7 @@ async fn async_main() -> Result<()> {
 			info!("RTSP server started on {bind}");
 		}
 
-		if let Some(loaded) = rtsp_tls {
+		if let Some(tls) = rtsp_tls {
 			let tls_bind = SocketAddr::new(rtsp_bind_addr, tls_bind_port);
 			let listener = tokio::net::TcpListener::bind(tls_bind)
 				.await
@@ -292,7 +292,7 @@ async fn async_main() -> Result<()> {
 				bind: tls_bind,
 				realm: "bairelay".to_string(),
 				users: rtsp_users,
-				tls: Some(loaded.tls_config),
+				tls: Some(tls),
 				max_connections: Some(DEFAULT_MAX_RTSP_CONNECTIONS),
 			};
 			let provider_tls = Arc::clone(&provider);

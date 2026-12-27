@@ -12,13 +12,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::config::{Config, TlsClientAuth};
 
-#[derive(Debug)]
-pub struct LoadedTls {
-	pub tls_config: TlsConfig,
-}
-
 /// `None` without `certificate`.
-pub fn load_rtsp_tls(config: &Config) -> Result<Option<LoadedTls>> {
+pub fn load_rtsp_tls(config: &Config) -> Result<Option<TlsConfig>> {
 	let Some(cert_path) = &config.certificate else {
 		return Ok(None);
 	};
@@ -30,7 +25,7 @@ fn load_server_tls(
 	cert_path: &str,
 	tls_client_auth: TlsClientAuth,
 	client_ca_path: Option<&str>,
-) -> Result<LoadedTls> {
+) -> Result<TlsConfig> {
 	let pem = fs::read(cert_path)
 		.with_context(|| format!("failed to read TLS cert PEM: {}", pem_label(cert_path)))?;
 	let PemItems { certs: chain, key } = parse_pem(&pem, cert_path)?;
@@ -40,19 +35,21 @@ fn load_server_tls(
 	let key = key.ok_or_else(|| anyhow!("TLS cert PEM has no private key: {cert_path}"))?;
 
 	let client_auth = client_auth_mode(tls_client_auth, client_ca_path)?;
-	let tls_config = TlsConfig::build(chain, key, client_auth)
-		.with_context(|| format!("invalid TLS config (cert {cert_path})"))?;
-	Ok(LoadedTls { tls_config })
+	TlsConfig::build(chain, key, client_auth)
+		.with_context(|| format!("invalid TLS config (cert {cert_path})"))
 }
 
 fn client_auth_mode(auth: TlsClientAuth, ca_path: Option<&str>) -> Result<ClientAuthMode> {
 	let roots = || {
-		load_ca_roots(ca_path.ok_or_else(|| {
+		let ca_path = ca_path.ok_or_else(|| {
 			anyhow!(
 				"internal: tls_client_auth requires tls_client_ca; \
 				 should have been caught by config validation"
 			)
-		})?)
+		})?;
+		let pem = fs::read(ca_path)
+			.with_context(|| format!("failed to read tls_client_ca: {}", pem_label(ca_path)))?;
+		parse_roots("tls_client_ca", ca_path, &pem).map(Arc::new)
 	};
 	Ok(match auth {
 		TlsClientAuth::None => ClientAuthMode::None,
@@ -101,20 +98,20 @@ fn set_key_or_reject(
 	Ok(())
 }
 
-fn load_ca_roots(ca_path: &str) -> Result<Arc<RootCertStore>> {
-	let pem = fs::read(ca_path)
-		.with_context(|| format!("failed to read tls_client_ca: {}", pem_label(ca_path)))?;
-	let certs = parse_pem(&pem, ca_path)?.certs;
+/// `value` is the path or the inline PEM that the config `field` holds.
+fn parse_roots(field: &str, value: &str, pem: &[u8]) -> Result<RootCertStore> {
+	let source = pem_label(value);
+	let certs = parse_pem(pem, &format!("{field}: {source}"))?.certs;
 	if certs.is_empty() {
-		return Err(anyhow!("tls_client_ca PEM has no certificates: {ca_path}"));
+		return Err(anyhow!("{field} has no certificates: {source}"));
 	}
 	let mut roots = RootCertStore::empty();
 	for der in certs {
 		roots
 			.add(der)
-			.with_context(|| format!("rustls rejected CA cert in {ca_path}"))?;
+			.with_context(|| format!("{field}: unusable CA certificate in {source}"))?;
 	}
-	Ok(Arc::new(roots))
+	Ok(roots)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +156,11 @@ fn load_mqtt_tls_with(
 		));
 	}
 	let ca_pem = match ca {
-		Some(ca) => load_explicit_ca(ca)?,
+		Some(ca) => {
+			let pem = read_pem_source("[mqtt] ca", ca)?;
+			parse_roots("[mqtt] ca", ca, pem.as_bytes())?;
+			pem
+		}
 		None if tls == Some(true) => load_system_ca(system_bundle()?)?,
 		None => {
 			if client_auth.is_some() {
@@ -206,21 +207,6 @@ fn load_mqtt_tls_with(
 		ca_pem,
 		client_auth,
 	}))
-}
-
-fn load_explicit_ca(ca: &str) -> Result<String> {
-	let ca_pem = read_pem_source("[mqtt] ca", ca)?;
-	let ca_certs = parse_pem(ca_pem.as_bytes(), "[mqtt] ca")?.certs;
-	if ca_certs.is_empty() {
-		return Err(anyhow!("[mqtt] ca has no certificates: {}", pem_label(ca)));
-	}
-	let mut roots = RootCertStore::empty();
-	for der in ca_certs {
-		roots
-			.add(der)
-			.with_context(|| format!("[mqtt] ca: unusable CA certificate in {}", pem_label(ca)))?;
-	}
-	Ok(ca_pem)
 }
 
 /// Skips unusable entries, as rumqttc does. An explicit `ca` is strict.
@@ -322,6 +308,8 @@ mod mqtt_tls_tests {
 		let other_key = Pki::generate().client_key_pem;
 		let dir = tempfile::tempdir().unwrap();
 		let key_file = file(&dir, "ca.pem", &pki.client_key_pem);
+		let broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+		let half_broken = file(&dir, "half.pem", &format!("{}{broken}", pki.ca_pem));
 		let (ca, cert, key) = (
 			pki.ca_pem.as_str(),
 			pki.client_cert_pem.as_str(),
@@ -348,6 +336,13 @@ mod mqtt_tls_tests {
 				Some(&key_file),
 				None,
 				["ca has no certificates", &key_file],
+			),
+			(
+				"a ca file with a broken certificate behind a good one",
+				None,
+				Some(&half_broken),
+				None,
+				["unusable CA certificate", &half_broken],
 			),
 			(
 				"a missing ca file",
