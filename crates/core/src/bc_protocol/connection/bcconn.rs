@@ -39,10 +39,12 @@ impl BcConnection {
 		let (sinker, sinker_rx) = channel::<Result<Bc>>(100);
 
 		let (poll_commander, poll_commanded) = channel(200);
+		let lost = Arc::new(Once::new());
 		let mut poller = Poller {
 			subscribers: Default::default(),
 			sink: sinker.clone(),
 			receiver: ReceiverStream::new(poll_commanded),
+			lost: Arc::clone(&lost),
 		};
 
 		let mut rx_thread = JoinSet::<Result<()>>::new();
@@ -59,27 +61,22 @@ impl BcConnection {
 		};
 		rx_thread.spawn(read.in_current_span());
 
-		let lost = Arc::new(Once::new());
 		let write_lost = Arc::clone(&lost);
 		let write = async move {
-			let ended = async {
-				let mut stream = ReceiverStream::new(sinker_rx);
+			let mut stream = ReceiverStream::new(sinker_rx);
+			let send = async {
 				while let Some(packet) = stream.next().await {
 					sink.send(packet?).await?;
 				}
 				Ok(())
-			}
-			.await;
-			log_lost(&write_lost, &ended);
-			ended
+			};
+			send.await.inspect_err(|e| log_lost(&write_lost, e))
 		};
 		rx_thread.spawn(write.in_current_span());
 
-		let route_lost = Arc::clone(&lost);
 		let route = async move {
 			let ended = poller.run().await;
 			trace!("Polling has ended");
-			log_lost(&route_lost, &ended);
 			ended
 		};
 		rx_thread.spawn(route.in_current_span());
@@ -144,11 +141,10 @@ impl BcConnection {
 	}
 }
 
-/// Logs why the connection ended: only the first reason, and none after we closed it ourselves.
-fn log_lost(logged: &Once, ended: &Result<()>) {
-	if let Err(e) = ended {
-		logged.call_once(|| warn!("Connection to the camera lost: {e}"));
-	}
+/// Logs why the connection ended: only the first reason, and none after we closed it ourselves. Call
+/// it before a command can see the end: whoever sees it may log out at once.
+fn log_lost(logged: &Once, why: &Error) {
+	logged.call_once(|| warn!("Connection to the camera lost: {why}"));
 }
 
 enum PollCommand {
@@ -171,6 +167,7 @@ struct Poller {
 	subscribers: Subscriber,
 	sink: Sender<Result<Bc>>,
 	receiver: ReceiverStream<PollCommand>,
+	lost: Arc<Once>,
 }
 
 impl Poller {
@@ -263,6 +260,7 @@ impl Poller {
 							}
 						}
 						Err(e) => {
+							log_lost(&self.lost, &e);
 							for (msg_id, sub) in &self.subscribers.num {
 								for (msg_num, sender) in sub {
 									if let Err(TrySendError::Full(_)) =
@@ -380,6 +378,53 @@ mod tests {
 			lost,
 			["WARN Connection to the camera lost: Dropped connection"]
 		);
+	}
+
+	/// Logs out as soon as it is woken, before the task that woke it goes on.
+	struct LogOut(Arc<Once>);
+
+	impl std::task::Wake for LogOut {
+		fn wake(self: Arc<Self>) {
+			self.0.call_once(|| {});
+		}
+	}
+
+	#[test]
+	fn a_lost_connection_is_logged_before_a_command_sees_it() {
+		for reading in [true, false] {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.start_paused(true)
+				.build()
+				.unwrap();
+			let session = async {
+				let fails = async |(), _| Err(Error::DroppedConnection);
+				let sink: BcConnSink = Box::new(Box::pin(futures::sink::unfold((), fails)));
+				let (tx, rx) = channel(1);
+				let conn = BcConnection::new(sink, Box::new(ReceiverStream::new(rx)));
+				let conn = conn.await.unwrap();
+
+				let log_out = Arc::new(LogOut(Arc::clone(&conn.lost))).into();
+				let mut context = std::task::Context::from_waker(&log_out);
+				let mut sub = conn.subscribe(5, 1).await.unwrap();
+				let mut answer = std::pin::pin!(sub.recv());
+				let mut closed = std::pin::pin!(conn.sink.closed());
+				if reading {
+					assert!(answer.as_mut().poll(&mut context).is_pending());
+					drop(tx);
+				} else {
+					assert!(closed.as_mut().poll(&mut context).is_pending());
+					conn.send(msg(5, 1)).await.unwrap();
+				}
+				tokio::time::sleep(Duration::from_secs(1)).await;
+				assert!(conn.lost.is_completed());
+			};
+			let ((), logs) = crate::test_logs::capture(|| runtime.block_on(session));
+			assert!(
+				logs.contains("camera lost: Dropped connection"),
+				"reading: {reading}: {logs}"
+			);
+		}
 	}
 
 	#[tokio::test]
