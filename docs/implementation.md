@@ -610,7 +610,7 @@ A sleeping battery doorbell with an armed HaCfg webhook POSTs its wake reason to
 
 ### Security model
 
-- **Token:** 128 bits as 32 lowercase hex digits: 16 bytes from the operating system's random source (`rand::rngs::OsRng`), made by core's `ha_webhook::random_hex_token`. One per opted-in camera, new on every start, never logged.
+- **Token:** 128 bits as 32 lowercase hex digits: 16 bytes from the operating system's random source (`rand::rngs::OsRng`), made by core's `ha_webhook::random_hex_token`. One per opted-in camera, new on every start. Only the payload dumps of a camera with `debug = true` can log it.
 - **Source IP:** the accept loop closes a connection, unread and outside the connection caps, unless its canonical peer IP is an opted-in camera's recorded IP or literal configured `address` (`Shared::is_known_peer`). A request must then come from its token's camera (403 otherwise), so a camera with a hostname `address` is served once a direct session has recorded its IP.
 - **Changed camera IP:** a camera whose IP changed (e.g. a DHCP renewal) has its POSTs closed at accept until a direct session records the new IP, which the next direct session does; a literal `address` must be kept current.
 - **Limits:** 16 connections, 4 per peer, 8 KiB of headers, 64 KiB of body, 10 s per request, 2 s per response, 5 s per dispatch. Responses are fixed and carry no request data.

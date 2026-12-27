@@ -115,7 +115,7 @@ pub(crate) fn build_sigv3_extras(
 		json_escape(token_s)
 	);
 
-	let mut ct = json.clone().into_bytes();
+	let mut ct = json.into_bytes();
 	Aes128CfbEnc::new_from_slices(key, iv)
 		.map_err(|_| Error::Other("sigV3: derived AES key/IV not 16 bytes"))?
 		.encrypt(&mut ct);
@@ -146,7 +146,6 @@ pub(crate) fn build_sigv3_extras(
 		fp(shared.as_bytes()),
 		fp(&derived),
 	);
-	log::trace!("sigV3: cipherContent plaintext = {json}");
 
 	Ok(extras)
 }

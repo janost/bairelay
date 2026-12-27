@@ -297,7 +297,6 @@ impl Poller {
 											"Ignoring uninteresting message id {} (number: {})",
 											msg_id, msg_num
 										);
-										trace!("Contents: {:?}", response);
 									}
 								}
 								(None, None) => {
@@ -305,7 +304,6 @@ impl Poller {
 										"Ignoring uninteresting message id {} (number: {})",
 										msg_id, msg_num
 									);
-									trace!("Contents: {:?}", response);
 								}
 							}
 						}
