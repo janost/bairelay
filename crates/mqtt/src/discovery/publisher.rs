@@ -7,10 +7,7 @@ use crate::client::SharedMqttClient;
 use crate::error::MqttError;
 
 use super::{
-	CameraCapabilitiesView, DiscoveryContext, Feature, absent_hardware_retractions,
-	build_ai_binary_sensors, build_battery, build_camera, build_doorbell, build_floodlight_light,
-	build_floodlight_tasks_switch, build_ir, build_led, build_motion, build_pir, build_pt_buttons,
-	build_ptz_presets, build_reboot, build_siren,
+	CameraCapabilitiesView, DiscoveryContext, Feature, absent_hardware_retractions, entities,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -99,82 +96,11 @@ impl DiscoveryPublisher {
 		};
 
 		// `Feature::ALL`, not the `HashSet`: the publish order must not change between runs.
-		let mut out: Vec<(String, Vec<u8>)> = Vec::new();
-		for feature in Feature::ALL {
-			if !self.features.contains(&feature) {
-				continue;
-			}
-			if !enable_flags.allows(feature) {
-				continue;
-			}
-			match feature {
-				Feature::Floodlight => {
-					if let Some(p) = build_floodlight_light(&ctx) {
-						out.push(p);
-					}
-					if let Some(p) = build_floodlight_tasks_switch(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Camera => {
-					if let Some(p) = build_camera(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Motion => {
-					if let Some(p) = build_motion(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Led => {
-					if let Some(p) = build_led(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Ir => {
-					if let Some(p) = build_ir(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Reboot => {
-					if let Some(p) = build_reboot(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Pt => {
-					out.extend(build_pt_buttons(&ctx));
-				}
-				Feature::PtPreset => {
-					if let Some(p) = build_ptz_presets(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Battery => {
-					if let Some(p) = build_battery(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Siren => {
-					if let Some(p) = build_siren(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Pir => {
-					if let Some(p) = build_pir(&ctx) {
-						out.push(p);
-					}
-				}
-				Feature::Ai => {
-					out.extend(build_ai_binary_sensors(&ctx));
-				}
-				Feature::Doorbell => {
-					if let Some(p) = build_doorbell(&ctx) {
-						out.push(p);
-					}
-				}
-			}
-		}
-		out
+		Feature::ALL
+			.into_iter()
+			.filter(|feature| self.features.contains(feature) && enable_flags.allows(*feature))
+			.flat_map(|feature| entities(&ctx, feature))
+			.collect()
 	}
 
 	pub fn compute_retractions(
