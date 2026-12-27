@@ -305,10 +305,15 @@ async fn run_command(
 				tracing::warn!(camera = %cam.name(), preset = ?preset, "No PTZ preset has this name");
 				return Err(CoreError::Other("unknown PTZ preset"));
 			};
-			timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await)?;
-			let name = cam.preset_name_for_id(id).unwrap_or_default();
+			let moved = timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await);
+			let name = match moved {
+				Ok(()) => cam.preset_name_for_id(id).unwrap_or_default(),
+				Err(CoreError::CameraServiceUnavailable { .. }) => return moved,
+				// The camera can have moved all the same.
+				Err(_) => String::new(),
+			};
 			publish_preset(&name, cam, mqtt, topic_prefix).await;
-			Ok(())
+			moved
 		}
 		ControlCommand::PtzAssign { preset_id, name } => {
 			timeout_to_result(timeout(CMD_TIMEOUT, bc.set_ptz_preset(preset_id, name)).await)?;
@@ -977,31 +982,37 @@ mod tests {
 		}
 		use List::{Asked, Known, Refused};
 		const LIST: List = Known(&[(0, "2"), (2, "Gate")]);
+		type Move = fn() -> Result<(), CoreError>;
+		const TAKEN: Move = || Ok(());
+		const REFUSED: Move = || Err(CoreError::CameraServiceUnavailable { id: 19, code: 400 });
+		const NO_ANSWER: Move = || Err(CoreError::DroppedConnection);
 		type Row = (
 			List,
 			&'static str,
+			Move,
 			Option<u8>,
 			&'static [u8],
 			Option<&'static [u8]>,
 		);
-		let rows: [Row; 9] = [
-			(LIST, "2", Some(0), b"OK", Some(b"2")),
-			(LIST, "0", Some(0), b"OK", Some(b"2")),
-			(LIST, "gate", Some(2), b"OK", Some(b"Gate")),
-			(LIST, "7", Some(7), b"OK", Some(b"")),
-			(LIST, "Doorstep", None, b"FAIL", None),
-			(Known(&[]), "2", Some(2), b"OK", Some(b"")),
-			(Asked, "2", Some(0), b"OK", Some(b"2")),
-			(Asked, "Gate", Some(2), b"OK", Some(b"Gate")),
-			(Refused, "2", None, b"FAIL", None),
+		let rows: [Row; 11] = [
+			(LIST, "2", TAKEN, Some(0), b"OK", Some(b"2")),
+			(LIST, "0", TAKEN, Some(0), b"OK", Some(b"2")),
+			(LIST, "gate", TAKEN, Some(2), b"OK", Some(b"Gate")),
+			(LIST, "7", TAKEN, Some(7), b"OK", Some(b"")),
+			(LIST, "7", REFUSED, Some(7), b"FAIL", None),
+			(LIST, "Gate", NO_ANSWER, Some(2), b"FAIL", Some(b"")),
+			(LIST, "Doorstep", TAKEN, None, b"FAIL", None),
+			(Known(&[]), "2", TAKEN, Some(2), b"OK", Some(b"")),
+			(Asked, "2", TAKEN, Some(0), b"OK", Some(b"2")),
+			(Asked, "Gate", TAKEN, Some(2), b"OK", Some(b"Gate")),
+			(Refused, "2", TAKEN, None, b"FAIL", None),
 		];
-		for (list, preset, moved, reply, status) in rows {
+		for (list, preset, answer_to_move, moved, reply, status) in rows {
+			let fake = FakeCameraBuilder::new().with_moveto_ptz_preset(answer_to_move);
 			let fake = match list {
-				Known(_) => FakeCameraBuilder::new(),
-				Asked => FakeCameraBuilder::new().with_ptz_preset(move || Ok(answer())),
-				Refused => {
-					FakeCameraBuilder::new().with_ptz_preset(|| Err(CoreError::Other("refused")))
-				}
+				Known(_) => fake,
+				Asked => fake.with_ptz_preset(move || Ok(answer())),
+				Refused => fake.with_ptz_preset(|| Err(CoreError::Other("refused"))),
 			};
 			let (cameras, fake) = test_cameras_with_fake("cam-p", fake.build());
 			if let Known(presets) = list {

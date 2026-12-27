@@ -96,6 +96,7 @@ struct FakeState {
 	get_ha_cfg_pending: bool,
 	set_ha_cfg_pending: bool,
 	get_ptz_preset: Option<BoxFn<PtzPreset>>,
+	moveto_ptz_preset: Option<BoxFn<()>>,
 	version: Option<BoxFn<VersionInfo>>,
 	get_users: Option<BoxFn<UserList>>,
 	get_serverport: Option<BoxFn<ServerPort>>,
@@ -265,6 +266,15 @@ impl FakeCameraBuilder {
 		F: Fn() -> Result<PtzPreset> + Send + Sync + 'static,
 	{
 		self.state.get_ptz_preset = Some(Box::new(f));
+		self
+	}
+
+	/// Install the closure invoked on [`CameraDriver::moveto_ptz_preset`]; without one it succeeds.
+	pub fn with_moveto_ptz_preset<F>(mut self, f: F) -> Self
+	where
+		F: Fn() -> Result<()> + Send + Sync + 'static,
+	{
+		self.state.moveto_ptz_preset = Some(Box::new(f));
 		self
 	}
 
@@ -596,7 +606,10 @@ impl CameraDriver for FakeCamera {
 			.lock()
 			.unwrap()
 			.push(preset_id);
-		Ok(())
+		self.inner
+			.moveto_ptz_preset
+			.as_ref()
+			.map_or(Ok(()), |f| f())
 	}
 
 	async fn zoom_to(&self, zoom_pos: u32) -> Result<()> {

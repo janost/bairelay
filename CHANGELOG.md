@@ -79,7 +79,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - entity names carry only the feature; HA adds the device name (upstream #13)
 - the entities of a feature that is switched off, by `features` or an `enable_*` option, disappear from Home Assistant at the next connect of the camera, and so do the pan buttons and presets of a camera without PTZ; they used to stay for ever
 - Home Assistant shows the motion of a camera as unknown after a start of bairelay, and no preset after a start or once the camera no longer has it; it ignored both messages and kept the old value
-- the preset select in Home Assistant, and `status/ptz/preset`, no longer show the old preset after a pan or after a move to an id without a name; they are empty then
+- the preset select in Home Assistant, and `status/ptz/preset`, no longer show the old preset after a pan, after a move to an id without a name or after a move that the camera did not answer; they are empty then
 - `control/ptz/assign` reads the list of presets again: the new preset is in the select and `control/ptz/preset` finds its name at once, where both waited for the next connect of the camera or `query/ptz/preset`
 - the discovery messages no longer hold the UID of the camera, which every client of the broker could read
 - the discovery messages no longer hold the address of the camera. Home Assistant refused the entities of a camera that got the address of another one, and put several cameras with one address, the channels of an NVR, into one device. The devices that it already has stay as they are, with their entities, names and areas. A camera with a new `name` or `topic_prefix` is a new device; it joined the old one by its address
