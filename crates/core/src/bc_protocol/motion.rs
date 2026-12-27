@@ -176,9 +176,9 @@ impl BcCamera {
 							}) => classify_alarm_events(
 								&alarm_event_list.alarm_events,
 								channel_id,
-								Instant::now(),
+								tokio::time::Instant::now().into_std(),
 							),
-							_ => AlarmUpdate::no_change(Instant::now()),
+							_ => AlarmUpdate::no_change(tokio::time::Instant::now().into_std()),
 						});
 
 						if tx.send(update).await.is_err() {

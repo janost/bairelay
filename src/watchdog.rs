@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::camera::CameraHandle;
@@ -30,7 +30,7 @@ impl Watchdog {
 				_ = interval.tick() => {
 					for (name, cam) in cameras.iter() {
 						// Nothing else stops a source without viewers while the camera stays connected.
-						cam.prune_idle_stream_sources_at(Instant::now(), self.prune_grace)
+						cam.prune_idle_stream_sources_at(tokio::time::Instant::now().into_std(), self.prune_grace)
 							.await;
 
 						// Safety net for a failed `GracePeriod` task. Without the grace it would

@@ -17,6 +17,7 @@ readme = "README.md"
 exclude = [
 	"/.github/",
 	"/.gitignore",
+	"/clippy.toml",
 	"/codecov.yml",
 	"/hassio/",
 	"/repository.yaml",

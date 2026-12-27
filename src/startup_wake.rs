@@ -83,7 +83,7 @@ async fn warm_one(
 	};
 
 	let last_frame = source.last_frame();
-	let start = std::time::Instant::now();
+	let start = tokio::time::Instant::now();
 	while !last_frame.has_video() {
 		if start.elapsed() > FIRST_FRAME_TIMEOUT {
 			anyhow::bail!("no video in {}s", FIRST_FRAME_TIMEOUT.as_secs());
@@ -162,7 +162,7 @@ pub(crate) async fn observe_audio_presence(
 	sdp: &std::sync::Arc<std::sync::RwLock<bairelay_rtsp::sdp::SdpParams>>,
 	deadline: std::time::Duration,
 ) -> Option<bairelay_rtsp::codec::AudioCodec> {
-	let start = std::time::Instant::now();
+	let start = tokio::time::Instant::now();
 	loop {
 		if let Some(a) = sdp.read().expect("sdp lock poisoned").audio.as_ref() {
 			return Some(a.codec);

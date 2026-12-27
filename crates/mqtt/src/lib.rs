@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod ai;
 pub mod client;
 pub mod control;

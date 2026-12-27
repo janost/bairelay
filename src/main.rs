@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::sync::Arc;
 use std::time::Duration;
 

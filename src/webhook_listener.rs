@@ -314,6 +314,10 @@ fn is_camera_peer(handle: &CameraHandle, peer: IpAddr) -> bool {
 		.any(|ip| ip.to_canonical() == peer)
 }
 
+#[expect(
+	clippy::disallowed_methods,
+	reason = "waits ACCEPT_ERROR_BACKOFF after an error"
+)]
 pub async fn run_with_listener(
 	listener: TcpListener,
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -547,7 +551,7 @@ async fn dispatch(
 			let update = classify_alarm_events(
 				&events,
 				handle.config().channel_id,
-				std::time::Instant::now(),
+				tokio::time::Instant::now().into_std(),
 			);
 			let mut stream = stream.lock().await;
 			// The edge sees every forwarded alarm, so a visitor state

@@ -1,5 +1,9 @@
 use crate::config::{CameraConfig, Config, MqttServerConfig};
 
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the error text still quotes the source line"
+)]
 pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
 	// An overlay may leave out `cameras` and a camera's `username`, which `Config` requires: inject
 	// empty ones. The edited table has no spans, so field errors name only the key.

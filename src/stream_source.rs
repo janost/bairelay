@@ -395,7 +395,7 @@ impl StreamSource {
 		&self,
 		timeout: std::time::Duration,
 	) -> Result<SdpParams, &'static str> {
-		let start = std::time::Instant::now();
+		let start = tokio::time::Instant::now();
 		loop {
 			{
 				let params = rlock_recover(&self.sdp_params).clone();
@@ -584,7 +584,7 @@ pub async fn await_sdp_both(
 	sdp: &Arc<RwLock<SdpParams>>,
 	timeout: std::time::Duration,
 ) -> Result<SdpParams, &'static str> {
-	let start = std::time::Instant::now();
+	let start = tokio::time::Instant::now();
 	loop {
 		{
 			let params = rlock_recover(sdp).clone();
@@ -603,7 +603,7 @@ pub async fn await_audio_or_deadline(
 	sdp: &Arc<RwLock<SdpParams>>,
 	timeout: std::time::Duration,
 ) -> Result<(), &'static str> {
-	let start = std::time::Instant::now();
+	let start = tokio::time::Instant::now();
 	loop {
 		if rlock_recover(sdp).audio.is_some() {
 			return Ok(());
@@ -1530,11 +1530,11 @@ fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 
 	const WINDOW_NS: u64 = 60 * 1_000_000_000;
 
-	static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+	static ANCHOR: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
 	static LAST_LOGGED_NS: AtomicU64 = AtomicU64::new(0);
 	static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
-	let anchor = *ANCHOR.get_or_init(std::time::Instant::now);
+	let anchor = *ANCHOR.get_or_init(tokio::time::Instant::now);
 	let now_ns = anchor.elapsed().as_nanos() as u64;
 
 	let prev = LAST_LOGGED_NS.load(Ordering::Relaxed);

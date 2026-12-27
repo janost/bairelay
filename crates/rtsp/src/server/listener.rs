@@ -37,6 +37,10 @@ impl RtspServer {
 	}
 
 	/// Takes a bound listener, so that a port in use stops the daemon at startup.
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "does not wait after an error yet"
+	)]
 	pub async fn serve_with_listener(
 		listener: TcpListener,
 		config: ServerConfig,

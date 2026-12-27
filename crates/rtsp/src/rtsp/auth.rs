@@ -56,14 +56,14 @@ pub fn build_basic_challenge(realm: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Nonce {
 	pub value: String,
-	pub created: std::time::Instant,
+	pub created: tokio::time::Instant,
 }
 
 impl Nonce {
 	pub fn random() -> Self {
 		Self {
 			value: random_hex_id(),
-			created: std::time::Instant::now(),
+			created: tokio::time::Instant::now(),
 		}
 	}
 
@@ -353,7 +353,7 @@ mod digest_tests {
 	fn challenge_format() {
 		let n = Nonce {
 			value: "abcd".into(),
-			created: std::time::Instant::now(),
+			created: tokio::time::Instant::now(),
 		};
 		assert!(
 			build_digest_challenge("bairelay", &n, false)
@@ -645,7 +645,7 @@ mod digest_tests {
 	fn nonce_is_stale_after_ttl() {
 		let stale = Nonce {
 			value: "old".into(),
-			created: std::time::Instant::now()
+			created: tokio::time::Instant::now()
 				.checked_sub(std::time::Duration::from_secs(3600))
 				.expect("checked_sub of 1 hour from `now` always succeeds at runtime"),
 		};

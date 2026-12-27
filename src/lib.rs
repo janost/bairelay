@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod audio_presence;
 pub mod bc_opts;
 pub mod bcmedia_dump;

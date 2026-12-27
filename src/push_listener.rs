@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +26,10 @@ pub struct RuntimeConfig {
 	pub stale_after: Duration,
 }
 
+#[expect(
+	clippy::disallowed_methods,
+	reason = "waits ACCEPT_ERROR_BACKOFF after an error"
+)]
 pub async fn run_with_listener(
 	listener: TcpListener,
 	cfg: RuntimeConfig,
@@ -70,7 +74,11 @@ fn handle_push(
 	cancel: &CancellationToken,
 ) {
 	let by_registry = registry
-		.lookup_by_ip(peer_ip, Instant::now(), cfg.stale_after)
+		.lookup_by_ip(
+			peer_ip,
+			tokio::time::Instant::now().into_std(),
+			cfg.stale_after,
+		)
 		.and_then(|(registry_uid, _entry)| {
 			let handle = match_camera_by_uid(cameras, &registry_uid);
 			if handle.is_none() {
@@ -139,6 +147,7 @@ mod tests {
 	use crate::camera::CameraHandle;
 	use crate::config::test_helpers::minimal_camera_config;
 	use std::sync::Arc;
+	use std::time::Instant;
 	use tokio_util::sync::CancellationToken;
 
 	fn handle_with_uid(name: &str, uid: Option<&str>) -> Arc<CameraHandle> {

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use bairelay::config::{
 	CameraConfig, Config, DiscoveryMethod, MaxEncryption, MqttConfig, PauseConfig, StreamConfig,
 	TlsClientAuth, parse_config, resolve_idle_disconnect_timeout, test_helpers, validate_config,

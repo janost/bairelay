@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod buffer;
 pub mod codec;
 pub mod provider;

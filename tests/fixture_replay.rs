@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 //! Runs the RTSP server on `.bcmedia` streams, recorded with `--dump-bcmedia` or synthetic. They pass
 //! production's `apply_bcmedia_packet`, so the SDP fills with the first IDR, as on a real camera.
 

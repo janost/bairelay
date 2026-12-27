@@ -886,6 +886,10 @@ fn walk_for_misplaced(path: &str, value: &toml::Value, out: &mut Vec<(String, St
 }
 
 /// Deserialises from the text, not from the scanned table: only the text has line and column.
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the error text still quotes the source line"
+)]
 pub fn parse_config(toml_str: &str) -> Result<Config, String> {
 	let table: toml::Table =
 		toml::from_str(toml_str).map_err(|e| format!("Failed to parse config: {e}"))?;

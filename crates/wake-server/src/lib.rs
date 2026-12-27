@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 //! Local stand-in for Reolink's P2P cloud servers; wakes battery cameras over the LAN.
 //! Protocol: `docs/cloud-interception.md`, Part I.
 

@@ -574,7 +574,7 @@ impl CameraHandle {
 		// guard is held across `.await` (clippy::await_holding_lock).
 		const POLL_INTERVAL: Duration = Duration::from_millis(100);
 		let max_wait = self.power().timeouts().wait_connected;
-		let deadline = std::time::Instant::now() + max_wait;
+		let deadline = tokio::time::Instant::now() + max_wait;
 		loop {
 			if self.cancel.is_cancelled() {
 				return Err(StreamError::Unavailable(
@@ -584,7 +584,7 @@ impl CameraHandle {
 			if self.state() == CameraState::Connected {
 				break;
 			}
-			if std::time::Instant::now() >= deadline {
+			if tokio::time::Instant::now() >= deadline {
 				return Err(StreamError::Unavailable(format!(
 					"camera '{}' did not reach Connected state within {}s",
 					self.config.name,

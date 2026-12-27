@@ -157,7 +157,7 @@ impl MqttBackoff {
 	}
 
 	pub fn record_error(&mut self, _msg: &str) -> (Duration, bool) {
-		self.record_error_at(_msg, std::time::Instant::now())
+		self.record_error_at(_msg, tokio::time::Instant::now().into_std())
 	}
 
 	pub fn record_error_at(&mut self, _msg: &str, now: std::time::Instant) -> (Duration, bool) {
