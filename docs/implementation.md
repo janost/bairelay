@@ -258,7 +258,7 @@ Match neolink's wire behaviour exactly:
 
 - **PTZ.** Send the move command with speed = 32.0 (the CLI's `ptz control <amount> <dir> [speed]` may override it), sleep `amount / speed` seconds (clamped to 0–10 s), then **always** send `Direction::Stop`. Without the stop, the camera keeps moving forever. CLI and MQTT share `crate::ptz::ptz_move`.
 - **Zoom.** MQTT payload and CLI argument are a float (e.g. `1.5`). Both call `zoom_to(crate::ptz::zoom_position(level))`: `level * 1000`, rounded, negative to 0.
-- **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0.
+- **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0. So a command that comes before the first preset list asks the camera for it, and gets `FAIL` when the camera does not answer.
 - **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; `"off"` gets `"OK"` and does not wake the camera.
 - **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token. The reply comes at the connect or at the timeout, not at the end of the hold.
 - **Reply convention.** Every control and query command is answered with `"OK"` or `"FAIL"` (non-retained) on its own topic. Enables HA automations to confirm command success. `parse_control_message` skips both words, so a reply never comes back as a command. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.

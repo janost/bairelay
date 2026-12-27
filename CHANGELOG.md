@@ -46,7 +46,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: every command is answered; `control/wakeup` and a command to a camera that does not connect got no reply, and a failed `query/pir` or `query/ptz/preset` replied `OK`. More than 32 waiting commands per camera are refused with `FAIL`
 - mqtt: a command waits 30 s for a sleeping camera, as RTSP does, no longer 15 s
 - mqtt: a shutdown during a `control/ptz` move stops the camera, which could keep turning
-- mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to
+- mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to; right after a start it asks the camera for its presets first, where a name got `FAIL` before
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
 - mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")

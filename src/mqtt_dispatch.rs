@@ -21,6 +21,7 @@ const QUEUE_LEN: usize = 32;
 /// A mains camera gets more than the 10 s of an RTSP client.
 const MIN_CONNECT_WAIT: Duration = Duration::from_secs(15);
 const WAKEUP_CONNECT_WAIT: Duration = Duration::from_secs(120);
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_CONNECTED: CoreError = CoreError::Other("camera did not connect");
 
 /// Runs the commands of each camera in the order of their arrival. Dropping it ends the workers.
@@ -183,8 +184,6 @@ async fn run_command(
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) -> Result<(), CoreError> {
-	const CMD_TIMEOUT: Duration = Duration::from_secs(30);
-
 	match cmd {
 		ControlCommand::Floodlight { ref camera, state } => {
 			let result =
@@ -271,27 +270,24 @@ async fn run_command(
 		ControlCommand::PtzPreset {
 			ref camera,
 			ref preset,
-		} => match cam
-			.preset_id_for_name(preset)
-			.or_else(|| preset.parse().ok())
-		{
-			Some(id) => {
-				let result =
-					timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await);
-				if result.is_ok()
-					&& let Some(name) = cam.preset_name_for_id(id)
-				{
-					let topic = topics::status_ptz_preset(topic_prefix, camera);
-					let _ = mqtt.publish_retained(&topic, name.as_bytes()).await;
-				}
-				result
+		} => {
+			// Without the list a preset named `2` would pass as the id 2.
+			if cam.preset_cache().is_none() {
+				query_presets(cam, bc).await?;
 			}
-			None => {
+			let id = cam.preset_id_for_name(preset);
+			let Some(id) = id.or_else(|| preset.parse().ok()) else {
 				// A typo or a stale dashboard: the reply must be FAIL, as the camera does not move.
 				tracing::warn!(camera = %camera, preset = ?preset, "No PTZ preset has this name");
-				Err(CoreError::Other("unknown PTZ preset"))
+				return Err(CoreError::Other("unknown PTZ preset"));
+			};
+			timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await)?;
+			if let Some(name) = cam.preset_name_for_id(id) {
+				let topic = topics::status_ptz_preset(topic_prefix, camera);
+				let _ = mqtt.publish_retained(&topic, name.as_bytes()).await;
 			}
-		},
+			Ok(())
+		}
 		ControlCommand::PtzAssign {
 			preset_id, name, ..
 		} => timeout_to_result(timeout(CMD_TIMEOUT, bc.set_ptz_preset(preset_id, name)).await),
@@ -312,25 +308,24 @@ async fn run_command(
 			}
 			Ok(())
 		}
-		ControlCommand::QueryPtzPreset { ref camera } => {
-			let answer = timeout_to_result(timeout(CMD_TIMEOUT, bc.get_ptz_preset()).await)?;
-			let presets: Vec<(u8, String)> = answer
-				.preset_list
-				.preset
-				.into_iter()
-				.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
-				.collect();
-			cam.replace_preset_cache(presets);
-			if let Err(e) = cam.publish_discovery().await {
-				tracing::warn!(
-					camera = %camera,
-					error = %e,
-					"QueryPtzPreset: discovery republish failed"
-				);
-			}
-			Ok(())
-		}
+		ControlCommand::QueryPtzPreset { .. } => query_presets(cam, bc).await,
 	}
+}
+
+/// Sends the discovery again, because the select of Home Assistant lists the presets.
+async fn query_presets(cam: &CameraHandle, bc: &dyn CameraDriver) -> Result<(), CoreError> {
+	let answer = timeout_to_result(timeout(CMD_TIMEOUT, bc.get_ptz_preset()).await)?;
+	let presets: Vec<(u8, String)> = answer
+		.preset_list
+		.preset
+		.into_iter()
+		.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
+		.collect();
+	cam.replace_preset_cache(presets);
+	if let Err(e) = cam.publish_discovery().await {
+		tracing::warn!(camera = %cam.name(), error = %e, "Failed to publish HA discovery with the new presets");
+	}
+	Ok(())
 }
 
 async fn query_battery(
@@ -726,7 +721,7 @@ mod tests {
 
 			let topic = format!("bairelay/cam/query/{query}");
 			assert_eq!(mock.published(), [(topic, b"FAIL".to_vec(), false)]);
-			assert_eq!(cameras["cam"].preset_cache(), presets);
+			assert_eq!(cameras["cam"].preset_cache(), Some(presets));
 		}
 	}
 
@@ -943,24 +938,59 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_ptz_preset_takes_a_name_before_an_id() {
+		use bairelay_neolink_core::bc::xml::{Preset, PresetList, PtzPreset};
+		let answer = || PtzPreset {
+			preset_list: PresetList {
+				preset: [(0, "2"), (2, "Gate")]
+					.map(|(id, name)| Preset {
+						id,
+						name: Some(name.to_string()),
+						..Default::default()
+					})
+					.into(),
+			},
+			..Default::default()
+		};
+		/// What bairelay knows of the presets. The camera panics when a known list is asked again.
+		#[derive(Debug, Clone, Copy)]
+		enum List {
+			Known(&'static [(u8, &'static str)]),
+			Asked,
+			Refused,
+		}
+		use List::{Asked, Known, Refused};
+		const LIST: List = Known(&[(0, "2"), (2, "Gate")]);
 		type Row = (
+			List,
 			&'static str,
 			Option<u8>,
 			&'static [u8],
 			Option<&'static [u8]>,
 		);
-		let rows: [Row; 5] = [
-			("2", Some(0), b"OK", Some(b"2")),
-			("0", Some(0), b"OK", Some(b"2")),
-			("gate", Some(2), b"OK", Some(b"Gate")),
-			("7", Some(7), b"OK", None),
-			("Doorstep", None, b"FAIL", None),
+		let rows: [Row; 9] = [
+			(LIST, "2", Some(0), b"OK", Some(b"2")),
+			(LIST, "0", Some(0), b"OK", Some(b"2")),
+			(LIST, "gate", Some(2), b"OK", Some(b"Gate")),
+			(LIST, "7", Some(7), b"OK", None),
+			(LIST, "Doorstep", None, b"FAIL", None),
+			(Known(&[]), "2", Some(2), b"OK", None),
+			(Asked, "2", Some(0), b"OK", Some(b"2")),
+			(Asked, "Gate", Some(2), b"OK", Some(b"Gate")),
+			(Refused, "2", None, b"FAIL", None),
 		];
-		for (preset, moved, reply, status) in rows {
-			let fake = FakeCameraBuilder::new().build();
-			let (cameras, fake) = test_cameras_with_fake("cam-p", fake);
-			cameras["cam-p"]
-				.set_preset_cache_for_test(vec![(0, "2".to_string()), (2, "Gate".to_string())]);
+		for (list, preset, moved, reply, status) in rows {
+			let fake = match list {
+				Known(_) => FakeCameraBuilder::new(),
+				Asked => FakeCameraBuilder::new().with_ptz_preset(move || Ok(answer())),
+				Refused => {
+					FakeCameraBuilder::new().with_ptz_preset(|| Err(CoreError::Other("refused")))
+				}
+			};
+			let (cameras, fake) = test_cameras_with_fake("cam-p", fake.build());
+			if let Known(presets) = list {
+				let presets = presets.iter().map(|(id, name)| (*id, name.to_string()));
+				cameras["cam-p"].set_preset_cache_for_test(presets.collect());
+			}
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let cmd = ControlCommand::PtzPreset {
 				camera: "cam-p".to_string(),
@@ -968,13 +998,14 @@ mod tests {
 			};
 			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 
+			let row = format!("{preset}, {list:?}");
 			let calls = fake.calls().moveto_ptz_preset.lock().unwrap().clone();
-			assert_eq!(calls, Vec::from_iter(moved), "{preset}");
+			assert_eq!(calls, Vec::from_iter(moved), "{row}");
 			let got = mock.on("bairelay/cam-p/control/ptz/preset");
-			assert_eq!(got, [(reply.to_vec(), false)], "{preset}");
+			assert_eq!(got, [(reply.to_vec(), false)], "{row}");
 			let got = mock.on("bairelay/cam-p/status/ptz/preset");
 			let want = Vec::from_iter(status.map(|name| (name.to_vec(), true)));
-			assert_eq!(got, want, "{preset}");
+			assert_eq!(got, want, "{row}");
 		}
 	}
 
@@ -1505,7 +1536,10 @@ mod tests {
 		.await;
 		assert_eq!(
 			cameras.get("cam-qptz").unwrap().preset_cache(),
-			vec![(1u8, "Garden".to_string()), (2u8, "Driveway".to_string())],
+			Some(vec![
+				(1u8, "Garden".to_string()),
+				(2u8, "Driveway".to_string())
+			]),
 			"QueryPtzPreset must replace the cache with fresh camera data"
 		);
 		assert_eq!(

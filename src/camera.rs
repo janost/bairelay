@@ -145,8 +145,8 @@ pub struct CameraHandle {
 	audio_presence: Arc<RwLock<AudioPresence>>,
 	/// `None` until a `<Support>` reply has arrived.
 	capabilities: std::sync::RwLock<Option<CameraCapabilities>>,
-	/// `(id, name)`. A failed query keeps the last list.
-	preset_cache: std::sync::RwLock<Vec<(u8, String)>>,
+	/// `(id, name)`, `None` until the first answer. A failed query keeps the last list.
+	preset_cache: std::sync::RwLock<Option<Vec<(u8, String)>>>,
 	/// `None` without `[mqtt.discovery]`.
 	discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
 	preview_state_tx: Arc<watch::Sender<PreviewState>>,
@@ -224,7 +224,7 @@ impl CameraHandle {
 			bcmedia_dump,
 			audio_presence: Arc::new(RwLock::new(AudioPresence::Unknown)),
 			capabilities: std::sync::RwLock::new(None),
-			preset_cache: std::sync::RwLock::new(Vec::new()),
+			preset_cache: std::sync::RwLock::new(None),
 			discovery_publisher: None,
 			preview_state_tx,
 			preview_state_rx,
@@ -272,17 +272,17 @@ impl CameraHandle {
 		*self.capabilities.read_recover()
 	}
 
-	pub fn preset_cache(&self) -> Vec<(u8, String)> {
+	pub fn preset_cache(&self) -> Option<Vec<(u8, String)>> {
 		self.preset_cache.read_recover().clone()
 	}
 
 	#[doc(hidden)]
 	pub fn set_preset_cache_for_test(&self, presets: Vec<(u8, String)>) {
-		*self.preset_cache.write_recover() = presets;
+		*self.preset_cache.write_recover() = Some(presets);
 	}
 
 	pub fn replace_preset_cache(&self, presets: Vec<(u8, String)>) {
-		*self.preset_cache.write_recover() = presets;
+		*self.preset_cache.write_recover() = Some(presets);
 	}
 
 	/// Ignores case: some firmwares change it between reboots.
@@ -290,6 +290,7 @@ impl CameraHandle {
 		let cache = self.preset_cache.read_recover();
 		cache
 			.iter()
+			.flatten()
 			.find(|(_, n)| n.eq_ignore_ascii_case(name))
 			.map(|(id, _)| *id)
 	}
@@ -298,6 +299,7 @@ impl CameraHandle {
 		let cache = self.preset_cache.read_recover();
 		cache
 			.iter()
+			.flatten()
 			.find(|(id, _)| *id == preset_id)
 			.map(|(_, n)| n.clone())
 	}
@@ -319,7 +321,7 @@ impl CameraHandle {
 			return Ok(());
 		};
 		let flags = bairelay_mqtt::CameraEnableFlags::from(&self.config.mqtt);
-		let presets = self.preset_cache();
+		let presets = self.preset_cache().unwrap_or_default();
 		publisher
 			.publish(
 				&self.config.name,
@@ -977,7 +979,7 @@ impl CameraHandle {
 						.into_iter()
 						.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
 						.collect();
-					*self.preset_cache.write_recover() = presets;
+					self.replace_preset_cache(presets);
 				}
 				Some(Ok(Err(e))) => {
 					tracing::debug!(
