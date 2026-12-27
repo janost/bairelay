@@ -852,7 +852,6 @@ mod tests {
 	use bytes::BytesMut;
 	use futures::StreamExt;
 	use std::time::Duration;
-	use tokio::sync::mpsc;
 	use tokio_util::codec::Decoder;
 
 	const T: Duration = Duration::from_millis(500);
@@ -983,68 +982,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn udp_source_ack_echo_from_scripted_camera() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-
-		let client_id = 100i32;
-		let camera_id = 200i32;
-
-		let (hb_tx, mut hb_rx) = mpsc::channel::<()>(4);
-		let camera = tokio::spawn(async move {
-			let mut buf = [0u8; 2048];
-			let mut codec = BcUdpCodex::new();
-			loop {
-				let (n, from) = match tokio::time::timeout(
-					Duration::from_millis(1_500),
-					server.recv_from(&mut buf),
-				)
-				.await
-				{
-					Ok(Ok(v)) => v,
-					_ => return,
-				};
-				let mut bm = BytesMut::from(&buf[..n]);
-				let Ok(Some(pkt)) = codec.decode(&mut bm) else {
-					continue;
-				};
-				match pkt {
-					BcUdp::Data(d) => {
-						let mut out = BytesMut::new();
-						codec
-							.encode(ack_packet(client_id, d.packet_id), &mut out)
-							.unwrap();
-						let _ = server.send_to(&out, from).await;
-					}
-					BcUdp::Discovery(UdpDiscovery {
-						payload: UdpXml::C2dHb(_),
-						..
-					}) => {
-						let _ = hb_tx.try_send(());
-					}
-					_ => {}
-				}
-			}
-		});
-
-		let _source = UdpPayloadSource::new(
-			BcUdpSource::new_from_socket(client_sock.clone(), server_addr)
-				.await
-				.unwrap(),
-			client_id,
-			camera_id,
-			0,
-		)
-		.await;
-
-		let got_hb = tokio::time::timeout(Duration::from_millis(1_500), hb_rx.recv()).await;
-		assert!(got_hb.is_ok(), "no heartbeat observed within 1.5s");
-
-		camera.abort();
-	}
-
-	#[tokio::test]
 	async fn udp_source_new_from_socket_constructs_ok() {
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
@@ -1117,61 +1054,74 @@ mod tests {
 		assert!(!sock.broadcast().unwrap());
 	}
 
-	#[tokio::test]
-	async fn udp_payload_source_heartbeat_and_ack_tasks_tick() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let client_addr = client_sock.local_addr().unwrap();
-
-		let client_id = 77i32;
-		let camera_id = 88i32;
-
-		let camera = tokio::spawn(async move {
+	/// The first packet for which `pick` returns something, as the camera reads it. The blocking read
+	/// holds a paused clock, so no timer falls due meanwhile.
+	async fn camera_gets<P: Send + 'static>(
+		camera: &std::net::UdpSocket,
+		pick: fn(BcUdp) -> Option<P>,
+	) -> P {
+		let camera = camera.try_clone().unwrap();
+		tokio::task::spawn_blocking(move || {
 			let mut buf = [0u8; 2048];
-			let mut codec = BcUdpCodex::new();
-
-			let _ = tokio::time::timeout(Duration::from_millis(1_500), async {
-				loop {
-					let (n, _) = server.recv_from(&mut buf).await.unwrap();
-					let mut bm = BytesMut::from(&buf[..n]);
-					if let Ok(Some(BcUdp::Discovery(UdpDiscovery {
-						payload: UdpXml::C2dHb(_),
-						..
-					}))) = codec.decode(&mut bm)
-					{
-						break;
-					}
+			loop {
+				let n = camera
+					.recv(&mut buf)
+					.expect("the camera never got the packet");
+				let packet = BcUdpCodex::new().decode(&mut BytesMut::from(&buf[..n]));
+				if let Some(picked) = packet.unwrap().and_then(pick) {
+					return picked;
 				}
-			})
-			.await;
+			}
+		})
+		.await
+		.unwrap()
+	}
 
-			let mut out = BytesMut::new();
-			codec
-				.encode(data_packet(client_id, 0, vec![0xaa, 0xbb]), &mut out)
-				.unwrap();
-			let _ = server.send_to(&out, client_addr).await;
-			server
-		});
-
-		let mut psource = UdpPayloadSource::new(
-			BcUdpSource::new_from_socket(client_sock, server_addr)
-				.await
-				.unwrap(),
-			client_id,
-			camera_id,
-			0,
-		)
-		.await;
-
-		let bytes = tokio::time::timeout(Duration::from_millis(2_500), psource.next())
-			.await
-			.unwrap()
-			.unwrap()
+	#[tokio::test(start_paused = true)]
+	async fn payload_source_sends_heartbeats_acks_data_and_resends() {
+		let camera = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		camera
+			.set_read_timeout(Some(Duration::from_secs(10)))
 			.unwrap();
-		assert_eq!(bytes, vec![0xaa, 0xbb]);
+		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let client_addr = client.local_addr().unwrap();
+		let source = BcUdpSource::new_from_socket(client, camera.local_addr().unwrap());
+		let mut psource = UdpPayloadSource::new(source.await.unwrap(), 77, 88, 0).await;
 
-		camera.abort();
+		let ids = camera_gets(&camera, |packet| match packet {
+			BcUdp::Discovery(UdpDiscovery {
+				payload: UdpXml::C2dHb(C2dHb { cid, did }),
+				..
+			}) => Some((cid, did)),
+			_ => None,
+		});
+		assert_eq!(ids.await, (77, 88));
+
+		let mut out = BytesMut::new();
+		BcUdpCodex::new()
+			.encode(data_packet(77, 0, vec![0xaa, 0xbb]), &mut out)
+			.unwrap();
+		camera.send_to(&out, client_addr).unwrap();
+		psource.send(b"to the camera".to_vec()).await.unwrap();
+		let sent_data = |packet| match packet {
+			BcUdp::Data(data) => Some((data.connection_id, data.packet_id, data.payload)),
+			_ => None,
+		};
+		let want = (88, 0, b"to the camera".to_vec());
+		// The clock stands still, so this copy cannot come from the resend timer.
+		assert_eq!(camera_gets(&camera, sent_data).await, want);
+		assert_eq!(psource.next().await.unwrap().unwrap(), [0xaa, 0xbb]);
+
+		tokio::time::sleep(2 * T).await;
+		assert_eq!(camera_gets(&camera, sent_data).await, want, "resend");
+		let ack = camera_gets(&camera, |packet| match packet {
+			// Until the first data the acks carry u32::MAX.
+			BcUdp::Ack(ack) if ack.packet_id != u32::MAX => {
+				Some((ack.connection_id, ack.packet_id))
+			}
+			_ => None,
+		});
+		assert_eq!(ack.await, (88, 0));
 	}
 
 	#[tokio::test]
