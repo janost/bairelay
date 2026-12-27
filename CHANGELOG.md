@@ -177,6 +177,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - log: a `power` setting that contradicts what the camera reports gets a warning with its effect, `Connected` shows `support_battery` also with a configured `power`, and a power source that is detected later in the session is logged
 - log: a camera that offers no motion to its account gets one warning; the sensor stayed unknown without a word. A floodlight listener that fails is a warning too
 - log: a lost connection is logged with its cause, and the keepalive warnings carry the last error
+- log: `pacer queue full` counts the frames that found no room for each stream, and picture and sound apart; the losses of one camera could keep those of another out of the log for a minute
 - battery: the level is polled, and its Home Assistant entity shown, only for a camera that reports a battery or has `power = "battery"`, and then also after refusals; a camera that refused three times while it woke up used to lose its level until a restart. A camera that does not name its power source needs the setting and gets a warning
 - a watchdog disconnect request can no longer kill the next session
 - dead stream sources are replaced and their RTSP sessions closed; pruned readers are awaited

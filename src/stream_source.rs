@@ -239,6 +239,35 @@ struct StreamTranslatorState {
 	replayed_to_90khz: Option<u32>,
 	/// The pacer had no room for a frame that the next P-frames refer to.
 	reference_lost: bool,
+	video_drops: PacerDrops,
+	audio_drops: PacerDrops,
+}
+
+/// Frames that found the queue of one pacer full.
+#[derive(Debug, Default)]
+struct PacerDrops {
+	since_warning: u64,
+	warned_at: Option<tokio::time::Instant>,
+}
+
+impl PacerDrops {
+	const WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+	fn record(&mut self, kind: &'static str) {
+		self.since_warning += 1;
+		if self
+			.warned_at
+			.is_none_or(|t| t.elapsed() >= Self::WARNING_INTERVAL)
+		{
+			tracing::warn!(
+				kind,
+				dropped = self.since_warning,
+				"pacer queue full; dropping frames"
+			);
+			self.since_warning = 0;
+			self.warned_at = Some(tokio::time::Instant::now());
+		}
+	}
 }
 
 impl StreamTranslatorState {
@@ -358,11 +387,9 @@ impl StreamSource {
 		S: PacketSource + 'static,
 	{
 		let parts = StreamSourceParts::new(&camera_name, kind);
-		let core_kind = map_stream_kind(kind);
 		let args = TranslatorLoopArgs {
-			camera_name: camera_name.clone(),
+			camera_name,
 			rtsp_kind: kind,
-			core_kind,
 			tx: parts.tx.clone(),
 			audio_pace_tx: None,
 			video_pace_tx: None,
@@ -829,31 +856,27 @@ async fn reader_task(args: ReaderTaskArgs) {
 		tokio::time::timeout(start_video_timeout, camera.start_video(core_kind, 0));
 	let stream_data = tokio::select! {
 		_ = cancel.cancelled() => {
-			tracing::debug!(camera = %camera_name, stream = ?core_kind,
-				"stream reader cancelled before start_video completed");
+			tracing::debug!("stream reader cancelled before start_video completed");
 			return;
 		}
 		result = start_video_future => match result {
 			Ok(Ok(s)) => s,
 			Ok(Err(e)) => {
-				tracing::error!(camera = %camera_name, stream = ?core_kind, error = %e,
-					"start_video failed");
+				tracing::error!(error = %e, "start_video failed");
 				return;
 			}
 			Err(_) => {
 				// The camera may be streaming all the same, and without a `StreamData` nothing here
 				// can stop it. Only the end of the session does.
-				tracing::error!(camera = %camera_name, stream = ?core_kind,
-					"start_video timed out; camera-side preview may still be active (battery drain risk)");
+				tracing::error!("start_video timed out; camera-side preview may still be active (battery drain risk)");
 				return;
 			}
 		},
 	};
 
 	let translator = TranslatorLoopArgs {
-		camera_name: camera_name.clone(),
+		camera_name,
 		rtsp_kind,
-		core_kind,
 		tx,
 		audio_pace_tx,
 		video_pace_tx,
@@ -872,8 +895,6 @@ async fn reader_task(args: ReaderTaskArgs) {
 		stall,
 	};
 	// Own task, so that a panic in the translator still reaches `stop_video` below.
-	let translator_camera = camera_name.clone();
-	let translator_kind = core_kind;
 	let translate = async move {
 		let mut source = StreamDataSource(stream_data);
 		drive_translator_loop(translator, &mut source).await;
@@ -882,12 +903,12 @@ async fn reader_task(args: ReaderTaskArgs) {
 	match translator_handle.await {
 		Ok(()) => {}
 		Err(e) if e.is_panic() => {
-			tracing::error!(camera = %translator_camera, stream = ?translator_kind,
-				"translator task panicked; calling stop_video to release camera battery path");
+			tracing::error!(
+				"translator task panicked; calling stop_video to release camera battery path"
+			);
 		}
 		Err(e) => {
-			tracing::warn!(camera = %translator_camera, stream = ?translator_kind, error = %e,
-				"translator task ended unexpectedly");
+			tracing::warn!(error = %e, "translator task ended unexpectedly");
 		}
 	}
 	// Now rather than after `stop_video`, which can take 5 s.
@@ -897,11 +918,10 @@ async fn reader_task(args: ReaderTaskArgs) {
 	match tokio::time::timeout(STOP_VIDEO_TIMEOUT, camera.stop_video(core_kind)).await {
 		Ok(Ok(())) => {}
 		Ok(Err(e)) => {
-			tracing::debug!(camera = %camera_name, error = %e,
-				"stop_video returned error (camera may already be off)");
+			tracing::debug!(error = %e, "stop_video returned error (camera may already be off)");
 		}
 		Err(_) => {
-			tracing::warn!(camera = %camera_name, "stop_video timed out");
+			tracing::warn!("stop_video timed out");
 		}
 	}
 }
@@ -909,7 +929,6 @@ async fn reader_task(args: ReaderTaskArgs) {
 struct TranslatorLoopArgs {
 	camera_name: String,
 	rtsp_kind: RtspStreamKind,
-	core_kind: CoreStreamKind,
 	tx: broadcast::Sender<Frame>,
 	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
 	video_pace_tx: Option<VideoPaceQueue>,
@@ -957,7 +976,6 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 	let TranslatorLoopArgs {
 		camera_name,
 		rtsp_kind,
-		core_kind,
 		tx,
 		audio_pace_tx,
 		video_pace_tx,
@@ -988,8 +1006,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 	loop {
 		tokio::select! {
 			_ = cancel.cancelled() => {
-				tracing::debug!(camera = %camera_name, stream = ?core_kind,
-					"stream reader cancelled");
+				tracing::debug!("stream reader cancelled");
 				break;
 			}
 			_ = gap_ticker.tick() => {
@@ -998,8 +1015,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 				} else if idle_since.get_or_insert_with(tokio::time::Instant::now).elapsed()
 					>= idle_grace
 				{
-					tracing::debug!(camera = %camera_name, stream = ?core_kind,
-						"no viewer for {}s; ending the stream", idle_grace.as_secs());
+					tracing::debug!("no viewer for {}s; ending the stream", idle_grace.as_secs());
 					break;
 				}
 				check_gap_and_update_state(&last_live_frame_at, &gap_state, gap_threshold);
@@ -1019,16 +1035,20 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 					let now = tokio::time::Instant::now();
 					if now.saturating_duration_since(video_at) >= stall.timeout {
 						if stall.budget.try_take(now) {
-							tracing::warn!(camera = %camera_name, stream = ?core_kind,
+							tracing::warn!(
 								"no video frame for {}s; ending the stream so clients reconnect to a fresh one",
-								stall.timeout.as_secs());
+								stall.timeout.as_secs()
+							);
 							break;
 						}
 						if !stall_cap_logged {
 							stall_cap_logged = true;
-							tracing::warn!(camera = %camera_name, stream = ?core_kind,
+							tracing::warn!(
 								"no video frame for {}s, but this camera already had {} stall restarts in the last {}s; holding the stream until the limit frees up",
-								stall.timeout.as_secs(), StallBudget::MAX, StallBudget::WINDOW.as_secs());
+								stall.timeout.as_secs(),
+								StallBudget::MAX,
+								StallBudget::WINDOW.as_secs()
+							);
 						}
 					}
 				}
@@ -1139,11 +1159,9 @@ fn process_stream_result(
 		Ok(Err(e)) | Err(e) => {
 			// A normal shutdown ends the stream this way too.
 			if cancel.is_cancelled() {
-				tracing::debug!(camera = %camera_name, error = %e,
-					"stream finished (cancel)");
+				tracing::debug!(error = %e, "stream finished (cancel)");
 			} else {
-				tracing::warn!(camera = %camera_name, error = %e,
-					"stream finished unexpectedly");
+				tracing::warn!(error = %e, "stream finished unexpectedly");
 			}
 			false
 		}
@@ -1163,8 +1181,6 @@ fn maybe_capture_packet(
 			Ok(d) => *dumper = Some(d),
 			Err(e) => {
 				tracing::warn!(
-					camera = %camera_name,
-					stream = ?kind,
 					error = %e,
 					root = %config.root.display(),
 					"failed to initialise BcMedia capture; disabling for this source"
@@ -1302,7 +1318,7 @@ fn handle_iframe(
 		pts_90khz,
 		keyframe: true,
 	};
-	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame);
+	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame, &mut state.video_drops);
 	Some(pts_90khz)
 }
 
@@ -1455,39 +1471,8 @@ fn handle_pframe(
 		pts_90khz,
 		keyframe: false,
 	};
-	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame);
+	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame, &mut state.video_drops);
 	Some(pts_90khz)
-}
-
-/// Warns at most once a minute for both pacers, with the number of drops since the last warning.
-fn record_pacer_overflow(kind: &'static str) {
-	use std::sync::atomic::{AtomicU64, Ordering};
-
-	const WINDOW_NS: u64 = 60 * 1_000_000_000;
-
-	static ANCHOR: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
-	static LAST_LOGGED_NS: AtomicU64 = AtomicU64::new(0);
-	static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
-
-	let anchor = *ANCHOR.get_or_init(tokio::time::Instant::now);
-	let now_ns = anchor.elapsed().as_nanos() as u64;
-
-	let prev = LAST_LOGGED_NS.load(Ordering::Relaxed);
-	let should_log = prev == 0 || now_ns.saturating_sub(prev) >= WINDOW_NS;
-	if should_log
-		&& LAST_LOGGED_NS
-			.compare_exchange(prev, now_ns, Ordering::Relaxed, Ordering::Relaxed)
-			.is_ok()
-	{
-		let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
-		tracing::warn!(
-			kind = kind,
-			suppressed_since_last = suppressed,
-			"pacer queue full; dropping frame"
-		);
-	} else {
-		SUPPRESSED.fetch_add(1, Ordering::Relaxed);
-	}
 }
 
 /// `false` when the pacer has no room and the frame is lost.
@@ -1495,6 +1480,7 @@ fn dispatch_paced_video(
 	video_pace_tx: Option<&VideoPaceQueue>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
+	drops: &mut PacerDrops,
 ) -> bool {
 	let Some(queue) = video_pace_tx else {
 		let _ = tx.send(frame);
@@ -1517,7 +1503,7 @@ fn dispatch_paced_video(
 		)
 	});
 	if !sent {
-		record_pacer_overflow("video");
+		drops.record("video");
 	}
 	sent
 }
@@ -1615,7 +1601,7 @@ fn handle_aac(
 		pts,
 	};
 
-	dispatch_paced_audio(audio_pace_tx, tx, frame);
+	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
 
 	// Presence means that the camera sends audio, whether or not anybody listens.
 	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
@@ -1625,6 +1611,7 @@ fn dispatch_paced_audio(
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
+	drops: &mut PacerDrops,
 ) {
 	let Some(pace_tx) = audio_pace_tx else {
 		let _ = tx.send(frame);
@@ -1636,7 +1623,7 @@ fn dispatch_paced_audio(
 		_budget: None,
 	});
 	if matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
-		record_pacer_overflow("audio");
+		drops.record("audio");
 	}
 }
 
@@ -1703,7 +1690,7 @@ fn handle_adpcm(
 		payload: AudioPayload::G711Ulaw { samples: ulaw },
 		pts,
 	};
-	dispatch_paced_audio(audio_pace_tx, tx, frame);
+	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
 
 	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
 }
@@ -1725,14 +1712,20 @@ mod tests {
 		let (audio_queue, video_queue) = spawn_pacers(&tx, &cancel, latency);
 		let start = tokio::time::Instant::now();
 		tokio::spawn(async move {
+			let mut drops = PacerDrops::default();
 			for (arrival, pts) in frames {
 				tokio::time::sleep_until(start + Duration::from_millis(arrival)).await;
 				if audio {
 					let frame = audio_frame(pts as u32 * 8);
-					dispatch_paced_audio(audio_queue.as_ref(), &tx, frame);
+					dispatch_paced_audio(audio_queue.as_ref(), &tx, frame, &mut drops);
 				} else {
 					let frame = video_frame(pts as u32 * 90);
-					assert!(dispatch_paced_video(video_queue.as_ref(), &tx, frame));
+					assert!(dispatch_paced_video(
+						video_queue.as_ref(),
+						&tx,
+						frame,
+						&mut drops
+					));
 				}
 			}
 		});
@@ -1861,7 +1854,12 @@ mod tests {
 				schedule,
 			));
 			for _ in 0..waiting_frames {
-				dispatch_paced_audio(Some(&pace_tx), &tx, audio_frame(0));
+				dispatch_paced_audio(
+					Some(&pace_tx),
+					&tx,
+					audio_frame(0),
+					&mut PacerDrops::default(),
+				);
 			}
 			tokio::time::sleep(AUDIO_PACER_INITIAL_LATENCY / 2).await;
 			cancel.cancel();
@@ -2687,7 +2685,6 @@ mod tests {
 		TranslatorLoopArgs {
 			camera_name: "cam1".to_string(),
 			rtsp_kind: RtspStreamKind::Main,
-			core_kind: CoreStreamKind::Main,
 			tx,
 			audio_pace_tx: None,
 			video_pace_tx: None,
@@ -3004,8 +3001,9 @@ mod tests {
 		let (audio_full, _audio_rx) = mpsc::channel(1);
 		let (video_full, _video_rx) = VideoPaceQueue::new(1);
 		let (tx, _) = broadcast::channel(1);
-		dispatch_paced_audio(Some(&audio_full), &tx, audio_frame(0));
-		dispatch_paced_video(Some(&video_full), &tx, video_frame(0));
+		let drops = &mut PacerDrops::default();
+		dispatch_paced_audio(Some(&audio_full), &tx, audio_frame(0), drops);
+		dispatch_paced_video(Some(&video_full), &tx, video_frame(0), drops);
 		let (audio_closed, _) = mpsc::channel(1);
 		let (video_closed, _) = VideoPaceQueue::new(1);
 		let (audio_none, video_none) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
@@ -3015,9 +3013,9 @@ mod tests {
 			("none", audio_none.as_ref(), video_none.as_ref(), true),
 		] {
 			let (tx, mut rx) = broadcast::channel(1);
-			dispatch_paced_audio(audio, &tx, audio_frame(0));
+			dispatch_paced_audio(audio, &tx, audio_frame(0), drops);
 			assert_eq!(rx.try_recv().is_ok(), sent, "audio, queue {queue}");
-			dispatch_paced_video(video, &tx, video_frame(0));
+			dispatch_paced_video(video, &tx, video_frame(0), drops);
 			assert_eq!(rx.try_recv().is_ok(), sent, "video, queue {queue}");
 		}
 	}
@@ -3025,6 +3023,7 @@ mod tests {
 	#[tokio::test]
 	async fn dispatch_paced_video_drops_when_slots_or_bytes_run_out() {
 		let (broadcast_tx, _) = broadcast::channel::<Frame>(1);
+		let drops = &mut PacerDrops::default();
 		for (slots, bytes_per_frame) in [(2, 0), (300, VIDEO_PACER_BYTES / 2)] {
 			let (queue, mut rx) = VideoPaceQueue::new(slots);
 			let frame = Frame::Video {
@@ -3034,12 +3033,57 @@ mod tests {
 				keyframe: false,
 			};
 			for _ in 0..3 {
-				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone());
+				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone(), drops);
 			}
 			assert_eq!(rx.len(), 2, "the third frame of {bytes_per_frame} bytes");
 			drop(rx.recv().await);
-			dispatch_paced_video(Some(&queue), &broadcast_tx, frame);
+			dispatch_paced_video(Some(&queue), &broadcast_tx, frame, drops);
 			assert_eq!(rx.len(), 2, "a frame that left the queue frees its share");
 		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn each_pacer_of_each_stream_warns_of_its_own_drops_once_a_minute() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let (args, _rx) = translator();
+		let (audio, _audio_rx) = mpsc::channel(1);
+		let (video, _video_rx) = VideoPaceQueue::new(1);
+		let send = |stream: &mut StreamTranslatorState, packet: &BcMedia| {
+			apply_bcmedia_packet(
+				packet,
+				&args.tx,
+				Some(&audio),
+				Some(&video),
+				&args.last_frame,
+				&args.sdp_params,
+				&args.audio_presence,
+				stream,
+				&args.gap_state,
+			);
+		};
+		let [mut first, mut second] = <[StreamTranslatorState; 2]>::default();
+		for packet in [aac_packet(), h264_iframe(0)] {
+			// This one takes the place in the queue.
+			send(&mut first, &packet);
+			for _ in 0..3 {
+				send(&mut first, &packet);
+			}
+			send(&mut second, &packet);
+		}
+		tokio::time::advance(Duration::from_secs(60)).await;
+		send(&mut first, &h264_iframe(0));
+
+		let logs = logs.text();
+		let warnings = logs
+			.lines()
+			.filter_map(|l| l.split_once("dropping frames "));
+		let warnings = warnings.map(|(_, fields)| fields).collect::<Vec<_>>();
+		let (audio, video) = (r#"kind="audio" dropped=1"#, r#"kind="video" dropped=1"#);
+		let after_a_minute = r#"kind="video" dropped=3"#;
+		assert_eq!(
+			warnings,
+			[audio, audio, video, video, after_a_minute],
+			"{logs}"
+		);
 	}
 }

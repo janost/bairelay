@@ -2460,6 +2460,7 @@ mod tests {
 		use bairelay_neolink_core::bc::model::MSG_ID_VIDEO;
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
+		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let mut config = crate::config::test_helpers::minimal_camera_config("cam");
 		config.power = Some(crate::config::PowerSource::Battery);
 		let handle = CameraHandle::new(config, CancellationToken::new(), None);
@@ -2474,6 +2475,12 @@ mod tests {
 		assert!(source.is_alive());
 		tokio::time::sleep(Duration::from_secs(2)).await;
 		assert!(!source.is_alive());
+		let logs = logs.text();
+		let end = logs.lines().find(|l| l.contains("no viewer for 10s"));
+		assert!(
+			end.unwrap().contains("camera{name=cam stream=Main}"),
+			"{logs}"
+		);
 	}
 
 	/// The call fails only because the fake has no concrete `BcCamera`.
