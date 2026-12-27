@@ -39,16 +39,6 @@ impl Supervisor {
 		self.services.push(Service { name, handle });
 	}
 
-	#[cfg(test)]
-	pub(crate) fn len(&self) -> usize {
-		self.services.len()
-	}
-
-	#[cfg(test)]
-	pub(crate) fn is_empty(&self) -> bool {
-		self.services.is_empty()
-	}
-
 	/// All services share one `budget`; one still running at the deadline is abandoned.
 	pub async fn shutdown(mut self, budget: Duration) {
 		self.cancel.cancel();
@@ -74,14 +64,13 @@ mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	#[tokio::test]
-	async fn spawn_increments_len_and_runs_body() {
+	async fn shutdown_waits_for_a_service_to_finish() {
 		let counter = Arc::new(AtomicUsize::new(0));
 		let mut sup = Supervisor::new(CancellationToken::new());
 		let c = Arc::clone(&counter);
 		sup.spawn("worker", move |_cancel| async move {
 			c.fetch_add(1, Ordering::SeqCst);
 		});
-		assert_eq!(sup.len(), 1);
 		sup.shutdown(Duration::from_secs(1)).await;
 		assert_eq!(counter.load(Ordering::SeqCst), 1);
 	}
@@ -126,18 +115,18 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn empty_supervisor_shuts_down_immediately() {
-		let sup = Supervisor::new(CancellationToken::new());
-		assert!(sup.is_empty());
-		sup.shutdown(Duration::from_secs(1)).await;
-	}
-
-	#[tokio::test]
 	async fn shutdown_logs_panicking_service_via_join_error() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let mut sup = Supervisor::new(CancellationToken::new());
 		sup.spawn("panicker", move |_cancel| async move {
 			panic!("intentional");
 		});
 		sup.shutdown(Duration::from_secs(1)).await;
+		let text = logs.text();
+		assert!(
+			text.lines()
+				.any(|l| l.contains("service panicked") && l.contains("panicker")),
+			"{text}"
+		);
 	}
 }

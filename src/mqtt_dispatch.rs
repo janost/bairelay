@@ -484,30 +484,40 @@ mod tests {
 		assert_eq!(mock.count(), 0);
 	}
 
-	#[tokio::test]
-	async fn dispatch_disconnected_camera_waits_then_drops_on_cancel() {
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_disconnected_camera_waits_awake_then_drops_on_cancel() {
 		let cameras = test_cameras("cam-disc");
+		let cam = Arc::clone(&cameras["cam-disc"]);
 		let mqtt = SharedMqttClient::for_test_stub("dispatch-disc");
 		let cmd = ControlCommand::Led {
 			camera: "cam-disc".to_string(),
 			state: false,
 		};
-		cameras.get("cam-disc").unwrap().cancel_token().cancel();
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+		let dispatch =
+			tokio::spawn(async move { dispatch_control(cmd, &cameras, &mqtt, "bairelay").await });
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		assert_eq!(cam.wake_lock().count(), 1);
+
+		let cancelled = tokio::time::Instant::now();
+		cam.cancel_token().cancel();
+		dispatch.await.unwrap();
+		assert_eq!(cancelled.elapsed(), Duration::ZERO);
+		assert_eq!(cam.wake_lock().count(), 0);
 	}
 
-	#[tokio::test]
-	async fn dispatch_wakeup_spawns_task_without_panicking() {
-		let cameras = test_cameras("cam-wake");
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_wakeup_holds_the_wake_lock_for_its_minutes() {
+		let (cameras, _fake) = test_cameras_with_fake("cam-wake", FakeCameraBuilder::new().build());
 		let mqtt = SharedMqttClient::for_test_stub("dispatch-wake");
 		let cmd = ControlCommand::Wakeup {
 			camera: "cam-wake".to_string(),
 			minutes: 1,
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-		// Ends the spawned task, which would wait 120 s for a connect.
-		cameras.get("cam-wake").unwrap().cancel_token().cancel();
-		tokio::time::sleep(Duration::from_millis(20)).await;
+		tokio::time::sleep(Duration::from_secs(59)).await;
+		assert_eq!(cameras["cam-wake"].wake_lock().count(), 1);
+		tokio::time::sleep(Duration::from_secs(2)).await;
+		assert_eq!(cameras["cam-wake"].wake_lock().count(), 0);
 	}
 
 	fn talk_cameras(

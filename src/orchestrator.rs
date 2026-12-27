@@ -42,11 +42,7 @@ impl Orchestrator {
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
 	) -> Self {
-		let topic_prefix = config
-			.mqtt
-			.as_ref()
-			.map(|m| m.topic_prefix.clone())
-			.unwrap_or_else(|| "bairelay".to_string());
+		let topic_prefix = crate::mqtt_loop::resolve_topic_prefix(&config);
 
 		let prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
 
@@ -206,7 +202,7 @@ mod tests {
 	}
 
 	#[test]
-	fn orchestrator_getters_round_trip() {
+	fn cameras_publish_under_the_configured_topic_prefix() {
 		let mut cfg = two_camera_config();
 		cfg.mqtt = Some(crate::config::MqttServerConfig {
 			broker_addr: "127.0.0.1".to_string(),
@@ -218,30 +214,8 @@ mod tests {
 			topic_prefix: "myprefix".to_string(),
 			discovery: None,
 		});
-		cfg.wake_server = Some(bairelay_wake_server::WakeServerConfig {
-			enable: true,
-			..Default::default()
-		});
-		cfg.push_listener = Some(crate::config::PushListenerConfig {
-			enable: true,
-			push_listener_addr: None,
-			push_listener_port: 443,
-			motion_wake_hold_secs: 30.0,
-		});
-		cfg.webhook = Some(crate::config::WebhookConfig {
-			enable: true,
-			webhook_port: 9090,
-			..Default::default()
-		});
-		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(cfg, cancel, None);
-		assert_eq!(orch.webhook_config().unwrap().webhook_port, 9090);
-		assert!(orch.wake_server_config().is_some());
-		assert!(orch.wake_server_config().unwrap().enable);
-		assert!(orch.push_listener_config().is_some());
-		assert_eq!(orch.push_listener_config().unwrap().push_listener_port, 443);
-		assert!(orch.mqtt_client().is_none());
-		assert_eq!(orch.topic_prefix(), "myprefix");
+		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+		assert_eq!(orch.get_camera("alpha").unwrap().topic_prefix(), "myprefix");
 	}
 
 	#[tokio::test]

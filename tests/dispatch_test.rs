@@ -53,31 +53,6 @@ async fn dispatch_disconnected_camera_does_not_panic() {
 }
 
 #[tokio::test]
-async fn dispatch_to_disconnected_camera_wakes_then_bails_on_cancel() {
-	let cancel = CancellationToken::new();
-	let config = minimal_camera_config("porch");
-	let cam = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-
-	assert!(cam.wake_lock().is_idle(), "wake lock should start idle");
-
-	let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-	cameras.insert("porch".to_string(), Arc::clone(&cam));
-
-	let mqtt = dummy_mqtt_client();
-
-	let cmd = parse_control_message(PREFIX, "bairelay/porch/control/reboot", b"")
-		.expect("valid control message");
-
-	cancel.cancel();
-	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
-
-	assert!(
-		cam.wake_lock().is_idle(),
-		"wake lock must be released back to idle once dispatch returns"
-	);
-}
-
-#[tokio::test]
 async fn dispatch_to_unknown_does_not_leak_wake_lock() {
 	let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 	let mqtt = dummy_mqtt_client();

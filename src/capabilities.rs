@@ -264,17 +264,18 @@ mod tests {
 	}
 
 	#[test]
-	fn capabilities_view_carries_ai_and_doorbell() {
-		let caps = CameraCapabilities {
-			ai: Presence::Absent,
-			doorbell: Presence::Present,
-			..Default::default()
-		};
-		let view = bairelay_mqtt::discovery::CameraCapabilitiesView::from(caps);
-		assert_eq!(
-			(view.ai, view.doorbell),
-			(Presence::Absent, Presence::Present)
-		);
+	fn capabilities_view_keeps_each_field() {
+		use Presence::*;
+		let view = bairelay_mqtt::discovery::CameraCapabilitiesView::from(CameraCapabilities {
+			has_ptz: true,
+			status_led: Present,
+			ir_leds: Absent,
+			ai: Absent,
+			doorbell: Present,
+		});
+		assert!(view.has_ptz);
+		assert_eq!((view.status_led, view.ir_leds), (Present, Absent));
+		assert_eq!((view.ai, view.doorbell), (Absent, Present));
 	}
 
 	#[test]

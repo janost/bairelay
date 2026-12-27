@@ -77,76 +77,47 @@ mod tests {
 			.expect("watchdog respects cancellation");
 	}
 
-	#[tokio::test]
-	async fn watchdog_sweeps_cameras_and_triggers_disconnect_request() {
-		// Not connected, so only the prune path runs.
-		let cancel = CancellationToken::new();
-		let mut cfg = minimal_camera_config("cam-wd");
-		cfg.idle_disconnect = Some(true);
-		let cam = Arc::new(CameraHandle::new(cfg, cancel.clone(), None));
-		let mut map: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		map.insert("cam-wd".to_string(), cam);
-		let cameras = Arc::new(map);
-
-		let wd = Watchdog::new(
-			Duration::from_millis(30),
-			Duration::from_secs(5),
-			cancel.clone(),
-		);
-
-		let cancel_task = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(120)).await;
-			cancel_task.cancel();
-		});
-		tokio::time::timeout(Duration::from_secs(2), wd.run(cameras))
-			.await
-			.expect("watchdog exits after cancel");
-	}
-
-	#[tokio::test]
-	async fn watchdog_requests_disconnect_for_idle_connected_camera() {
+	#[tokio::test(start_paused = true)]
+	async fn watchdog_prunes_idle_sources_and_disconnects_only_an_idle_camera() {
+		use crate::stream_source::StreamSource;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_rtsp::url::StreamKind;
 
-		let cancel = CancellationToken::new();
-		let mut cfg = minimal_camera_config("cam-idle");
-		cfg.idle_disconnect = Some(true);
-		cfg.idle_disconnect_timeout_secs = Some(0.05);
-		let cam = Arc::new(CameraHandle::new(cfg, cancel.clone(), None));
-		let fake = FakeCameraBuilder::new().build();
-		cam.set_driver_for_test(fake);
-		assert!(cam.state().is_connected());
-		// A never-acquired lock has no `idle_since`: stamp a release, then let the 50 ms grace pass.
-		drop(cam.wake_lock().acquire());
-		tokio::time::sleep(Duration::from_millis(80)).await;
-		assert!(cam.wake_lock().is_idle());
+		for (idle_disconnect, lock_held, disconnects) in [
+			(true, false, true),
+			(true, true, false),
+			(false, false, false),
+		] {
+			let mut cfg = minimal_camera_config("cam");
+			cfg.idle_disconnect = Some(idle_disconnect);
+			cfg.idle_disconnect_timeout_secs = Some(10.0);
+			let cancel = CancellationToken::new();
+			let cam = Arc::new(CameraHandle::new(cfg, cancel.clone(), None));
+			cam.set_driver_for_test(FakeCameraBuilder::new().build());
+			cam.insert_stream_source_for_test(
+				StreamKind::Main,
+				StreamSource::start_inert_for_test(),
+			);
+			let session = cam.begin_session_for_test();
+			// The watchdog leaves a lock alone that was never taken.
+			drop(cam.wake_lock().acquire());
+			let _lock = lock_held.then(|| cam.wake_lock().acquire());
 
-		let session = cam.begin_session_for_test();
+			let wd = Watchdog::new(Duration::from_secs(1), Duration::ZERO, cancel.clone());
+			let cameras = Arc::new(HashMap::from([("cam".to_string(), Arc::clone(&cam))]));
+			let run = tokio::spawn(async move { wd.run(cameras).await });
 
-		let mut map: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		map.insert("cam-idle".to_string(), Arc::clone(&cam));
-		let cameras = Arc::new(map);
-
-		// Below the camera's 50 ms timeout, or `resolve_idle_disconnect_timeout` raises the grace.
-		let wd = Watchdog::new(
-			Duration::from_millis(20),
-			Duration::from_millis(10),
-			cancel.clone(),
-		);
-		let cancel_task = cancel.clone();
-		let watchdog_handle = tokio::spawn(async move {
-			let _ = tokio::time::timeout(Duration::from_secs(2), wd.run(cameras)).await;
-		});
-
-		let signal_seen = tokio::time::timeout(Duration::from_millis(500), session.cancelled())
-			.await
-			.is_ok();
-		cancel_task.cancel();
-		let _ = tokio::time::timeout(Duration::from_secs(2), watchdog_handle).await;
-
-		assert!(
-			signal_seen,
-			"watchdog must call request_disconnect on idle connected camera"
-		);
+			tokio::time::sleep(Duration::from_millis(9_500)).await;
+			assert!(!cam.has_stream_source_for_test(StreamKind::Main));
+			assert!(!session.is_cancelled(), "inside the grace period");
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			assert_eq!(
+				session.is_cancelled(),
+				disconnects,
+				"idle_disconnect {idle_disconnect}, lock held {lock_held}"
+			);
+			cancel.cancel();
+			run.await.unwrap();
+		}
 	}
 }

@@ -1320,9 +1320,8 @@ impl CameraHandle {
 				}
 				Err(e) => {
 					self.set_state(CameraState::Disconnected);
-					let login_failure = is_login_failure(&e);
-					let delay = policy.after_connect_error(login_failure);
-					if login_failure {
+					let delay = policy.after_connect_error(&e);
+					if is_login_failure(&e) {
 						tracing::error!(
 							camera = %self.config.name,
 							error = %format!("{:#}", e),
@@ -1476,8 +1475,8 @@ impl ReconnectPolicy {
 		self.connect.next_delay()
 	}
 
-	pub(crate) fn after_connect_error(&mut self, login_failure: bool) -> Duration {
-		if login_failure {
+	pub(crate) fn after_connect_error(&mut self, err: &anyhow::Error) -> Duration {
+		if is_login_failure(err) {
 			self.login.next_delay()
 		} else {
 			self.connect.next_delay()
@@ -1906,21 +1905,28 @@ mod tests {
 
 	const MIN: Duration = Duration::from_secs(60);
 
+	fn refused_login() -> anyhow::Error {
+		bairelay_neolink_core::Error::AuthFailed.into()
+	}
+
 	#[test]
 	fn login_failures_climb_the_long_ladder_without_touching_connect() {
 		let mut p = ReconnectPolicy::new();
-		let login: Vec<_> = (0..5).map(|_| p.after_connect_error(true)).collect();
+		let refused = refused_login();
+		let login: Vec<_> = (0..5).map(|_| p.after_connect_error(&refused)).collect();
 		assert_eq!(login, [5 * MIN, 10 * MIN, 20 * MIN, 30 * MIN, 30 * MIN]);
-		assert_eq!(p.after_connect_error(false), Duration::from_secs(2));
+		let lost = anyhow::anyhow!("Connection timed out");
+		assert_eq!(p.after_connect_error(&lost), Duration::from_secs(2));
 	}
 
 	#[test]
 	fn a_session_restarts_the_login_ladder() {
 		let mut p = ReconnectPolicy::new();
-		p.after_connect_error(true);
-		p.after_connect_error(true);
+		let refused = refused_login();
+		p.after_connect_error(&refused);
+		p.after_connect_error(&refused);
 		p.after_session(SessionEnd::Requested, Duration::ZERO);
-		assert_eq!(p.after_connect_error(true), 5 * MIN);
+		assert_eq!(p.after_connect_error(&refused), 5 * MIN);
 	}
 
 	#[test]
@@ -1937,15 +1943,16 @@ mod tests {
 	#[test]
 	fn stable_or_requested_sessions_restart_the_connect_ladder() {
 		let mut p = ReconnectPolicy::new();
+		let lost = anyhow::anyhow!("Connection timed out");
 		for _ in 0..3 {
-			p.after_connect_error(false);
+			p.after_connect_error(&lost);
 		}
 		let floor = Duration::from_secs(2);
 		assert_eq!(
 			p.after_session(SessionEnd::Lost, STABLE_SESSION_UPTIME),
 			floor
 		);
-		p.after_connect_error(false);
+		p.after_connect_error(&lost);
 		assert_eq!(
 			p.after_session(SessionEnd::Requested, Duration::ZERO),
 			floor
@@ -2232,7 +2239,7 @@ mod tests {
 		use std::collections::HashSet;
 		use tokio_util::sync::CancellationToken;
 
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		let publisher = bairelay_mqtt::DiscoveryPublisher::new(
 			mqtt,
 			"bairelay".to_string(),
@@ -2251,6 +2258,7 @@ mod tests {
 			.unpublish_discovery()
 			.await
 			.expect("ok noop on None caps");
+		assert_eq!(mock.count(), 0);
 	}
 
 	#[tokio::test]
@@ -2528,6 +2536,10 @@ mod tests {
 		));
 		// Its Stop never arrives, so the teardown must clear it.
 		handle.status_cache().set_motion(true);
+		handle.insert_stream_source_for_test(
+			RtspStreamKind::Main,
+			StreamSource::start_inert_for_test(),
+		);
 
 		tokio::time::timeout(
 			Duration::from_secs(30),
@@ -2538,6 +2550,7 @@ mod tests {
 
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert!(handle.bc_camera().is_none());
+		assert!(!handle.has_stream_source_for_test(RtspStreamKind::Main));
 
 		let caps = handle.capabilities().expect("caps populated from fake");
 		assert!(caps.has_ptz);
