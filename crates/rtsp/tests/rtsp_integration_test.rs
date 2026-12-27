@@ -122,6 +122,7 @@ fn audio_frame() -> Frame {
 	Frame::Audio {
 		payload: AudioPayload::Aac {
 			au_data: Bytes::from_static(&[0xAA; 20]),
+			sample_rate: 16_000,
 		},
 		pts: 16_000,
 	}

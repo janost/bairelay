@@ -318,7 +318,7 @@ Neither is persisted to disk.
 
 ### Placeholder streams during gaps
 
-Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last_live_frame_at` against `gap_threshold_secs` (default 3.0). On exceedance, the source flips to `Bridging` and re-broadcasts the cached `VideoBurst::iframe_nals` once a second with synthesised PTS so RTSP clients see continuous RTP. Audio packets are dropped on the wire while bridging.
+Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last_live_frame_at` against `gap_threshold_secs` (default 3.0). On exceedance, the source flips to `Bridging` and, once no frame waits in the video pacer, re-broadcasts the cached `VideoBurst::iframe_nals` once a second with synthesised PTS so RTSP clients see continuous RTP. Audio packets are dropped on the wire while bridging.
 
 A replayed keyframe resets the decoder, so after a replay the source stays in `Bridging` and drops P-frames until the camera's next keyframe. A camera that sends its backlog is behind the replays by then. The video clock then moves past the last replay, and the audio clock moves by the same time.
 

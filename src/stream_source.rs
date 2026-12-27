@@ -233,11 +233,12 @@ pub struct StreamTranslatorState {
 	audio_rate: u32,
 	audio_since_video: Duration,
 	pub aac_aot: Option<u8>,
-	pub last_video_pts_90khz: Option<u32>,
 	last_video_raw_us: Option<u32>,
 	video_us: u64,
 	/// PTS of the last replay; `None` again with the next keyframe of the camera.
 	replayed_to_90khz: Option<u32>,
+	/// The pacer had no room for a frame that the next P-frames refer to.
+	reference_lost: bool,
 }
 
 impl StreamTranslatorState {
@@ -276,19 +277,13 @@ impl StreamTranslatorState {
 		let shift = Duration::from_micros(u64::from(behind) * 100 / 9 + 1_000);
 		self.skip_audio(shift);
 		self.video_us += shift.as_micros() as u64;
-		let shifted = (self.video_us.wrapping_mul(9) / 100) as u32;
-		// Kept out of the pacer's schedule: the video would stay late by it, and the replays of the
-		// next gap would overtake the frames that wait.
-		if let Some(last) = &mut self.last_video_pts_90khz {
-			*last = last.wrapping_add(shifted.wrapping_sub(pts));
-		}
-		shifted
+		(self.video_us.wrapping_mul(9) / 100) as u32
 	}
 
 	/// The PTS of an audio packet. Call it for dropped packets too, they count as time.
 	fn audio_pts(&mut self, samples: u32, rate: u32) -> u32 {
 		self.audio_rate = rate;
-		self.audio_since_video += paced_audio_duration(samples, rate);
+		self.audio_since_video += media_time(samples, rate);
 		let pts = self.audio_pts_next;
 		self.audio_pts_next = pts.wrapping_add(samples);
 		pts
@@ -318,26 +313,7 @@ impl StreamSource {
 		let parts = StreamSourceParts::new(&camera_name, kind);
 		let core_kind = map_stream_kind(kind);
 
-		let (audio_pace_tx, video_pace_tx) = match PacerTiming::for_stream_latency(stream_latency) {
-			Some((audio_timing, video_timing)) => {
-				let (audio_tx, audio_rx) = mpsc::channel::<PacedFrame>(AUDIO_PACER_QUEUE);
-				tokio::spawn(audio_pacer_task(
-					audio_rx,
-					parts.tx.clone(),
-					parts.cancel.clone(),
-					audio_timing,
-				));
-				let (video_queue, video_rx) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
-				tokio::spawn(video_pacer_task(
-					video_rx,
-					parts.tx.clone(),
-					parts.cancel.clone(),
-					video_timing,
-				));
-				(Some(audio_tx), Some(video_queue))
-			}
-			None => (None, None),
-		};
+		let (audio_pace_tx, video_pace_tx) = spawn_pacers(&parts.tx, &parts.cancel, stream_latency);
 
 		let reader_args = ReaderTaskArgs {
 			camera: Arc::clone(&camera),
@@ -570,11 +546,10 @@ fn map_stream_kind(kind: RtspStreamKind) -> CoreStreamKind {
 	}
 }
 
-/// `duration` is the time from this frame to the next one.
 #[derive(Debug)]
 pub struct PacedFrame {
-	pub frame: Frame,
-	pub duration: Duration,
+	frame: Frame,
+	arrived_at: tokio::time::Instant,
 	/// The frame's share of the video budget, free again when the frame is sent or dropped.
 	_budget: Option<OwnedSemaphorePermit>,
 }
@@ -592,90 +567,145 @@ impl VideoPaceQueue {
 		let budget = Arc::new(Semaphore::new(VIDEO_PACER_BYTES));
 		(Self { tx, budget }, rx)
 	}
-}
 
-/// `initial_latency` delays the first frame, so that the queue can absorb the camera's bursts.
-/// Only a single frame longer than `max_lead` moves the schedule back to now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PacerTiming {
-	initial_latency: Duration,
-	max_lead: Duration,
+	/// Also counts the frame that the pacer holds until its time.
+	fn is_empty(&self) -> bool {
+		self.budget.available_permits() == VIDEO_PACER_BYTES
+	}
 }
-
-const PACER_LEAD_HEADROOM: Duration = Duration::from_millis(1500);
 
 /// Audio comes up to 500 ms late behind 4K keyframes on the same connection (Argus), and mpv
 /// underruns without this cushion. Longer video gaps do not matter to it, so it is a cap.
 const AUDIO_PACER_INITIAL_LATENCY: Duration = Duration::from_millis(500);
 
-impl PacerTiming {
-	fn new(initial_latency: Duration) -> Self {
+/// An Argus GOP is 2 s, so a longer step is a clock reset or a pause, not a frame interval.
+const PACER_MAX_STEP: Duration = Duration::from_secs(5);
+
+/// A step that is longer than the wait for its frame by more than this is a clock jump, or lost
+/// media that the frame before did not count yet.
+const PACER_MAX_JUMP: Duration = Duration::from_secs(1);
+
+/// Two GOPs of an Argus: the first frame of its burst waits least, the last one 1.1 s longer.
+const BACKLOG_WINDOW: Duration = Duration::from_secs(5);
+
+const BACKLOG_TOLERANCE: Duration = Duration::from_millis(250);
+
+/// The part of a step that a pacer with a backlog leaves out: one half and one tenth.
+const VIDEO_CATCH_UP: u32 = 2;
+const AUDIO_CATCH_UP: u32 = 10;
+
+/// Zero latency means no pacers: frames then go out as the camera delivers them.
+fn spawn_pacers(
+	tx: &broadcast::Sender<Frame>,
+	cancel: &CancellationToken,
+	latency: Duration,
+) -> (Option<mpsc::Sender<PacedFrame>>, Option<VideoPaceQueue>) {
+	if latency.is_zero() {
+		return (None, None);
+	}
+	let (audio_tx, audio_rx) = mpsc::channel(AUDIO_PACER_QUEUE);
+	let audio = PaceSchedule::new(latency.min(AUDIO_PACER_INITIAL_LATENCY), AUDIO_CATCH_UP);
+	tokio::spawn(media_pacer_task(
+		audio_rx,
+		tx.clone(),
+		cancel.clone(),
+		audio,
+	));
+	let (video_queue, video_rx) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
+	let video = PaceSchedule::new(latency, VIDEO_CATCH_UP);
+	tokio::spawn(media_pacer_task(
+		video_rx,
+		tx.clone(),
+		cancel.clone(),
+		video,
+	));
+	(Some(audio_tx), Some(video_queue))
+}
+
+/// Each frame is due one PTS step after the one before. Argus cameras deliver a 2 s GOP in 0.9 s
+/// and then pause, which players would show as a stall.
+struct PaceSchedule {
+	latency: Duration,
+	catch_up: u32,
+	/// Arrival, due time and PTS of the last frame.
+	last: Option<(tokio::time::Instant, tokio::time::Instant, u32)>,
+	/// When each frame of the last [`BACKLOG_WINDOW`] was scheduled, and its delay.
+	delays: std::collections::VecDeque<(tokio::time::Instant, Duration)>,
+}
+
+impl PaceSchedule {
+	fn new(latency: Duration, catch_up: u32) -> Self {
 		Self {
-			initial_latency,
-			max_lead: initial_latency + PACER_LEAD_HEADROOM,
+			latency,
+			catch_up,
+			last: None,
+			delays: std::collections::VecDeque::new(),
 		}
 	}
 
-	/// `(audio, video)`; `None` for zero: frames then go out as the camera delivers them.
-	pub(crate) fn for_stream_latency(latency: Duration) -> Option<(Self, Self)> {
-		if latency.is_zero() {
-			return None;
+	fn due(&mut self, item: &PacedFrame) -> tokio::time::Instant {
+		let now = tokio::time::Instant::now();
+		self.delays.retain(|&(at, _)| now - at <= BACKLOG_WINDOW);
+		let (pts, rate) = frame_clock(&item.frame);
+		let cushion = item.arrived_at + self.latency;
+		let (due, step) = match self.last {
+			Some((last_arrived_at, last_due, last_pts)) => {
+				let step = media_time(pts.wrapping_sub(last_pts), rate);
+				let jump = step.saturating_sub(item.arrived_at - last_arrived_at);
+				let regular = step <= PACER_MAX_STEP && jump <= PACER_MAX_JUMP;
+				if regular && last_due + step >= item.arrived_at {
+					(last_due + step, step)
+				} else {
+					// Only a new cushion hides the next pause.
+					(last_due.max(cushion), Duration::ZERO)
+				}
+			}
+			None => (cushion, Duration::ZERO),
+		};
+		self.delays.push_back((now, due - item.arrived_at));
+		let cut = self.backlog().min(step / self.catch_up);
+		for (_, delay) in &mut self.delays {
+			*delay -= cut;
 		}
-		Some((
-			Self::new(latency.min(AUDIO_PACER_INITIAL_LATENCY)),
-			Self::new(latency),
-		))
+		self.last = Some((item.arrived_at, due - cut, pts));
+		due - cut
+	}
+
+	/// The time that every frame of the window waited beyond the latency.
+	fn backlog(&self) -> Duration {
+		let smallest = self.delays.iter().map(|&(_, delay)| delay).min();
+		let beyond = smallest.unwrap_or_default().saturating_sub(self.latency);
+		if beyond > BACKLOG_TOLERANCE {
+			beyond
+		} else {
+			Duration::ZERO
+		}
 	}
 }
 
-async fn audio_pacer_task(
-	rx: mpsc::Receiver<PacedFrame>,
-	broadcast: broadcast::Sender<Frame>,
-	cancel: CancellationToken,
-	timing: PacerTiming,
-) {
-	// Snap: an Argus sends about 30 AUs in 50 ms and then nothing for 1.9 s. If the overdue ones
-	// went out at once, mpv's audio would underrun at every keyframe.
-	media_pacer_task(
-		rx,
-		broadcast,
-		cancel,
-		timing.max_lead,
-		timing.initial_latency,
-		true,
-	)
-	.await
+/// PTS and clock rate.
+fn frame_clock(frame: &Frame) -> (u32, u32) {
+	use bairelay_rtsp::provider::AudioPayload;
+	match frame {
+		Frame::Video { pts_90khz, .. } => (*pts_90khz, 90_000),
+		Frame::Audio { payload, pts } => match payload {
+			AudioPayload::Aac { sample_rate, .. } => (*pts, *sample_rate),
+			AudioPayload::G711Ulaw { .. } => (*pts, 8_000),
+		},
+	}
 }
 
-async fn video_pacer_task(
-	rx: mpsc::Receiver<PacedFrame>,
-	broadcast: broadcast::Sender<Frame>,
-	cancel: CancellationToken,
-	timing: PacerTiming,
-) {
-	// No snap: overdue frames go out at once, so that arrival times keep the slope of the PTS.
-	media_pacer_task(
-		rx,
-		broadcast,
-		cancel,
-		timing.max_lead,
-		timing.initial_latency,
-		false,
-	)
-	.await
+/// In nanoseconds: microseconds would lose 1 s of a 30 fps stream per day.
+fn media_time(ticks: u32, rate: u32) -> Duration {
+	Duration::from_nanos(u64::from(ticks) * 1_000_000_000 / u64::from(rate))
 }
 
-/// Sends each item one `duration` after the last. Argus cameras deliver a 2 s GOP in 0.9 s and
-/// then pause, which players would show as a stall.
 async fn media_pacer_task(
 	mut rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
 	cancel: CancellationToken,
-	max_lead: Duration,
-	initial_latency: Duration,
-	snap_on_past: bool,
+	mut schedule: PaceSchedule,
 ) {
-	let mut next_emit_at: Option<tokio::time::Instant> = None;
 	loop {
 		let item = tokio::select! {
 			biased;
@@ -685,28 +715,13 @@ async fn media_pacer_task(
 				None => return, // all senders dropped, source is winding down
 			},
 		};
-
-		let now = tokio::time::Instant::now();
-		let target = match next_emit_at {
-			Some(t) if t > now + max_lead => now,
-			Some(t) if snap_on_past && t < now => now,
-			Some(t) => t,
-			None => now + initial_latency,
-		};
-
-		if target > now {
-			tokio::select! {
-				biased;
-				_ = cancel.cancelled() => return,
-				_ = tokio::time::sleep_until(target) => {}
-			}
+		tokio::select! {
+			biased;
+			_ = cancel.cancelled() => return,
+			_ = tokio::time::sleep_until(schedule.due(&item)) => {}
 		}
-
 		// Fails only without subscribers.
 		let _ = broadcast.send(item.frame);
-
-		// From the previous target, not from now: the scheduler's 1 ms per packet would add up.
-		next_emit_at = Some(target.checked_add(item.duration).unwrap_or(target));
 	}
 }
 
@@ -979,14 +994,17 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 			}
 			_ = gap_ticker.tick() => {
 				check_gap_and_update_state(&last_live_frame_at, &gap_state, gap_threshold);
-				emit_replay_frame_if_bridging(
-					&tx,
-					&last_frame,
-					&translator_state,
-					&gap_state,
-					&last_emitted_pts_90khz,
-					&last_emit_wallclock_at,
-				);
+				// Replays do not go through the pacer and would overtake the frames in it.
+				if video_pace_tx.as_ref().is_none_or(VideoPaceQueue::is_empty) {
+					emit_replay_frame_if_bridging(
+						&tx,
+						&last_frame,
+						&translator_state,
+						&gap_state,
+						&last_emitted_pts_90khz,
+						&last_emit_wallclock_at,
+					);
+				}
 				if let Some(stall) = &stall {
 					let video_at = (*lock_recover(&last_live_frame_at)).max(loop_started);
 					let now = tokio::time::Instant::now();
@@ -1275,8 +1293,7 @@ fn handle_iframe(
 		pts_90khz,
 		keyframe: true,
 	};
-	let duration = video_frame_duration(state, pts_90khz);
-	dispatch_paced_video(video_pace_tx, tx, frame, duration);
+	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame);
 	Some(pts_90khz)
 }
 
@@ -1429,7 +1446,7 @@ fn handle_pframe(
 
 	let pts_90khz = state.video_pts_90khz(pframe.microseconds);
 	// A replayed keyframe has made the decoder forget the pictures that this one refers to.
-	if state.replayed_to_90khz.is_some() {
+	if state.replayed_to_90khz.is_some() || state.reference_lost {
 		return None;
 	}
 	let frame = Frame::Video {
@@ -1438,32 +1455,12 @@ fn handle_pframe(
 		pts_90khz,
 		keyframe: false,
 	};
-	let duration = video_frame_duration(state, pts_90khz);
-	dispatch_paced_video(video_pace_tx, tx, frame, duration);
+	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame);
 	Some(pts_90khz)
 }
 
-/// 5 s. An Argus GOP is 2 s, so a longer step is a clock reset or a pause, not a frame interval.
-const PACER_ANOMALY_CAP_TICKS: u32 = 90_000 * 5;
-fn video_frame_duration(state: &mut StreamTranslatorState, pts_90khz: u32) -> Duration {
-	let dur = match state.last_video_pts_90khz {
-		Some(prev) => {
-			let delta = pts_90khz.wrapping_sub(prev);
-			let ticks = if delta > PACER_ANOMALY_CAP_TICKS {
-				0
-			} else {
-				delta
-			};
-			Duration::from_micros((ticks as u64 * 1_000_000) / 90_000)
-		}
-		None => Duration::ZERO,
-	};
-	state.last_video_pts_90khz = Some(pts_90khz);
-	dur
-}
-
 /// Warns at most once a minute for both pacers, with the number of drops since the last warning.
-fn record_pacer_overflow(kind: &'static str, duration: Duration) {
+fn record_pacer_overflow(kind: &'static str) {
 	use std::sync::atomic::{AtomicU64, Ordering};
 
 	const WINDOW_NS: u64 = 60 * 1_000_000_000;
@@ -1485,7 +1482,6 @@ fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 		let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
 		tracing::warn!(
 			kind = kind,
-			duration_us = duration.as_micros() as u64,
 			suppressed_since_last = suppressed,
 			"pacer queue full; dropping frame"
 		);
@@ -1494,37 +1490,36 @@ fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 	}
 }
 
+/// `false` when the pacer has no room and the frame is lost.
 fn dispatch_paced_video(
 	video_pace_tx: Option<&VideoPaceQueue>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
-	duration: Duration,
-) {
-	if let Some(queue) = video_pace_tx {
-		let bytes = match &frame {
-			Frame::Video { nals, .. } => nals.iter().map(|n| n.len()).sum::<usize>(),
-			Frame::Audio { .. } => 0,
-		};
-		let Ok(permit) = Arc::clone(&queue.budget).try_acquire_many_owned(bytes as u32) else {
-			record_pacer_overflow("video", duration);
-			return;
-		};
-		match queue.tx.try_send(PacedFrame {
+) -> bool {
+	let Some(queue) = video_pace_tx else {
+		let _ = tx.send(frame);
+		return true;
+	};
+	let bytes = match &frame {
+		Frame::Video { nals, .. } => nals.iter().map(|n| n.len()).sum::<usize>(),
+		Frame::Audio { .. } => 0,
+	};
+	let permit = Arc::clone(&queue.budget).try_acquire_many_owned(bytes as u32);
+	let sent = permit.is_ok_and(|permit| {
+		let item = PacedFrame {
 			frame,
-			duration,
+			arrived_at: tokio::time::Instant::now(),
 			_budget: Some(permit),
-		}) {
-			Ok(()) => {}
-			Err(mpsc::error::TrySendError::Full(item)) => {
-				record_pacer_overflow("video", item.duration);
-			}
-			Err(mpsc::error::TrySendError::Closed(item)) => {
-				let _ = item;
-			}
-		}
-		return;
+		};
+		!matches!(
+			queue.tx.try_send(item),
+			Err(mpsc::error::TrySendError::Full(_))
+		)
+	});
+	if !sent {
+		record_pacer_overflow("video");
 	}
-	let _ = tx.send(frame);
+	sent
 }
 
 /// `None` means drop the frame: a guessed step makes the RTP clock drift. ADTS can only name types
@@ -1653,48 +1648,36 @@ fn handle_aac(
 	}
 
 	let frame = Frame::Audio {
-		payload: AudioPayload::Aac { au_data },
+		payload: AudioPayload::Aac {
+			au_data,
+			sample_rate: header.sample_rate,
+		},
 		pts,
 	};
 
-	let duration = paced_audio_duration(pts_step, header.sample_rate);
-	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
+	dispatch_paced_audio(audio_pace_tx, tx, frame);
 
 	// Presence means that the camera sends audio, whether or not anybody listens.
 	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
-}
-
-fn paced_audio_duration(samples: u32, sample_rate: u32) -> Duration {
-	if sample_rate == 0 {
-		return Duration::ZERO;
-	}
-	let micros = (samples as u64).saturating_mul(1_000_000) / sample_rate as u64;
-	Duration::from_micros(micros)
 }
 
 fn dispatch_paced_audio(
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
-	duration: Duration,
 ) {
-	if let Some(pace_tx) = audio_pace_tx {
-		match pace_tx.try_send(PacedFrame {
-			frame,
-			duration,
-			_budget: None,
-		}) {
-			Ok(()) => {}
-			Err(mpsc::error::TrySendError::Full(item)) => {
-				record_pacer_overflow("audio", item.duration);
-			}
-			Err(mpsc::error::TrySendError::Closed(item)) => {
-				let _ = item;
-			}
-		}
+	let Some(pace_tx) = audio_pace_tx else {
+		let _ = tx.send(frame);
 		return;
+	};
+	let sent = pace_tx.try_send(PacedFrame {
+		frame,
+		arrived_at: tokio::time::Instant::now(),
+		_budget: None,
+	});
+	if matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
+		record_pacer_overflow("audio");
 	}
-	let _ = tx.send(frame);
 }
 
 /// Every block starts with its own predictor and step index, so a new decoder per packet is right.
@@ -1760,8 +1743,7 @@ fn handle_adpcm(
 		payload: AudioPayload::G711Ulaw { samples: ulaw },
 		pts,
 	};
-	let duration = paced_audio_duration(sample_count, 8_000);
-	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
+	dispatch_paced_audio(audio_pace_tx, tx, frame);
 
 	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
 }
@@ -1775,84 +1757,134 @@ mod tests {
 		Mutex::new(GapState::Live)
 	}
 
-	#[test]
-	fn paced_audio_duration_follows_the_sample_rate() {
-		for (samples, rate, ms) in [(1024, 16_000, 64), (160, 8_000, 20)] {
-			let duration = paced_audio_duration(samples, rate);
-			assert_eq!(duration, Duration::from_millis(ms), "{samples} at {rate}");
-		}
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn audio_pacer_drains_at_codec_rate() {
-		use bairelay_rtsp::provider::AudioPayload;
-		let (broadcast_tx, mut broadcast_rx) = broadcast::channel::<Frame>(64);
-		let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(16);
+	/// Sends `(arrival, PTS)` in ms through the pacers of `latency`; returns `(sent, PTS)`.
+	async fn paced(latency: u64, audio: bool, frames: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+		let (tx, mut rx) = broadcast::channel(BROADCAST_CAPACITY);
 		let cancel = CancellationToken::new();
-		let pacer = tokio::spawn(audio_pacer_task(
-			pace_rx,
-			broadcast_tx,
-			cancel.clone(),
-			PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY),
-		));
-
-		for i in 0..4u32 {
-			pace_tx
-				.send(PacedFrame {
-					frame: Frame::Audio {
-						payload: AudioPayload::Aac {
-							au_data: bytes::Bytes::new(),
-						},
-						pts: i.wrapping_mul(1024),
-					},
-					duration: Duration::from_millis(64),
-					_budget: None,
-				})
-				.await
-				.expect("send to pacer");
+		let latency = Duration::from_millis(latency);
+		let (audio_queue, video_queue) = spawn_pacers(&tx, &cancel, latency);
+		let start = tokio::time::Instant::now();
+		tokio::spawn(async move {
+			for (arrival, pts) in frames {
+				tokio::time::sleep_until(start + Duration::from_millis(arrival)).await;
+				if audio {
+					let frame = audio_frame(pts as u32 * 8);
+					dispatch_paced_audio(audio_queue.as_ref(), &tx, frame);
+				} else {
+					let frame = video_frame(pts as u32 * 90);
+					assert!(dispatch_paced_video(video_queue.as_ref(), &tx, frame));
+				}
+			}
+		});
+		let mut sent = Vec::new();
+		loop {
+			let pts = match rx.recv().await {
+				Ok(Frame::Video { pts_90khz, .. }) => pts_90khz / 90,
+				Ok(Frame::Audio { pts, .. }) => pts / 8,
+				Err(broadcast::error::RecvError::Closed) => return sent,
+				Err(lag) => panic!("a viewer lost frames: {lag}"),
+			};
+			sent.push((start.elapsed().as_millis() as u64, pts.into()));
 		}
-
-		tokio::task::yield_now().await;
-		tokio::task::yield_now().await;
-		assert!(broadcast_rx.try_recv().is_err());
-		tokio::time::advance(AUDIO_PACER_INITIAL_LATENCY).await;
-		tokio::task::yield_now().await;
-		tokio::task::yield_now().await;
-		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
-		assert!(broadcast_rx.try_recv().is_err());
-
-		tokio::time::advance(Duration::from_millis(64)).await;
-		tokio::task::yield_now().await;
-		tokio::task::yield_now().await;
-		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
-		assert!(broadcast_rx.try_recv().is_err());
-
-		tokio::time::advance(Duration::from_millis(64)).await;
-		tokio::task::yield_now().await;
-		tokio::task::yield_now().await;
-		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
-
-		cancel.cancel();
-		drop(pace_tx);
-		let _ = tokio::time::timeout(Duration::from_millis(100), pacer).await;
 	}
 
-	#[test]
-	fn pacer_timing_follows_stream_latency() {
-		let ms = Duration::from_millis;
-		let (audio, video) = PacerTiming::for_stream_latency(ms(1500)).expect("paced");
-		assert_eq!((audio.initial_latency, audio.max_lead), (ms(500), ms(2000)));
-		assert_eq!(
-			(video.initial_latency, video.max_lead),
-			(ms(1500), ms(3000))
-		);
-		let (audio, video) = PacerTiming::for_stream_latency(ms(200)).expect("paced");
-		assert_eq!(
-			(audio.initial_latency, video.initial_latency),
-			(ms(200), ms(200))
-		);
-		assert_eq!(video.max_lead, ms(1700));
-		assert_eq!(PacerTiming::for_stream_latency(Duration::ZERO), None);
+	#[tokio::test(start_paused = true)]
+	async fn a_frame_leaves_one_pts_step_after_the_one_before() {
+		for (frames, sent) in [
+			(
+				[(0, 0), (0, 1_000), (0, 1_040), (0, 1_080)],
+				[200, 1_200, 1_240, 1_280],
+			),
+			// The camera sets its clock forward by an hour.
+			(
+				[(0, 0), (40, 40), (80, 3_600_000), (120, 3_600_040)],
+				[200, 240, 280, 320],
+			),
+			// The same jump in the middle of a backlog.
+			(
+				[(0, 0), (0, 900), (0, 3_600_000), (0, 3_600_040)],
+				[200, 1_100, 1_100, 1_140],
+			),
+			// After 4 s of lost media the first packet does not have the new time yet.
+			(
+				[(0, 0), (4_040, 40), (4_080, 4_080), (4_120, 4_120)],
+				[200, 4_240, 4_280, 4_320],
+			),
+		] {
+			let expected = std::iter::zip(sent, frames.map(|(_, pts)| pts));
+			let expected = expected.collect::<Vec<_>>();
+			assert_eq!(paced(200, false, frames.to_vec()).await, expected);
+		}
+
+		// A pause of more than 5 s ends the delay of a backlog at once.
+		let sent = paced(200, true, vec![(0, 0), (0, 900), (6_100, 7_000)]).await;
+		assert_eq!(sent, [(200, 0), (1_100, 900), (6_300, 7_000)]);
+
+		// The pacer itself wakes up late.
+		let arrived_at = tokio::time::Instant::now();
+		let mut schedule = PaceSchedule::new(Duration::from_millis(200), VIDEO_CATCH_UP);
+		for (pts, due) in [(0, 200), (3_600, 240)] {
+			let item = PacedFrame {
+				frame: video_frame(pts),
+				arrived_at,
+				_budget: None,
+			};
+			assert_eq!(schedule.due(&item) - arrived_at, Duration::from_millis(due));
+			tokio::time::advance(Duration::from_secs(1)).await;
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn pacing_survives_bursts_stalls_and_pauses() {
+		// 25 fps for 80 s. An Argus sends each GOP of 2 s in 0.9 s.
+		let steady = (0..80_000).step_by(40).map(|pts| (pts, pts));
+		let argus = |change: fn(u64) -> (u64, u64)| {
+			let frames = steady.clone().map(move |(_, pts)| {
+				let (moved, lost) = change(pts - pts % 2_000 * 11 / 20);
+				(moved, pts + lost)
+			});
+			frames.collect::<Vec<_>>()
+		};
+		// Nothing arrives for some seconds, then all of it.
+		let stall = |at| match at {
+			6_000..10_750 => (10_750, 0),
+			_ => (at, 0),
+		};
+		// 4 s without media while the backlog of the stall is still being worked off.
+		let stall_and_hole = |at| match at {
+			6_000..10_500 => (10_500, 0),
+			17_000.. => (at + 4_000, 4_000),
+			_ => (at, 0),
+		};
+		let pause = |at| match at {
+			0..6_000 => (at, 0),
+			_ => (at + 7_000, 7_000),
+		};
+		for (name, frames, silence, backlog) in [
+			("steady", steady.clone().collect(), 40, false),
+			("bursts", argus(|at| (at, 0)), 40, false),
+			("stall", argus(stall), 4_790, true),
+			("stall and hole", argus(stall_and_hole), 4_540, true),
+			("pause", argus(pause), 7_040, false),
+		] {
+			for (stream_latency, audio, latency, shortest) in [
+				(1_500, false, 1_500, 20),
+				(1_500, true, 500, 36),
+				(200, true, 200, 36),
+			] {
+				let row = format!("{name}, audio: {audio}, {latency} ms");
+				let sent = paced(stream_latency, audio, frames.clone()).await;
+				assert_eq!(sent.len(), frames.len(), "{row}");
+				assert_eq!(sent[0].0, latency, "{row}");
+				let gaps = || sent.windows(2).map(|pair| pair[1].0 - pair[0].0);
+				let shortest = if backlog { shortest } else { 40 };
+				assert_eq!(gaps().min(), Some(shortest), "{row}");
+				assert_eq!(gaps().max(), Some(silence), "{row}");
+				let (at, pts) = sent[sent.len() - 1];
+				let delay = at - pts;
+				assert!((latency..=latency + 250).contains(&delay), "{row}: {delay}");
+			}
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1861,10 +1893,15 @@ mod tests {
 			let (tx, mut rx) = broadcast::channel::<Frame>(4);
 			let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(4);
 			let cancel = CancellationToken::new();
-			let timing = PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY);
-			let pacer = tokio::spawn(audio_pacer_task(pace_rx, tx, cancel.clone(), timing));
+			let schedule = PaceSchedule::new(AUDIO_PACER_INITIAL_LATENCY, AUDIO_CATCH_UP);
+			let pacer = tokio::spawn(media_pacer_task(
+				pace_rx,
+				tx.clone(),
+				cancel.clone(),
+				schedule,
+			));
 			for _ in 0..waiting_frames {
-				pace_tx.try_send(paced_audio()).unwrap();
+				dispatch_paced_audio(Some(&pace_tx), &tx, audio_frame(0));
 			}
 			tokio::time::sleep(AUDIO_PACER_INITIAL_LATENCY / 2).await;
 			cancel.cancel();
@@ -1873,31 +1910,6 @@ mod tests {
 				.unwrap_or_else(|_| panic!("{waiting_frames} frames wait"))
 				.unwrap();
 			assert!(rx.try_recv().is_err(), "{waiting_frames} frames wait");
-		}
-	}
-
-	/// After a pause audio goes on at its own pace, and video sends at once what is due.
-	#[tokio::test(start_paused = true)]
-	async fn the_pacers_differ_after_a_pause() {
-		for (audio, at_once) in [(true, 1), (false, 3)] {
-			let (tx, mut rx) = broadcast::channel::<Frame>(16);
-			let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(16);
-			let cancel = CancellationToken::new();
-			let timing = PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY);
-			if audio {
-				tokio::spawn(audio_pacer_task(pace_rx, tx, cancel.clone(), timing));
-			} else {
-				tokio::spawn(video_pacer_task(pace_rx, tx, cancel.clone(), timing));
-			}
-			pace_tx.try_send(paced_audio()).unwrap();
-			tokio::time::sleep(Duration::from_secs(3)).await;
-			assert!(rx.try_recv().is_ok());
-			for _ in 0..3 {
-				pace_tx.try_send(paced_audio()).unwrap();
-			}
-			tokio::time::sleep(Duration::from_millis(10)).await;
-			let sent = std::iter::from_fn(|| rx.try_recv().ok()).count();
-			assert_eq!(sent, at_once, "audio pacer: {audio}");
 		}
 	}
 
@@ -2016,18 +2028,11 @@ mod tests {
 				};
 				frames.map(key_and_pts).collect::<Vec<_>>()
 			};
-			let pframe = |microseconds| {
-				BcMedia::Pframe(BcMediaPframe {
-					video_type: VideoType::H264,
-					microseconds,
-					data: vec![0x00, 0x00, 0x01, 0x41, 0xaa],
-				})
-			};
 			assert_eq!(send(h264_iframe(1_000_000)).await, [(true, 90_000)]);
 			assert_eq!(send(adpcm_packet()).await, [(false, 0)]);
 
 			tokio::time::sleep(Duration::from_secs(5)).await;
-			let replays = send(pframe(camera_us - 40_000)).await;
+			let replays = send(h264_pframe(camera_us - 40_000)).await;
 			assert!(replays.iter().all(|(key, _)| *key), "{replays:?}");
 			let last_replay = replays.last().unwrap().1;
 			assert_eq!(src.gap_state(), GapState::Bridging);
@@ -2039,7 +2044,7 @@ mod tests {
 			assert!(resumed > last_replay, "{last_replay} -> {resumed}");
 			let shift = resumed - camera_us / 100 * 9;
 			assert_eq!(shift > 0, backlog, "{shift}");
-			let next = send(pframe(camera_us + 40_000)).await;
+			let next = send(h264_pframe(camera_us + 40_000)).await;
 			assert_eq!(next, [(false, resumed + 3_600)]);
 			let audio = send(adpcm_packet()).await;
 			assert_eq!(audio, [(false, 16 + hole + shift * 8 / 90)]);
@@ -2050,11 +2055,8 @@ mod tests {
 	async fn replays_do_not_overtake_the_backlog_of_the_gap_before() {
 		let (mut args, mut rx) = translator();
 		args.gap_threshold = Duration::from_secs(3);
-		let (_, timing) = PacerTiming::for_stream_latency(Duration::from_millis(1_500)).unwrap();
-		let (queue, waiting) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
-		args.video_pace_tx = Some(queue);
-		let (tx, cancel) = (args.tx.clone(), args.cancel.clone());
-		tokio::spawn(video_pacer_task(waiting, tx, cancel, timing));
+		let latency = Duration::from_millis(1_500);
+		args.video_pace_tx = spawn_pacers(&args.tx, &args.cancel, latency).1;
 		let (camera, packets) = mpsc::unbounded_channel();
 		tokio::spawn(async move {
 			drive_translator_loop(args, &mut PacketChannel(packets)).await;
@@ -2065,7 +2067,8 @@ mod tests {
 		for i in 1..=9 {
 			camera.send(h264_iframe(i * 500_000)).unwrap();
 		}
-		tokio::time::sleep(Duration::from_millis(4_500)).await;
+		// The backlog leaves until 9.7 s after the start, the gap after it began at 4.5 s.
+		tokio::time::sleep(Duration::from_millis(6_500)).await;
 
 		let sent = std::iter::from_fn(|| rx.try_recv().ok()).map(|frame| match frame {
 			Frame::Video { pts_90khz, .. } => pts_90khz,
@@ -2382,7 +2385,7 @@ mod tests {
 
 		match rx.try_recv().expect("audio frame broadcast") {
 			Frame::Audio {
-				payload: AudioPayload::Aac { au_data },
+				payload: AudioPayload::Aac { au_data, .. },
 				..
 			} => assert_eq!(au_data.len(), 9),
 			other => panic!("expected AAC audio frame, got {other:?}"),
@@ -2779,6 +2782,14 @@ mod tests {
 		})
 	}
 
+	fn h264_pframe(microseconds: u32) -> BcMedia {
+		BcMedia::Pframe(BcMediaPframe {
+			video_type: VideoType::H264,
+			microseconds,
+			data: vec![0x00, 0x00, 0x01, 0x41, 0xaa],
+		})
+	}
+
 	/// AAC-LC, 16 kHz, mono, 9 bytes of body.
 	fn aac_packet() -> BcMedia {
 		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
@@ -2953,56 +2964,73 @@ mod tests {
 		assert!(logs.contains("link lost"), "{logs}");
 	}
 
-	fn dummy_video_frame() -> Frame {
+	fn video_frame(pts_90khz: u32) -> Frame {
 		Frame::Video {
-			codec: bairelay_rtsp::codec::VideoCodec::H264,
-			nals: vec![],
-			pts_90khz: 0,
+			codec: VideoCodec::H264,
+			nals: vec![Bytes::from_static(&[0x41, 0xaa])],
+			pts_90khz,
 			keyframe: false,
 		}
 	}
 
-	fn paced_audio() -> PacedFrame {
-		PacedFrame {
-			frame: dummy_audio_frame(),
-			duration: Duration::from_millis(64),
-			_budget: None,
-		}
-	}
-
-	fn dummy_audio_frame() -> Frame {
+	fn audio_frame(pts: u32) -> Frame {
 		Frame::Audio {
 			payload: bairelay_rtsp::provider::AudioPayload::G711Ulaw {
 				samples: bytes::Bytes::new(),
 			},
-			pts: 0,
+			pts,
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn after_a_dropped_frame_only_a_keyframe_goes_on() {
+		let (mut args, _rx) = translator();
+		let (queue, mut waiting) = VideoPaceQueue::new(1);
+		args.video_pace_tx = Some(queue);
+		let (camera, packets) = mpsc::unbounded_channel();
+		tokio::spawn(async move {
+			drive_translator_loop(args, &mut PacketChannel(packets)).await;
+		});
+		for (packets, queued) in [
+			// The second one finds the queue full.
+			([h264_iframe(0), h264_pframe(40_000)], Some(0)),
+			([h264_pframe(80_000), h264_pframe(120_000)], None),
+			([h264_pframe(160_000), h264_iframe(200_000)], Some(18_000)),
+			// Here it is the keyframe.
+			([h264_pframe(240_000), h264_iframe(280_000)], Some(21_600)),
+			([h264_pframe(320_000), h264_pframe(360_000)], None),
+		] {
+			for packet in packets {
+				camera.send(packet).unwrap();
+			}
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			let pts = waiting
+				.try_recv()
+				.ok()
+				.map(|item| frame_clock(&item.frame).0);
+			assert_eq!(pts, queued);
 		}
 	}
 
 	#[test]
 	fn a_paced_frame_reaches_the_broadcast_only_without_a_pacer() {
 		let (audio_full, _audio_rx) = mpsc::channel(1);
-		audio_full
-			.try_send(PacedFrame {
-				frame: dummy_audio_frame(),
-				duration: Duration::ZERO,
-				_budget: None,
-			})
-			.unwrap();
 		let (video_full, _video_rx) = VideoPaceQueue::new(1);
 		let (tx, _) = broadcast::channel(1);
-		dispatch_paced_video(Some(&video_full), &tx, dummy_video_frame(), Duration::ZERO);
+		dispatch_paced_audio(Some(&audio_full), &tx, audio_frame(0));
+		dispatch_paced_video(Some(&video_full), &tx, video_frame(0));
 		let (audio_closed, _) = mpsc::channel(1);
 		let (video_closed, _) = VideoPaceQueue::new(1);
+		let (audio_none, video_none) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
 		for (queue, audio, video, sent) in [
 			("full", Some(&audio_full), Some(&video_full), false),
 			("closed", Some(&audio_closed), Some(&video_closed), false),
-			("none", None, None, true),
+			("none", audio_none.as_ref(), video_none.as_ref(), true),
 		] {
 			let (tx, mut rx) = broadcast::channel(1);
-			dispatch_paced_audio(audio, &tx, dummy_audio_frame(), Duration::ZERO);
+			dispatch_paced_audio(audio, &tx, audio_frame(0));
 			assert_eq!(rx.try_recv().is_ok(), sent, "audio, queue {queue}");
-			dispatch_paced_video(video, &tx, dummy_video_frame(), Duration::ZERO);
+			dispatch_paced_video(video, &tx, video_frame(0));
 			assert_eq!(rx.try_recv().is_ok(), sent, "video, queue {queue}");
 		}
 	}
@@ -3019,11 +3047,11 @@ mod tests {
 				keyframe: false,
 			};
 			for _ in 0..3 {
-				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone(), Duration::ZERO);
+				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone());
 			}
 			assert_eq!(rx.len(), 2, "the third frame of {bytes_per_frame} bytes");
 			drop(rx.recv().await);
-			dispatch_paced_video(Some(&queue), &broadcast_tx, frame, Duration::ZERO);
+			dispatch_paced_video(Some(&queue), &broadcast_tx, frame);
 			assert_eq!(rx.len(), 2, "a frame that left the queue frees its share");
 		}
 	}

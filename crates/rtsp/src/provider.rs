@@ -34,6 +34,7 @@ pub enum AudioPayload {
 	Aac {
 		/// Without the ADTS header.
 		au_data: Bytes,
+		sample_rate: u32,
 	},
 	/// 8 kHz mono.
 	G711Ulaw { samples: Bytes },

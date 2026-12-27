@@ -40,7 +40,7 @@ fn dispatch_audio(payload: &AudioPayload, pts: u32, counters: &mut RtpCounters) 
 	use crate::rtp::build_packet;
 
 	match payload {
-		AudioPayload::Aac { au_data } => {
+		AudioPayload::Aac { au_data, .. } => {
 			let body = build_au_hbr_payload(au_data);
 			let seq = counters.next_seq();
 			vec![build_packet(
@@ -117,6 +117,7 @@ mod tests {
 		let frame = Frame::Audio {
 			payload: AudioPayload::Aac {
 				au_data: Bytes::from_static(&[0xAA; 50]),
+				sample_rate: 16_000,
 			},
 			pts: 48_000,
 		};
