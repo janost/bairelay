@@ -1583,9 +1583,9 @@ impl ReconnectBackoff {
 /// A session that lasted this long restarts the connect ladder.
 pub(crate) const STABLE_SESSION_UPTIME: Duration = Duration::from_secs(60);
 
-/// After a 400, with pauses of 2, 4, 8 and 16 s. A camera that is not ready after these 30 s may
-/// never be, and each later try can wake it.
-const NOT_READY_TRIES: u32 = 4;
+/// After a 400, with pauses of 2 to 10 s: an Argus is ready 6 to 20 s after it woke. Four of them fit
+/// into the 30 s of a use. The fifth outlasts it: the camera is parked, and no long pause follows.
+const NOT_READY_TRIES: u32 = 5;
 
 /// Tries that reach the camera without a login. A camera that starts slowly after a power cut needs
 /// more than one.
@@ -1670,7 +1670,7 @@ impl ReconnectPolicy {
 		});
 		if not_ready && self.not_ready < NOT_READY_TRIES {
 			self.not_ready += 1;
-			return Duration::from_secs(1 << self.not_ready);
+			return Duration::from_secs(2 * u64::from(self.not_ready));
 		}
 		let refused = not_ready || is_login_failure(err);
 		if found {
@@ -1914,7 +1914,7 @@ mod tests {
 					0..6 => CoreError::CameraNotFound("no answer in time".into()).into(),
 					_ => refused_login(Some(400)),
 				},
-				&[2, 4, 8, 16, 32, 60, 2, 4, 8, 16],
+				&[2, 4, 8, 16, 32, 60, 2, 4, 6, 8],
 			),
 			(
 				"mains connected, wrong password",
@@ -1929,7 +1929,7 @@ mod tests {
 			(
 				"power unknown, never ready",
 				|_| refused_login(Some(400)),
-				&[2, 4, 8, 16, 300, 600, 1200, 1800],
+				&[2, 4, 6, 8, 10, 300, 600, 1200, 1800],
 			),
 			(
 				"power unknown, never ready, not found at each second try",
@@ -1937,7 +1937,7 @@ mod tests {
 					0 => refused_login(Some(400)),
 					_ => CoreError::DroppedConnection.into(),
 				},
-				&[2, 2, 4, 4, 8, 8, 16, 16, 300, 32, 600, 60],
+				&[2, 2, 4, 4, 6, 8, 8, 16, 10, 32, 300, 60, 600],
 			),
 		];
 		for (row, error, want) in rows {
@@ -2153,6 +2153,7 @@ mod tests {
 			then_asleep: bool,
 			/// While somebody needs it for 30 s.
 			later_tries: usize,
+			next_use: Duration,
 		}
 		let base = Row {
 			name: "battery, wrong password",
@@ -2162,6 +2163,7 @@ mod tests {
 			tries: &[0],
 			then_asleep: true,
 			later_tries: 1,
+			next_use: HOUR,
 		};
 		let rows = [
 			Row {
@@ -2174,8 +2176,9 @@ mod tests {
 			Row {
 				name: "battery waking, never ready",
 				failure: NOT_READY,
-				tries: &[0, 2, 6, 14, 30],
-				later_tries: 4,
+				tries: &[0, 2, 6, 12, 20, 30],
+				later_tries: 5,
+				next_use: Duration::from_secs(60),
 				..base
 			},
 			Row {
@@ -2259,7 +2262,7 @@ mod tests {
 					need_camera(who, &handle, &mqtt);
 					tokio::time::sleep(Duration::from_secs(1)).await;
 					assert_eq!(tries.lock_recover().len(), before + 1, "{name}: {who}");
-					tokio::time::sleep(HOUR).await;
+					tokio::time::sleep(row.next_use).await;
 					let later = tries.lock_recover().len() - before;
 					assert_eq!(later, row.later_tries, "{name}: {who}");
 				}
@@ -2318,7 +2321,7 @@ mod tests {
 				0,
 				NOT_READY,
 				&[(150_000, "doorbell press"), (160_000, "doorbell press")],
-				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
+				&[0, 2, 6, 12, 20, 30, 150, 152, 156, 162, 170, 180],
 			),
 			(
 				"battery waking, never ready, wakeup command",
@@ -2326,7 +2329,7 @@ mod tests {
 				0,
 				NOT_READY,
 				&[(150_000, "wakeup command")],
-				&[0, 2, 6, 14, 30, 150, 152, 156, 164, 180],
+				&[0, 2, 6, 12, 20, 30, 150, 152, 156, 162, 170, 180],
 			),
 			(
 				"mains with a dropped link, two pushes within a second",
@@ -2393,8 +2396,8 @@ mod tests {
 				Some(Battery),
 				3,
 				NOT_READY,
-				&[(43_000, "doorbell press")],
-				&[0, 5, 12, 23, 42, 45, 50, 57, 68],
+				&[(46_000, "doorbell press")],
+				&[0, 5, 12, 21, 32, 45, 48, 53, 60, 69],
 			),
 			(
 				"mains with a dropped link, a push in each of three tries",
