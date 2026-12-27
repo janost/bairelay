@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
+use rtsp_types::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -170,13 +171,7 @@ async fn process_buffered(
 			}
 			Err(e) => {
 				tracing::warn!(error = %e, "malformed RTSP request, closing");
-				let resp = crate::rtsp::message::build_response(
-					rtsp_types::StatusCode::BadRequest,
-					0,
-					&[],
-					None,
-				);
-				let _ = write_response(state, &resp).await;
+				let _ = respond(state, 0, StatusCode::BadRequest, &[], None).await;
 				return false;
 			}
 		}
@@ -262,23 +257,23 @@ pub(crate) async fn dispatch_request(
 	state: &Arc<ConnectionState>,
 	req_bytes: &[u8],
 ) -> io::Result<()> {
-	use crate::rtsp::message::{MessageError, RtspMethod, build_response, parse_request};
+	use crate::rtsp::message::{MessageError, RtspMethod, parse_request};
 
 	let parsed = match parse_request(req_bytes) {
 		Ok(p) => p,
 		Err(MessageError::UnsupportedMethod { method, cseq }) => {
 			tracing::debug!(method, "unsupported RTSP method");
-			let resp = build_response(
-				rtsp_types::StatusCode::NotImplemented,
+			return respond(
+				state,
 				cseq,
+				StatusCode::NotImplemented,
 				&[("Public", PUBLIC_METHODS.to_string())],
 				None,
-			);
-			return write_response(state, &resp).await;
+			)
+			.await;
 		}
 		Err(e) => {
-			let resp = build_response(rtsp_types::StatusCode::BadRequest, 0, &[], None);
-			write_response(state, &resp).await?;
+			respond(state, 0, StatusCode::BadRequest, &[], None).await?;
 			return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
 		}
 	};
@@ -287,8 +282,7 @@ pub(crate) async fn dispatch_request(
 	// confused or hostile client.
 	if !scheme_matches_transport(&parsed.uri, state.is_tls) {
 		tracing::warn!(uri = %parsed.uri, is_tls = state.is_tls, "scheme/transport mismatch");
-		let resp = build_response(rtsp_types::StatusCode::BadRequest, parsed.cseq, &[], None);
-		return write_response(state, &resp).await;
+		return respond(state, parsed.cseq, StatusCode::BadRequest, &[], None).await;
 	}
 
 	if let Some(sid) = parsed.session.as_deref() {
@@ -308,21 +302,29 @@ pub(crate) async fn dispatch_request(
 	}
 }
 
-async fn write_response(state: &Arc<ConnectionState>, resp: &[u8]) -> io::Result<()> {
-	crate::server::transport::write_all_bounded(&state.writer, resp).await
+async fn respond(
+	state: &ConnectionState,
+	cseq: u32,
+	status: StatusCode,
+	headers: &[(&str, String)],
+	body: Option<&[u8]>,
+) -> io::Result<()> {
+	let resp = crate::rtsp::message::build_response(status, cseq, headers, body);
+	crate::server::transport::write_all_bounded(&state.writer, &resp).await
 }
 
 const PUBLIC_METHODS: &str =
 	"OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER, PAUSE";
 
 async fn handle_options(state: &Arc<ConnectionState>, cseq: u32) -> io::Result<()> {
-	let resp = crate::rtsp::message::build_response(
-		rtsp_types::StatusCode::Ok,
+	respond(
+		state,
 		cseq,
+		StatusCode::Ok,
 		&[("Public", PUBLIC_METHODS.to_string())],
 		None,
-	);
-	write_response(state, &resp).await
+	)
+	.await
 }
 
 /// An empty body is a keepalive. We have no settable parameters, so any other body gets 451.
@@ -332,13 +334,7 @@ async fn handle_setparameter(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	if parsed.has_body {
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::ParameterNotUnderstood,
-			cseq,
-			&[],
-			None,
-		);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::ParameterNotUnderstood, &[], None).await;
 	}
 	handle_getparameter(state, cseq, parsed).await
 }
@@ -353,8 +349,7 @@ async fn handle_getparameter(
 	if let Some(sid) = &parsed.session {
 		extra.push(("Session", format!("{sid};timeout=30")));
 	}
-	let resp = crate::rtsp::message::build_response(rtsp_types::StatusCode::Ok, cseq, &extra, None);
-	write_response(state, &resp).await
+	respond(state, cseq, StatusCode::Ok, &extra, None).await
 }
 
 async fn handle_pause(
@@ -367,8 +362,7 @@ async fn handle_pause(
 	if let Some(sid) = &parsed.session {
 		extra.push(("Session", sid.clone()));
 	}
-	let resp = crate::rtsp::message::build_response(rtsp_types::StatusCode::Ok, cseq, &extra, None);
-	write_response(state, &resp).await
+	respond(state, cseq, StatusCode::Ok, &extra, None).await
 }
 
 async fn handle_describe(
@@ -377,9 +371,7 @@ async fn handle_describe(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(resolved) = crate::url::resolve(crate::url::uri_path(&parsed.uri)) else {
-		let resp =
-			crate::rtsp::message::build_response(rtsp_types::StatusCode::NotFound, cseq, &[], None);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
 	let authenticated_user: Option<String> = if state.users.is_empty() {
@@ -388,22 +380,10 @@ async fn handle_describe(
 		match authenticate(state, parsed, "DESCRIBE").await {
 			AuthOutcome::Ok(user) => Some(user),
 			AuthOutcome::Challenge(headers) => {
-				let resp = crate::rtsp::message::build_response(
-					rtsp_types::StatusCode::Unauthorized,
-					cseq,
-					&headers,
-					None,
-				);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 			}
 			AuthOutcome::Forbidden => {
-				let resp = crate::rtsp::message::build_response(
-					rtsp_types::StatusCode::Forbidden,
-					cseq,
-					&[],
-					None,
-				);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
 			}
 		}
 	};
@@ -419,23 +399,11 @@ async fn handle_describe(
 	{
 		Ok(s) => s,
 		Err(crate::provider::StreamError::UnknownCamera) => {
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::NotFound,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 		}
 		Err(e) => {
 			tracing::warn!(error = %e, "provider error during DESCRIBE");
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::ServiceUnavailable,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
 		}
 	};
 
@@ -447,9 +415,10 @@ async fn handle_describe(
 	// Release the wake lock before the write.
 	drop(sub);
 
-	let resp = crate::rtsp::message::build_response(
-		rtsp_types::StatusCode::Ok,
+	respond(
+		state,
 		cseq,
+		StatusCode::Ok,
 		&[
 			("Content-Type", "application/sdp".to_string()),
 			(
@@ -463,8 +432,8 @@ async fn handle_describe(
 			),
 		],
 		Some(sdp.as_bytes()),
-	);
-	write_response(state, &resp).await
+	)
+	.await
 }
 
 fn advertised_server_ip(state: &Arc<ConnectionState>) -> std::net::IpAddr {
@@ -563,9 +532,7 @@ async fn handle_setup(
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
-		let resp =
-			crate::rtsp::message::build_response(rtsp_types::StatusCode::NotFound, cseq, &[], None);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
 	let authenticated_user: Option<String> = if state.users.is_empty() {
@@ -574,45 +541,21 @@ async fn handle_setup(
 		match authenticate(state, parsed, "SETUP").await {
 			AuthOutcome::Ok(user) => Some(user),
 			AuthOutcome::Challenge(headers) => {
-				let resp = crate::rtsp::message::build_response(
-					rtsp_types::StatusCode::Unauthorized,
-					cseq,
-					&headers,
-					None,
-				);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 			}
 			AuthOutcome::Forbidden => {
-				let resp = crate::rtsp::message::build_response(
-					rtsp_types::StatusCode::Forbidden,
-					cseq,
-					&[],
-					None,
-				);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
 			}
 		}
 	};
 
 	let Some(transport_header) = parsed.transport.as_deref() else {
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::BadRequest,
-			cseq,
-			&[],
-			None,
-		);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
 	let transport_spec = match transport_mod::parse(transport_header) {
 		Ok(t) => t,
 		Err(_) => {
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::UnsupportedTransport,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
 		}
 	};
 
@@ -622,15 +565,12 @@ async fn handle_setup(
 		None => None,
 		Some(sid) => {
 			let status = match state.sessions.path(sid) {
-				None => Some(rtsp_types::StatusCode::SessionNotFound),
-				Some(path) if path != resolved => {
-					Some(rtsp_types::StatusCode::AggregateOperationNotAllowed)
-				}
+				None => Some(StatusCode::SessionNotFound),
+				Some(path) if path != resolved => Some(StatusCode::AggregateOperationNotAllowed),
 				Some(_) => None,
 			};
 			if let Some(status) = status {
-				let resp = crate::rtsp::message::build_response(status, cseq, &[], None);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, status, &[], None).await;
 			}
 			Some(sid.to_string())
 		}
@@ -643,8 +583,7 @@ async fn handle_setup(
 		match build_transport(state, transport_spec, track_ssrc).await {
 			Ok(v) => v,
 			Err(status) => {
-				let resp = crate::rtsp::message::build_response(status, cseq, &[], None);
-				return write_response(state, &resp).await;
+				return respond(state, cseq, status, &[], None).await;
 			}
 		};
 
@@ -665,16 +604,17 @@ async fn handle_setup(
 			control_uri: parsed.uri.clone(),
 		};
 		state.sessions.append_track(&session_id, track);
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::Ok,
+		return respond(
+			state,
 			cseq,
+			StatusCode::Ok,
 			&[
 				("Transport", transport_response),
 				("Session", format!("{session_id};timeout=30")),
 			],
 			None,
-		);
-		return write_response(state, &resp).await;
+		)
+		.await;
 	}
 
 	let session_id = random_hex_id();
@@ -688,32 +628,14 @@ async fn handle_setup(
 	{
 		Ok(s) => s,
 		Err(crate::provider::StreamError::UnknownCamera) => {
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::NotFound,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 		}
 		Err(crate::provider::StreamError::AccessDenied) => {
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::Forbidden,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::Forbidden, &[], None).await;
 		}
 		Err(e) => {
 			tracing::warn!(error = %e, "provider error during SETUP");
-			let resp = crate::rtsp::message::build_response(
-				rtsp_types::StatusCode::ServiceUnavailable,
-				cseq,
-				&[],
-				None,
-			);
-			return write_response(state, &resp).await;
+			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
 		}
 	};
 
@@ -746,23 +668,24 @@ async fn handle_setup(
 		state.closing.clone(),
 	));
 
-	let resp = crate::rtsp::message::build_response(
-		rtsp_types::StatusCode::Ok,
+	respond(
+		state,
 		cseq,
+		StatusCode::Ok,
 		&[
 			("Transport", transport_response),
 			("Session", format!("{session_id};timeout=30")),
 		],
 		None,
-	);
-	write_response(state, &resp).await
+	)
+	.await
 }
 
 async fn build_transport(
 	state: &Arc<ConnectionState>,
 	transport_spec: crate::rtsp::transport::TransportSpec,
 	track_ssrc: u32,
-) -> Result<(Arc<dyn crate::server::transport::Transport>, String), rtsp_types::StatusCode> {
+) -> Result<(Arc<dyn crate::server::transport::Transport>, String), StatusCode> {
 	use crate::rtsp::transport as transport_mod;
 	match transport_spec {
 		transport_mod::TransportSpec::TcpInterleaved {
@@ -778,7 +701,7 @@ async fn build_transport(
 		}
 		// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
 		transport_mod::TransportSpec::UdpUnicast { .. } if state.is_tls => {
-			Err(rtsp_types::StatusCode::UnsupportedTransport)
+			Err(StatusCode::UnsupportedTransport)
 		}
 		transport_mod::TransportSpec::UdpUnicast {
 			client_rtp_port,
@@ -797,7 +720,7 @@ async fn build_transport(
 				client_rtp_addr,
 			)
 			.await
-			.map_err(|_| rtsp_types::StatusCode::InternalServerError)?;
+			.map_err(|_| StatusCode::InternalServerError)?;
 			let response = transport_mod::build_udp_response(
 				client_rtp_port,
 				client_rtcp_port,
@@ -816,13 +739,7 @@ async fn handle_play(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(sid) = &parsed.session else {
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::BadRequest,
-			cseq,
-			&[],
-			None,
-		);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
 	let Some((play, last_frame, tracks)) = state.sessions.with_entry(sid, |e| {
 		(
@@ -831,13 +748,7 @@ async fn handle_play(
 			Arc::clone(&e.tracks),
 		)
 	}) else {
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::SessionNotFound,
-			cseq,
-			&[],
-			None,
-		);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::SessionNotFound, &[], None).await;
 	};
 
 	let mut headers: Vec<(&'static str, String)> =
@@ -853,9 +764,7 @@ async fn handle_play(
 		headers.push(("RTP-Info", rtp_info(&tracks, replay.as_ref())));
 		replay
 	};
-	let resp =
-		crate::rtsp::message::build_response(rtsp_types::StatusCode::Ok, cseq, &headers, None);
-	write_response(state, &resp).await?;
+	respond(state, cseq, StatusCode::Ok, &headers, None).await?;
 	// Only after the reply (RFC 2326 §10.5): ffmpeg drops `$` packets while it waits for it, and
 	// the replayed IDR would be lost.
 	play.open(replay);
@@ -910,22 +819,15 @@ async fn handle_teardown(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(sid) = &parsed.session else {
-		let resp = crate::rtsp::message::build_response(
-			rtsp_types::StatusCode::BadRequest,
-			cseq,
-			&[],
-			None,
-		);
-		return write_response(state, &resp).await;
+		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
 	let removed = state.sessions.remove(sid);
 	let (status, extra) = if removed.is_some() {
-		(rtsp_types::StatusCode::Ok, vec![("Session", sid.clone())])
+		(StatusCode::Ok, vec![("Session", sid.clone())])
 	} else {
-		(rtsp_types::StatusCode::SessionNotFound, vec![])
+		(StatusCode::SessionNotFound, vec![])
 	};
-	let resp = crate::rtsp::message::build_response(status, cseq, &extra, None);
-	write_response(state, &resp).await
+	respond(state, cseq, status, &extra, None).await
 }
 
 #[cfg(test)]
