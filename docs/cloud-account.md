@@ -30,21 +30,7 @@ username  = "admin"
 discovery = "cloud"
 ```
 
-Several cameras on the same account share the single top-level credential pair — add one `[[cameras]]` block per camera, each with `discovery = "cloud"` and its own `uid`:
-
-```toml
-[[cameras]]
-name      = "Backyard"
-uid       = "9527000XXXXXXXXX"
-username  = "admin"
-discovery = "cloud"
-
-[[cameras]]
-name      = "Driveway"
-uid       = "9527000YYYYYYYYY"
-username  = "admin"
-discovery = "cloud"
-```
+Several cameras on the same account share the one credential pair: add one `[[cameras]]` block per camera, each with `discovery = "cloud"` and its own `uid`.
 
 `check-config` rejects a `cloud` camera that is missing `cloud_account`, `cloud_password`, or `uid`.
 
@@ -54,7 +40,7 @@ Reolink applies **login verification (MFA)** to cloud logins from new devices. T
 
 > `8208 — the extra identification is required`
 
-The `cloud-authorise` command has been implemented to solve this. It is a **one-time, interactive, per-host bootstrap**: run it once on the machine (and from the network) bairelay connects from, complete a single verification challenge interactively, and bairelay stores the resulting long-lived credential so every later cloud connect from that host should succeed headlessly.
+`cloud-authorise` clears it. It is a **one-time, interactive, per-host bootstrap**: run it once on the machine (and from the network) bairelay connects from, complete a single verification challenge interactively, and bairelay stores the resulting long-lived credential so that later cloud connects from that host need no code.
 
 ### Running it
 
@@ -95,4 +81,4 @@ The credential authorises **the host/network it was minted from**. Move bairelay
 - **The video can run through Reolink's servers.** bairelay finds the camera as with `discovery = "relay"` (see [Discovery modes](../README.md#discovery-modes)): it tries Reolink's relay shortly after the direct ways and uses whichever answers first. The `Connected` log line shows the way: `path=udp-relay` runs through Reolink's servers, every other one is direct. On a host that can't *broadcast* to the camera (e.g. a server on another subnet or VPN), set the camera's `address` so bairelay can ask it directly.
 - **The camera is not verified.** bairelay does not check that the device that answers is the camera. Anyone on the camera's network can pose as it and get a short-lived access token for it, so use cloud cameras only on a network you trust.
 - **Credentials in plaintext.** `cloud_account` / `cloud_password` sit in `config.toml` in plaintext, like other Reolink credentials — keep the file readable only by the service user.
-- **Subject to change at Reolink's discretion.** The login depends on Reolink's cloud API shape, the sigV3 handshake, and the cloud-signed certificate chain. A firmware or server-side change can break it with no warning and no workaround short of a code update. It's best to treat cloud login as best-effort, not load-bearing.
+- **Subject to change at Reolink's discretion.** The login depends on Reolink's cloud API shape, the sigV3 handshake, and the cloud-signed certificate chain. A firmware or server-side change can break it with no warning and no workaround short of a code update.

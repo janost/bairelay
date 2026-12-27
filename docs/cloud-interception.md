@@ -294,7 +294,7 @@ The register does not answer `C2R_CFM`. In `crates/core/src/bc_protocol/connecti
 
 ### I.6.1 Use the UDP source address, not `<dev>`
 
-`D2R_HB` and `D2R_C_R` both carry an inner `<dev><ip>...</ip><port>...</port></dev>` block that the camera populates with its own self-observed LAN address. Do not use this as the destination for replies. NAT'd cameras report a private LAN IP that is not routable from the server's perspective; non-NAT'd cameras have been observed to populate `<dev>` after a stale DHCP cycle. Always reply to the `recv_from` source address (what the kernel observed on the wire). `crates/wake-server/src/register.rs::handle_heartbeat` does this with an explicit comment.
+`D2R_HB` and `D2R_C_R` both carry an inner `<dev><ip>...</ip><port>...</port></dev>` block that the camera populates with its own self-observed LAN address. Do not use this as the destination for replies. NAT'd cameras report a private LAN IP that is not routable from the server's perspective; non-NAT'd cameras have been observed to populate `<dev>` after a stale DHCP cycle. Always reply to the `recv_from` source address (what the kernel observed on the wire). `crates/wake-server/src/register.rs::handle_heartbeat` does this.
 
 ### I.6.2 Long-form vs short-form UIDs
 
@@ -324,23 +324,15 @@ The same host can disturb the sign-in: its `D2M_Q` between the camera's `D2M_Q` 
 
 ## I.7 Operator deployment
 
-To make a real Argus battery camera register with the local wake server, the operator must arrange for the camera's DNS lookup of `p2p.reolink.com` (and `p2p1` … `p2p11.reolink.com`) to resolve to the bairelay box's LAN IP. The mechanism is operator-specific; the requirement is just "camera resolves p2p*.reolink.com to the bairelay box".
-
-Common implementations:
-
-- **Pi-hole / AdGuard Home / unbound**: per-domain override redirect to the bairelay box IP.
-- **dnsmasq on a router**: `address=/p2p.reolink.com/192.168.x.y` per FQDN.
-- **/etc/hosts on the bairelay box**: does **not** work for cameras. The bairelay box's `/etc/hosts` only affects DNS lookups originating from that box. Cameras query whatever DNS server they got from DHCP.
-
-Bairelay's own outgoing discovery (when `discovery = "relay"` in config) goes through the same DNS path — `p2p*.reolink.com:9999` — so once the redirect is in place, both directions land on the local wake server transparently. No bairelay-side DNS configuration knob is required.
+The camera's DNS lookup of `p2p.reolink.com` and `p2p1` … `p2p11.reolink.com` must give the LAN IP of the bairelay box; the [README](../README.md#wake-server-udp) has the steps. In dnsmasq that is one line per name, `address=/p2p.reolink.com/192.168.x.y`. Bairelay's own discovery asks the same names, in every `discovery` mode but `local`, so once the redirect is in place both directions land on the local wake server.
 
 ### I.7.1 Camera firmware caches DNS aggressively
 
-After changing the DNS redirect, cameras may take a long time (>5 minutes observed; firmware caches in-process beyond the DNS TTL) to pick up the new resolution. The fastest way to flush is `bairelay reboot <camera>`, which forces the camera through its full boot cycle including a fresh DNS lookup. Power-cycling the camera works equally well but takes ~30 s longer. Letting it expire naturally is unreliable.
+After a change of the redirect, a camera was seen to use the old address for more than 5 minutes, beyond the TTL. `bairelay reboot <camera>` sends it through its boot cycle with a fresh lookup. Power-cycling works as well, but takes ~30 s longer.
 
 ### I.7.2 Live-verify recipe
 
-`docs/testing.md` § "Local wake server live-verify" captures the full operator-side recipe. Short version: enable `[wake_server]` in config, redirect DNS at the LAN resolver, reboot one camera, watch for `D2M_Q src=<camera> uid=...` in bairelay's log, then trigger an MQTT wake and watch for `R2D_C ->` ten times.
+See `docs/testing.md` § "Local wake server live-verify".
 
 ## I.8 Implementation pointers
 
@@ -357,7 +349,6 @@ After changing the DNS redirect, cameras may take a long time (>5 minutes observ
 | In-process integration tests           | `crates/wake-server/tests/udp_loopback.rs`                         |
 | Operator-facing config schema          | `crates/wake-server/src/config.rs`, `sample_config.toml`           |
 | Orchestrator integration               | `src/main.rs` (the spawn block right before `orchestrator.run()`)  |
-| Live-verify recipe                     | `docs/testing.md` § "Local wake server live-verify"                                       |
 
 ## I.9 Open questions
 
@@ -473,21 +464,17 @@ The implementation drops the socket the instant `accept()` returns. There's no T
     sleep-mode heartbeats.
 ```
 
-The fallback `motion=off` in step 9 can race with step 8's live `motion=off` in either order; HA dedups. If motion is *still* ongoing when the fallback fires (rare on Argus — most events are sub-30 s bursts), HA sees a brief `off` flicker before the in-session listener's next Stop. Acceptable trade-off — an occasional flicker beats an indefinitely stuck `on`.
+The fallback `motion=off` in step 9 can race with step 8's live `motion=off` in either order; HA dedups. If motion is *still* ongoing when the fallback fires (rare on Argus — most events are sub-30 s bursts), HA sees `off` until the camera's next alarm message in the session, which publishes `on` again. That is better than an `on` that never ends.
 
 ## II.5 Operator deployment
 
-To make the listener fire on real motion, three things must be in place:
+The [README](../README.md#push-listener-tcp443) has the DNS redirect of `pushx.reolink.com`, the config and the permission for port 443. Verify the redirect with `dig +short pushx.reolink.com` from another LAN host.
 
-1. **DNS hijack of `pushx.reolink.com`.** Same mechanism as Part I (§I.7) — operator's LAN resolver overrides the hostname to the bairelay box's IP. Pi-hole / AdGuard / unbound / dnsmasq all support this. Verify with `dig +short pushx.reolink.com` from another LAN host.
-2. **A way to match the source IP to a camera.** Either the wake server with its DNS hijack of `p2p*.reolink.com` (Part I), which learns the IP from `D2R_HB` heartbeats, or an `address` on the camera: an IP, or a hostname once a session has connected to it. A push that matches neither does nothing and is logged only at debug (`RUST_LOG=bairelay=debug`), as "push from unknown IP; no registry or address match".
-3. **`[push_listener] enable = true`** in `config.toml`. Defaults are sensible for the common case (the top-level `bind`, port 443, 30 s wake-hold). Override `push_listener_port` only when the bairelay host already runs another HTTPS service. Override `push_listener_addr` only on multi-homed hosts. See `sample_config.toml`.
-
-Bind-permission caveat: port 443 needs root on Linux/macOS (or `CAP_NET_BIND_SERVICE` on Linux). Operators running bairelay as a non-root systemd unit either grant the capability via `AmbientCapabilities=CAP_NET_BIND_SERVICE` or override the port to something un-privileged plus a redirecting iptables / pf rule.
+A push that matches no camera does nothing. It is logged only at debug, as "push from unknown IP; no registry or address match".
 
 ### II.5.1 Live-verify recipe
 
-Same shape as Part I's recipe (`docs/testing.md` § "Local wake server live-verify"). Short version: enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + grace-period disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
+Enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + grace-period disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
 
 ## II.6 Implementation pointers
 
