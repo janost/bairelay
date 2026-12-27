@@ -40,7 +40,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 
 | Operation         | Deadline |
 |-------------------|----------|
-| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s) |
+| Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`) |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
 | Pollers           | 10 s     |
 | Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, `listen_on_motion`, PIR read, LED read), abandoned on session cancel |
@@ -535,7 +535,7 @@ Per-file targets:
 Files at < 85 % with a documented reason:
 
 - `src/main.rs` — `#[tokio::main]` body, signal handlers, real socket binds. Fundamentally untestable at unit level.
-- `src/oneshot/runner.rs` — `BcCamera::new` and `login_with_maxenc` require a real socket. The session after them, with the stop and the logout, is tested.
+- `src/oneshot/runner.rs` — `bc_opts::connect` requires a real socket. The session after it, with the stop and the logout, is tested.
 - `src/cli.rs` — `clap` derive macro output.
 - `crates/core/src/bc_protocol/connection/{discovery,udpsource}.rs` — UDP socket internals; the search through `CameraDiscoverer` is covered, the UDP exchange of each way partly.
 

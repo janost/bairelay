@@ -1,13 +1,19 @@
 use crate::config::{self, CameraConfig, Power};
+use anyhow::Context;
+use bairelay_neolink_core::bc::xml::DeviceInfo;
 use bairelay_neolink_core::bc_protocol::Error as CoreError;
 use bairelay_neolink_core::bc_protocol::{
-	BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, MaxEncryption,
+	BcCamera, BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, MaxEncryption,
 };
 use bairelay_neolink_core::cloud::CloudLogin;
 use std::net::IpAddr;
 use std::time::Duration;
+use tokio::time::timeout;
 
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Above the ~80 s that discovery needs for its 5 retries with backoff: it only ends a real hang.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressHost {
@@ -192,7 +198,21 @@ pub async fn build_bc_opts_resolved(
 	Ok(opts)
 }
 
-pub fn max_encryption(cfg: &CameraConfig) -> MaxEncryption {
+pub async fn connect(opts: &BcCameraOpt) -> anyhow::Result<BcCamera> {
+	timeout(CONNECT_TIMEOUT, BcCamera::new(opts))
+		.await
+		.context("connect timed out")?
+		.context("connect failed")
+}
+
+pub async fn login(camera: &BcCamera, cfg: &CameraConfig) -> anyhow::Result<DeviceInfo> {
+	timeout(LOGIN_TIMEOUT, camera.login_with_maxenc(max_encryption(cfg)))
+		.await
+		.context("login timed out")?
+		.context("login failed")
+}
+
+fn max_encryption(cfg: &CameraConfig) -> MaxEncryption {
 	match cfg.max_encryption {
 		config::MaxEncryption::None => MaxEncryption::None,
 		config::MaxEncryption::Aes => MaxEncryption::Aes,
@@ -381,6 +401,22 @@ mod tests {
 			.unwrap();
 		assert!(opts.addrs.iter().any(|ip| ip.is_loopback()));
 		assert_eq!(opts.port, Some(9000));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_login_without_an_answer_ends_after_30_s() {
+		use bairelay_neolink_core::bc::model::MSG_ID_LOGIN;
+		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
+
+		let mock = MockConnection::new().expect_msg(MSG_ID_LOGIN).reply_none();
+		let camera = BcCamera::from_mock_connection(mock.build().await).await;
+		let start = tokio::time::Instant::now();
+		let login = timeout(Duration::from_secs(100), login(&camera, &sample_cfg())).await;
+		let err = login.expect("no limit").expect_err("no answer");
+		assert_eq!(start.elapsed(), LOGIN_TIMEOUT, "{err:#}");
+		let mut policy = crate::camera::ReconnectPolicy::new();
+		let pause = policy.after_connect_error(&err, true);
+		assert_eq!(pause.as_secs(), 2, "not the pause of a refused login");
 	}
 
 	async fn capture_warns<T>(fut: impl std::future::Future<Output = T>) -> (T, String) {

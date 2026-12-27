@@ -205,6 +205,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the main and the sub stream of a camera that no longer answers stop together, in 5 s instead of 10 s, before bairelay connects again
 - a refused login names the camera's code and what to do: check the password, or for a camera that wants the cloud login how to get it back to the password. The log said `Authentication failed, check credentials` in each case
 - a camera that refuses the login because it is still waking up (code 400) is tried again after 2, 4, 8 and 16 s, not after 5 min; if it still says so, the pause is 5–30 min as after a wrong password
+- a camera that accepts the connection but does not answer the login is given up after 30 s, as in the one-shots, no longer after up to 100 s, and it has these 30 s also after a long search
 - a camera that offers the cloud login but accepts its password no longer logs a warning at every connect
 - a camera that accepts the password but refuses the list of its abilities stays connected; bairelay dropped the session and tried again for ever
 - a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`

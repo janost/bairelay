@@ -1,20 +1,17 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver, Direction};
 use futures::future::BoxFuture;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::bc_opts::{build_bc_opts_resolved, max_encryption};
+use crate::bc_opts::{self, build_bc_opts_resolved};
 use crate::camera::CameraHandle;
 use crate::cli::{Command, PtzCommand};
 use crate::config::{CameraConfig, Config, Power};
 use crate::oneshot::errors::InterruptedError;
 
-// Above the ~80 s that discovery needs for its 5 retries with backoff: it only ends a real hang.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// From a signal to the exit.
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(1);
@@ -51,22 +48,13 @@ pub async fn run_with_op_timeout<F, T>(
 where
 	F: for<'a> FnOnce(&'a BcCamera) -> BoxFuture<'a, Result<T>>,
 {
-	let connect = async {
-		let opts = connect_options(config, cfg).await?;
-		timeout(CONNECT_TIMEOUT, BcCamera::new(&opts))
-			.await
-			.context("connect timed out")?
-			.context("connect failed")
-	};
+	let connect = async { bc_opts::connect(&connect_options(config, cfg).await?).await };
 	let camera = cancel
 		.run_until_cancelled(connect)
 		.await
 		.ok_or_else(InterruptedError::new)??;
 	let login = async {
-		timeout(LOGIN_TIMEOUT, camera.login_with_maxenc(max_encryption(cfg)))
-			.await
-			.context("login timed out")?
-			.context("login failed")?;
+		bc_opts::login(&camera, cfg).await?;
 		Ok(())
 	};
 	run_session(&camera, cmd, &cancel, login, op_timeout, op(&camera)).await

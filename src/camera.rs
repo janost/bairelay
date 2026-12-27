@@ -724,18 +724,13 @@ impl CameraHandle {
 		let mut found = false;
 		let connect = async {
 			let opts = self.connect_options().await?;
-			let max_enc = crate::bc_opts::max_encryption(&self.config);
-			let camera = BcCamera::new(&opts).await?;
+			let camera = crate::bc_opts::connect(&opts).await?;
 			found = true;
-			let device_info = camera.login_with_maxenc(max_enc).await?;
+			let device_info = crate::bc_opts::login(&camera, &self.config).await?;
 			Ok((Arc::new(camera), device_info.device_type))
 		};
-		tokio::time::timeout(Self::CONNECT_TIMEOUT, connect)
+		connect
 			.await
-			.unwrap_or_else(|_| {
-				let secs = Self::CONNECT_TIMEOUT.as_secs();
-				Err(anyhow::anyhow!("Connection timed out ({secs}s)"))
-			})
 			.map_err(|error| ConnectFailure { error, found })
 	}
 
@@ -796,8 +791,6 @@ impl CameraHandle {
 		}
 	}
 
-	/// Above the ~80 s that discovery needs for its 5 retries with backoff: it only ends a real hang.
-	const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
 	/// As neolink. Well below the idle time after which a battery camera sleeps.
 	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 	/// Must stay below the interval. An Argus usually answers `get_linktype` within 200 ms.
@@ -1389,7 +1382,7 @@ impl CameraHandle {
 						};
 						tracing::warn!(
 							camera = %self.config.name,
-							error = %e,
+							error = %format!("{e:#}"),
 							retry_in_secs = delay.as_secs(),
 							"Connection failed{hint}"
 						);
