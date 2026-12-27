@@ -64,10 +64,8 @@ jobs:
 
       # cross provides a docker image with aarch64-musl-cross + cmake +
       # clang, which keeps aws-lc-rs's C build happy without the apt
-      # toolchain dance. If cross ever churns on aws-lc-rs, the
-      # documented fallback is to switch the rustls feature flag in
-      # `Cargo.toml` from `aws_lc_rs` to `ring` for release builds —
-      # one call site (`crates/rtsp/src/server/tls.rs::install_*`).
+      # toolchain dance. docs/architecture.md, "Reproducible builds",
+      # names what a switch to the `ring` provider has to change.
       - name: Install cross (Linux aarch64)
         if: matrix.use_cross
         uses: taiki-e/install-action@v2

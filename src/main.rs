@@ -110,8 +110,9 @@ async fn async_main() -> Result<()> {
 
 	let topic_prefix = resolve_topic_prefix(&config);
 
-	// rustls panics on first use when a dependency enables a second crypto provider, so name one here.
-	bairelay_rtsp::server::install_crypto_provider();
+	// rumqttc takes the default of the process, and rustls finds one alone only while a single provider
+	// is compiled in.
+	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 	let mqtt_client = match broker {
 		Some(broker_config) => {
 			// A broker drops the older session when two processes use the same id.

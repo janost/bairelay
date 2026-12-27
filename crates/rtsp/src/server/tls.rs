@@ -84,16 +84,6 @@ impl TlsConfig {
 	}
 }
 
-/// For TLS clients that build their config without naming a provider, such as rumqttc.
-pub fn install_crypto_provider() {
-	use std::sync::OnceLock;
-	static INIT: OnceLock<()> = OnceLock::new();
-	INIT.get_or_init(|| {
-		// Fails only when a provider is already installed.
-		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-	});
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;

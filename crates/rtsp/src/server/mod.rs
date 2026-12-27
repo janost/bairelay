@@ -10,4 +10,4 @@ pub mod udp_pool;
 pub use registry::SessionRegistry;
 
 pub use listener::{RtspServer, ServerConfig};
-pub use tls::{ClientAuthMode, TlsConfig, TlsConfigError, install_crypto_provider};
+pub use tls::{ClientAuthMode, TlsConfig, TlsConfigError};
