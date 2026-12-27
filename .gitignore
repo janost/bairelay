@@ -62,6 +62,7 @@ tests/scripts/ha-config/home-assistant_v2.db-shm
 tests/scripts/ha-config/home-assistant.log
 tests/scripts/ha-config/home-assistant.log.*
 tests/scripts/ha-config/.ha_run.lock
+tests/scripts/ha-config/.cache/
 tests/scripts/ha-config/.storage/core.restore_state
 tests/scripts/ha-config/.storage/core.device_registry
 tests/scripts/ha-config/.storage/core.entity_registry
