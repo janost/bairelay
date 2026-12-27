@@ -1,6 +1,7 @@
-use super::DiscoveryResult;
+use super::{DiscoveryResult, is_port_unreachable, send};
 use crate::bc::codex::BcCodex;
 use crate::bc::model::*;
+use crate::bc_protocol::SessionPath;
 use crate::bc_protocol::errors::BcUdpDropReceiverKind;
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::{model::*, xml::*};
@@ -10,7 +11,6 @@ use futures::{
 	sink::{Sink, SinkExt},
 	stream::{IntoAsyncRead, Stream, StreamExt, TryStreamExt},
 };
-use rand::seq::SliceRandom;
 use std::collections::BTreeMap;
 use std::io::{Error as IoError, Result as IoResult};
 use std::net::SocketAddr;
@@ -25,7 +25,7 @@ use tokio::{
 		watch::{Sender as WatchSender, channel as watch},
 	},
 	task::JoinSet,
-	time::{Duration, Instant, Interval, Sleep, interval, sleep},
+	time::{Duration, Instant, Interval, Sleep, interval, sleep, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
@@ -46,6 +46,7 @@ pub(crate) struct UdpSource {
 impl UdpSource {
 	pub(crate) async fn new_from_discovery<T: Into<String>, U: Into<String>>(
 		discovery: DiscoveryResult,
+		path: SessionPath,
 		username: T,
 		password: Option<U>,
 		debug: bool,
@@ -58,6 +59,7 @@ impl UdpSource {
 			discovery.client_id,
 			discovery.camera_id,
 			discovery.tid,
+			path,
 			username,
 			password,
 			debug,
@@ -72,13 +74,14 @@ impl UdpSource {
 		client_id: i32,
 		camera_id: i32,
 		tid: u32,
+		path: SessionPath,
 		username: T,
 		password: Option<U>,
 		debug: bool,
 	) -> Result<Self> {
 		let bcudp_source = BcUdpSource::new_from_socket(stream, addr).await?;
 		let payload_source = bcudp_source
-			.into_payload_source(client_id, camera_id, tid)
+			.into_payload_source(client_id, camera_id, tid, path)
 			.await;
 		let async_read = payload_source.into_async_read().compat();
 		let codex = if debug {
@@ -141,8 +144,9 @@ impl BcUdpSource {
 		client_id: i32,
 		camera_id: i32,
 		tid: u32,
+		path: SessionPath,
 	) -> UdpPayloadSource {
-		UdpPayloadSource::new(self, client_id, camera_id, tid).await
+		UdpPayloadSource::new(self, client_id, camera_id, tid, path).await
 	}
 }
 
@@ -158,19 +162,6 @@ impl Stream for BcUdpSource {
 	delegate! {
 		to self.inner.as_ref().get_ref() {
 			fn size_hint(&self) -> (usize, Option<usize>);
-		}
-	}
-}
-
-impl Sink<(BcUdp, SocketAddr)> for BcUdpSource {
-	type Error = Error;
-
-	delegate! {
-		to self.inner.as_mut() {
-			fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
-			fn start_send(mut self: Pin<&mut Self>, item: (BcUdp, SocketAddr)) -> std::result::Result<(), Self::Error>;
-			fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
-			fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>>;
 		}
 	}
 }
@@ -391,14 +382,17 @@ impl UdpFlowState {
 /// The keepalive probe makes the camera reply every few seconds, also while it is idle.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The socket task receives nothing while a send waits.
+const SEND_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Minimum gap between C2D_A answers to repeated D2C_T, as in nodelink-js.
 const C2D_A_THROTTLE: Duration = Duration::from_millis(750);
 
 struct UdpPayloadInner {
-	camera_addr: SocketAddr,
+	path: SessionPath,
 	ack_tx: WatchSender<UdpAck>,
 	socket_in: PollSender<BcUdp>,
-	socket_out: ReceiverStream<(BcUdp, SocketAddr)>,
+	socket_out: ReceiverStream<BcUdp>,
 	thread_stream: PollSender<IoResult<Vec<u8>>>,
 	thread_sink: ReceiverStream<Vec<u8>>,
 	flow: UdpFlowState,
@@ -419,6 +413,7 @@ impl UdpPayloadInner {
 		client_id: i32,
 		camera_id: i32,
 		tid: u32,
+		path: SessionPath,
 	) -> Self {
 		let mut set = JoinSet::new();
 		let camera_addr = inner.addr;
@@ -426,67 +421,61 @@ impl UdpPayloadInner {
 		// Acks and the socket have their own tasks: the camera drops a client whose acks are late.
 
 		let (socket_in_tx, socket_in_rx) = channel::<BcUdp>(500);
-		let (socket_out_tx, socket_out_rx) = channel::<(BcUdp, SocketAddr)>(500);
+		let (socket_out_tx, socket_out_rx) = channel::<BcUdp>(500);
 
 		let send_cancel = cancel.clone();
 		let mut socket_in_rx = ReceiverStream::new(socket_in_rx);
-		let thread_camera_addr = camera_addr;
-		let socket_out_tx = socket_out_tx.clone();
-		let thread_client_id = client_id;
-		let thread_camera_id = camera_id;
+		let socket = inner.inner.get_ref().clone();
 		set.spawn(async move {
-            let result = tokio::select! {
-                _ = send_cancel.cancelled() => {
-                    Result::Ok(())
-                },
-                v = async {
-                    loop {
-                        tokio::select!{
-                            packet = inner.next() => {
-                                log::trace!("Cam->App");
-                                let packet = packet.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))??;
-                                match socket_out_tx.try_send(packet) {
-                                    Ok(()) => {}
-                                    // A datagram flood from any host must not end the session.
-                                    Err(TrySendError::Full(_)) => log::debug!("BcUdp recv queue full; dropping datagram"),
-                                    Err(e @ TrySendError::Closed(_)) => {
-                                        return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))));
-                                    }
-                                }
-                            },
-                            packet = socket_in_rx.next() => {
-                                let packet = packet.ok_or(Error::BcUdpDropSender)?;
-                                match tokio::time::timeout(tokio::time::Duration::from_millis(250), inner.send((packet, thread_camera_addr))).await {
-                                    Ok(written) => {
-                                        written?;
-                                    }
-                                    Err(_) => {
-                                        log::trace!("Socket Error, attempting reconnect over a new one");
-                                        // Happens when the network reconnects, for example over a lossy cellular link.
-                                        let stream = Arc::new(tokio::time::timeout(tokio::time::Duration::from_millis(250), connect_try_port(inner.inner.get_ref().local_addr()?.port())).await.map_err(|_| Error::BcUdpReconnectTimeout)??);
-                                        inner = tokio::time::timeout(tokio::time::Duration::from_millis(250), BcUdpSource::new_from_socket(stream, inner.addr)).await.map_err(|_| Error::BcUdpReconnectTimeout)??;
-
-                                        // Meant to tell the camera that the new socket is the same client; not verified.
-                                        let msg = BcUdp::Discovery(UdpDiscovery {
-                                            tid,
-                                            payload: UdpXml::C2dHb(C2dHb {
-                                                    cid: thread_client_id,
-                                                    did: thread_camera_id,
-                                                }),
-                                        });
-                                        let _ = tokio::time::timeout(tokio::time::Duration::from_millis(250), inner.send((msg, thread_camera_addr))).await;
-                                    }
-                                }
-
-                                log::trace!("Send Packet");
-                            }
-                        }
-                    }
-                } => v,
-            };
-            send_cancel.cancel();
-            result
-        });
+			let mut last_send_error: Option<Instant> = None;
+			let result = tokio::select! {
+				_ = send_cancel.cancelled() => Result::Ok(()),
+				v = async {
+					loop {
+						tokio::select! {
+							packet = inner.next() => {
+								log::trace!("Cam->App");
+								let (packet, from) = match packet {
+									Some(Err(e)) if is_port_unreachable(&e) => {
+										log::debug!("The camera's port is closed: {e}");
+										continue;
+									}
+									Some(packet) => packet?,
+									None => return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived)),
+								};
+								// Other hosts must not take places in the queue.
+								if from != camera_addr {
+									continue;
+								}
+								match socket_out_tx.try_send(packet) {
+									Ok(()) => {}
+									// A flood must not end the session.
+									Err(TrySendError::Full(_)) => log::debug!("BcUdp recv queue full; dropping datagram"),
+									Err(e @ TrySendError::Closed(_)) => {
+										return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))));
+									}
+								}
+							},
+							packet = socket_in_rx.next() => {
+								let packet = packet.ok_or(Error::BcUdpDropSender)?;
+								// Not through the framed socket: it keeps a datagram that failed and sends nothing before it.
+								let sent = timeout(SEND_TIMEOUT, send(&socket, &packet, camera_addr)).await;
+								if let Err(e) = sent.map_err(Error::from).flatten() {
+									// Lost like any other packet: data is sent again every 500 ms, acks every 10 ms.
+									if last_send_error.is_none_or(|t| t.elapsed() > RECV_TIMEOUT) {
+										log::warn!("Cannot send to the camera at {camera_addr}: {e}");
+									}
+									last_send_error = Some(Instant::now());
+								}
+								log::trace!("Send Packet");
+							}
+						}
+					}
+				} => v,
+			};
+			send_cancel.cancel();
+			result
+		});
 
 		let ack_cancel = cancel.clone();
 		let mut ack_interval = interval(Duration::from_millis(10)); // Offical Client does ack every 10ms
@@ -536,7 +525,7 @@ impl UdpPayloadInner {
 		});
 
 		Self {
-			camera_addr,
+			path,
 			ack_tx,
 			socket_in: PollSender::new(socket_in_tx),
 			socket_out: ReceiverStream::new(socket_out_rx),
@@ -551,7 +540,6 @@ impl UdpPayloadInner {
 		}
 	}
 	async fn run(&mut self) -> Result<()> {
-		let camera_addr = self.camera_addr;
 		tokio::select! {
 			_ = self.recv_deadline.as_mut() => Err(Error::BcUdpTimeout),
 			_ = self.resend_interval.tick() => {
@@ -573,62 +561,61 @@ impl UdpPayloadInner {
 			}
 			v = self.socket_out.next() => {
 				log::trace!("Camera->App");
-				let (item, addr) = v.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))?;
-				if addr == camera_addr {
-					match item {
-						BcUdp::Discovery(UdpDiscovery{
-							payload: UdpXml::D2cHb(D2cHb {
-								cid,
-								did,
-							}),
-							..
-						}) => {
-							if cid != self.flow.client_id {
-								log::info!("Camera sent different client ID in HB");
-							}
-							if did != self.flow.camera_id {
-								log::info!("Camera sent different device ID in HB");
-							}
-						},
-						// Another id is a stale disconnect or one for another client.
-						BcUdp::Discovery(UdpDiscovery {
-							payload: UdpXml::D2cDisc(D2cDisc { cid, did }),
-							..
-						}) if cid == self.flow.client_id && did == self.flow.camera_id => {
-							return Err(Error::CameraTerminate);
+				let item = v.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))?;
+				match item {
+					BcUdp::Discovery(UdpDiscovery{
+						payload: UdpXml::D2cHb(D2cHb {
+							cid,
+							did,
+						}),
+						..
+					}) => {
+						if cid != self.flow.client_id {
+							log::info!("Camera sent different client ID in HB");
 						}
-						BcUdp::Discovery(UdpDiscovery {
-							payload: UdpXml::R2cDisc(_),
-							..
-						}) => return Err(Error::RelayTerminate),
-						// The camera repeats D2C_T until it sees C2D_A; without an answer it disconnects after
-						// 5-10 s (nodelink-js).
-						BcUdp::Discovery(UdpDiscovery {
-							tid,
-							payload: UdpXml::D2cT(D2cT { sid, conn, cid, did }),
-						}) if cid == self.flow.client_id && did == self.flow.camera_id => {
-							let now = Instant::now();
-							if self.last_c2d_a.is_none_or(|t| now.duration_since(t) >= C2D_A_THROTTLE) {
-								self.last_c2d_a = Some(now);
-								let reply = BcUdp::Discovery(UdpDiscovery {
-									tid,
-									payload: UdpXml::C2dA(C2dA { sid, conn, cid, did, mtu: MTU as u32 }),
-								});
-								self.socket_in.feed(reply).await?;
-							}
+						if did != self.flow.camera_id {
+							log::info!("Camera sent different device ID in HB");
 						}
-						BcUdp::Discovery(_disc) => {},
-						BcUdp::Ack(ack) => {
-							if ack.connection_id == self.flow.client_id {
-								self.flow.handle_ack(ack);
-							}
-						},
-						BcUdp::Data(data)  => {
-							if self.flow.handle_data(data, Instant::now()) {
-								self.ack_tx.send_replace(self.flow.build_send_ack());
-							}
-						},
+					},
+					// Another id is a stale disconnect or one for another client.
+					BcUdp::Discovery(UdpDiscovery {
+						payload: UdpXml::D2cDisc(D2cDisc { cid, did }),
+						..
+					}) if cid == self.flow.client_id && did == self.flow.camera_id => {
+						return Err(Error::CameraTerminate);
 					}
+					// It has no id of this session, so anyone could end a direct one with it.
+					BcUdp::Discovery(UdpDiscovery {
+						payload: UdpXml::R2cDisc(_),
+						..
+					}) if self.path == SessionPath::Relay => return Err(Error::RelayTerminate),
+					// The camera repeats D2C_T until it sees C2D_A; without an answer it disconnects after
+					// 5-10 s (nodelink-js).
+					BcUdp::Discovery(UdpDiscovery {
+						tid,
+						payload: UdpXml::D2cT(D2cT { sid, conn, cid, did }),
+					}) if cid == self.flow.client_id && did == self.flow.camera_id => {
+						let now = Instant::now();
+						if self.last_c2d_a.is_none_or(|t| now.duration_since(t) >= C2D_A_THROTTLE) {
+							self.last_c2d_a = Some(now);
+							let reply = BcUdp::Discovery(UdpDiscovery {
+								tid,
+								payload: UdpXml::C2dA(C2dA { sid, conn, cid, did, mtu: MTU as u32 }),
+							});
+							self.socket_in.feed(reply).await?;
+						}
+					}
+					BcUdp::Discovery(_disc) => {},
+					BcUdp::Ack(ack) => {
+						if ack.connection_id == self.flow.client_id {
+							self.flow.handle_ack(ack);
+						}
+					},
+					BcUdp::Data(data)  => {
+						if self.flow.handle_data(data, Instant::now()) {
+							self.ack_tx.send_replace(self.flow.build_send_ack());
+						}
+					},
 				}
 				log::trace!("Got packet");
 				Ok(())
@@ -671,7 +658,13 @@ impl Drop for UdpPayloadInner {
 	}
 }
 impl UdpPayloadSource {
-	async fn new(inner: BcUdpSource, client_id: i32, camera_id: i32, tid: u32) -> Self {
+	async fn new(
+		inner: BcUdpSource,
+		client_id: i32,
+		camera_id: i32,
+		tid: u32,
+		path: SessionPath,
+	) -> Self {
 		let (inner_sink, thread_sink) = channel(100);
 		let (thread_stream, inner_stream) = channel(100);
 
@@ -682,6 +675,7 @@ impl UdpPayloadSource {
 			client_id,
 			camera_id,
 			tid,
+			path,
 		);
 		let cancel_token = tokio_util::sync::CancellationToken::new();
 
@@ -800,20 +794,6 @@ impl futures::AsyncWrite for UdpPayloadSource {
 	}
 }
 
-async fn connect_try_port(port: u16) -> Result<UdpSocket> {
-	let mut ports: Vec<u16> = (53500..54000).collect();
-	ports.shuffle(&mut rand::rng());
-
-	let addrs: Vec<_> = [port]
-		.iter()
-		.chain(ports.iter())
-		.map(|&port| SocketAddr::from(([0, 0, 0, 0], port)))
-		.collect();
-	let socket = UdpSocket::bind(&addrs[..]).await?;
-
-	Ok(socket)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -843,72 +823,6 @@ mod tests {
 			packet_id: pid,
 			payload: bytes,
 		})
-	}
-
-	fn c2dhb_packet(cid: i32, did: i32) -> BcUdp {
-		BcUdp::Discovery(UdpDiscovery {
-			tid: 7,
-			payload: UdpXml::C2dHb(C2dHb { cid, did }),
-		})
-	}
-
-	// No fixed ports: parallel tests bind random ones in 53500..54000.
-
-	#[tokio::test]
-	async fn connect_try_port_prefers_given_port_if_free() {
-		let port = UdpSocket::bind("0.0.0.0:0")
-			.await
-			.unwrap()
-			.local_addr()
-			.unwrap()
-			.port();
-		let sock = tokio::time::timeout(T, connect_try_port(port))
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(sock.local_addr().unwrap().port(), port);
-	}
-
-	#[tokio::test]
-	async fn connect_try_port_falls_back_if_port_taken() {
-		let hold = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-		let held = hold.local_addr().unwrap().port();
-		let sock = tokio::time::timeout(T, connect_try_port(held))
-			.await
-			.unwrap()
-			.unwrap();
-		let addr = sock.local_addr().unwrap();
-		assert_ne!(addr.port(), held);
-		assert!((53500..54000).contains(&addr.port()));
-		drop(hold);
-	}
-
-	#[tokio::test]
-	async fn bcudp_source_sink_stream_roundtrip_ack() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let client_addr = client.local_addr().unwrap();
-
-		let mut sink = BcUdpSource::new_from_socket(client.clone(), server_addr)
-			.await
-			.unwrap();
-		sink.send((ack_packet(42, 5), server_addr)).await.unwrap();
-
-		let mut buf = [0u8; 2048];
-		let (n, from) = tokio::time::timeout(T, server.recv_from(&mut buf))
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(from, client_addr);
-
-		let mut codec = BcUdpCodex::new();
-		let mut bytes = BytesMut::from(&buf[..n]);
-		let got = codec.decode(&mut bytes).unwrap().unwrap();
-		match got {
-			BcUdp::Ack(a) => assert_eq!(a.connection_id, 42),
-			other => panic!("expected Ack got {other:?}"),
-		}
 	}
 
 	#[tokio::test]
@@ -965,6 +879,7 @@ mod tests {
 				1,
 				2,
 				0,
+				SessionPath::Local,
 				"admin",
 				Some("pw"),
 				false,
@@ -988,6 +903,7 @@ mod tests {
 				3,
 				4,
 				0,
+				SessionPath::Local,
 				"user",
 				Some("pass"),
 				true,
@@ -1016,7 +932,13 @@ mod tests {
 		};
 		let _src = tokio::time::timeout(
 			T,
-			UdpSource::new_from_discovery::<&str, &str>(dr, "admin", None, false),
+			UdpSource::new_from_discovery::<&str, &str>(
+				dr,
+				SessionPath::Local,
+				"admin",
+				None,
+				false,
+			),
 		)
 		.await
 		.unwrap()
@@ -1057,7 +979,8 @@ mod tests {
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let client_addr = client.local_addr().unwrap();
 		let source = BcUdpSource::new_from_socket(client, camera.local_addr().unwrap());
-		let mut psource = UdpPayloadSource::new(source.await.unwrap(), 77, 88, 0).await;
+		let mut psource =
+			UdpPayloadSource::new(source.await.unwrap(), 77, 88, 0, SessionPath::Local).await;
 
 		let ids = camera_gets(&camera, |packet| match packet {
 			BcUdp::Discovery(UdpDiscovery {
@@ -1095,60 +1018,75 @@ mod tests {
 		assert_eq!(ack.await, (88, 0));
 	}
 
+	/// Without SO_BROADCAST Linux refuses the broadcast address of the loopback interface, which
+	/// macOS does not have.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(start_paused = true)]
+	async fn a_send_that_fails_does_not_end_the_session() {
+		let camera = std::net::UdpSocket::bind("127.255.255.255:0").unwrap();
+		camera
+			.set_read_timeout(Some(Duration::from_secs(10)))
+			.unwrap();
+		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let source = BcUdpSource::new_from_socket(client.clone(), camera.local_addr().unwrap());
+		let source = source.await.unwrap();
+		let mut psource = UdpPayloadSource::new(source, 1, 2, 0, SessionPath::Local).await;
+
+		psource.send(b"to the camera".to_vec()).await.unwrap();
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		client.set_broadcast(true).unwrap();
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		let sent = camera_gets(&camera, |packet| match packet {
+			BcUdp::Data(data) => Some(data.payload),
+			_ => None,
+		});
+		assert_eq!(sent.await, b"to the camera");
+	}
+
 	#[tokio::test]
-	async fn payload_source_survives_junk_and_ends_only_on_our_d2c_disc() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let client_addr = client_sock.local_addr().unwrap();
-		let mut psource = UdpPayloadSource::new(
-			BcUdpSource::new_from_socket(client_sock, server_addr)
-				.await
-				.unwrap(),
-			1,
-			2,
-			0,
-		)
-		.await;
-		let encode = |pkt: BcUdp| {
-			let mut out = BytesMut::new();
-			BcUdpCodex::new().encode(pkt, &mut out).unwrap();
-			out
-		};
-		let disc = |cid, did| {
-			BcUdp::Discovery(UdpDiscovery {
-				tid: 1,
-				payload: UdpXml::D2cDisc(D2cDisc { cid, did }),
-			})
-		};
+	async fn payload_source_survives_junk_and_ends_only_on_a_disconnect_of_its_peer() {
+		let disc = |cid, did| UdpXml::D2cDisc(D2cDisc { cid, did });
+		let relay_disc = UdpXml::R2cDisc(R2cDisc { sid: 9 });
+		for (path, last) in [
+			(SessionPath::Local, disc(1, 2)),
+			(SessionPath::Relay, relay_disc.clone()),
+		] {
+			let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+			let client_addr = client_sock.local_addr().unwrap();
+			let source = BcUdpSource::new_from_socket(client_sock, server.local_addr().unwrap());
+			let mut psource = UdpPayloadSource::new(source.await.unwrap(), 1, 2, 0, path).await;
+			let send = async |from: &UdpSocket, packet: BcUdp| {
+				let mut out = BytesMut::new();
+				BcUdpCodex::new().encode(packet, &mut out).unwrap();
+				from.send_to(&out, client_addr).await.unwrap();
+			};
+			let xml = |payload| BcUdp::Discovery(UdpDiscovery { tid: 1, payload });
 
-		server.send_to(b"junk", client_addr).await.unwrap();
-		server
-			.send_to(&encode(disc(1, 99)), client_addr)
-			.await
-			.unwrap();
-		server
-			.send_to(&encode(data_packet(1, 0, vec![7])), client_addr)
-			.await
-			.unwrap();
-		let got = tokio::time::timeout(T, psource.next())
-			.await
-			.unwrap()
-			.unwrap()
-			.unwrap();
-		assert_eq!(got, vec![7]);
+			server.send_to(b"junk", client_addr).await.unwrap();
+			send(&server, xml(disc(1, 99))).await;
+			send(&stranger, xml(last.clone())).await;
+			if path != SessionPath::Relay {
+				send(&server, xml(relay_disc.clone())).await;
+			}
+			send(&server, data_packet(1, 0, vec![7])).await;
+			let got = tokio::time::timeout(T, psource.next()).await.unwrap();
+			assert_eq!(got.unwrap().unwrap(), [7], "{path:?}");
 
-		server
-			.send_to(&encode(disc(1, 2)), client_addr)
-			.await
-			.unwrap();
-		let err = tokio::time::timeout(T, psource.next())
-			.await
-			.unwrap()
-			.unwrap()
-			.unwrap_err();
-		let inner = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
-		assert!(matches!(inner, Some(Error::CameraTerminate)), "got {err:?}");
+			send(&server, xml(last)).await;
+			let got = tokio::time::timeout(T, psource.next()).await.unwrap();
+			let err = got.unwrap().unwrap_err();
+			let inner = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+			assert!(
+				match inner {
+					Some(Error::CameraTerminate) => path == SessionPath::Local,
+					Some(Error::RelayTerminate) => path == SessionPath::Relay,
+					_ => false,
+				},
+				"{path:?}: {err:?}"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -1164,6 +1102,7 @@ mod tests {
 			1,
 			2,
 			0,
+			SessionPath::Local,
 		)
 		.await;
 		let mut codec = BcUdpCodex::new();
@@ -1248,6 +1187,7 @@ mod tests {
 			1,
 			2,
 			0,
+			SessionPath::Local,
 		)
 		.await;
 		let err = tokio::time::timeout(RECV_TIMEOUT + Duration::from_secs(2), psource.next())
@@ -1266,10 +1206,19 @@ mod tests {
 		let camera_addr = camera.local_addr().unwrap();
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let client_addr = client.local_addr().unwrap();
-		let mut source =
-			UdpSource::new_from_socket(client, camera_addr, 1, 2, 0, "admin", Some("pw"), false)
-				.await
-				.unwrap();
+		let mut source = UdpSource::new_from_socket(
+			client,
+			camera_addr,
+			1,
+			2,
+			0,
+			SessionPath::Local,
+			"admin",
+			Some("pw"),
+			false,
+		)
+		.await
+		.unwrap();
 
 		let message = |msg_num: u16, len: usize| {
 			let meta = BcMeta {
@@ -1317,37 +1266,6 @@ mod tests {
 
 		for want in [message(7, 3000), message(8, 1200)] {
 			assert_eq!(source.next().await.unwrap().unwrap(), want);
-		}
-	}
-
-	#[tokio::test]
-	async fn bcudp_source_sink_sends_c2d_hb() {
-		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let server_addr = server.local_addr().unwrap();
-		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-
-		let mut sink = BcUdpSource::new_from_socket(client, server_addr)
-			.await
-			.unwrap();
-		sink.send((c2dhb_packet(1, 2), server_addr)).await.unwrap();
-
-		let mut buf = [0u8; 2048];
-		let (n, _from) = tokio::time::timeout(T, server.recv_from(&mut buf))
-			.await
-			.unwrap()
-			.unwrap();
-		let mut codec = BcUdpCodex::new();
-		let mut bm = BytesMut::from(&buf[..n]);
-		let got = codec.decode(&mut bm).unwrap().unwrap();
-		match got {
-			BcUdp::Discovery(UdpDiscovery {
-				payload: UdpXml::C2dHb(C2dHb { cid, did }),
-				..
-			}) => {
-				assert_eq!(cid, 1);
-				assert_eq!(did, 2);
-			}
-			other => panic!("unexpected {other:?}"),
 		}
 	}
 

@@ -1,5 +1,5 @@
 //! Finds the address of a camera from its UID.
-use super::DiscoveryResult;
+use super::{DiscoveryResult, is_port_unreachable, send};
 use crate::bc::model::*;
 use crate::bc_protocol::{Md5Trunc, TcpSource, first_found, md5_string};
 use crate::bcudp::codex::BcUdpCodex;
@@ -101,11 +101,6 @@ pub(crate) struct Discoverer {
 	sigv3: bool,
 }
 
-async fn send(socket: &UdpSocket, msg: &BcUdp, dest: SocketAddr) -> Result<()> {
-	socket.send_to(&msg.serialize(Vec::new())?, dest).await?;
-	Ok(())
-}
-
 fn valid_ip(ip: &str) -> bool {
 	!ip.is_empty() && matches!(ip.parse::<Ipv4Addr>(), Ok(addr) if addr.octets()[3] != 0)
 }
@@ -183,6 +178,9 @@ impl Discoverer {
 							Some(Ok(bcudp)) => {
 								log::debug!("Got non Discovery during discovery: {:?}", bcudp);
 							}
+							Some(Err(e)) if is_port_unreachable(&e) => {
+								log::debug!("Discovery reached a closed port: {e}");
+							}
 							Some(Err(e)) => {
 								log::error!("Error on discovery socket: {:?}", e);
 								let mut locked_sub = thread_subscriber.write().await;
@@ -190,6 +188,9 @@ impl Discoverer {
 									let _ = sub.send(Err(e.clone())).await;
 								}
 								locked_sub.clear();
+								for handler in thread_handlers.write().await.drain(..) {
+									let _ = handler.send(Err(e.clone())).await;
+								}
 								break Result::Ok(());
 							}
 							None => break Result::Ok(()),
@@ -289,7 +290,7 @@ impl Discoverer {
 			v = async {
 				let mut refused = false;
 				while let Some(msg) = reply.next().await {
-					let Ok((reply, addr)) = msg else { continue };
+					let (reply, addr) = msg?;
 					if let UdpXml::D2cCr(D2cCr { rsp, .. }) | UdpXml::D2cCfm(D2cCfm { rsp, .. }) =
 						reply.payload
 						&& rsp < 0
@@ -1914,6 +1915,37 @@ mod internal_tests {
 		tokio::time::advance(Duration::from_secs(20)).await;
 		let r = fut.await;
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
+	}
+
+	#[tokio::test]
+	async fn a_broken_discovery_socket_ends_every_wait_with_its_error() {
+		let (peer, peer_addr) = scripted_peer().await;
+		let d = Discoverer::new(false).await.unwrap();
+		let heartbeat = UdpDiscovery {
+			tid: 0,
+			payload: UdpXml::C2dHb(C2dHb { cid: 1, did: 2 }),
+		};
+		// A connected socket gets the ICMP answer of a closed port with the next receive, unless
+		// that answer comes too late and is dropped.
+		let break_socket = async {
+			loop {
+				d.socket.connect("127.0.0.1:1").await.unwrap();
+				let _ = d.socket.send(b"x").await;
+				d.socket.connect(peer_addr).await.unwrap();
+				peer.send_to(b"x", loopback_of(&d)).await.unwrap();
+				sleep(Duration::from_millis(10)).await;
+			}
+		};
+		let waits = futures::future::join(
+			t_timeout(T, d.handle_incoming(|_, _| None::<()>)),
+			t_timeout(T, d.retry_send(heartbeat, peer_addr, |_, _| None::<()>)),
+		);
+		let (incoming, reply) = tokio::select! {
+			ended = waits => ended,
+			() = break_socket => unreachable!(),
+		};
+		assert!(matches!(incoming, Ok(Err(Error::Io(_)))), "{incoming:?}");
+		assert!(matches!(reply, Ok(Err(Error::Io(_)))), "{reply:?}");
 	}
 
 	#[tokio::test]

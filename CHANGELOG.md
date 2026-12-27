@@ -63,6 +63,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the logout carries the camera password only in a session whose key is made from the password; before, whoever posed as the camera could pick a weak cipher and read it
 - UDP: ACKs report the measured receive rate in bytes/s (the field the camera's congestion control reads, see neolink #428); we sent ACK spacing in µs, which throttled high-bitrate streams on UID/P2P connections
 - UDP: reorder buffer can no longer deadlock when full; wrap-aware sequence handling; a missing packet is waited for as long as the 10 s timeout, which resets only on in-order progress (skipping it broke the next message, and with it the session)
+- UDP: a packet that the host cannot send, for example while its network restarts, counts as lost and gets a warning; it ended the session with an unrelated error, and some sessions went on from a new port that the camera did not know
+- UDP: packets from other hosts no longer take places in the queue of the camera, and a relay disconnect ends only a session that runs over the relay
+- UDP: on Windows a closed port at the camera's address no longer stops the local search or ends the session (not tried on Windows)
 - UDP: ACK truth table capped at 200 bytes; undecodable or foreign datagrams are dropped instead of ending the session; D2C_DISC only ends the session when it matches our cid/did
 - UDP: answer post-connect D2C_T with C2D_A; heartbeats keep the discovery tid; remote discovery no longer fails when R2C_C_R has no `dev`
 - FullAes: keep the clear tail of binary payloads past `encryptLen`

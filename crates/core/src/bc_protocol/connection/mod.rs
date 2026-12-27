@@ -1,4 +1,6 @@
 //! Connections to a camera over TCP and UDP, and the routing of its messages.
+use crate::bcudp::model::BcUdp;
+use crate::{Error, Result};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -20,6 +22,16 @@ pub(crate) use self::{
 	discovery::Discovery, discovery::RegisterResult, discovery::TCP_WAIT, tcpsource::TcpSource,
 	udpsource::UdpSource,
 };
+
+async fn send(socket: &UdpSocket, msg: &BcUdp, dest: SocketAddr) -> Result<()> {
+	socket.send_to(&msg.serialize(Vec::new())?, dest).await?;
+	Ok(())
+}
+
+/// Windows reports the closed port of an earlier `send_to` as an error of the next receive.
+fn is_port_unreachable(e: &Error) -> bool {
+	matches!(e, Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+}
 
 #[derive(Debug)]
 pub(crate) struct DiscoveryResult {

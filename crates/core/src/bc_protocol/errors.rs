@@ -73,10 +73,6 @@ pub enum Error {
 	#[error("BcUDPPayload inner protocol was dropped")]
 	BcUdpPayloadDroppedInner,
 
-	/// Raised when BcUdp sender fails to reconnect in time
-	#[error("BcUDP reconnect timeout")]
-	BcUdpReconnectTimeout,
-
 	/// Raised when a message cannot be sent because its channel is closed
 	#[error("Send Error")]
 	TokioBcSendError,
@@ -371,10 +367,6 @@ mod tests {
 		assert_eq!(
 			format!("{}", Error::BcUdpPayloadDroppedInner),
 			"BcUDPPayload inner protocol was dropped"
-		);
-		assert_eq!(
-			format!("{}", Error::BcUdpReconnectTimeout),
-			"BcUDP reconnect timeout"
 		);
 		assert_eq!(format!("{}", Error::TokioBcSendError), "Send Error");
 		assert_eq!(format!("{}", Error::AuthFailed), "Credential error");

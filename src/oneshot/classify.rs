@@ -53,7 +53,6 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::AddrParseError(_)
 		| CoreError::Timeout(_)
 		| CoreError::BcUdpTimeout
-		| CoreError::BcUdpReconnectTimeout
 		| CoreError::BcUdpDropReceiver(_)
 		| CoreError::BcUdpDropSender
 		| CoreError::BcUdpPayloadDroppedInner

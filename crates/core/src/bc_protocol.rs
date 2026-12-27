@@ -509,11 +509,12 @@ impl BcCamera {
 				}
 				CameraLocation::Udp {
 					result: mut discovery,
-					..
+					path,
 				} => {
 					sigv3_handshake = discovery.take_sigv3_handshake();
 					let (x, r) = UdpSource::new_from_discovery(
 						discovery,
+						path,
 						&username,
 						passwd.as_ref(),
 						options.debug,
