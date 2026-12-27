@@ -13,6 +13,7 @@ use bairelay_neolink_core::bc_protocol::{
 	BcCamera, BcCameraOpt, CameraDriver, ErrorClass, NOT_READY_CODE, SEARCH_PORTS, SessionPath,
 };
 use bairelay_neolink_core::cloud::CloudLogin;
+use bairelay_rtsp::log_limited;
 use bairelay_rtsp::provider::StreamError;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
@@ -808,6 +809,8 @@ impl CameraHandle {
 	/// More than the 2 s that a stream waits for the reply to its stop.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 	const SUPPORT_RETRY: Duration = Duration::from_secs(30);
+	/// The pause before a mains camera is asked at its `address` again.
+	const TCP_RETRY: Duration = Duration::from_secs(600);
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
 
 	/// Only tests leave `concrete` out: then there are no streams and no logout. `device_type` comes
@@ -854,10 +857,11 @@ impl CameraHandle {
 		if let Some(evidence) = evidence {
 			self.record_power(evidence);
 		}
-		if let Some(path) = self.path_to_leave(searched_as, &*driver) {
+		let path_to_leave = self.path_to_leave(searched_as, &*driver);
+		if let Some(path) = path_to_leave {
 			let end = tokio::select! {
 				end = &mut probes => Some(end),
-				answers = self.answers_over_tcp(path, &*driver) => answers.then_some(SessionEnd::Moved),
+				answers = self.answers_over_tcp(path, &*driver, false) => answers.then_some(SessionEnd::Moved),
 			};
 			if let Some(end) = end {
 				*self.session_cancel.lock_recover() = None;
@@ -905,6 +909,12 @@ impl CameraHandle {
 			);
 			tasks.spawn(repeat.in_current_span());
 		}
+		if let Some(path) = path_to_leave {
+			let (handle, driver) = (Arc::clone(self), Arc::clone(&driver));
+			let session = session.clone();
+			let ask_again = async move { handle.move_to_tcp(path, &*driver, &session, true).await };
+			tasks.spawn(ask_again.in_current_span());
+		}
 		drop(setup_hold);
 
 		let end = match ended {
@@ -934,8 +944,13 @@ impl CameraHandle {
 	}
 
 	/// Asked before such a session ends: the next search does not go through Reolink's servers, so
-	/// it may not find the camera again.
-	async fn answers_over_tcp(&self, path: SessionPath, driver: &dyn CameraDriver) -> bool {
+	/// it may not find the camera again. A repeated refusal is logged at debug.
+	async fn answers_over_tcp(
+		&self,
+		path: SessionPath,
+		driver: &dyn CameraDriver,
+		refused_before: bool,
+	) -> bool {
 		let at_address = CameraConfig {
 			uid: None,
 			..self.config.clone()
@@ -952,33 +967,42 @@ impl CameraHandle {
 				true
 			}
 			Err(e) => {
-				tracing::warn!(
+				log_limited!(
+					(!refused_before).then_some(0),
+					warn,
 					camera = %self.config.name,
 					path = %path.as_str(),
 					error = %format!("{e:#}"),
-					"The camera is on mains power, but does not answer at its address: it stays on this path until the connection drops, and later searches leave out Reolink's servers; correct `address` or remove it"
+					"The camera is on mains power, but does not answer at its address: it stays on this path and is asked again every 10 minutes while nobody uses it, and later searches leave out Reolink's servers; correct `address` or remove it"
 				);
 				false
 			}
 		}
 	}
 
-	/// Ends a session that viewers can use already, so it waits until nobody does.
+	/// Ends a session that viewers can use already, so it waits until nobody does. `refused`: the
+	/// camera has just been asked.
 	async fn move_to_tcp(
 		&self,
 		path: SessionPath,
 		driver: &dyn CameraDriver,
 		session: &CancellationToken,
+		mut refused: bool,
 	) {
-		loop {
-			self.wake_lock.wait_for_idle().await;
-			if !self.answers_over_tcp(path, driver).await {
-				return;
+		let ask = async {
+			loop {
+				if refused {
+					tokio::time::sleep(Self::TCP_RETRY).await;
+				}
+				self.wake_lock.wait_for_idle().await;
+				refused = !self.answers_over_tcp(path, driver, refused).await;
+				if !refused && self.wake_lock.is_idle() {
+					return;
+				}
 			}
-			if self.wake_lock.is_idle() {
-				session.cancel();
-				return;
-			}
+		};
+		if session.run_until_cancelled(ask).await.is_some() {
+			session.cancel();
 		}
 	}
 
@@ -1072,8 +1096,7 @@ impl CameraHandle {
 			},
 			async {
 				if let Some(path) = self.path_to_leave(searched_as, &*driver) {
-					let moved = self.move_to_tcp(path, &*driver, &session);
-					session.run_until_cancelled(moved).await;
+					self.move_to_tcp(path, &*driver, &session, false).await;
 				}
 			}
 		);
@@ -3745,6 +3768,8 @@ mod tests {
 		enum Address {
 			Answers,
 			Refuses,
+			/// Refuses for so many seconds, then answers
+			AnswersAfter(u64),
 			/// For longer than a UDP session lives without an answer from the camera
 			Silent,
 			/// The check panics.
@@ -3758,6 +3783,7 @@ mod tests {
 			BeforeConnected,
 			/// After so many seconds
 			Later(u64),
+			LinkDrops,
 			Stays,
 		}
 
@@ -3818,6 +3844,33 @@ mod tests {
 				name: "address is silent",
 				address: Silent,
 				..stays
+			},
+			Row {
+				name: "address answers late",
+				address: AnswersAfter(900),
+				end: End::Later(1_203),
+				..base
+			},
+			Row {
+				name: "address answers late, somebody watches",
+				address: AnswersAfter(900),
+				watched: [500, 1_500],
+				end: End::Later(1_501),
+				..base
+			},
+			Row {
+				name: "400 at first, address answers late",
+				refused: 1,
+				address: AnswersAfter(900),
+				watched: [0, 0],
+				end: End::Later(1_208),
+				..base
+			},
+			Row {
+				name: "address refuses, the link drops",
+				address: Refuses,
+				end: End::LinkDrops,
+				..base
 			},
 			Row {
 				name: "400 at first, nobody watches",
@@ -3901,6 +3954,8 @@ mod tests {
 			*handle.detected_power.lock_recover() = row.known;
 
 			let (asked, probes) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+			let checks = Arc::new(AtomicUsize::new(0));
+			let began = tokio::time::Instant::now();
 			let mut fake = FakeCameraBuilder::new()
 				.with_session_path(row.path)
 				.with_support(move || {
@@ -3918,21 +3973,28 @@ mod tests {
 				.with_linktype({
 					let probes = Arc::clone(&probes);
 					move || {
-						probes.fetch_add(1, Ordering::Relaxed);
+						let earlier = probes.fetch_add(1, Ordering::Relaxed);
+						if row.end == End::LinkDrops && earlier == 150 {
+							return Err(Error::DroppedConnection);
+						}
 						Ok(Default::default())
 					}
 				});
 			let check = Duration::from_secs(match row.address {
 				Answers => 2,
+				AnswersAfter(_) => 1,
 				Silent => 12,
 				_ => 0,
 			});
-			if matches!(row.address, Answers | Refuses | Silent) {
+			if !matches!(row.address, NotAsked | Unset) {
+				let checks = Arc::clone(&checks);
 				fake = fake.with_check_tcp(check, move |options| {
+					checks.fetch_add(1, Ordering::Relaxed);
 					assert_eq!(options.addrs, ["192.0.2.7".parse::<IpAddr>().unwrap()]);
 					assert_eq!(options.uid, None, "{name}: could answer on another way");
 					match row.address {
 						Answers => Ok(()),
+						AnswersAfter(secs) if began.elapsed().as_secs() >= secs => Ok(()),
 						_ => Err(Error::CameraNotFound("192.0.2.7:9000: why".into())),
 					}
 				});
@@ -3944,7 +4006,6 @@ mod tests {
 			};
 
 			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
-			let began = tokio::time::Instant::now();
 			let wake_lock = handle.wake_lock().clone();
 			let viewer = tokio::spawn(async move {
 				let [comes, leaves] = row.watched.map(|at| began + Duration::from_secs(at));
@@ -3967,25 +4028,35 @@ mod tests {
 					probed >= began.elapsed().as_secs() as usize / 5,
 					"{name}: {probed}"
 				);
-				let ended = tokio::time::timeout(Duration::from_secs(300), &mut session).await;
-				ended.map_or(End::Stays, |end| {
-					assert_eq!(end.unwrap(), SessionEnd::Requested, "{name}");
-					End::Later(began.elapsed().as_secs())
-				})
+				let ended = tokio::time::timeout(Duration::from_secs(2_000), &mut session).await;
+				match ended.map(Result::unwrap) {
+					Err(_) => End::Stays,
+					Ok(SessionEnd::Requested) => End::Later(began.elapsed().as_secs()),
+					Ok(SessionEnd::Lost) => End::LinkDrops,
+					Ok(SessionEnd::Moved) => panic!("{name}: moved while connected"),
+				}
 			};
 			assert_eq!(end, row.end, "{name}");
 			let warned = logs
 				.text()
 				.matches("does not answer at its address")
 				.count();
-			let fails = matches!(row.address, Refuses | Silent);
+			let fails = matches!(row.address, Refuses | Silent | AnswersAfter(_));
 			assert_eq!(warned, usize::from(fails), "{name}: {}", logs.text());
 			drop(logs);
 
+			let checked = checks.load(Ordering::Relaxed);
+			assert!(checked <= 4, "{name}: asked {checked} times");
+
 			if end != End::Stays {
 				session = start();
-				tokio::time::sleep(Duration::from_secs(300)).await;
+				tokio::time::sleep(Duration::from_secs(1_300)).await;
 				assert!(handle.state().is_connected(), "{name}: ended again");
+				assert_eq!(
+					checks.load(Ordering::Relaxed),
+					checked,
+					"{name}: asked again"
+				);
 			}
 			session.abort();
 			viewer.abort();
