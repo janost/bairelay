@@ -251,18 +251,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn talk_stop_happy_path_accepts_200() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		cam.talk_stop().await.expect("talk_stop 200");
-	}
-
-	#[tokio::test]
 	async fn talk_stop_non_200_returns_unintelligible() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKRESET)

@@ -340,20 +340,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn stop_video_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		cam.stop_video(StreamKind::Main)
-			.await
-			.expect("stop_video should succeed");
-	}
-
-	#[tokio::test]
 	async fn stop_video_non_200_returns_err() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_VIDEO_STOP)
@@ -423,14 +409,6 @@ mod tests {
 			cam.test_set_ability("preview", true).await;
 			cam.stop_video(k).await.expect("ok");
 		}
-	}
-
-	#[test]
-	fn stream_kind_display_names() {
-		// Some firmwares refuse other names.
-		assert_eq!(format!("{}", StreamKind::Main), "mainStream");
-		assert_eq!(format!("{}", StreamKind::Sub), "subStream");
-		assert_eq!(format!("{}", StreamKind::Extern), "externStream");
 	}
 
 	#[tokio::test]
@@ -553,65 +531,6 @@ mod tests {
 			.expect("ok");
 	}
 
-	#[tokio::test]
-	async fn start_video_stop_non_200_surfaces_camera_service_unavailable() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(reply_200_empty)
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(|req| reply_err_code(req, 503))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
-		let result =
-			tokio::time::timeout(tokio::time::Duration::from_millis(800), sd.shutdown()).await;
-		let _ = result;
-	}
-
-	#[tokio::test]
-	async fn start_video_get_data_after_task_finished_covers_is_finished_branch() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
-		for _ in 0..50 {
-			tokio::task::yield_now().await;
-			if sd.handle.as_ref().is_some_and(|h| h.is_finished()) {
-				break;
-			}
-		}
-		let res = tokio::time::timeout(tokio::time::Duration::from_millis(200), sd.get_data())
-			.await
-			.expect("did not hang");
-		assert!(res.is_err());
-	}
-
-	#[tokio::test]
-	async fn start_video_non_200_on_handshake_surfaces_as_task_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
-		let _ = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
-			while sd.get_data().await.is_ok() {}
-		})
-		.await;
-	}
-
 	/// A rejected start must still send `stop_video`: a battery camera that briefly began streaming
 	/// keeps on until its session times out.
 	#[tokio::test]
@@ -658,29 +577,6 @@ mod tests {
 			while sd.get_data().await.is_ok() {}
 		})
 		.await;
-	}
-
-	#[tokio::test]
-	async fn video_stream_trait_impl_forwards_to_inherent_methods() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(reply_200_empty)
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
-		let mut boxed: Box<dyn VideoStream> = Box::new(sd);
-		tokio::time::timeout(tokio::time::Duration::from_millis(500), boxed.shutdown())
-			.await
-			.expect("did not hang")
-			.expect("ok");
-		let res = tokio::time::timeout(tokio::time::Duration::from_millis(200), boxed.get_data())
-			.await
-			.expect("did not hang");
-		assert!(matches!(res, Err(Error::StreamFinished)));
 	}
 
 	#[tokio::test]

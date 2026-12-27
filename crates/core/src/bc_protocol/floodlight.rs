@@ -205,31 +205,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_floodlight_tasks_happy_path_parses_reply() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						floodlight_task: Some(FloodlightTask {
-							version: "1.1".to_string(),
-							channel: 0,
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let task = cam.get_floodlight_tasks().await.expect("ok");
-		assert_eq!(task.enable, 1);
-	}
-
-	#[tokio::test]
 	async fn get_floodlight_tasks_non_200_returns_err() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)

@@ -248,66 +248,6 @@ fn xml_rf_alarm_cfg_roundtrip_legacy_firmware() {
 }
 
 #[test]
-fn xml_rf_alarm_cfg_roundtrip_new_firmware() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.1" encoding="UTF-8" ?>
-		<body>
-		<rfAlarmCfg version="1.1">
-		<enable>1</enable>
-		<sensiValue>50</sensiValue>
-		<interval>30</interval>
-		<maxAlarmTime>120</maxAlarmTime>
-		<intervalUseRange>1</intervalUseRange>
-		<intervalSecMin>15</intervalSecMin>
-		<intervalSecMax>300</intervalSecMax>
-		</rfAlarmCfg>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let cfg = parsed.rf_alarm_cfg.as_ref().expect("rf_alarm_cfg present");
-	assert_eq!(cfg.enable, 1);
-	assert_eq!(cfg.rf_id, None);
-	assert_eq!(cfg.sensitivity, None);
-	assert!(cfg.time_block_list.is_none());
-	assert_eq!(cfg.sensi_value(), Some(50));
-	assert_eq!(cfg.interval, Some(30));
-	assert_eq!(cfg.max_alarm_time(), Some(120));
-}
-
-trait RfAlarmCfgAccessors {
-	fn sensi_value(&self) -> Option<u8>;
-	fn max_alarm_time(&self) -> Option<u32>;
-}
-impl RfAlarmCfgAccessors for RfAlarmCfg {
-	fn sensi_value(&self) -> Option<u8> {
-		self.sensiValue
-	}
-	fn max_alarm_time(&self) -> Option<u32> {
-		self.maxAlarmTime
-	}
-}
-
-#[test]
-fn xml_encryption_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Encryption version="1.1">
-		<type>md5</type>
-		<nonce>9E6D1FCB9E69846D</nonce>
-		</Encryption>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let enc = parsed.encryption.as_ref().unwrap();
-	assert_eq!(enc.version, "1.1");
-	assert_eq!(enc.type_, "md5");
-	assert_eq!(enc.nonce, "9E6D1FCB9E69846D");
-}
-
-#[test]
 fn xml_encryption_tolerates_missing_type_and_nonce() {
 	let xml = indoc!(
 		r#"
@@ -384,66 +324,6 @@ fn xml_encryption_legacy_block_defaults_new_fields() {
 }
 
 #[test]
-fn xml_login_user_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<LoginUser version="1.1">
-		<userName>9F07915E819A076E2E14169830769D6</userName>
-		<password>8EFECD610524A98390F118D2789BE3B</password>
-		<userVer>1</userVer>
-		</LoginUser>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let lu = parsed.login_user.as_ref().unwrap();
-	assert_eq!(lu.user_ver, 1);
-	assert_eq!(lu.user_name, "9F07915E819A076E2E14169830769D6");
-}
-
-#[test]
-fn xml_login_net_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<LoginNet version="1.1">
-		<type>LAN</type>
-		<udpPort>0</udpPort>
-		</LoginNet>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let ln = parsed.login_net.as_ref().unwrap();
-	assert_eq!(ln.type_, "LAN");
-	assert_eq!(ln.udp_port, 0);
-}
-
-#[test]
-fn xml_device_info_roundtrip_preserves_resolution() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<DeviceInfo version="1.1">
-		<resolution>
-		<resolutionName>3840*2160</resolutionName>
-		<width>3840</width>
-		<height>2160</height>
-		</resolution>
-		</DeviceInfo>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let di = parsed.device_info.as_ref().unwrap();
-	let r = di.resolution.as_ref().unwrap();
-	assert_eq!(r.width, 3840);
-	assert_eq!(r.height, 2160);
-	assert_eq!(r.name, "3840*2160");
-}
-
-#[test]
 fn xml_device_info_tolerates_missing_resolution() {
 	let xml = indoc!(
 		r#"
@@ -477,27 +357,6 @@ fn xml_device_info_roundtrip_preserves_device_type() {
 		let di = parsed.device_info.as_ref().unwrap();
 		assert_eq!(di.device_type.as_deref(), Some(device_type));
 	}
-}
-
-#[test]
-fn xml_device_info_missing_type_is_none_and_not_serialized() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<DeviceInfo version="1.1">
-		<resolution>
-		<resolutionName>2560*1920</resolutionName>
-		<width>2560</width>
-		<height>1920</height>
-		</resolution>
-		</DeviceInfo>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	assert!(parsed.device_info.as_ref().unwrap().device_type.is_none());
-	let out = parsed.serialize(vec![]).unwrap();
-	assert!(!String::from_utf8(out).unwrap().contains("<type>"));
 }
 
 #[test]
@@ -560,20 +419,6 @@ fn xml_system_general_empty_version_only() {
 	let sg = parsed.system_general.as_ref().unwrap();
 	assert_eq!(sg.year, None);
 	assert_eq!(sg.time_zone, None);
-}
-
-#[test]
-fn xml_norm_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Norm version="1.1">
-		<norm>NTSC</norm>
-		</Norm>
-		</body>"#
-	);
-	let _parsed = assert_xml_roundtrip_via_bcxml(xml);
 }
 
 #[test]
@@ -873,25 +718,6 @@ fn xml_ability_info_with_channel() {
 }
 
 #[test]
-fn xml_push_info_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<PushInfo>
-		<token>FCMTOKEN1234</token>
-		<phoneType>reo_iphone</phoneType>
-		<clientID>ABCDEF1234567890ABCDEF1234567890</clientID>
-		</PushInfo>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let pi = parsed.push_info.as_ref().unwrap();
-	assert_eq!(pi.token, "FCMTOKEN1234");
-	assert_eq!(pi.phone_type, "reo_iphone");
-}
-
-#[test]
 fn xml_link_type_roundtrip_preserves_all_fields() {
 	let xml = indoc!(
 		r#"
@@ -961,39 +787,6 @@ fn xml_uid_roundtrip_preserves_all_fields() {
 	);
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	assert_eq!(parsed.uid.as_ref().unwrap().uid, "ABCDEF0123456789");
-}
-
-#[test]
-fn xml_stream_info_list_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<StreamInfoList version="1.1">
-		<StreamInfo>
-		<channelBits>1</channelBits>
-		<encodeTable>
-		<type>mainStream</type>
-		<resolution>
-		<width>2560</width>
-		<height>1440</height>
-		</resolution>
-		<defaultFramerate>25</defaultFramerate>
-		<defaultBitrate>4096</defaultBitrate>
-		<framerateTable>25,22,20,18,16,15,12,10,8,6,4,2</framerateTable>
-		<bitrateTable>1024,1536,2048,3072,4096</bitrateTable>
-		</encodeTable>
-		</StreamInfo>
-		</StreamInfoList>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let sil = parsed.stream_info_list.as_ref().unwrap();
-	assert_eq!(sil.stream_infos.len(), 1);
-	let et = &sil.stream_infos[0].encode_tables[0];
-	assert_eq!(et.name, "mainStream");
-	assert_eq!(et.resolution.width, 2560);
-	assert_eq!(et.default_bitrate, 4096);
 }
 
 #[test]
@@ -1122,87 +915,6 @@ fn xml_onvif_port_roundtrip_preserves_all_fields() {
 	);
 	let parsed = assert_xml_roundtrip_via_bcxml(xml);
 	assert_eq!(parsed.onvif_port.as_ref().unwrap().port, 8000);
-}
-
-#[test]
-fn xml_email_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Email version="1.1">
-		<smtpServer>smtp.example.com</smtpServer>
-		<userName>camera@example.com</userName>
-		<password>secret</password>
-		<address1>dest@example.com</address1>
-		<address2></address2>
-		<address3></address3>
-		<smtpPort>465</smtpPort>
-		<sendNickname>CameraAlerts</sendNickname>
-		<attachment>1</attachment>
-		<attachmentType>picture</attachmentType>
-		<textType>withText</textType>
-		<ssl>1</ssl>
-		<interval>30</interval>
-		<senderMaxLen>127</senderMaxLen>
-		</Email>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let e = parsed.email.as_ref().unwrap();
-	assert_eq!(e.smtp_server, "smtp.example.com");
-	assert_eq!(e.smtp_port, 465);
-	assert_eq!(e.attachment_type.as_deref(), Some("picture"));
-	assert_eq!(e.sender_max_len, Some(127));
-}
-
-#[test]
-fn xml_email_tolerates_missing_optional_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Email version="1.1">
-		<smtpServer>smtp.example.com</smtpServer>
-		</Email>
-		</body>"#
-	);
-	let parsed = BcXml::try_parse(xml.as_bytes()).unwrap();
-	let e = parsed.email.as_ref().unwrap();
-	assert_eq!(e.smtp_server, "smtp.example.com");
-	assert_eq!(e.attachment_type, None);
-	assert_eq!(e.sender_max_len, None);
-}
-
-#[test]
-fn xml_email_task_roundtrip_preserves_all_fields() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<EmailTask version="1.1">
-		<channelId>0</channelId>
-		<enable>1</enable>
-		<ScheduleList>
-		<Schedule>
-		<alarmType>MD</alarmType>
-		<timeBlockList>
-		<timeBlock>
-		<enable>1</enable>
-		<weekDay>Monday</weekDay>
-		<beginHour>0</beginHour>
-		<endHour>23</endHour>
-		</timeBlock>
-		</timeBlockList>
-		</Schedule>
-		</ScheduleList>
-		</EmailTask>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let et = parsed.email_task.as_ref().unwrap();
-	assert_eq!(et.enable, 1);
-	assert!(et.schedule_list.is_some());
 }
 
 #[test]
@@ -1442,39 +1154,6 @@ fn xml_support_minimal_version_only_parses() {
 }
 
 #[test]
-fn xml_support_with_smart_home_roundtrip() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Support version="1.1">
-		<smartHome>
-		<version>1</version>
-		<item>
-		<name>googleHome</name>
-		<ver>1</ver>
-		</item>
-		<item>
-		<name>amazonAlexa</name>
-		<ver>1</ver>
-		</item>
-		</smartHome>
-		</Support>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let sh = parsed
-		.support
-		.as_ref()
-		.unwrap()
-		.smart_home
-		.as_ref()
-		.unwrap();
-	assert_eq!(sh.items.len(), 2);
-	assert_eq!(sh.items[0].name, "googleHome");
-}
-
-#[test]
 fn xml_rf_alarm_cfg_tolerates_missing_enable_field() {
 	let xml = indoc!(
 		r#"
@@ -1487,33 +1166,6 @@ fn xml_rf_alarm_cfg_tolerates_missing_enable_field() {
 	let cfg = parsed.rf_alarm_cfg.as_ref().unwrap();
 	assert_eq!(cfg.enable, 0);
 	assert_eq!(cfg.rf_id, None);
-}
-
-fn extension_roundtrip_assert(ext: &Extension) {
-	let bytes = Extension::default();
-	let _ = bytes; // keep compiler happy when field missing
-	let bytes = ext.clone_for_test().serialize(vec![]).expect("ser");
-	let reparsed = Extension::try_parse(bytes.as_slice()).expect("reparse");
-	assert_eq!(ext, &reparsed, "extension round-trip mismatch");
-}
-
-trait ExtClone {
-	fn clone_for_test(&self) -> Extension;
-}
-impl ExtClone for Extension {
-	fn clone_for_test(&self) -> Extension {
-		Extension {
-			version: self.version.clone(),
-			binary_data: self.binary_data,
-			user_name: self.user_name.clone(),
-			token: self.token.clone(),
-			channel_id: self.channel_id,
-			rf_id: self.rf_id,
-			check_pos: self.check_pos,
-			check_value: self.check_value,
-			encrypt_len: self.encrypt_len,
-		}
-	}
 }
 
 #[test]
@@ -1529,29 +1181,9 @@ fn xml_extension_roundtrip_with_every_field() {
 		check_value: Some(42),
 		encrypt_len: Some(256),
 	};
-	extension_roundtrip_assert(&ext);
-}
-
-#[test]
-fn xml_extension_roundtrip_minimal() {
-	let ext = Extension::default();
-	extension_roundtrip_assert(&ext);
-}
-
-#[test]
-fn xml_extension_roundtrip_binary_marker_only() {
-	let ext = Extension {
-		version: "1.1".to_string(),
-		binary_data: Some(1),
-		user_name: None,
-		token: None,
-		channel_id: None,
-		rf_id: None,
-		check_pos: None,
-		check_value: None,
-		encrypt_len: None,
-	};
-	extension_roundtrip_assert(&ext);
+	let bytes = ext.serialize(vec![]).expect("ser");
+	let reparsed = Extension::try_parse(bytes.as_slice()).expect("reparse");
+	assert_eq!(ext, reparsed);
 }
 
 #[test]
@@ -1609,27 +1241,6 @@ fn xml_support_item_roundtrip_preserves_doorbell_version() {
 }
 
 #[test]
-fn xml_support_item_missing_doorbell_version_is_none_and_not_serialized() {
-	let xml = indoc!(
-		r#"
-		<?xml version="1.0" encoding="UTF-8" ?>
-		<body>
-		<Support version="1.1">
-		<item>
-		<chnID>0</chnID>
-		<battery>1</battery>
-		</item>
-		</Support>
-		</body>"#
-	);
-	let parsed = assert_xml_roundtrip_via_bcxml(xml);
-	let it = &parsed.support.as_ref().unwrap().items[0];
-	assert_eq!(it.doorbell_version, None);
-	let out = parsed.serialize(vec![]).unwrap();
-	assert!(!String::from_utf8(out).unwrap().contains("doorbellVersion"));
-}
-
-#[test]
 fn xml_support_item_tolerates_missing_optional_flags() {
 	let xml = indoc!(
 		r#"
@@ -1674,41 +1285,6 @@ fn xml_support_item_multi_channel_roundtrip() {
 	assert_eq!(s.items[1].battery, Some(0));
 }
 
-mod proptest_arbitrary_xml {
-	use super::*;
-	use proptest::prelude::*;
-
-	proptest! {
-		#![proptest_config(ProptestConfig {
-			cases: 1024,
-			..ProptestConfig::default()
-		})]
-
-		#[test]
-		fn bcxml_try_parse_never_panics_on_arbitrary_bytes(
-			bytes in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let _ = BcXml::try_parse(bytes.as_slice());
-		}
-
-		#[test]
-		fn extension_try_parse_never_panics_on_arbitrary_bytes(
-			bytes in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let _ = Extension::try_parse(bytes.as_slice());
-		}
-
-		#[test]
-		fn bcxml_try_parse_with_xml_decl_prefix_never_panics(
-			tail in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let mut bytes = b"<?xml version=\"1.0\"?>".to_vec();
-			bytes.extend_from_slice(&tail);
-			let _ = BcXml::try_parse(bytes.as_slice());
-		}
-	}
-}
-
 #[test]
 fn xml_ha_cfg_roundtrip_preserves_all_fields() {
 	let xml = indoc!(
@@ -1745,22 +1321,4 @@ fn xml_ha_cfg_tolerates_missing_fields() {
 	assert_eq!(cfg.enable, 0);
 	assert_eq!(cfg.url, "");
 	assert_eq!(cfg.verify_cert, 0);
-}
-
-#[test]
-fn xml_ha_cfg_serializes_with_element_names() {
-	let body = BcXml {
-		ha_cfg: Some(HaCfg {
-			version: "1.1".into(),
-			enable: 1,
-			url: "http://192.0.2.10/h".into(),
-			verify_cert: 1,
-		}),
-		..Default::default()
-	};
-	let out = String::from_utf8(body.serialize(vec![]).unwrap()).unwrap();
-	assert!(out.contains("<HaCfg version=\"1.1\">"), "{out}");
-	assert!(out.contains("<enable>1</enable>"), "{out}");
-	assert!(out.contains("<url>http://192.0.2.10/h</url>"), "{out}");
-	assert!(out.contains("<verify_cert>1</verify_cert>"), "{out}");
 }

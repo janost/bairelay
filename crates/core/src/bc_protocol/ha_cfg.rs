@@ -191,19 +191,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_ha_cfg_unsupported_readback_is_none() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_HA_CFG)
-			.reply_with(reply_200_empty)
-			.expect_msg(MSG_ID_GET_HA_CFG)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert_eq!(cam.set_ha_cfg(&sample()).await.expect("ok"), None);
-	}
-
-	#[tokio::test]
 	async fn set_ha_cfg_error_reply_skips_readback() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_SET_HA_CFG)

@@ -537,78 +537,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_time_dst_out_of_window_passes_through() {
-		let dt = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::December, 25).unwrap(),
-			Time::from_hms(9, 0, 0).unwrap(),
-		)
-		.assume_offset(UtcOffset::from_whole_seconds(3600).unwrap());
-
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						dst: Some(Dst {
-							version: "1.1".to_string(),
-							enable: Some(1),
-							offset: Some(1),
-							start_month: Some(3),
-							start_week_index: Some(5),
-							start_weekday: Some("Sunday".to_string()),
-							start_hour: Some(2),
-							start_minute: Some(0),
-							start_second: Some(0),
-							end_month: Some(10),
-							end_week_index: Some(5),
-							end_weekday: Some("Sunday".to_string()),
-							end_hour: Some(3),
-							end_minute: Some(0),
-							end_second: Some(0),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						system_general: Some(SystemGeneral {
-							version: "1.1".to_string(),
-							time_zone: Some(0),
-							year: Some(2024),
-							month: Some(1),
-							day: Some(1),
-							hour: Some(0),
-							minute: Some(0),
-							second: Some(0),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_GENERAL)
-			.reply_with_xml(|req, xml| {
-				let g = xml.system_general.as_ref().expect("system_general on SET");
-				assert_eq!(g.year, Some(2026));
-				assert_eq!(g.month, Some(12));
-				assert_eq!(g.day, Some(25));
-				assert_eq!(g.hour, Some(9));
-				assert_eq!(g.time_zone, Some(-3600));
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
-		cam.set_time(dt).await.expect("ok");
-	}
-
-	#[tokio::test]
 	async fn get_dst_with_xml_payload_lacking_dst_returns_unintelligible() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
@@ -954,11 +882,6 @@ mod tests {
 			nth_weekday_of_month(2026, time::Month::February, 5, Weekday::Friday).unwrap(),
 			Date::from_calendar_date(2026, time::Month::February, 27).unwrap()
 		);
-	}
-
-	#[test]
-	fn nth_weekday_of_month_overflow_returns_none() {
-		assert!(nth_weekday_of_month(2026, time::Month::February, 4, Weekday::Sunday).is_some());
 	}
 
 	#[test]

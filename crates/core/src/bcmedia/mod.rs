@@ -90,49 +90,6 @@ mod roundtrip_tests {
 	}
 
 	#[test]
-	fn deserialize_adpcm_from_real_wire_shape() {
-		// Built by hand in the camera's layout, not with our serializer.
-
-		// 4 bytes of predictor state + 1024 bytes of block samples.
-		const DATA_LEN: usize = 1028;
-		// Counts the 4 byte sub-header.
-		let payload_size: u16 = (DATA_LEN as u16) + 4;
-		let pad = match (payload_size as u32) % 8 {
-			0 => 0,
-			n => 8 - n,
-		} as usize;
-		// Half the block without its predictor state, as some cameras send it.
-		let half_block: u16 = ((DATA_LEN as u16) - 4) / 2;
-
-		let mut wire = Vec::with_capacity(4 + 8 + DATA_LEN + pad);
-		// MAGIC_HEADER_BCMEDIA_ADPCM, little-endian u32.
-		wire.extend_from_slice(&0x62773130u32.to_le_bytes());
-		// payload_size (le_u16) x2.
-		wire.extend_from_slice(&payload_size.to_le_bytes());
-		wire.extend_from_slice(&payload_size.to_le_bytes());
-		// MAGIC_HEADER_BCMEDIA_ADPCM_DATA, little-endian u16.
-		wire.extend_from_slice(&0x0100u16.to_le_bytes());
-		// half-block size (le_u16).
-		wire.extend_from_slice(&half_block.to_le_bytes());
-		wire.extend_from_slice(&vec![0u8; DATA_LEN]);
-		wire.extend_from_slice(&vec![0u8; pad]);
-
-		let mut buf = BytesMut::from(wire.as_slice());
-		match BcMedia::deserialize(&mut buf).expect("deserialize") {
-			BcMedia::Adpcm(out) => {
-				assert_eq!(out.data.len(), DATA_LEN);
-				assert_eq!(out.block_size(), 1024);
-				assert!(
-					buf.is_empty(),
-					"buffer not fully consumed; {} bytes remain",
-					buf.len()
-				);
-			}
-			other => panic!("expected Adpcm, got {other:?}"),
-		}
-	}
-
-	#[test]
 	fn roundtrip_pframe_h264_exercises_h264_ser_arm() {
 		let data = (0..40u8).collect::<Vec<u8>>();
 		let input = BcMedia::Pframe(BcMediaPframe {

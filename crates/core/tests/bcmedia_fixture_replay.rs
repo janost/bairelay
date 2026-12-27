@@ -195,8 +195,6 @@ fn replay_adpcm_frames_report_expected_block_size() {
 	match &frames[0] {
 		BcMedia::Adpcm(a) => {
 			assert_eq!(a.data.len(), 244);
-			assert_eq!(a.block_size(), 240);
-			assert!(a.duration().is_some());
 		}
 		other => panic!("expected Adpcm, got {other:?}"),
 	}

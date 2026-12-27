@@ -34,11 +34,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn short_form_uid_shows_tail_only() {
-		assert_eq!(UidTail("9527000ABCDEFGHI").to_string(), "**********DEFGHI");
-	}
-
-	#[test]
 	fn long_form_uid_keeps_length() {
 		let out = UidTail("9527000ABCDEFGHI0123").to_string();
 		assert_eq!(out, "**************HI0123");

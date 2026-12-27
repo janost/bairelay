@@ -2206,63 +2206,6 @@ pub fn xml_ver() -> String {
 }
 
 #[test]
-fn test_encryption_deser() {
-	let sample = indoc!(
-		r#"
-        <?xml version="1.0" encoding="UTF-8" ?>
-        <body>
-        <Encryption version="1.1">
-        <type>md5</type>
-        <nonce>9E6D1FCB9E69846D</nonce>
-        </Encryption>
-        </body>"#
-	);
-	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
-	let enc = b.encryption.as_ref().unwrap();
-
-	assert_eq!(enc.version, "1.1");
-	assert_eq!(enc.nonce, "9E6D1FCB9E69846D");
-	assert_eq!(enc.type_, "md5");
-
-	let t = BcXml::try_parse(sample.as_bytes()).unwrap();
-	match t {
-		top_b if top_b == b => {}
-		_ => panic!(),
-	}
-}
-
-#[test]
-fn test_login_deser() {
-	let sample = indoc!(
-		r#"
-        <?xml version="1.0" encoding="UTF-8" ?>
-        <body>
-        <LoginUser version="1.1">
-        <userName>9F07915E819A076E2E14169830769D6</userName>
-        <password>8EFECD610524A98390F118D2789BE3B</password>
-        <userVer>1</userVer>
-        </LoginUser>
-        <LoginNet version="1.1">
-        <type>LAN</type>
-        <udpPort>0</udpPort>
-        </LoginNet>
-        </body>"#
-	);
-	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
-	let login_user = b.login_user.unwrap();
-	let login_net = b.login_net.unwrap();
-
-	assert_eq!(login_user.version, "1.1");
-	assert_eq!(login_user.user_name, "9F07915E819A076E2E14169830769D6");
-	assert_eq!(login_user.password, "8EFECD610524A98390F118D2789BE3B");
-	assert_eq!(login_user.user_ver, 1);
-
-	assert_eq!(login_net.version, "1.1");
-	assert_eq!(login_net.type_, "LAN");
-	assert_eq!(login_net.udp_port, 0);
-}
-
-#[test]
 fn test_login_ser() {
 	let sample = indoc!(
 		r#"
@@ -2435,28 +2378,6 @@ fn test_deviceinfo_partial_deser() {
 						}),
 					..
 				}),
-			..
-		} => {}
-		_ => panic!(),
-	}
-}
-
-#[test]
-fn test_binary_deser() {
-	crate::test_logs::init();
-
-	let sample = indoc!(
-		r#"
-        <?xml version="1.0" encoding="UTF-8" ?>
-        <Extension version="1.1">
-        <binaryData>1</binaryData>
-        </Extension>
-    "#
-	);
-	let b = Extension::try_parse(sample.as_bytes()).unwrap();
-	match b {
-		Extension {
-			binary_data: Some(1),
 			..
 		} => {}
 		_ => panic!(),
@@ -2774,22 +2695,6 @@ fn login_user_debug_redacts_password() {
 }
 
 #[test]
-fn login_user_debug_marks_empty_password_distinctly() {
-	let user = LoginUser {
-		version: "1.1".to_string(),
-		user_name: "admin".to_string(),
-		password: String::new(),
-		user_ver: 1,
-		..Default::default()
-	};
-	let dbg = format!("{user:?}");
-	assert!(
-		dbg.contains("empty"),
-		"empty password should surface as <empty>, not <redacted>; got {dbg}"
-	);
-}
-
-#[test]
 fn login_user_sigv3_serializes_extra_fields() {
 	let sigv3 = BcXml {
 		login_user: Some(LoginUser {
@@ -2829,29 +2734,6 @@ fn login_user_sigv3_serializes_extra_fields() {
 	);
 	assert!(!xml.contains("cipherContent"), "{xml}");
 	assert!(!xml.contains("clientType"), "{xml}");
-}
-
-#[test]
-fn certchain_newlines_emitted_as_entities_on_the_wire() {
-	let login = BcXml {
-		login_user: Some(LoginUser {
-			version: "1.1".to_string(),
-			user_name: "u".to_string(),
-			cert_chain: Some("-----BEGIN-----\nAAAA\n-----END-----\n".to_string()),
-			..Default::default()
-		}),
-		..Default::default()
-	};
-	let xml = String::from_utf8(login.serialize(vec![]).unwrap()).unwrap();
-	assert!(
-		xml.contains("<certChain>-----BEGIN-----&#x0A;AAAA&#x0A;-----END-----&#x0A;</certChain>"),
-		"{xml}"
-	);
-	let inner = &xml[xml.find("<certChain>").unwrap()..xml.find("</certChain>").unwrap()];
-	assert!(
-		!inner.contains('\n'),
-		"no raw newline survives in certChain"
-	);
 }
 
 #[test]

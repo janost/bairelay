@@ -180,23 +180,6 @@ pub struct BcMediaAdpcm {
 	pub data: Vec<u8>,
 }
 
-impl BcMediaAdpcm {
-	/// The block size, this is bytes without the block header
-	pub fn block_size(&self) -> u32 {
-		self.data.len() as u32 - 4
-	}
-
-	/// Returns duration in micro seconds;
-	pub fn duration(&self) -> Option<u32> {
-		let samples = self.block_size() * 2;
-		// Always 8000Hz for ADPCM
-		const SAMPLE_FREQUENCY: u32 = 8000;
-		const MICROSECONDS: u32 = 1000000;
-		let duration = samples * MICROSECONDS / SAMPLE_FREQUENCY;
-		Some(duration)
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -219,14 +202,6 @@ mod tests {
 	}
 
 	#[test]
-	fn video_type_debug_both_variants() {
-		let h264 = VideoType::H264;
-		let h265 = VideoType::H265;
-		assert!(format!("{:?}", h264).contains("H264"));
-		assert!(format!("{:?}", h265).contains("H265"));
-	}
-
-	#[test]
 	fn debug_prints_the_length_of_a_short_frame() {
 		for frame in [
 			BcMedia::Iframe(iframe_with_data(vec![1; 3])),
@@ -235,22 +210,5 @@ mod tests {
 			let s = format!("{frame:?}");
 			assert!(s.contains("len: 3"), "{s}");
 		}
-	}
-
-	#[test]
-	fn adpcm_block_size_subtracts_header() {
-		let adpcm = BcMediaAdpcm {
-			data: vec![0u8; 36], // 4 header + 32 samples
-		};
-		assert_eq!(adpcm.block_size(), 32);
-	}
-
-	#[test]
-	fn adpcm_duration_samples_are_2_per_byte_at_8khz() {
-		// block_size = 32, samples = 64, duration = 64 * 1e6 / 8000.
-		let adpcm = BcMediaAdpcm {
-			data: vec![0u8; 36],
-		};
-		assert_eq!(adpcm.duration(), Some(8000));
 	}
 }

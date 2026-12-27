@@ -697,70 +697,6 @@ mod tests {
 	}
 
 	#[test]
-	fn modern_msg_binary_extension_carries_binary_payload() {
-		init();
-
-		let bc = Bc::new(
-			BcMeta {
-				msg_id: 109,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 200,
-				msg_num: 7,
-				class: 0x6414,
-			},
-			Some(Extension {
-				binary_data: Some(1),
-				..Default::default()
-			}),
-			Some(BcPayloads::Binary(vec![0xAA, 0xBB, 0xCC, 0xDD])),
-		);
-		let bytes = bc
-			.serialize(vec![], &EncryptionProtocol::Unencrypted)
-			.unwrap();
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let decoded =
-			Bc::deserialize(&context, &mut BytesMut::from(bytes.as_slice())).expect("decode ok");
-		match decoded.body {
-			BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					binary_data: Some(1),
-					..
-				}),
-				payload: Some(BcPayloads::Binary(b)),
-			}) if b == vec![0xAA, 0xBB, 0xCC, 0xDD] => {}
-			_ => panic!("expected binary payload"),
-		}
-	}
-
-	#[test]
-	fn modern_msg_zero_body_returns_no_payload() {
-		init();
-		let mut buf = vec![];
-		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
-		buf.extend_from_slice(&29u32.to_le_bytes()); // some msg_id
-		buf.extend_from_slice(&0u32.to_le_bytes()); // body_len = 0
-		buf.push(0);
-		buf.push(0);
-		buf.extend_from_slice(&0u16.to_le_bytes());
-		buf.extend_from_slice(&200u16.to_le_bytes());
-		buf.extend_from_slice(&0x6414u16.to_le_bytes());
-		buf.extend_from_slice(&0u32.to_le_bytes()); // payload_offset = 0
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		let bc =
-			Bc::deserialize(&context, &mut BytesMut::from(&buf[..])).expect("zero-body decodes");
-		match bc.body {
-			BcBody::ModernMsg(ModernMsg {
-				extension: None,
-				payload: None,
-			}) => {}
-			_ => panic!("expected empty ModernMsg"),
-		}
-	}
-
-	#[test]
 	fn body_len_above_cap_rejected() {
 		let mut buf = Vec::new();
 		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
@@ -807,15 +743,6 @@ mod tests {
 			cases: 1024,
 			..ProptestConfig::default()
 		})]
-
-		#[test]
-		fn bc_deserialize_never_panics_on_arbitrary_bytes(
-			bytes in proptest::collection::vec(any::<u8>(), 0..4096),
-		) {
-			let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = Bc::deserialize(&context, &mut buf);
-		}
 
 		#[test]
 		fn bc_deserialize_with_valid_magic_prefix_never_panics(

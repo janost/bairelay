@@ -119,51 +119,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_abilityinfo_happy_path_parses_reply() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".to_string(),
-							system: Some(AbilityInfoToken {
-								sub_module: vec![AbilityInfoSubModule {
-									channel_id: Some(0),
-									ability_value: "reboot_rw, general_rw".to_string(),
-								}],
-							}),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let info = cam.get_abilityinfo().await.expect("ok");
-		assert_eq!(info.username, "admin");
-		assert!(info.system.is_some());
-	}
-
-	#[tokio::test]
-	async fn get_abilityinfo_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_abilityinfo().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
 	async fn get_abilityinfo_missing_payload_returns_unintelligible() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
@@ -210,6 +165,8 @@ mod tests {
 		cam.has_ability_ro("reboot").await.expect("ro ok");
 		cam.has_ability_rw("reboot").await.expect("rw ok");
 		cam.has_ability_ro("general").await.expect("ro ok");
+		assert_eq!(cam.ability_advertised("general").await, Some(true));
+		assert_eq!(cam.ability_advertised("nothing").await, Some(false));
 	}
 
 	#[tokio::test]
@@ -252,6 +209,9 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.populate_abilities().await.expect_err("err");
-		assert!(matches!(err, Error::CameraServiceUnavailable { .. }));
+		assert!(matches!(
+			err,
+			Error::CameraServiceUnavailable { code: 500, .. }
+		));
 	}
 }

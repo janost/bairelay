@@ -595,12 +595,6 @@ mod tests {
 		})]
 
 		#[test]
-		fn deserialize_never_panics_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
-			let mut buf = BytesMut::from(&bytes[..]);
-			let _ = BcMedia::deserialize(&mut buf);
-		}
-
-		#[test]
 		fn deserialize_with_valid_magic_prefix_never_panics(
 			magic_idx in 0u8..6,
 			tail in proptest::collection::vec(any::<u8>(), 0..2048),

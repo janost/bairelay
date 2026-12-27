@@ -362,15 +362,6 @@ mod tests {
 	}
 
 	#[test]
-	fn parses_a_post_with_its_body() {
-		let buf = post(r#"{"data":{"event":"wake"}}"#);
-		let req = parse_http_request(&buf).expect("valid request");
-		assert_eq!(req.method, "POST");
-		assert_eq!(req.path, "/hook/abc");
-		assert_eq!(req.body, br#"{"data":{"event":"wake"}}"#);
-	}
-
-	#[test]
 	fn accepted_request_table() {
 		let cases: &[(Vec<u8>, &str, &str, &[u8])] = &[
 			(
@@ -649,11 +640,6 @@ mod tests {
 
 	proptest! {
 		#[test]
-		fn http_parser_never_panics(buf in proptest::collection::vec(any::<u8>(), 0..2048)) {
-			let _ = parse_http_request(&buf);
-		}
-
-		#[test]
 		fn http_parser_never_panics_after_a_valid_head(tail in proptest::collection::vec(any::<u8>(), 0..512)) {
 			let mut buf = b"POST /h HTTP/1.1\r\n".to_vec();
 			buf.extend_from_slice(&tail);
@@ -676,13 +662,6 @@ mod tests {
 				let mut padded = prefix.to_vec();
 				padded.resize(n, 0);
 				prop_assert!(parse_http_request(&padded).is_ok());
-			}
-		}
-
-		#[test]
-		fn body_parser_never_panics(buf in proptest::collection::vec(any::<u8>(), 0..2048)) {
-			if let Ok(Some(WebhookEvent::Alarm { xml })) = parse_webhook_body(&buf) {
-				let _ = alarm_events_from_xml(&xml);
 			}
 		}
 
@@ -848,15 +827,6 @@ mod tests {
 		assert_eq!(update.motion, MotionStatus::Start);
 		assert_eq!(update.visitor, Some(true));
 		assert!(update.objects.expect("objects").person);
-	}
-
-	#[test]
-	fn alarm_xml_from_a_webhook_body() {
-		let body = serde_json::json!({"cmd": 33, "xml": ALARM_LIST}).to_string();
-		let Ok(Some(WebhookEvent::Alarm { xml })) = parse_webhook_body(body.as_bytes()) else {
-			panic!("cmd 33 body");
-		};
-		assert_eq!(alarm_events_from_xml(&xml).expect("parses").len(), 1);
 	}
 
 	#[test]

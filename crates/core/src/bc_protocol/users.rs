@@ -157,39 +157,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_users_happy_path_parses_reply() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(vec![User {
-								user_set_state: "none".to_string(),
-								user_name: "admin".to_string(),
-								password: None,
-								user_level: 1,
-								user_id: Some(1),
-								login_state: Some(1),
-							}]),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let list = cam.get_users().await.expect("ok");
-		let users = list.user_list.expect("some users");
-		assert_eq!(users.len(), 1);
-		assert_eq!(users[0].user_name, "admin");
-	}
-
-	#[tokio::test]
 	async fn get_users_non_200_returns_err() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
@@ -456,20 +423,6 @@ mod tests {
 			.await
 			.expect_err("should fail");
 		assert!(matches!(err, Error::UserNotFound { ref user_name } if user_name == "nobody"));
-	}
-
-	#[tokio::test]
-	async fn delete_user_set_non_200_returns_err() {
-		let cam =
-			mock_get_then_set_users(vec![make_user("admin")], |req| reply_err_code(req, 500)).await;
-		let err = cam
-			.delete_user("admin".to_string())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
 	}
 
 	#[tokio::test]

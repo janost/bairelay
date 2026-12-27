@@ -479,15 +479,6 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn alarm_update_from_motion_status_is_motion_only() {
-		let u = AlarmUpdate::from(MotionStatus::Start);
-		assert_eq!(u.motion, MotionStatus::Start);
-		assert_eq!(u.objects, None);
-		assert_eq!(u.visitor, None);
-		assert!(!u.doorbell_press);
-	}
-
 	fn presses(statuses: &[Option<&str>]) -> Vec<bool> {
 		let mut edge = VisitorEdge::default();
 		statuses

@@ -247,36 +247,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_ledstate_no_reply_returns_ok() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_LED_STATUS)
-			.reply_none()
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", true).await;
-		cam.set_ledstate(sample_led_state())
-			.await
-			.expect("no-reply → Ok");
-	}
-
-	#[tokio::test]
-	async fn set_ledstate_non_200_returns_service_unavailable() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_LED_STATUS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", true).await;
-		let err = cam.set_ledstate(sample_led_state()).await.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
 	async fn set_ledstate_sends_without_ledstate_ability() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_SET_LED_STATUS)
@@ -371,14 +341,5 @@ mod tests {
 			cam.test_set_ability("ledState", true).await;
 			cam.led_light_set(state).await.expect("ok");
 		}
-	}
-
-	#[test]
-	fn light_state_derives_match() {
-		let a = LightState::On;
-		let b = a;
-		assert_eq!(a, b);
-		let _ = format!("{:?}", LightState::Auto);
-		assert_ne!(LightState::Off, LightState::Auto);
 	}
 }

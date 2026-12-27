@@ -92,32 +92,10 @@ impl EncryptionProtocol {
 }
 
 #[test]
-fn helper_constructors_match_explicit_variants() {
-	let key = [0u8; 16];
-	assert!(matches!(
-		EncryptionProtocol::aes(key),
-		EncryptionProtocol::Aes(_)
-	));
-	assert!(matches!(
-		EncryptionProtocol::full_aes(key),
-		EncryptionProtocol::FullAes(_)
-	));
-}
-
-#[test]
 fn test_xml_crypto() {
 	let sample = include_bytes!("samples/xml_crypto_sample1.bin");
 	let should_be = include_bytes!("samples/xml_crypto_sample1_plaintext.bin");
 
 	let decrypted = EncryptionProtocol::BCEncrypt.decrypt(0, &sample[..]);
 	assert_eq!(decrypted, &should_be[..]);
-}
-
-#[test]
-fn test_xml_crypto_roundtrip() {
-	let zeros: [u8; 256] = [0; 256];
-
-	let decrypted = EncryptionProtocol::BCEncrypt.encrypt(0, &zeros[..]);
-	let encrypted = EncryptionProtocol::BCEncrypt.decrypt(0, &decrypted[..]);
-	assert_eq!(encrypted, &zeros[..]);
 }

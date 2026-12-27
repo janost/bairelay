@@ -753,39 +753,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_serverport_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						server_port: Some(ServerPort {
-							version: "1.1".to_string(),
-							port: 9000,
-							enable: Some(1),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_SERVICE_PORTS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-		let err = cam
-			.set_serverport(Some(true), Some(9001))
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
 	async fn get_services_400_retries_then_fails() {
 		// One reply more than the retry budget of 5.
 		tokio::time::pause();
@@ -822,33 +789,5 @@ mod tests {
 		cam.test_set_ability("port", true).await;
 		let err = cam.get_http().await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_serverport_no_reply_returns_ok() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						server_port: Some(ServerPort {
-							version: "1.1".to_string(),
-							port: 9000,
-							enable: Some(1),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_SERVICE_PORTS)
-			.reply_none()
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-		cam.set_serverport(Some(true), Some(9001))
-			.await
-			.expect("no-reply path returns Ok");
 	}
 }

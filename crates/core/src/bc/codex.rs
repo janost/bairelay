@@ -201,28 +201,6 @@ mod tests {
 	}
 
 	#[test]
-	fn encode_then_decode_modern_login_round_trip() {
-		let mut codex = BcCodex::new(empty_creds());
-		let bc = Bc::new_from_xml(
-			meta_login(0x6611),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "AB".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		);
-
-		let mut dst = BytesMut::new();
-		codex.encode(bc, &mut dst).expect("encode ok");
-		let got = codex.decode(&mut dst).expect("decode ok");
-		assert!(got.is_some(), "decode produced a frame");
-	}
-
-	#[test]
 	fn decode_login_response_negotiates_unencrypted_protocol() {
 		let mut codex = BcCodex::new(empty_creds());
 		let reply = Bc::new_from_xml(

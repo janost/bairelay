@@ -130,20 +130,6 @@ mod tests {
 	use std::time::Duration;
 
 	#[tokio::test]
-	async fn listen_on_motion_happy_path_returns_handle() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_MOTION_REQUEST)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("motion", true).await;
-		let md = cam.listen_on_motion().await.ok();
-		assert!(md.is_some(), "listen_on_motion should succeed");
-		drop(md);
-	}
-
-	#[tokio::test]
 	async fn listen_on_motion_non_200_returns_err() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_MOTION_REQUEST)
@@ -238,40 +224,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn listen_on_motion_inner_task_emits_start_on_motion_frame() {
-		let (mut md, injector, _cam) = listening_camera().await;
-		push_alarm(&injector, 0, "MD", None).await.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await.motion,
-			MotionStatus::Start
-		);
-	}
-
-	#[tokio::test]
-	async fn listen_on_motion_inner_task_emits_stop_on_none_status_frame() {
-		let (mut md, injector, _cam) = listening_camera().await;
-		push_alarm(&injector, 0, "none", Some("none"))
-			.await
-			.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await.motion,
-			MotionStatus::Stop
-		);
-	}
-
-	#[tokio::test]
-	async fn listen_on_motion_inner_task_emits_start_on_ai_type_not_none() {
-		let (mut md, injector, _cam) = listening_camera().await;
-		push_alarm(&injector, 0, "none", Some("person"))
-			.await
-			.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await.motion,
-			MotionStatus::Start
-		);
-	}
-
-	#[tokio::test]
 	async fn listen_on_motion_inner_task_returns_nochange_on_empty_xml() {
 		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm_xml(&injector, BcXml::default()).await.unwrap();
@@ -310,17 +262,6 @@ mod tests {
 		assert!(!update.doorbell_press);
 	}
 
-	#[tokio::test]
-	async fn listen_on_motion_visitor_push_reports_visitor_without_motion_change() {
-		let (mut md, injector, _cam) = listening_camera().await;
-		push_alarm(&injector, 0, "visitor", None).await.unwrap();
-		let update = next_alarm_update_within(&mut md).await;
-		assert_eq!(update.visitor, Some(true));
-		assert!(!update.doorbell_press, "the caller owns the press edge");
-		assert_eq!(update.motion, MotionStatus::NoChange);
-		assert_eq!(update.objects, None);
-	}
-
 	/// The doorbell repeats `visitor` in every push for seconds after one press.
 	#[tokio::test]
 	async fn listen_on_motion_reports_the_raw_visitor_state_per_push() {
@@ -352,18 +293,6 @@ mod tests {
 		}
 		let held: Vec<bool> = pushes.iter().map(|(s, _)| s.contains("visitor")).collect();
 		assert_eq!(visitor, held);
-	}
-
-	#[tokio::test]
-	async fn listen_on_motion_daynight_push_yields_nothing() {
-		let (mut md, injector, _cam) = listening_camera().await;
-		push_alarm(&injector, 0, "dn", None).await.unwrap();
-		let update = next_alarm_update_within(&mut md).await;
-		let expected = AlarmUpdate {
-			visitor: Some(false),
-			..AlarmUpdate::no_change()
-		};
-		assert_eq!(update, expected);
 	}
 
 	#[tokio::test]

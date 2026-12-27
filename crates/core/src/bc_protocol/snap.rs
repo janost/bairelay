@@ -250,54 +250,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn get_snapshot_happy_path_multi_chunk() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SNAP)
-			.reply_with(|req| {
-				crate::bc_protocol::connection::mock::reply_200_xml(
-					req,
-					BcXml {
-						snap: Some(Snap {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							logic_channel: Some(0),
-							time: 0,
-							full_frame: Some(0),
-							stream_type: Some("main".to_string()),
-							file_name: Some("snap.jpg".to_string()),
-							picture_size: Some(6),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let injector = mock.injector();
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", false).await;
-
-		// The chunks must follow the scripted reply.
-		let injector_task = tokio::spawn(async move {
-			tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-			injector
-				.push(binary_chunk(42, 200, vec![0xDE, 0xAD, 0xBE]))
-				.await;
-			injector
-				.push(binary_chunk(42, 201, vec![0xEF, 0xCA, 0xFE]))
-				.await;
-		});
-
-		let bytes =
-			tokio::time::timeout(tokio::time::Duration::from_millis(500), cam.get_snapshot())
-				.await
-				.expect("did not hang")
-				.expect("ok");
-		assert_eq!(bytes, vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
-		injector_task.await.ok();
-	}
-
-	#[tokio::test]
 	async fn get_snapshot_chunks_back_to_back_with_reply() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_SNAP)

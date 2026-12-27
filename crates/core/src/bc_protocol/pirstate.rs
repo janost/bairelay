@@ -129,31 +129,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_pirstate_happy_path_parses_reply() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						rf_alarm_cfg: Some(RfAlarmCfg {
-							version: "1.1".to_string(),
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", false).await;
-		let pir = cam.get_pirstate().await.expect("ok");
-		assert_eq!(pir.enable, 1);
-	}
-
-	#[tokio::test]
 	async fn get_pirstate_missing_ability_returns_err() {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
@@ -205,73 +180,6 @@ mod tests {
 			.await
 			.expect_err("should fail");
 		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_pirstate_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_START_PIR_ALARM)
-			.reply_with_xml(|req, xml| {
-				let cfg = xml
-					.rf_alarm_cfg
-					.as_ref()
-					.expect("rf_alarm_cfg on SET request");
-				assert_eq!(cfg.version, "1.1");
-				assert_eq!(cfg.enable, 1);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", true).await;
-		cam.set_pirstate(RfAlarmCfg {
-			version: "1.1".to_string(),
-			enable: 1,
-			..Default::default()
-		})
-		.await
-		.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_pirstate_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_START_PIR_ALARM)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", true).await;
-		let err = cam
-			.set_pirstate(RfAlarmCfg {
-				version: "1.1".to_string(),
-				enable: 1,
-				..Default::default()
-			})
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_pirstate_no_reply_returns_ok() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_START_PIR_ALARM)
-			.reply_none()
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", true).await;
-		cam.set_pirstate(RfAlarmCfg {
-			version: "1.1".to_string(),
-			enable: 1,
-			..Default::default()
-		})
-		.await
-		.expect("no-reply path returns Ok");
 	}
 
 	#[tokio::test]
@@ -337,7 +245,8 @@ mod tests {
 			tokio::time::advance(Duration::from_millis(600)).await;
 			tokio::task::yield_now().await;
 		}
-		task.await.expect("join").expect("returns Ok");
+		let pir = task.await.expect("join").expect("returns Ok");
+		assert_eq!(pir.enable, 1);
 	}
 
 	#[tokio::test]

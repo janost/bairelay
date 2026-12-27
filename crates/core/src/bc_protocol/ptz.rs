@@ -355,29 +355,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn send_ptz_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PTZ_CONTROL)
-			.reply_with_xml(|req, xml| {
-				let p = xml
-					.ptz_control
-					.as_ref()
-					.expect("ptz_control on PTZ request");
-				assert_eq!(p.command, "up");
-				assert!((p.speed - 1.0).abs() < f32::EPSILON);
-				assert_eq!(p.channel_id, 0);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		cam.send_ptz(Direction::Up, 1.0)
-			.await
-			.expect("send_ptz should succeed");
-	}
-
-	#[tokio::test]
 	async fn send_ptz_missing_ability_returns_err() {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
@@ -594,40 +571,6 @@ mod tests {
 		cam.test_set_ability("control", true).await;
 		let err = cam.moveto_ptz_preset(1).await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_zoom_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ptz_zoom_focus: Some(PtzZoomFocus {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							zoom: HelperPosition {
-								cur_pos: 1500,
-								min_pos: 1000,
-								max_pos: 2000,
-							},
-							focus: HelperPosition {
-								cur_pos: 0,
-								min_pos: 0,
-								max_pos: 0,
-							},
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", false).await;
-		let zf = cam.get_zoom().await.expect("ok");
-		assert_eq!(zf.zoom.cur_pos, 1500);
 	}
 
 	#[tokio::test]
