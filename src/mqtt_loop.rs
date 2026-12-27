@@ -165,6 +165,7 @@ pub trait EventSource {
 	type Error: std::fmt::Display;
 	fn broker(&self) -> String;
 	fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send;
+	fn finish(&mut self) -> impl std::future::Future<Output = ()> + Send;
 }
 
 impl EventSource for MqttEventLoop {
@@ -174,6 +175,9 @@ impl EventSource for MqttEventLoop {
 	}
 	fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send {
 		MqttEventLoop::poll(self)
+	}
+	fn finish(&mut self) -> impl std::future::Future<Output = ()> + Send {
+		MqttEventLoop::finish(self)
 	}
 }
 
@@ -239,8 +243,8 @@ async fn take_bridge_status_back(mqtt: SharedMqttClient, topic: String) {
 	}
 }
 
-/// `shutdown` only stops ConnAck handling and the bridge status repair: the loop polls until
-/// `cancel`, so the cameras' last publishes still reach the broker.
+/// `shutdown` only stops ConnAck handling and the bridge status repair. The loop polls until `cancel`,
+/// and then until the broker has the cameras' last publishes.
 pub async fn run_event_loop<S: EventSource>(
 	mut event_loop: S,
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -332,6 +336,7 @@ pub async fn run_event_loop<S: EventSource>(
 			}
 		}
 	}
+	event_loop.finish().await;
 }
 
 #[cfg(test)]
@@ -339,6 +344,7 @@ mod tests {
 	use super::*;
 	use bairelay_mqtt::{ConnAck, ConnectReturnCode, Publish, QoS, SubAck};
 	use bairelay_neolink_core::bc_protocol::{Direction, FakeCamera, FakeCameraBuilder};
+	use std::sync::atomic::{AtomicBool, Ordering};
 
 	fn connack_event() -> Result<Event, &'static str> {
 		Ok(Event::Incoming(Packet::ConnAck(ConnAck {
@@ -572,6 +578,7 @@ mod tests {
 	struct ScriptedEvents {
 		rx: tokio::sync::mpsc::UnboundedReceiver<Result<Event, &'static str>>,
 		polls: Polls,
+		finished: Arc<AtomicBool>,
 	}
 
 	impl EventSource for ScriptedEvents {
@@ -588,11 +595,15 @@ mod tests {
 				}
 			}
 		}
+		async fn finish(&mut self) {
+			self.finished.store(true, Ordering::Relaxed);
+		}
 	}
 
 	struct LoopRig {
 		tx: tokio::sync::mpsc::UnboundedSender<Result<Event, &'static str>>,
 		polls: Polls,
+		finished: Arc<AtomicBool>,
 		cam: Arc<CameraHandle>,
 		mock: bairelay_mqtt::test_support::MockHandle,
 		cancel: CancellationToken,
@@ -634,9 +645,11 @@ mod tests {
 			cameras.insert("cam1".to_string(), Arc::clone(&cam));
 			let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 			let polls = Polls::default();
+			let finished = Arc::new(AtomicBool::new(false));
 			let source = ScriptedEvents {
 				rx,
 				polls: Arc::clone(&polls),
+				finished: Arc::clone(&finished),
 			};
 			let cancel = CancellationToken::new();
 			let shutdown = CancellationToken::new();
@@ -651,6 +664,7 @@ mod tests {
 			Self {
 				tx,
 				polls,
+				finished,
 				cam,
 				mock,
 				cancel,
@@ -716,6 +730,7 @@ mod tests {
 				.await
 				.expect("event loop must exit promptly on cancel")
 				.unwrap();
+			assert!(self.finished.load(Ordering::Relaxed), "the queue is lost");
 		}
 	}
 

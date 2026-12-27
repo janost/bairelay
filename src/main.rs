@@ -195,9 +195,6 @@ async fn async_main() -> Result<()> {
 						"MQTT shutdown publishes timed out after 2s; broker may be unreachable — proceeding with cancel"
 					);
 				}
-
-				// Lets the event loop send what is queued.
-				tokio::time::sleep(Duration::from_millis(200)).await;
 			}
 
 			shutdown_token.cancel();

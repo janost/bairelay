@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rumqttc::{
-	AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, Publish, QoS, Request,
+	AsyncClient, Event, EventLoop, LastWill, MqttOptions, Outgoing, Packet, Publish, QoS, Request,
 };
 use tracing;
 
@@ -209,6 +209,7 @@ impl SharedMqttClient {
 
 pub struct MqttEventLoop {
 	event_loop: EventLoop,
+	client: AsyncClient,
 	bridge_status_topic: String,
 	link: Arc<Mutex<Link>>,
 }
@@ -246,6 +247,23 @@ impl MqttEventLoop {
 		}
 		event
 	}
+
+	/// Sends what is queued and returns when the broker has acknowledged it. Without a connection, or
+	/// when it breaks, it returns at once. The caller limits the time.
+	pub async fn finish(&mut self) {
+		// rumqttc does not show its queue. This request does no harm, and it is sent after the others.
+		let (mut queued, mut sent) = (false, false);
+		while lock_link(&self.link).connected && !(sent && self.event_loop.state.inflight() == 0) {
+			// Again when the queue was full.
+			queued = queued
+				|| self
+					.client
+					.try_unsubscribe(&self.bridge_status_topic)
+					.is_ok();
+			let event = self.poll().await;
+			sent |= matches!(event, Ok(Event::Outgoing(Outgoing::Unsubscribe(_))));
+		}
+	}
 }
 
 /// The retained Last Will `offline` also goes out on a normal exit, because we never send
@@ -263,13 +281,14 @@ pub fn connect(
 		QoS::AtLeastOnce,
 		true,
 	));
-	let (client, event_loop) = AsyncClient::new(opts, 256);
-	let client = SharedMqttClient::new(client, None);
+	let (sender, event_loop) = AsyncClient::new(opts, 256);
+	let client = SharedMqttClient::new(sender.clone(), None);
 	let link = Arc::clone(&client.link);
 	(
 		client,
 		MqttEventLoop {
 			event_loop,
+			client: sender,
 			bridge_status_topic,
 			link,
 		},
@@ -362,6 +381,59 @@ mod tests {
 		assert_eq!(&publish[22..], b"disconnected");
 		assert!(lock_link(&client.link).deferred.is_empty());
 		poller.abort();
+	}
+
+	#[tokio::test]
+	async fn the_end_waits_until_the_broker_has_every_message() {
+		use tokio::io::AsyncWriteExt;
+		for cut in [false, true] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let cfg = MqttConfig {
+				port: listener.local_addr().unwrap().port(),
+				..loopback_config()
+			};
+			let (client, mut event_loop) = connect(&cfg, "end-test", "bairelay");
+			let limit = Duration::from_secs(5);
+			let unconnected = tokio::time::timeout(limit, event_loop.finish()).await;
+			unconnected.expect("nothing to wait for");
+			// As many as the queue holds.
+			for _ in 0..256 {
+				client.publish("bairelay/cam/reply", b"x").await.unwrap();
+			}
+			let mut end = tokio::spawn(async move {
+				event_loop.poll().await.expect("ConnAck");
+				event_loop.finish().await;
+			});
+
+			let (mut sock, _) = listener.accept().await.unwrap();
+			read_packet(&mut sock).await;
+			sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+			let mut ids = vec![];
+			loop {
+				let (header, packet) = read_packet(&mut sock).await;
+				if header == 0xa2 {
+					break;
+				}
+				let topic = usize::from(packet[1]);
+				ids.push([packet[2 + topic], packet[3 + topic]]);
+			}
+			assert_eq!(ids.len(), 1 + 256, "the bridge status and the replies");
+			let last = ids.pop().unwrap();
+			for [high, low] in ids {
+				sock.write_all(&[0x40, 0x02, high, low]).await.unwrap();
+			}
+			let early = tokio::time::timeout(Duration::from_millis(100), &mut end).await;
+			assert!(early.is_err(), "one message has no acknowledgement");
+			if cut {
+				drop(sock);
+			} else {
+				sock.write_all(&[0x40, 0x02, last[0], last[1]])
+					.await
+					.unwrap();
+			}
+			let ended = tokio::time::timeout(limit, end).await;
+			ended.unwrap_or_else(|_| panic!("cut: {cut}")).unwrap();
+		}
 	}
 
 	/// 1000 packet numbers: the last deferred publish gets the number of the unacknowledged `online`.
