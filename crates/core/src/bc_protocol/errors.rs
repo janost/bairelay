@@ -7,7 +7,7 @@ use thiserror::Error;
 #[allow(clippy::large_enum_variant)]
 pub enum Error {
 	/// Underlying IO errors
-	#[error("IO Error: {:?}", _0)]
+	#[error(transparent)]
 	Io(#[from] std::sync::Arc<std::io::Error>),
 
 	/// Raised when fails to parse time from the camera
@@ -106,7 +106,7 @@ pub enum Error {
 	TokioBcSendError,
 
 	/// Raised when the TIMEOUT is reach
-	#[error("Timeout")]
+	#[error("no answer in time")]
 	Timeout(#[from] std::sync::Arc<tokio::time::error::Elapsed>),
 
 	/// Raised when a timeout fails in a non standard way such as timeout during shutdown
@@ -156,8 +156,8 @@ pub enum Error {
 	DiscoveryNoRelay(String),
 
 	/// Raised during a (de)seralisation error
-	#[error("Cookie GenError")]
-	GenError(#[from] std::sync::Arc<cookie_factory::GenError>),
+	#[error("cannot encode the request: {0}")]
+	GenError(std::sync::Arc<cookie_factory::GenError>),
 
 	/// Raised when a connection is subscribed to more than once for msg_num
 	#[error("Simultaneous subscription, {msg_num:?}")]
@@ -539,14 +539,17 @@ mod tests {
 	fn display_wrapped_variants() {
 		let io: std::io::Error = std::io::Error::other("bad");
 		let io_err: Error = io.into();
-		assert!(format!("{}", io_err).starts_with("IO Error:"));
+		assert_eq!(format!("{}", io_err), "bad");
 
 		let int_err: std::num::TryFromIntError = u8::try_from(-1_i32).unwrap_err();
 		let err: Error = int_err.into();
 		assert_eq!(format!("{}", err), "Error in try from NonZeroInt");
 
 		let err: Error = cookie_factory::GenError::BufferTooSmall(1).into();
-		assert_eq!(format!("{}", err), "Cookie GenError");
+		assert_eq!(
+			format!("{}", err),
+			"cannot encode the request: BufferTooSmall(1)"
+		);
 
 		let (_tx, mut rx) = tokio::sync::mpsc::channel::<u8>(1);
 		rx.close();
