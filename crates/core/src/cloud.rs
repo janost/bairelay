@@ -738,15 +738,6 @@ mod tests {
 		cache().lock().unwrap().remove(uid);
 	}
 
-	#[test]
-	fn expired_cache_entry_is_not_served() {
-		let now = time::OffsetDateTime::now_utc().unix_timestamp();
-		let fresh_exp = now + 3600;
-		let stale_exp = now - 10;
-		assert!(fresh_exp - CACHE_MARGIN_SECS > now);
-		assert!(stale_exp - CACHE_MARGIN_SECS <= now);
-	}
-
 	#[tokio::test]
 	async fn mint_bundle_full_flow_against_mock_server() {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -764,6 +755,8 @@ mod tests {
 			 \"certChain\":\"-----BEGIN-----\\r\\nAAAA\\r\\n-----END-----\\r\\n\"}}"
 		);
 
+		let requests = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+		let received = requests.clone();
 		let server = tokio::spawn(async move {
 			loop {
 				let Ok((mut s, _)) = listener.accept().await else {
@@ -793,6 +786,7 @@ mod tests {
 					}
 				}
 				let req = String::from_utf8_lossy(&buf[..total]).to_string();
+				received.lock().unwrap().push(req.clone());
 				// Marker strings in the request select the reply: `TEST_BASE` is global, so there is one mock.
 				let body = if req.contains("mfa/codes") {
 					if req.contains("noid@") {
@@ -826,34 +820,70 @@ mod tests {
 					} else {
 						r#"{"access_token":"BEARER"}"#.to_string()
 					}
+				} else if req.contains("MOCKPOW") && !req.contains("x-api-challenge:") {
+					r#"{"error":{"code":8214,"metadata":{"challenge":{"id":"ID","data":{"r":"RR","c":"0123456789abcdef","p":[{"d":4}]}}}}}"#.to_string()
+				} else if req.contains("MOCKHUGE") {
+					// Valid JSON, so that only its size is wrong.
+					bundle.clone() + &" ".repeat(MAX_RESP_BYTES)
 				} else {
 					bundle.clone()
 				};
-				let resp = format!(
-					"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-					body.len()
-				);
+				let length = if req.contains("MOCKHUGE") {
+					String::new()
+				} else {
+					format!("Content-Length: {}\r\n", body.len())
+				};
+				let resp = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n{body}");
 				let _ = s.write_all(resp.as_bytes()).await;
 				let _ = s.shutdown().await;
 			}
 		});
 
-		let got = mint_bundle("me@example.com", "pw", "9527000MOCKTEST0", None, None)
-			.await
-			.expect("mint against mock");
+		let mint = async |uid: &str, trust: Option<&str>, refresh: Option<&str>| {
+			requests.lock().unwrap().clear();
+			let got = mint_bundle("me@example.com", "pw", uid, trust, refresh).await;
+			(got, std::mem::take(&mut *requests.lock().unwrap()))
+		};
 
-		// Another UID, so that the cache does not answer.
-		let got_trusted = mint_bundle(
-			"me@example.com",
-			"pw",
-			"9527000MOCKTEST2",
-			Some("TRUST"),
-			None,
-		)
-		.await
-		.expect("mint with trust token");
-		assert_eq!(got_trusted.token_s, "SIG");
-		cache().lock().unwrap().remove("9527000MOCKTEST2");
+		let (got, sent) = mint("9527000MOCKTEST0", None, None).await;
+		let got = got.expect("mint against mock");
+		assert_eq!(got.token_s, "SIG");
+		assert_eq!(got.token_k, "KEY");
+		assert!(got.token_p.contains("\"role\":\"admin\""));
+		assert_eq!(got.cert_chain, "-----BEGIN-----\nAAAA\n-----END-----\n");
+		assert_eq!(sent.len(), 3, "{sent:#?}");
+		assert!(sent[0].contains("grant_type=password"), "{}", sent[0]);
+
+		// An entry inside the margin counts as expired.
+		let old = Sigv3Bundle {
+			token_s: "OLD".into(),
+			..got
+		};
+		let exp = time::OffsetDateTime::now_utc().unix_timestamp() + CACHE_MARGIN_SECS - 5;
+		cache()
+			.lock()
+			.unwrap()
+			.insert("9527000MOCKTEST0".into(), (old, exp));
+		let (got, _) = mint("9527000MOCKTEST0", None, None).await;
+		assert_eq!(got.expect("mint again").token_s, "SIG");
+
+		let (got, sent) = mint("9527000MOCKTEST2", Some("TRUST"), None).await;
+		assert_eq!(got.expect("mint with trust token").token_s, "SIG");
+		assert!(sent[0].contains("mfa_trusted=true"), "{}", sent[0]);
+		assert!(sent[0].contains("mfa_trust_token=TRUST"), "{}", sent[0]);
+
+		let (got, sent) = mint("9527000MOCKTEST3", Some("TRUST"), Some("R")).await;
+		assert_eq!(got.expect("mint via stored refresh token").token_s, "SIG");
+		assert!(sent[0].contains("refresh_token=R&"), "{}", sent[0]);
+		assert!(!sent.concat().contains("grant_type=password"), "{sent:#?}");
+
+		let (got, sent) = mint("9527000MOCKPOW00", None, None).await;
+		assert_eq!(got.expect("mint with proof of work").token_s, "SIG");
+		assert!(sent[3].contains("x-api-challenge: type=pow/1;id=ID;token="));
+
+		let (got, _) = mint("9527000MOCKHUGE0", None, None).await;
+		let err = got.expect_err("over the size limit").to_string();
+		assert!(err.contains("exceeded cap"), "{err}");
 
 		// `TEST_BASE` is global, so the MFA bootstrap is tested here too.
 		let auth = mfa_bootstrap("me@example.com", "pw", "email", |m| {
@@ -889,11 +919,6 @@ mod tests {
 		assert_eq!(refresh_only.refresh_token.as_deref(), Some("R"));
 		let now_s = time::OffsetDateTime::now_utc().unix_timestamp();
 		assert!(refresh_only.expiry_unix_s > now_s + 80 * 86_400);
-		let got_refresh = mint_bundle("me@example.com", "pw", "9527000MOCKTEST3", None, Some("R"))
-			.await
-			.expect("mint via stored refresh token");
-		assert_eq!(got_refresh.token_s, "SIG");
-		cache().lock().unwrap().remove("9527000MOCKTEST3");
 
 		assert!(
 			mfa_create_code("email", "noid@example.com").await.is_err(),
@@ -916,10 +941,5 @@ mod tests {
 		assert!(fallback.expiry_unix_s > now + 28 * 86_400);
 
 		server.abort();
-		assert_eq!(got.token_s, "SIG");
-		assert_eq!(got.token_k, "KEY");
-		assert!(got.token_p.contains("\"role\":\"admin\""));
-		assert_eq!(got.cert_chain, "-----BEGIN-----\nAAAA\n-----END-----\n");
-		cache().lock().unwrap().remove("9527000MOCKTEST0");
 	}
 }
