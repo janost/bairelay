@@ -218,7 +218,13 @@ mod tests {
 
 	#[test]
 	fn build_bc_opts_pins_every_field() {
-		let cfg = sample_cfg();
+		let cfg = CameraConfig {
+			cloud_account: Some("owner".into()),
+			cloud_password: Some("cloud-pw".into()),
+			cloud_mfa_trust_token: Some("trust".into()),
+			cloud_refresh_token: Some("refresh".into()),
+			..sample_cfg()
+		};
 		let opts = build_bc_opts(&cfg, Power::Unknown);
 
 		assert_eq!(opts.channel_id, 0);
@@ -228,6 +234,10 @@ mod tests {
 		assert!(matches!(opts.discovery, DiscoveryMethods::Relay));
 		assert_eq!(opts.credentials.username, "admin");
 		assert_eq!(opts.credentials.password.as_deref(), Some("s3cret"));
+		assert_eq!(opts.cloud_account.as_deref(), Some("owner"));
+		assert_eq!(opts.cloud_password.as_deref(), Some("cloud-pw"));
+		assert_eq!(opts.cloud_mfa_trust_token.as_deref(), Some("trust"));
+		assert_eq!(opts.cloud_refresh_token.as_deref(), Some("refresh"));
 		assert!(opts.debug);
 		let unset = CameraConfig {
 			debug: None,

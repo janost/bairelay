@@ -39,27 +39,26 @@ fn load_server_tls(
 	}
 	let key = key.ok_or_else(|| anyhow!("TLS cert PEM has no private key: {cert_path}"))?;
 
-	let client_auth = match tls_client_auth {
-		TlsClientAuth::None => ClientAuthMode::None,
-		other => {
-			let ca_path = client_ca_path.ok_or_else(|| {
-				anyhow!(
-					"internal: tls_client_auth requires tls_client_ca; \
-					 should have been caught by config validation"
-				)
-			})?;
-			let roots = load_ca_roots(ca_path)?;
-			match other {
-				TlsClientAuth::Request => ClientAuthMode::Request { roots },
-				TlsClientAuth::Require => ClientAuthMode::Require { roots },
-				TlsClientAuth::None => unreachable!(),
-			}
-		}
-	};
-
+	let client_auth = client_auth_mode(tls_client_auth, client_ca_path)?;
 	let tls_config = TlsConfig::build(chain, key, client_auth)
 		.with_context(|| format!("invalid TLS config (cert {cert_path})"))?;
 	Ok(LoadedTls { tls_config })
+}
+
+fn client_auth_mode(auth: TlsClientAuth, ca_path: Option<&str>) -> Result<ClientAuthMode> {
+	let roots = || {
+		load_ca_roots(ca_path.ok_or_else(|| {
+			anyhow!(
+				"internal: tls_client_auth requires tls_client_ca; \
+				 should have been caught by config validation"
+			)
+		})?)
+	};
+	Ok(match auth {
+		TlsClientAuth::None => ClientAuthMode::None,
+		TlsClientAuth::Request => ClientAuthMode::Request { roots: roots()? },
+		TlsClientAuth::Require => ClientAuthMode::Require { roots: roots()? },
+	})
 }
 
 struct PemItems {
@@ -487,6 +486,21 @@ mod tests {
 			load_server_tls(bundle.path().to_str().unwrap(), mode, ca)
 				.unwrap_or_else(|e| panic!("{mode:?}: {e:#}"));
 		}
+	}
+
+	#[test]
+	fn client_auth_is_the_mode_of_the_config() {
+		let ca = write_temp_pem(ca_and_server_bundle().1.as_bytes());
+		let mode = |auth| client_auth_mode(auth, ca.path().to_str()).unwrap();
+		assert!(matches!(mode(TlsClientAuth::None), ClientAuthMode::None));
+		assert!(matches!(
+			mode(TlsClientAuth::Request),
+			ClientAuthMode::Request { .. }
+		));
+		assert!(matches!(
+			mode(TlsClientAuth::Require),
+			ClientAuthMode::Require { .. }
+		));
 	}
 
 	#[test]

@@ -671,41 +671,30 @@ password = "x"
 	}
 
 	#[test]
-	fn check_config_rejects_non_adpcm_talk_config() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
-[[cameras]]
-name = "door"
-address = "10.0.0.10:9000"
-username = "admin"
-password = "x"
-[cameras.talk_config]
-audio_type = "aac"
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let cli = cli_from(&[
-			"bairelay",
-			"check-config",
-			"-c",
-			&f.path().display().to_string(),
-		]);
-		let (code, _out, err) = check_config_capture(&cli);
-		assert_eq!(code, classify::EXIT_CONFIG);
-		let s = String::from_utf8(err).expect("utf8");
-		assert!(s.contains("audio_type"), "stderr: {s}");
-	}
-
-	#[test]
-	fn check_config_loads_the_rtsps_certificate() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		std::fs::write(f.path(), "certificate = '/nonexistent/cert.pem'").unwrap();
-		let path = f.path().display().to_string();
-		let (code, _, err) = check_config_capture(&cli_from(&["b", "check-config", "-c", &path]));
-		assert_eq!(code, classify::EXIT_CONFIG);
-		let err = String::from_utf8(err).unwrap();
-		assert!(err.contains("/nonexistent/cert.pem"), "{err}");
+	fn check_config_rejects_what_would_stop_bairelay() {
+		let dir = tempfile::tempdir().unwrap();
+		for (toml, says) in [
+			(
+				"[[cameras]]\nname = 'door'\naddress = '10.0.0.10'\nusername = 'a'\npassword = 'x'\n\
+				 [cameras.talk_config]\naudio_type = 'aac'",
+				"audio_type",
+			),
+			(
+				"certificate = '/nonexistent/cert.pem'",
+				"/nonexistent/cert.pem",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\nca = '/nonexistent/ca.pem'",
+				"/nonexistent/ca.pem",
+			),
+		] {
+			let path = write_config(dir.path(), toml).display().to_string();
+			let cli = cli_from(&["bairelay", "check-config", "-c", &path]);
+			let (code, _out, err) = check_config_capture(&cli);
+			assert_eq!(code, classify::EXIT_CONFIG, "{says}");
+			let err = String::from_utf8(err).unwrap();
+			assert!(err.contains(says), "{says}: {err}");
+		}
 	}
 
 	#[test]

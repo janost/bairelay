@@ -58,12 +58,17 @@ fn camera_at(address: std::net::SocketAddr) -> tempfile::NamedTempFile {
 	config
 }
 
-#[test]
-fn a_refused_connect_exits_4() {
-	// Bound without listening: it refuses, and nobody else gets the port.
+/// The socket is bound without listening: it refuses, and nobody else gets the port.
+fn refusing_camera() -> (tokio::net::TcpSocket, tempfile::NamedTempFile) {
 	let refusing = tokio::net::TcpSocket::new_v4().unwrap();
 	refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
 	let config = camera_at(refusing.local_addr().unwrap());
+	(refusing, config)
+}
+
+#[test]
+fn a_refused_connect_exits_4() {
+	let (_refusing, config) = refusing_camera();
 	for command in [
 		&["battery", "cam0"][..],
 		&["snapshot", "cam0", "--use-stream-raw"],
@@ -77,6 +82,20 @@ fn a_refused_connect_exits_4() {
 			.code(4)
 			.stderr(predicate::str::contains("connect failed"));
 	}
+}
+
+#[test]
+fn an_empty_password_from_a_pipe_exits_2() {
+	let (_refusing, config) = refusing_camera();
+	Command::cargo_bin("bairelay")
+		.unwrap()
+		.arg("-c")
+		.arg(config.path())
+		.args(["users", "cam0", "password", "bob"])
+		.write_stdin("\n")
+		.assert()
+		.code(2)
+		.stderr(predicate::str::contains("password must not be empty"));
 }
 
 #[cfg(unix)]
