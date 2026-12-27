@@ -34,6 +34,9 @@ impl MqttConfig {
 		// The default is 10 KiB, but `status/preview` carries a base64 JPEG of 400 KiB to 1.5 MiB,
 		// more for 4K cameras.
 		opts.set_max_packet_size(16 * 1024 * 1024, 16 * 1024 * 1024);
+		// The default of 100 is less than the retained topics deferred during an outage, and rumqttc
+		// drops what does not fit.
+		opts.set_inflight(1000);
 
 		if let Some((ref user, ref pass)) = self.credentials {
 			opts.set_credentials(user, pass);
@@ -248,7 +251,12 @@ impl MqttEventLoop {
 				}
 				pending.push_front(retained(&self.bridge_status_topic, BRIDGE_ONLINE));
 			}
-			Err(_) => lock_link(&self.link).connected = false,
+			Err(_) => {
+				lock_link(&self.link).connected = false;
+				// rumqttc keeps it across the reconnect and reads no requests until its ack, which
+				// a clean session never brings.
+				self.event_loop.state.collision = None;
+			}
 			Ok(_) => {}
 		}
 		event
@@ -368,6 +376,59 @@ mod tests {
 		assert_eq!(&publish[..20], b"\x00\x12neolink/cam/status");
 		assert_eq!(&publish[22..], b"disconnected");
 		assert!(lock_link(&client.link).deferred.is_empty());
+		poller.abort();
+	}
+
+	/// 1000 packet numbers: the last deferred publish gets the number of the unacknowledged `online`.
+	#[tokio::test]
+	async fn a_link_cut_before_the_first_ack_does_not_block_the_next_one() {
+		use tokio::io::AsyncWriteExt;
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let cfg = MqttConfig {
+			port: listener.local_addr().unwrap().port(),
+			..loopback_config()
+		};
+		let (client, mut event_loop) = connect(&cfg, "cut-test", "bairelay").unwrap();
+		for n in 0..1000 {
+			let topic = format!("bairelay/cam{n}/status");
+			client.publish_retained(&topic, b"connected").await.unwrap();
+		}
+		let parked = Arc::new(tokio::sync::Notify::new());
+		let on_parked = Arc::clone(&parked);
+		let poller = tokio::spawn(async move {
+			loop {
+				let event = event_loop.poll().await;
+				if let Ok(Event::Outgoing(rumqttc::Outgoing::AwaitAck(_))) = event {
+					on_parked.notify_one();
+				}
+			}
+		});
+		let limit = Duration::from_secs(5);
+
+		let (mut sock, _) = listener.accept().await.unwrap();
+		read_packet(&mut sock).await;
+		sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+		for n in 0..1000 {
+			let (header, _) = tokio::time::timeout(limit, read_packet(&mut sock))
+				.await
+				.unwrap_or_else(|_| panic!("publish {n} never came"));
+			assert_eq!(header, 0x33);
+		}
+		tokio::time::timeout(limit, parked.notified())
+			.await
+			.expect("rumqttc parks the last publish");
+		drop(sock);
+
+		let (mut sock, _) = listener.accept().await.unwrap();
+		read_packet(&mut sock).await;
+		sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+		let (header, _) = read_packet(&mut sock).await;
+		assert_eq!(header, 0x33, "online");
+		client.subscribe("bairelay/cam0/control/led").await.unwrap();
+		let (header, _) = tokio::time::timeout(limit, read_packet(&mut sock))
+			.await
+			.expect("SUBSCRIBE on the second connection");
+		assert_eq!(header, 0x82);
 		poller.abort();
 	}
 

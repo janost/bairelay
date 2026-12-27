@@ -109,7 +109,6 @@ async fn async_main() -> Result<()> {
 
 	let topic_prefix = resolve_topic_prefix(&config);
 
-	// `client_id` below has the PID: a broker drops the older session when two processes use the same id.
 	// rustls panics on first use when a dependency enables a second crypto provider, so name one here.
 	bairelay_rtsp::server::install_crypto_provider();
 	// Only in the MQTT modes: a broken `[mqtt]` must not stop `rtsp`.
@@ -120,7 +119,9 @@ async fn async_main() -> Result<()> {
 	};
 	let mqtt_client = match (broker_config, cli.wants_mqtt()) {
 		(Some(broker_config), true) => {
-			let client_id = format!("bairelay-{}", std::process::id());
+			// A broker drops the older session when two processes use the same id.
+			let suffix = bairelay_neolink_core::ha_webhook::random_hex_token();
+			let client_id = format!("bairelay-{}", &suffix[..8]);
 			let (client, event_loop) =
 				bairelay_mqtt::connect(&broker_config, &client_id, &topic_prefix)
 					.context("Failed to create MQTT client")?;

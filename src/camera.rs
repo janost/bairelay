@@ -448,6 +448,9 @@ impl CameraHandle {
 		};
 		let publisher =
 			bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
+		publisher
+			.publish_connection(self.state().is_connected())
+			.await?;
 		if let Some(level) = self.status_cache.battery_level() {
 			publisher.publish_battery_level(level).await?;
 		}

@@ -157,7 +157,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
    topic_prefix = "neolink"
    ```
 
-   You can also rename it to anything else later — `[A-Za-z0-9_-]+`.
+   You can also rename it to anything else later — `[A-Za-z0-9_-]+`. Each bairelay on the same broker needs a `topic_prefix` of its own.
 
 2. **Power source decides the defaults.** Bairelay detects battery vs mains per camera (or takes `power = "battery" | "mains"`) and sets `idle_disconnect`, `stream_latency_ms` and `[cameras.pause] bridge_gaps` from it when they are unset. Wired cameras can stay in the config; an explicit value always wins.
 

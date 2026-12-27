@@ -195,7 +195,7 @@ async fn republish_cached_status_reads_ai_cache_under_publish_lock() {
 }
 
 #[tokio::test]
-async fn republish_cached_status_is_noop_when_cache_empty() {
+async fn republish_cached_status_sends_only_the_connection_when_cache_empty() {
 	use bairelay::camera::CameraHandle;
 	use bairelay::config::test_helpers::minimal_camera_config;
 	use tokio_util::sync::CancellationToken;
@@ -208,11 +208,12 @@ async fn republish_cached_status_is_noop_when_cache_empty() {
 		.await
 		.expect("empty-cache republish must succeed");
 
-	assert!(
-		mock.published().is_empty(),
-		"empty cache must publish nothing; got {:?}",
-		mock.published_topics()
+	let connection = (
+		"bairelay/cam1/status".to_string(),
+		b"disconnected".to_vec(),
+		true,
 	);
+	assert_eq!(mock.published(), [connection]);
 }
 
 #[tokio::test]

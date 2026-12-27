@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use bairelay_mqtt::{
 	ConnectionError, Event, MqttEventLoop, Packet, SharedMqttClient, StatusPublisher,
-	parse_control_message,
+	client::{BRIDGE_OFFLINE, BRIDGE_ONLINE},
+	parse_control_message, topics,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -187,6 +188,9 @@ pub async fn handle_connack(
 	topic_prefix: &str,
 ) {
 	tracing::info!("MQTT broker connected");
+	if let Err(e) = mqtt.subscribe(&topics::bridge_status(topic_prefix)).await {
+		tracing::warn!(error = %e, "Failed to subscribe to the bridge status");
+	}
 	// Sleeping cameras too, for their wakeup commands. One warning for all failures: a bad broker fails
 	// every camera the same way.
 	let mut subscribe_failures: Vec<String> = Vec::new();
@@ -291,8 +295,22 @@ impl Drop for ConnAckTask {
 	}
 }
 
-/// `shutdown` only stops ConnAck handling: the loop polls until `cancel`, so the cameras' last
-/// publishes still reach the broker.
+/// Only `offline` leads here, so two bridges on one prefix do not answer each other for ever.
+async fn take_bridge_status_back(mqtt: SharedMqttClient, topic: String) {
+	tracing::warn!(
+		topic = %topic,
+		"The bridge status turned offline while bairelay is connected; setting it back to online. If this repeats, another bairelay on this broker uses the same topic_prefix"
+	);
+	if let Err(e) = mqtt
+		.publish_retained(&topic, BRIDGE_ONLINE.as_bytes())
+		.await
+	{
+		tracing::warn!(topic = %topic, error = %e, "Failed to set the bridge status back to online");
+	}
+}
+
+/// `shutdown` only stops ConnAck handling and the bridge status repair: the loop polls until
+/// `cancel`, so the cameras' last publishes still reach the broker.
 pub async fn run_event_loop<S: EventSource>(
 	mut event_loop: S,
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -302,7 +320,8 @@ pub async fn run_event_loop<S: EventSource>(
 	shutdown: CancellationToken,
 ) {
 	let mut backoff = MqttBackoff::new();
-	let mut connack = ConnAckTask::new(shutdown);
+	let bridge_status = topics::bridge_status(&topic_prefix);
+	let mut connack = ConnAckTask::new(shutdown.clone());
 	let mut retained = RetainedFilter::default();
 	loop {
 		tokio::select! {
@@ -311,6 +330,12 @@ pub async fn run_event_loop<S: EventSource>(
 				match classify_event(&event) {
 					EventAction::Publish { topic, payload, retain } => {
 						backoff.reset();
+						if topic == bridge_status {
+							if payload == BRIDGE_OFFLINE.as_bytes() && !shutdown.is_cancelled() {
+								tokio::spawn(take_bridge_status_back(mqtt.clone(), bridge_status.clone()));
+							}
+							continue;
+						}
 						if !retained.admit(topic, retain) {
 							continue;
 						}
@@ -657,20 +682,70 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn handle_connack_subscribes_each_camera_and_skips_nocaps_discovery() {
+	async fn handle_connack_sends_the_connection_of_each_camera() {
+		use crate::camera::CameraState;
 		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
 
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-a"),
-			cancel,
-			None,
-		));
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let rows = [
+			("on", CameraState::Connected, "connected"),
+			("waking", CameraState::Connecting, "disconnected"),
+			("asleep", CameraState::Disconnected, "disconnected"),
+		];
 		let mut cameras = HashMap::new();
-		cameras.insert("cam-a".to_string(), handle);
+		for (name, state, _) in rows {
+			let cam = CameraHandle::new(
+				minimal_camera_config(name),
+				CancellationToken::new(),
+				Some(mqtt.clone()),
+			);
+			cam.set_state_for_test(state);
+			cameras.insert(name.to_string(), Arc::new(cam));
+		}
 		handle_connack(&cameras, &mqtt, "bairelay").await;
+
+		let mut published = mock.published();
+		published.sort();
+		let mut want = rows.map(|(name, _, status)| {
+			let topic = format!("bairelay/{name}/status");
+			(topic, status.as_bytes().to_vec(), true)
+		});
+		want.sort();
+		assert_eq!(published, want);
+	}
+
+	#[tokio::test]
+	async fn handle_connack_subscribes_to_the_bridge_status() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let config = bairelay_mqtt::MqttConfig {
+			broker_addr: "127.0.0.1".into(),
+			port: broker.local_addr().unwrap().port(),
+			credentials: None,
+			ca: None,
+			client_auth: None,
+		};
+		let (mqtt, mut event_loop) = bairelay_mqtt::connect(&config, "test", "bairelay").unwrap();
+		let poller = tokio::spawn(async move {
+			loop {
+				let _ = event_loop.poll().await;
+			}
+		});
+		let (mut sock, _) = broker.accept().await.unwrap();
+		sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+		handle_connack(&HashMap::new(), &mqtt, "bairelay").await;
+
+		// Only a SUBSCRIBE has the requested QoS after the topic.
+		let want = b"\x00\x0fbairelay/status\x01";
+		let mut sent = Vec::new();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !sent.windows(want.len()).any(|w| w == want) {
+				assert_ne!(sock.read_buf(&mut sent).await.unwrap(), 0);
+			}
+		})
+		.await
+		.expect("SUBSCRIBE to the bridge status");
+		poller.abort();
 	}
 
 	type Polls = Arc<std::sync::atomic::AtomicUsize>;
@@ -875,7 +950,40 @@ mod tests {
 			.await;
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		assert_eq!(rig.discovery_publishes(), 0, "no discovery after shutdown");
-		assert_eq!(rig.ai_publishes(), 0, "no status replay after shutdown");
+		assert_eq!(
+			rig.publishes_under("bairelay/"),
+			0,
+			"no status replay after shutdown"
+		);
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn event_loop_takes_the_bridge_status_back_until_shutdown() {
+		let rig = LoopRig::spawn();
+		let overwrite = async |payload: &str, retain: bool| {
+			let mut msg = Publish::new("bairelay/status", QoS::AtLeastOnce, payload);
+			msg.retain = retain;
+			rig.tx
+				.send(Ok(Event::Incoming(Packet::Publish(msg))))
+				.unwrap();
+			tokio::time::sleep(Duration::from_millis(10)).await;
+			rig.mock.published()
+		};
+		let online = ("bairelay/status".to_string(), b"online".to_vec(), true);
+
+		assert!(overwrite("online", true).await.is_empty());
+		assert_eq!(
+			overwrite("offline", false).await,
+			std::slice::from_ref(&online)
+		);
+		assert_eq!(
+			overwrite("offline", true).await,
+			[online.clone(), online.clone()]
+		);
+
+		rig.shutdown.cancel();
+		assert_eq!(overwrite("offline", false).await.len(), 2);
 		rig.stop().await;
 	}
 

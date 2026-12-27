@@ -10,6 +10,10 @@ Two-way audio (talk), ported from the neolink talk client:
 
 ### Changes
 
+- mqtt: after a broker restart or a network outage the `connected` / `disconnected` status of each camera is sent again; cameras used to stay unavailable in Home Assistant until they reconnected
+- mqtt: a late or foreign Last Will no longer leaves `{prefix}/status` at `offline` while bairelay runs; it is set back to `online` with a warning
+- mqtt: a connection that broke during the connect burst could leave the bridge without subscriptions for an hour or more; retained values deferred during an outage are no longer lost when there are more than 100
+- mqtt: the client id is random instead of the process id, so two containers on one broker no longer disconnect each other
 - snapshot, mqtt: `bairelay snapshot` and `query/preview` wait for a battery camera that has just woken up; `query/preview` replies `FAIL` when no picture was published
 - battery, mqtt: `bairelay battery` and `query/battery` wait for a battery camera that has just woken up; a camera without a battery now takes 12 s to fail, and `query/battery` then replies `FAIL`
 - camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
