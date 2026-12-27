@@ -2,53 +2,13 @@
 
 ## [Unreleased]
 
+### Talk
+
 Two-way audio (talk), ported from the neolink talk client:
 - `bairelay talk <camera> --file <wav> [--volume <gain>]` plays a 16-bit PCM WAV (up to 60 s) through the camera speaker. Pure-Rust IMA ADPCM (DVI4 block layout) encoder; no GStreamer.
 - MQTT `<prefix>/<cam>/control/talk` (payload: absolute host path to a WAV) with progress on `<prefix>/<cam>/status/talk` (`playing`, `done`, `error: <code>`).
 - `[cameras.talk_config]` pins the `TalkConfig` (duplex, stream mode, ADPCM rate and block size). Required for battery doorbells, which neither answer `TalkAbility` nor advertise `two_way_audio`.
 - Top-level `talk_dir` enables MQTT talk and confines its paths to one directory; without it `control/talk` replies `error: disabled`.
-
-### Changes
-
-- mqtt: after a broker restart or a network outage the `connected` / `disconnected` status of each camera is sent again; cameras used to stay unavailable in Home Assistant until they reconnected
-- mqtt: a late or foreign Last Will no longer leaves `{prefix}/status` at `offline` while bairelay runs; it is set back to `online` with a warning
-- mqtt: a connection that broke during the connect burst could leave the bridge without subscriptions for an hour or more; retained values deferred during an outage are no longer lost when there are more than 100
-- mqtt: the client id is random instead of the process id, so two containers on one broker no longer disconnect each other
-- mqtt: clearing a retained `control/reboot` or `query/...` message with an empty one no longer runs the command
-- mqtt: a command whose payload cannot be read gets the reply `FAIL` and a warning; it used to vanish
-- mqtt: a broker that refuses the subscriptions is named in the log, with the topics to allow
-- mqtt: a broker that accepts the connection and then drops it is tried after 1, 2, 4 ... 30 s; it used to get an attempt and a warning every second
-- mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to
-- mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
-- mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
-- snapshot, mqtt: `bairelay snapshot` and `query/preview` wait for a battery camera that has just woken up; `query/preview` replies `FAIL` when no picture was published
-- battery, mqtt: `bairelay battery` and `query/battery` wait for a battery camera that has just woken up; a camera without a battery now takes 12 s to fail, and `query/battery` then replies `FAIL`
-- camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
-- camera: detect the power source from the Support XML before `Connected`; power-based defaults for `idle_disconnect`, `stream_latency_ms`, `bridge_gaps` and stream timeouts
-- stream: media-stall restart for sources without gap bridging
-- mqtt: battery entity gated on power source; retracted for mains
-- hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
-
-- snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
-- motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
-
-- wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
-- wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
-- wake server: a camera whose `uid` is not in the config, for example after a typing error, is named once in the log; text from a packet is quoted there, so a sender can no longer write lines of its own
-- webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart
-- config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
-
-- battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
-- battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
-- stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
-- mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
-- hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
-- docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
-- docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
-- nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
-- set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
-
-- talk: `talk` one-shot and `control/talk` topic
 - one-shots: `talk` and `ptz` probe the camera every 5 s, so that a UDP session does not end after 10 s, in the middle of a clip or before the stop of a long move
 - talk: read a `TalkAbility` reply with several stream modes; pace the audio against a schedule so that late timers do not add up
 - talk: three-tier `TalkConfig` resolver (config table, camera `TalkAbility`, Reolink defaults)
@@ -57,6 +17,8 @@ Two-way audio (talk), ported from the neolink talk client:
 - core: `talk` and `talk_stop` no longer gate on `two_way_audio` (neolink parity; the binary checks it unless `[cameras.talk_config]` is set); fix underflow on a short last talk payload and a panic on `sample_rate = 0`
 - core: pad serialized ADPCM frames on `(data.len() + 4) % 8` like the camera; talk sent 4 stray bytes after every block, and `--dump-bcmedia` captures with ADPCM desynced on replay
 - core: remove the unused `BcCamera::talk_stream` and the `crossbeam-channel` dependency
+
+### Power source and stream latency
 
 Per-camera `stream_latency_ms`: the pacer startup buffer, previously fixed at 1.5 s. Unset, it is 1500 ms, or 200 ms on mains power (below); `0` disables pacing.
 
@@ -69,11 +31,27 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - without gap bridging, a stream with no video for 30 s is ended so clients reconnect, at most 3 times a minute per camera.
 - the `Connected` log line carries `power`, `power_from`, the Support `battery` value or why detection found nothing, `device_type` and the session `path`.
 
-### Toolchain and dependencies
+### Home Assistant and MQTT
 
-- Rust 1.101, edition 2024 (was 1.94.1 / 2021)
-- nom 8, rand 0.10, reqwest 0.13 (cloud HTTPS now verifies against the OS trust store), toml 1, aes/cfb-mode on cipher 0.5, x25519-dalek 3, rcgen 0.14, criterion 0.8, rtsp-types/rtp-types 0.2, sdp-types 0.3, quick-xml 0.43, rpassword 8
-- replace unmaintained `get_if_addrs` with `if-addrs` and `rustls-pemfile` with `rustls-pki-types`; drop `lazy_static`, `regex` and `crossbeam-channel`
+- mqtt: after a broker restart or a network outage the `connected` / `disconnected` status of each camera is sent again; cameras used to stay unavailable in Home Assistant until they reconnected
+- mqtt: a late or foreign Last Will no longer leaves `{prefix}/status` at `offline` while bairelay runs; it is set back to `online` with a warning
+- mqtt: a connection that broke during the connect burst could leave the bridge without subscriptions for an hour or more; retained values deferred during an outage are no longer lost when there are more than 100
+- mqtt: the client id is random instead of the process id, so two containers on one broker no longer disconnect each other
+- mqtt: clearing a retained `control/reboot` or `query/...` message with an empty one no longer runs the command
+- mqtt: a command whose payload cannot be read gets the reply `FAIL` and a warning; it used to vanish
+- mqtt: a broker that refuses the subscriptions is named in the log, with the topics to allow
+- mqtt: a broker that accepts the connection and then drops it is tried after 1, 2, 4 ... 30 s; it used to get an attempt and a warning every second
+- mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to
+- mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
+- mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
+- hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
+- mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
+- hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
+- HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
+- discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts
+- publishes never block on a dead broker; retained control messages are ignored
+- entity names carry only the feature; HA adds the device name (upstream #13)
+- a preview picture with a side over 8192 pixels goes out without the CONNECTING / SLEEPING caption, and the caption is never larger than on a 4K picture; drawing it could take gigabytes of memory and minutes of CPU
 
 ### Protocol fixes
 
@@ -92,6 +70,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### RTSP fixes
 
+- stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
 - ADPCM camera audio is decoded high nibble first; the wrong order distorted it
 - a camera whose audio was switched off serves its video without sound; every viewer got a 503 until bairelay was restarted
 - main and sub each keep their own last keyframe; with both open, a new viewer could first get the keyframe of the other stream, in the wrong codec
@@ -111,6 +90,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### Camera lifecycle fixes
 
+- camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
+- motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
+- battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - a watchdog disconnect request can no longer kill the next session
 - dead stream sources are replaced and their RTSP sessions closed; pruned readers are awaited
 - the cloud login token is fetched before the camera is woken, so a failing cloud login no longer wakes it every minute
@@ -131,18 +113,32 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - `idle_disconnect_timeout_secs` and its old name `pause.timeout` work as written below 30 s; 10 s was raised to 45 s with a warning
 - grace period requires the full idle window; motion wake hold released 60 s after the last Start; motion/AI cleared on teardown
 
-### MQTT, HA and services
+### Services, commands and configuration
 
-- HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
-- discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts
-- publishes never block on a dead broker; retained control messages are ignored
-- entity names carry only the feature; HA adds the device name (upstream #13)
-- a preview picture with a side over 8192 pixels goes out without the CONNECTING / SLEEPING caption, and the caption is never larger than on a 4K picture; drawing it could take gigabytes of memory and minutes of CPU
+- snapshot, mqtt: `bairelay snapshot` and `query/preview` wait for a battery camera that has just woken up; `query/preview` replies `FAIL` when no picture was published
+- battery, mqtt: `bairelay battery` and `query/battery` wait for a battery camera that has just woken up; a camera without a battery now takes 12 s to fail, and `query/battery` then replies `FAIL`
+- snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
+- wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
+- wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
+- wake server: a camera whose `uid` is not in the config, for example after a typing error, is named once in the log; text from a packet is quoted there, so a sender can no longer write lines of its own
+- webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart
+- config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
+- battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
+- docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
+- docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
+- nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
+- set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
 - wake server only serves configured UIDs, matches exactly (or plus the 4-character firmware suffix) and runs one wake burst per camera
 - push listener matches cameras by address without the wake server (upstream #9); backs off on accept errors; handles v4-mapped peers
 - webhook alarm takes the wake hold before publishing
 - one-shots load the MFA trust token; `users` prompts before connecting; CLI and MQTT PTZ share one move/stop path; timeouts exit 4
 - config: durations above one day are rejected; parse errors keep line and column; trust token file created 0600
+
+### Toolchain and dependencies
+
+- Rust 1.101, edition 2024 (was 1.94.1 / 2021)
+- nom 8, rand 0.10, reqwest 0.13 (cloud HTTPS now verifies against the OS trust store), toml 1, aes/cfb-mode on cipher 0.5, x25519-dalek 3, rcgen 0.14, criterion 0.8, rtsp-types/rtp-types 0.2, sdp-types 0.3, quick-xml 0.43, rpassword 8
+- replace unmaintained `get_if_addrs` with `if-addrs` and `rustls-pemfile` with `rustls-pki-types`; drop `lazy_static`, `regex` and `crossbeam-channel`
 
 ## [1.1.2] — 2026-06-08
 
