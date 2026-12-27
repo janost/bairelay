@@ -1,3 +1,4 @@
+use super::NOT_READY_CODE;
 use super::bc::model::{Bc, BcXml, MSG_ID_SNAP, MSG_ID_TALKCONFIG};
 use crate::NomErrorType;
 use thiserror::Error;
@@ -207,6 +208,73 @@ pub enum Error {
 	/// Reolink answered the cloud login with HTTP 429, which says nothing about the credentials.
 	#[error("Reolink limits the cloud logins: {0}")]
 	CloudRateLimited(String),
+}
+
+/// What an error means for the caller
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+	/// The camera or Reolink turned the login down. Trying again soon does not help, wakes a battery
+	/// camera and can lock the account.
+	LoginRefused,
+	/// No connection, a lost one or no answer; or a camera that is not ready for the login yet
+	Connection,
+	/// The model or the user lacks the ability
+	Unsupported,
+	/// The camera refused the request, or one side did not understand the other
+	Protocol,
+}
+
+impl Error {
+	/// Each variant is listed, so that a new one cannot get a class by accident.
+	#[deny(clippy::wildcard_enum_match_arm)]
+	pub fn class(&self) -> ErrorClass {
+		match self {
+			Error::CameraLoginFail {
+				code: Some(NOT_READY_CODE),
+				..
+			} => ErrorClass::Connection,
+			Error::CameraLoginFail { .. }
+			| Error::AuthFailed
+			| Error::CloudRefused(_)
+			| Error::CloudRateLimited(_) => ErrorClass::LoginRefused,
+			Error::Io(_)
+			| Error::DroppedConnection
+			| Error::DroppedSubscriber
+			| Error::StreamFinished
+			| Error::DiscoveryIgnored
+			| Error::DiscoveryTimeout
+			| Error::BcUdpTimeout
+			| Error::BcUdpDropReceiver(_)
+			| Error::BcUdpDropSender
+			| Error::BcUdpPayloadDroppedInner
+			| Error::TokioBcSendError
+			| Error::Timeout(_)
+			| Error::AddrResolutionError
+			| Error::AddrParseError(_)
+			| Error::CameraNotFound(_)
+			| Error::ConnectionUnavailable
+			| Error::NoDev
+			| Error::RegisterError
+			| Error::RelayTerminate
+			| Error::CameraTerminate
+			| Error::Cloud(_) => ErrorClass::Connection,
+			Error::MissingAbility { .. } => ErrorClass::Unsupported,
+			Error::UnintelligibleReply { .. }
+			| Error::UnintelligibleXml { .. }
+			| Error::CameraServiceUnavailable { .. }
+			| Error::UnknownTalkEncoding
+			| Error::UserAlreadyExists { .. }
+			| Error::UserNotFound { .. }
+			| Error::Encode(_)
+			| Error::SimultaneousSubscription { .. }
+			| Error::SimultaneousSubscriptionId { .. }
+			| Error::UnknownEncryption(_)
+			| Error::NomIncomplete(_)
+			| Error::NomError(_)
+			| Error::JoinError(_)
+			| Error::Other(_) => ErrorClass::Protocol,
+		}
+	}
 }
 
 /// An Argus answers the snapshot request with 400 for some seconds after it woke. For other requests

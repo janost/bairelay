@@ -1,5 +1,5 @@
 use super::errors::{InterruptedError, UsageError};
-use bairelay_neolink_core::bc_protocol::Error as CoreError;
+use bairelay_neolink_core::bc_protocol::{Error as CoreError, ErrorClass};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_UNEXPECTED: i32 = 1;
@@ -23,7 +23,11 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 			return e.exit_code();
 		}
 		if let Some(core_err) = cause.downcast_ref::<CoreError>() {
-			return classify_core(core_err);
+			return match core_err.class() {
+				ErrorClass::LoginRefused | ErrorClass::Connection => EXIT_CONNECTION,
+				ErrorClass::Unsupported => EXIT_UNSUPPORTED,
+				ErrorClass::Protocol => EXIT_PROTOCOL,
+			};
 		}
 		// A connect, login or operation deadline.
 		if cause.is::<tokio::time::error::Elapsed>() {
@@ -31,34 +35,6 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 		}
 	}
 	EXIT_UNEXPECTED
-}
-
-fn classify_core(err: &CoreError) -> i32 {
-	match err {
-		CoreError::CameraLoginFail { .. }
-		| CoreError::AuthFailed
-		| CoreError::CloudRefused(_)
-		| CoreError::CloudRateLimited(_)
-		| CoreError::DiscoveryTimeout
-		| CoreError::DiscoveryIgnored
-		| CoreError::NoDev
-		| CoreError::RegisterError
-		| CoreError::DroppedConnection
-		| CoreError::ConnectionUnavailable
-		| CoreError::CameraNotFound(_)
-		| CoreError::RelayTerminate
-		| CoreError::CameraTerminate
-		| CoreError::AddrResolutionError
-		| CoreError::AddrParseError(_)
-		| CoreError::Timeout(_)
-		| CoreError::BcUdpTimeout
-		| CoreError::BcUdpDropReceiver(_)
-		| CoreError::BcUdpDropSender
-		| CoreError::BcUdpPayloadDroppedInner
-		| CoreError::Io(_) => EXIT_CONNECTION,
-		CoreError::MissingAbility { .. } => EXIT_UNSUPPORTED,
-		_ => EXIT_PROTOCOL,
-	}
 }
 
 #[cfg(test)]
@@ -81,7 +57,7 @@ mod tests {
 			requested: "read",
 			actual: "none",
 		};
-		let rows: [(anyhow::Error, i32); 14] = [
+		let rows: [(anyhow::Error, i32); 18] = [
 			(UsageError::new("no --output").into(), EXIT_USAGE),
 			(InterruptedError::new().into(), EXIT_INTERRUPTED),
 			(
@@ -111,7 +87,11 @@ mod tests {
 				CoreError::CloudRateLimited("429".into()).into(),
 				EXIT_CONNECTION,
 			),
+			(CoreError::Cloud("503".into()).into(), EXIT_CONNECTION),
 			(CoreError::DroppedConnection.into(), EXIT_CONNECTION),
+			(CoreError::DroppedSubscriber.into(), EXIT_CONNECTION),
+			(CoreError::TokioBcSendError.into(), EXIT_CONNECTION),
+			(CoreError::StreamFinished.into(), EXIT_CONNECTION),
 			(
 				CoreError::CameraNotFound("192.0.2.1:9000: no answer in time".into()).into(),
 				EXIT_CONNECTION,

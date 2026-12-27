@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use bairelay_neolink_core::bc_protocol::{
-	BcCamera, BcCameraOpt, CameraDriver, NOT_READY_CODE, SessionPath,
+	BcCamera, BcCameraOpt, CameraDriver, ErrorClass, NOT_READY_CODE, SessionPath,
 };
 use bairelay_neolink_core::cloud::CloudLogin;
 use bairelay_rtsp::provider::StreamError;
@@ -1531,16 +1531,10 @@ struct ConnectFailure {
 	found: bool,
 }
 
-/// Whether the camera or Reolink turned the login down, not whether the camera is still waking up.
 fn is_login_failure(err: &anyhow::Error) -> bool {
-	use bairelay_neolink_core::Error as CoreError;
-	err.chain().any(|cause| match cause.downcast_ref() {
-		Some(CoreError::CameraLoginFail { code, .. }) => *code != Some(NOT_READY_CODE),
-		Some(
-			CoreError::AuthFailed | CoreError::CloudRefused(_) | CoreError::CloudRateLimited(_),
-		) => true,
-		_ => false,
-	})
+	err.chain()
+		.filter_map(|cause| cause.downcast_ref::<bairelay_neolink_core::Error>())
+		.any(|e| e.class() == ErrorClass::LoginRefused)
 }
 
 pub struct ReconnectBackoff {

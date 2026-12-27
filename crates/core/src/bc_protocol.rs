@@ -54,7 +54,7 @@ pub use alarm::{
 pub use camera_driver::CameraDriver;
 pub(crate) use connection::*;
 pub use credentials::*;
-pub use errors::Error;
+pub use errors::{Error, ErrorClass};
 #[cfg(any(test, feature = "test-util"))]
 pub use fake_camera::{FakeCalls, FakeCamera, FakeCameraBuilder};
 pub use ledstate::LightState;
