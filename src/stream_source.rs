@@ -27,7 +27,7 @@ const BROADCAST_CAPACITY: usize = 64;
 
 const STOP_VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const SDP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SDP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The most that `Bridging` can lag behind the silence, and the interval of the replay frames.
 const GAP_DETECTION_TICK: Duration = Duration::from_millis(200);
@@ -386,39 +386,33 @@ impl StreamSource {
 		rlock_recover(&self.sdp_params).clone()
 	}
 
-	pub(crate) fn sdp_params_handle(&self) -> Arc<RwLock<SdpParams>> {
-		Arc::clone(&self.sdp_params)
-	}
-
 	/// Waits for the parameter sets of the first I-frame.
-	pub async fn await_sdp_ready(
-		&self,
-		timeout: std::time::Duration,
-	) -> Result<SdpParams, &'static str> {
-		let start = tokio::time::Instant::now();
-		loop {
-			{
-				let params = rlock_recover(&self.sdp_params).clone();
-				if params.video.is_some() {
-					return Ok(params);
-				}
-			}
-			if start.elapsed() > timeout {
-				return Err("SDP video parameters not ready");
-			}
-			tokio::time::sleep(SDP_POLL_INTERVAL).await;
+	pub async fn await_sdp_ready(&self, timeout: Duration) -> Result<(), &'static str> {
+		if self.await_sdp(timeout, |p| p.video.is_some()).await {
+			Ok(())
+		} else if self.is_alive() {
+			Err("SDP video parameters not ready")
+		} else {
+			Err("the camera ended the stream before the first keyframe")
 		}
 	}
 
-	pub async fn await_sdp_both_ready(
-		&self,
-		timeout: std::time::Duration,
-	) -> Result<SdpParams, &'static str> {
-		await_sdp_both(&self.sdp_params, timeout).await
+	/// `false` when no audio came within `timeout` or the stream ended.
+	pub async fn await_audio(&self, timeout: Duration) -> bool {
+		self.await_sdp(timeout, |p| p.audio.is_some()).await
 	}
 
-	pub async fn await_audio(&self, timeout: std::time::Duration) -> Result<(), &'static str> {
-		await_audio_or_deadline(&self.sdp_params, timeout).await
+	async fn await_sdp(&self, timeout: Duration, ready: fn(&SdpParams) -> bool) -> bool {
+		let poll = async {
+			while !ready(&rlock_recover(&self.sdp_params)) {
+				tokio::time::sleep(SDP_POLL_INTERVAL).await;
+			}
+		};
+		tokio::select! {
+			biased;
+			polled = tokio::time::timeout(timeout, poll) => polled.is_ok(),
+			_ = self.cancel.cancelled() => false,
+		}
 	}
 
 	pub fn last_frame(&self) -> Arc<LastFrameBuffer> {
@@ -577,41 +571,6 @@ impl FakeFrameInjector {
 	pub fn broadcast_live_video_frame(&self, frame: Frame) {
 		let _ = self.tx.send(frame);
 		self.inject_fake_video_frame();
-	}
-}
-
-pub async fn await_sdp_both(
-	sdp: &Arc<RwLock<SdpParams>>,
-	timeout: std::time::Duration,
-) -> Result<SdpParams, &'static str> {
-	let start = tokio::time::Instant::now();
-	loop {
-		{
-			let params = rlock_recover(sdp).clone();
-			if params.video.is_some() && params.audio.is_some() {
-				return Ok(params);
-			}
-		}
-		if start.elapsed() > timeout {
-			return Err("SDP video+audio parameters not ready");
-		}
-		tokio::time::sleep(SDP_POLL_INTERVAL).await;
-	}
-}
-
-pub async fn await_audio_or_deadline(
-	sdp: &Arc<RwLock<SdpParams>>,
-	timeout: std::time::Duration,
-) -> Result<(), &'static str> {
-	let start = tokio::time::Instant::now();
-	loop {
-		if rlock_recover(sdp).audio.is_some() {
-			return Ok(());
-		}
-		if start.elapsed() > timeout {
-			return Err("audio SDP not observed before deadline");
-		}
-		tokio::time::sleep(SDP_POLL_INTERVAL).await;
 	}
 }
 
@@ -1758,8 +1717,7 @@ fn handle_aac(
 	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
 
 	// Presence means that the camera sends audio, whether or not anybody listens.
-	let mut p = wlock_recover(audio_presence);
-	*p = p.observed(AudioCodec::Aac);
+	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
 }
 
 fn paced_audio_duration(samples: u32, sample_rate: u32) -> Duration {
@@ -1863,8 +1821,7 @@ fn handle_adpcm(
 	let duration = paced_audio_duration(sample_count, 8_000);
 	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
 
-	let mut p = wlock_recover(audio_presence);
-	*p = p.observed(AudioCodec::G711Ulaw);
+	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
 }
 
 #[cfg(test)]
@@ -2765,12 +2722,7 @@ mod tests {
 			other => panic!("expected AAC audio frame, got {other:?}"),
 		}
 
-		assert_eq!(
-			*presence.read().unwrap(),
-			AudioPresence::Present {
-				codec: AudioCodec::Aac
-			},
-		);
+		assert_eq!(*presence.read().unwrap(), AudioPresence::Present);
 	}
 
 	#[test]
@@ -2831,12 +2783,7 @@ mod tests {
 			other => panic!("expected G.711 audio frame, got {other:?}"),
 		}
 
-		assert_eq!(
-			*presence.read().unwrap(),
-			AudioPresence::Present {
-				codec: AudioCodec::G711Ulaw
-			},
-		);
+		assert_eq!(*presence.read().unwrap(), AudioPresence::Present);
 	}
 
 	#[test]
@@ -2995,86 +2942,6 @@ mod tests {
 			state.aac_pts_next, 0,
 			"AAC counter should not advance on ADPCM"
 		);
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn await_sdp_both_returns_when_audio_arrives() {
-		use bairelay_rtsp::codec::AudioCodec;
-		use bairelay_rtsp::sdp::{AudioParams, VideoParams};
-		use std::time::Duration;
-
-		let sdp = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
-			session_name: "u".into(),
-			video: None,
-			audio: None,
-		}));
-
-		let sdp2 = Arc::clone(&sdp);
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			let mut w = sdp2.write().unwrap();
-			w.video = Some(VideoParams {
-				codec: VideoCodec::H264,
-				payload_type: 96,
-				sps: vec![0x67, 0x42, 0, 0x1f],
-				pps: vec![0x68, 0xce, 0x38, 0x80],
-				vps: None,
-				profile_level_id: [0x42, 0, 0x1f],
-			});
-			w.audio = Some(AudioParams {
-				codec: AudioCodec::G711Ulaw,
-				payload_type: 0,
-				sample_rate: 8_000,
-				channels: 1,
-				asc_hex: None,
-			});
-		});
-
-		let params = await_sdp_both(&sdp, Duration::from_secs(1))
-			.await
-			.expect("both sides populated in time");
-		assert!(params.video.is_some());
-		assert!(params.audio.is_some());
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn await_sdp_both_times_out_when_audio_never_arrives() {
-		use bairelay_rtsp::sdp::VideoParams;
-		use std::time::Duration;
-
-		let sdp = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
-			session_name: "u".into(),
-			video: Some(VideoParams {
-				codec: VideoCodec::H264,
-				payload_type: 96,
-				sps: vec![0x67, 0x42, 0, 0x1f],
-				pps: vec![0x68, 0xce, 0x38, 0x80],
-				vps: None,
-				profile_level_id: [0x42, 0, 0x1f],
-			}),
-			audio: None,
-		}));
-
-		let r = await_sdp_both(&sdp, Duration::from_millis(250)).await;
-		assert!(r.is_err(), "must time out when audio never arrives");
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn await_audio_or_deadline_times_out_without_audio() {
-		use std::time::Duration;
-		let sdp = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
-			session_name: "u".into(),
-			video: None,
-			audio: None,
-		}));
-		let r = await_audio_or_deadline(&sdp, Duration::from_millis(200)).await;
-		assert!(r.is_err(), "must time out when audio never arrives");
 	}
 
 	#[test]
@@ -3340,39 +3207,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn await_audio_or_deadline_returns_on_populated_sdp() {
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: None,
-			audio: Some(bairelay_rtsp::sdp::AudioParams {
-				codec: bairelay_rtsp::codec::AudioCodec::G711Ulaw,
-				payload_type: 0,
-				sample_rate: 8000,
-				channels: 1,
-				asc_hex: None,
-			}),
-		}));
-		await_audio_or_deadline(&sdp_params, Duration::from_millis(10))
-			.await
-			.expect("populated audio");
-	}
-
-	#[tokio::test]
-	async fn await_audio_or_deadline_times_out_when_never_populated() {
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let result = await_audio_or_deadline(&sdp_params, Duration::from_millis(50)).await;
-		assert!(result.is_err());
-	}
-
-	#[tokio::test]
 	async fn stream_source_await_sdp_ready_returns_when_video_set() {
 		let src = StreamSource::start_inert_for_test();
 		src.set_sdp_params_for_test(SdpParams {
@@ -3405,40 +3239,9 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn stream_source_await_sdp_both_ready_times_out_without_audio() {
-		let src = StreamSource::start_inert_for_test();
-		src.set_sdp_params_for_test(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: Some(bairelay_rtsp::sdp::VideoParams {
-				codec: bairelay_rtsp::codec::VideoCodec::H265,
-				payload_type: 97,
-				sps: vec![],
-				pps: vec![],
-				vps: Some(vec![]),
-				profile_level_id: [0x01, 0x60, 0x00],
-			}),
-			audio: None,
-		});
-		assert!(
-			src.await_sdp_both_ready(Duration::from_millis(50))
-				.await
-				.is_err()
-		);
-	}
-
-	#[tokio::test]
-	async fn stream_source_await_audio_forwards_to_free_fn() {
-		let src = StreamSource::start_inert_for_test();
-		assert!(src.await_audio(Duration::from_millis(30)).await.is_err());
-	}
-
-	#[tokio::test]
 	async fn stream_source_accessors_are_wired_correctly() {
 		let src = StreamSource::start_inert_for_test();
 		let _ = src.sdp_params();
-		let _ = src.sdp_params_handle();
 		let _ = src.last_frame();
 		let _ = src.subscribe();
 		let _ = src.subscribe_for_test();
@@ -4292,6 +4095,11 @@ mod tests {
 			ScriptedSource { queue },
 		);
 		let mut rx = src.subscribe();
+		let waited = src.await_sdp_ready(Duration::from_secs(15));
+		let waited = tokio::time::timeout(Duration::from_secs(1), waited)
+			.await
+			.expect("the wait must end with the stream");
+		assert!(waited.unwrap_err().contains("ended the stream"));
 		let got = tokio::time::timeout(Duration::from_secs(2), rx.recv())
 			.await
 			.expect("a subscriber of a dead source must not hang");

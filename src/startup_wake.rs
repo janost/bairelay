@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
 use crate::camera::CameraHandle;
 use crate::camera_tasks::SNAPSHOT_TIMEOUT;
 
@@ -15,10 +16,6 @@ const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// A camera that sends no audio in this time after its first keyframe counts as `Absent`.
-/// Enough for the Argus firmware seen so far.
-const AUDIO_OBSERVE_WINDOW: Duration = Duration::from_secs(2);
 
 pub async fn warm_last_frame_buffers(
 	cameras: &Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -85,6 +82,9 @@ async fn warm_one(
 	let last_frame = source.last_frame();
 	let start = tokio::time::Instant::now();
 	while !last_frame.has_video() {
+		if !source.is_alive() {
+			anyhow::bail!("the camera ended the stream before the first keyframe");
+		}
 		if start.elapsed() > FIRST_FRAME_TIMEOUT {
 			anyhow::bail!("no video in {}s", FIRST_FRAME_TIMEOUT.as_secs());
 		}
@@ -94,24 +94,21 @@ async fn warm_one(
 		}
 	}
 
-	// Tells the next subscribe whether to wait for audio. `Absent` is not final: audio seen later
-	// still changes it to `Present`.
-	let sdp_handle = source.sdp_params_handle();
-	let observed = tokio::select! {
-		_ = cancel.cancelled() => None,
-		c = observe_audio_presence(&sdp_handle, AUDIO_OBSERVE_WINDOW) => c,
+	let has_audio = tokio::select! {
+		_ = cancel.cancelled() => anyhow::bail!("cancelled"),
+		has_audio = source.await_audio(AUDIO_WAIT) => has_audio,
 	};
-	let new_presence = match observed {
-		Some(c) => crate::audio_presence::AudioPresence::Present { codec: c },
-		None => crate::audio_presence::AudioPresence::Absent,
-	};
-	*handle
-		.audio_presence()
-		.write()
-		.expect("presence lock poisoned") = new_presence;
+	// A stream that ended says nothing about audio, and another stream may have sent some.
+	let presence = handle.audio_presence();
+	if !has_audio && source.is_alive() {
+		let mut presence = presence.write().expect("presence lock poisoned");
+		if *presence == AudioPresence::Unknown {
+			*presence = AudioPresence::Absent;
+		}
+	}
 	tracing::info!(
 		camera = %name,
-		presence = ?new_presence,
+		presence = ?*presence.read().expect("presence lock poisoned"),
 		"audio presence observed at startup"
 	);
 
@@ -157,65 +154,11 @@ pub(crate) async fn capture_snapshot_into_buffer(
 	}
 }
 
-/// `None` if no audio came within `deadline`.
-pub(crate) async fn observe_audio_presence(
-	sdp: &std::sync::Arc<std::sync::RwLock<bairelay_rtsp::sdp::SdpParams>>,
-	deadline: std::time::Duration,
-) -> Option<bairelay_rtsp::codec::AudioCodec> {
-	let start = tokio::time::Instant::now();
-	loop {
-		if let Some(a) = sdp.read().expect("sdp lock poisoned").audio.as_ref() {
-			return Some(a.codec);
-		}
-		if start.elapsed() > deadline {
-			return None;
-		}
-		tokio::time::sleep(crate::stream_source::SDP_POLL_INTERVAL).await;
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_rtsp::codec::AudioCodec;
-	use bairelay_rtsp::sdp::{AudioParams, SdpParams};
-	use std::sync::{Arc, RwLock};
+	use std::sync::Arc;
 	use std::time::Duration;
-
-	fn empty_sdp() -> Arc<RwLock<SdpParams>> {
-		Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
-			session_name: "u".into(),
-			video: None,
-			audio: None,
-		}))
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn observe_audio_returns_codec_when_arrives() {
-		let sdp = empty_sdp();
-		let sdp2 = Arc::clone(&sdp);
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			sdp2.write().unwrap().audio = Some(AudioParams {
-				codec: AudioCodec::Aac,
-				payload_type: 97,
-				sample_rate: 16_000,
-				channels: 1,
-				asc_hex: Some("1408".into()),
-			});
-		});
-		let r = observe_audio_presence(&sdp, Duration::from_secs(1)).await;
-		assert_eq!(r, Some(AudioCodec::Aac));
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn observe_audio_returns_none_on_timeout() {
-		let sdp = empty_sdp();
-		let r = observe_audio_presence(&sdp, Duration::from_millis(200)).await;
-		assert_eq!(r, None);
-	}
 
 	#[tokio::test]
 	async fn capture_snapshot_into_buffer_warms_last_frame() {
@@ -332,82 +275,54 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn warm_last_frame_buffers_completes_with_inert_source() {
-		let (handle, source) = silent_camera();
-		handle.set_driver_for_test(driver());
-		let took = seconds_to_warm(&handle, CancellationToken::new()).await;
-		assert_eq!(took, FIRST_FRAME_TIMEOUT.as_secs());
-		assert!(source.last_frame().jpeg().is_none());
+	async fn warm_gives_up_without_a_keyframe() {
+		for (stream_ends, gives_up_after_secs) in [(false, 15), (true, 1)] {
+			let (handle, source) = silent_camera();
+			handle.set_driver_for_test(driver());
+			if stream_ends {
+				let source = Arc::clone(&source);
+				tokio::spawn(async move {
+					tokio::time::sleep(Duration::from_secs(1)).await;
+					source.stop();
+				});
+			}
+			let took = seconds_to_warm(&handle, CancellationToken::new()).await;
+			assert_eq!(took, gives_up_after_secs);
+			assert!(source.last_frame().jpeg().is_none());
+		}
 	}
 
-	#[tokio::test]
-	async fn warm_last_frame_buffers_exercises_full_warm_one_happy_path() {
-		use crate::camera::CameraHandle;
-		use crate::config::test_helpers::minimal_camera_config;
-		use crate::stream_source::StreamSource;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-		use bairelay_rtsp::buffer::VideoBurst;
-		use bairelay_rtsp::codec::VideoCodec;
-		use bairelay_rtsp::url::StreamKind;
-		use std::collections::HashMap;
+	#[tokio::test(start_paused = true)]
+	async fn warm_stores_the_snapshot_and_whether_audio_came() {
+		for (before, stream_ends, after) in [
+			(AudioPresence::Unknown, false, AudioPresence::Absent),
+			(AudioPresence::Unknown, true, AudioPresence::Unknown),
+			(AudioPresence::Present, false, AudioPresence::Present),
+		] {
+			let (handle, source) = silent_camera();
+			source
+				.last_frame()
+				.replace_video(bairelay_rtsp::buffer::VideoBurst {
+					codec: bairelay_rtsp::codec::VideoCodec::H264,
+					iframe_nals: vec![vec![0x65, 0xaa]],
+					captured_pts_90khz: 0,
+				});
+			handle.set_driver_for_test(driver());
+			*handle.audio_presence().write().unwrap() = before;
+			if stream_ends {
+				let source = Arc::clone(&source);
+				tokio::spawn(async move {
+					tokio::time::sleep(Duration::from_secs(1)).await;
+					source.stop();
+				});
+			}
 
-		let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x12, 0x34];
-		let expected_jpeg = jpeg_bytes.clone();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(jpeg_bytes.clone()))
-			.build();
+			seconds_to_warm(&handle, CancellationToken::new()).await;
 
-		let (source, last_frame) =
-			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_secs(1));
-		last_frame.replace_video(VideoBurst {
-			codec: VideoCodec::H264,
-			iframe_nals: vec![vec![0x65, 0xaa]],
-			captured_pts_90khz: 0,
-		});
-
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-happy"),
-			cancel.clone(),
-			None,
-		));
-		handle.insert_stream_source_for_test(StreamKind::Main, Arc::clone(&source));
-		handle.set_driver_for_test(fake);
-
-		let mut map = HashMap::new();
-		map.insert("cam-happy".to_string(), Arc::clone(&handle));
-		let cameras = Arc::new(map);
-
-		warm_last_frame_buffers(&cameras, cancel).await;
-
-		// The JPEG goes into the source's buffer, not the camera handle's.
-		let got = source
-			.last_frame()
-			.jpeg()
-			.expect("source buffer populated with snapshot");
-		assert_eq!(got.as_ref(), expected_jpeg.as_slice());
-
-		let presence = *handle.audio_presence().read().unwrap();
-		assert_eq!(presence, crate::audio_presence::AudioPresence::Absent);
-	}
-
-	#[tokio::test(flavor = "current_thread")]
-	async fn observe_audio_short_circuits_when_sdp_already_has_audio() {
-		let sdp = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
-			session_name: "u".into(),
-			video: None,
-			audio: Some(AudioParams {
-				codec: AudioCodec::Aac,
-				payload_type: 97,
-				sample_rate: 16_000,
-				channels: 1,
-				asc_hex: None,
-			}),
-		}));
-		let r = observe_audio_presence(&sdp, Duration::from_secs(5)).await;
-		assert_eq!(r, Some(AudioCodec::Aac));
+			let got = source.last_frame().jpeg().expect("snapshot stored");
+			assert_eq!(got.as_ref(), [0xFF, 0xD8, 0xFF, 0xE0]);
+			assert_eq!(*handle.audio_presence().read().unwrap(), after);
+		}
 	}
 
 	#[tokio::test]

@@ -4,21 +4,10 @@ use std::sync::Arc;
 use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::url::StreamKind;
 
+use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
 use crate::camera::CameraHandle;
 use crate::config::StreamConfig;
 use crate::wake_lock::WakeLockGuard;
-
-/// `(wait for audio together with the video, extra time for audio after the video)`.
-pub(crate) fn classify_presence(
-	p: crate::audio_presence::AudioPresence,
-) -> (bool, std::time::Duration) {
-	use crate::audio_presence::AudioPresence;
-	match p {
-		AudioPresence::Present { .. } => (true, std::time::Duration::ZERO),
-		AudioPresence::Absent => (false, std::time::Duration::ZERO),
-		AudioPresence::Unknown => (false, std::time::Duration::from_secs(2)),
-	}
-}
 
 pub struct CameraProvider {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -67,40 +56,27 @@ impl StreamProvider for CameraProvider {
 		let guard: WakeLockGuard = handle.wake_lock().acquire();
 
 		let source = handle.stream_source(kind).await?;
+		// Held to the end, so that the prune sweep sees the source in use during the waits.
+		let _in_use = source.subscribe();
 		// Covers a cold battery wake and the first keyframe; short on mains power.
-		let sdp_ready_timeout = handle.power().timeouts().sdp_ready;
+		source
+			.await_sdp_ready(handle.power().timeouts().sdp_ready)
+			.await
+			.map_err(|e| StreamError::Unavailable(e.to_string()))?;
 
 		let presence = *handle
 			.audio_presence()
 			.read()
 			.expect("presence lock poisoned");
-		let (wait_audio, bonus_window) = classify_presence(presence);
-
-		let sdp_params = if wait_audio {
-			source
-				.await_sdp_both_ready(sdp_ready_timeout)
-				.await
-				.map_err(|e| StreamError::Unavailable(e.to_string()))?
-		} else {
-			source
-				.await_sdp_ready(sdp_ready_timeout)
-				.await
-				.map_err(|e| StreamError::Unavailable(e.to_string()))?;
-			if !bonus_window.is_zero() {
-				// No audio in that time is fine: the client then gets video only.
-				let _ = source.await_audio(bonus_window).await;
-			}
-			// Read again: audio may have come during the extra time.
-			source.sdp_params()
-		};
-
-		let frames = source.subscribe();
-		let last_frame = source.last_frame();
+		if presence != AudioPresence::Absent {
+			source.await_audio(AUDIO_WAIT).await;
+		}
 
 		Ok(SubscriptionHandle {
-			frames,
-			sdp_params,
-			last_frame,
+			// Not `_in_use`: it can be more frames behind than the channel holds.
+			frames: source.subscribe(),
+			sdp_params: source.sdp_params(),
+			last_frame: source.last_frame(),
 			guard: Box::new(guard),
 		})
 	}
@@ -110,40 +86,120 @@ impl StreamProvider for CameraProvider {
 mod tests {
 	use super::*;
 
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use bairelay_rtsp::codec::{AudioCodec, VideoCodec};
+	use bairelay_rtsp::provider::Frame;
+	use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
+	use std::time::Duration;
+	use tokio::sync::broadcast::error::TryRecvError;
+	use tokio_util::sync::CancellationToken;
+
+	use crate::config::test_helpers::minimal_camera_config;
+	use crate::stream_source::StreamSource;
+
 	#[test]
 	fn camera_provider_implements_stream_provider() {
 		fn assert_impl<T: StreamProvider>() {}
 		assert_impl::<CameraProvider>();
 	}
 
-	#[test]
-	fn classify_present_waits_for_audio_no_bonus() {
-		use bairelay_rtsp::codec::AudioCodec;
-		let (wait, bonus) = classify_presence(crate::audio_presence::AudioPresence::Present {
-			codec: AudioCodec::Aac,
-		});
-		assert!(wait);
-		assert_eq!(bonus, std::time::Duration::ZERO);
+	fn provider_for(cfg: crate::config::CameraConfig) -> (CameraProvider, Arc<CameraHandle>) {
+		let handle = Arc::new(CameraHandle::new(cfg, CancellationToken::new(), None));
+		let cameras = HashMap::from([("cam".to_string(), Arc::clone(&handle))]);
+		(CameraProvider::new(Arc::new(cameras)), handle)
 	}
 
-	#[test]
-	fn classify_absent_no_wait_no_bonus() {
-		let (wait, bonus) = classify_presence(crate::audio_presence::AudioPresence::Absent);
-		assert!(!wait);
-		assert_eq!(bonus, std::time::Duration::ZERO);
+	fn sdp(video: bool, audio: bool) -> SdpParams {
+		SdpParams {
+			server_ip: "0".into(),
+			session_id: "0".into(),
+			session_name: "u".into(),
+			video: video.then(|| VideoParams {
+				codec: VideoCodec::H264,
+				payload_type: 96,
+				sps: vec![0x67, 0x42, 0, 0x1f],
+				pps: vec![0x68, 0xce, 0x38, 0x80],
+				vps: None,
+				profile_level_id: [0x42, 0, 0x1f],
+			}),
+			audio: audio.then_some(AudioParams {
+				codec: AudioCodec::Aac,
+				payload_type: 97,
+				sample_rate: 16_000,
+				channels: 1,
+				asc_hex: None,
+			}),
+		}
 	}
 
-	#[test]
-	fn classify_unknown_bonus_window_two_seconds() {
-		let (wait, bonus) = classify_presence(crate::audio_presence::AudioPresence::Unknown);
-		assert!(!wait);
-		assert_eq!(bonus, std::time::Duration::from_secs(2));
+	#[tokio::test(start_paused = true)]
+	async fn subscribe_serves_video_with_or_without_audio() {
+		for (presence, audio_comes, audio_served, waited) in [
+			(AudioPresence::Absent, true, false, 0.0..0.2),
+			(AudioPresence::Unknown, true, true, 2.0..2.5),
+			(AudioPresence::Present, true, true, 2.0..2.5),
+			(AudioPresence::Unknown, false, false, 2.9..3.2),
+			(AudioPresence::Present, false, false, 2.9..3.2),
+		] {
+			let (provider, handle) = provider_for(minimal_camera_config("cam"));
+			let source = StreamSource::start_inert_for_test();
+			source.set_sdp_params_for_test(sdp(true, false));
+			handle.insert_stream_source_for_test(StreamKind::Main, Arc::clone(&source));
+			handle.set_driver_for_test(FakeCameraBuilder::new().build());
+			*handle.audio_presence().write().unwrap() = presence;
+			tokio::spawn(async move {
+				tokio::time::sleep(Duration::from_millis(2200)).await;
+				source.set_sdp_params_for_test(sdp(true, audio_comes));
+			});
+
+			let row = format!("{presence:?}, audio comes: {audio_comes}");
+			let started = tokio::time::Instant::now();
+			let sub = provider.subscribe("cam", StreamKind::Main, None).await;
+			let sub = sub.unwrap_or_else(|e| panic!("{row}: {e}"));
+			let elapsed = started.elapsed().as_secs_f64();
+			assert!(waited.contains(&elapsed), "{row}: waited {elapsed} s");
+			assert_eq!(sub.sdp_params.audio.is_some(), audio_served, "{row}");
+			assert_eq!(handle.wake_lock().count(), 1, "{row}");
+			drop(sub);
+			assert_eq!(handle.wake_lock().count(), 0, "{row}");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_waiting_subscribe_keeps_the_source_and_gets_a_fresh_receiver() {
+		let (provider, handle) = provider_for(minimal_camera_config("cam"));
+		let (source, camera) =
+			StreamSource::start_inert_for_test_with_gap_and_injector(Duration::from_secs(60));
+		handle.insert_stream_source_for_test(StreamKind::Main, Arc::clone(&source));
+		handle.set_driver_for_test(FakeCameraBuilder::new().build());
+		let keyframe_after_1_s = async {
+			tokio::time::sleep(Duration::from_secs(1)).await;
+			assert_eq!(
+				source.subscribers(),
+				1,
+				"the prune sweep must not see it unused"
+			);
+			for _ in 0..100 {
+				camera.broadcast_live_video_frame(Frame::Video {
+					codec: VideoCodec::H264,
+					nals: vec![],
+					pts_90khz: 0,
+					keyframe: false,
+					access_unit_end: true,
+				});
+			}
+			source.set_sdp_params_for_test(sdp(true, true));
+		};
+		let (sub, ()) = tokio::join!(
+			provider.subscribe("cam", StreamKind::Main, None),
+			keyframe_after_1_s
+		);
+		let first = sub.unwrap_or_else(|e| panic!("{e}")).frames.try_recv();
+		assert!(matches!(first, Err(TryRecvError::Empty)), "{first:?}");
 	}
 
 	#[tokio::test]
 	async fn camera_provider_subscribe_unknown_camera_rejects() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("registered"),
@@ -162,29 +218,29 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn camera_provider_subscribe_rejects_user_not_in_acl() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-		let cancel = CancellationToken::new();
-		let mut cfg = minimal_camera_config("locked");
+	async fn a_refused_subscribe_leaves_the_wake_lock_alone() {
+		let mut cfg = minimal_camera_config("cam");
 		cfg.permitted_users = vec!["alice".to_string()];
-		let handle = Arc::new(CameraHandle::new(cfg, cancel, None));
-		let mut map = HashMap::new();
-		map.insert("locked".to_string(), handle);
-		let provider = CameraProvider::new(Arc::new(map));
-		let err = provider
-			.subscribe("locked", StreamKind::Main, Some("bob"))
-			.await
-			.err()
-			.expect("acl denies bob");
-		assert!(matches!(err, StreamError::AccessDenied));
+		cfg.stream = StreamConfig::Sub;
+		let (provider, handle) = provider_for(cfg);
+
+		let bob = provider
+			.subscribe("cam", StreamKind::Main, Some("bob"))
+			.await;
+		assert!(matches!(bob.err(), Some(StreamError::AccessDenied)));
+		assert!(handle.wake_lock().idle_since().is_none());
+
+		let alice = provider
+			.subscribe("cam", StreamKind::Main, Some("alice"))
+			.await;
+		let alice = alice.err().unwrap().to_string();
+		assert!(alice.contains("does not serve"), "{alice}");
+		assert!(handle.wake_lock().idle_since().is_none());
 	}
 
 	#[tokio::test]
 	async fn subscribe_serves_only_the_configured_streams() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use StreamKind::{Extern, Main, Sub};
-		use tokio_util::sync::CancellationToken;
 		for (stream, served) in [
 			(StreamConfig::None, &[][..]),
 			(StreamConfig::All, &[Main, Sub, Extern]),
