@@ -1304,11 +1304,8 @@ pub(crate) mod test_support {
 	use std::sync::Mutex;
 
 	pub(crate) enum Outcome {
-		OkDiscovery {
-			addr: SocketAddr,
-		},
+		OkDiscovery { addr: SocketAddr },
 		Err,
-		#[allow(dead_code)]
 		Hang,
 		Ok,
 	}

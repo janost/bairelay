@@ -183,7 +183,6 @@ async fn write_request(stream: &mut TcpStream, req: &[u8]) {
 struct RtspResponse {
 	status: u16,
 	headers: std::collections::HashMap<String, String>,
-	#[allow(dead_code)]
 	body: Vec<u8>,
 }
 

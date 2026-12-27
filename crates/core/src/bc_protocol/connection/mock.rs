@@ -252,7 +252,6 @@ impl MockConnection {
 	}
 
 	/// A handle for pushing messages that the client did not request.
-	#[allow(dead_code)]
 	pub fn injector(&self) -> MockInjector {
 		self.injector.clone()
 	}
@@ -307,7 +306,6 @@ impl Stream for MockSource {
 }
 
 /// A 200 reply to `req` that carries `xml`.
-#[allow(dead_code)]
 pub fn reply_200_xml(req: &Bc, xml: crate::bc::xml::BcXml) -> Bc {
 	Bc::new_from_xml(
 		BcMeta {
@@ -323,7 +321,6 @@ pub fn reply_200_xml(req: &Bc, xml: crate::bc::xml::BcXml) -> Bc {
 }
 
 /// A 200 reply to `req` without a payload.
-#[allow(dead_code)]
 pub fn reply_200_empty(req: &Bc) -> Bc {
 	Bc {
 		meta: BcMeta {
@@ -342,7 +339,6 @@ pub fn reply_200_empty(req: &Bc) -> Bc {
 }
 
 /// A reply to `req` with response code `code` and no payload.
-#[allow(dead_code)]
 pub fn reply_err_code(req: &Bc, code: u16) -> Bc {
 	Bc {
 		meta: BcMeta {

@@ -1511,7 +1511,6 @@ impl CameraHandle {
 	}
 
 	/// `bc_camera_concrete` stays `None`, so `stream_source` cannot start a stream.
-	#[allow(dead_code)] // used by upcoming mqtt_dispatch tests in this phase
 	pub(crate) fn set_driver_for_test(&self, driver: Arc<dyn CameraDriver>) {
 		*self.bc_camera.write_recover() = Some(driver);
 		self.set_state(CameraState::Connected);
