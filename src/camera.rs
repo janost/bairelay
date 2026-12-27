@@ -788,7 +788,6 @@ impl CameraHandle {
 	pub(crate) const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 	/// More than the reader's own `STOP_VIDEO_TIMEOUT` of 5 s.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
-	const SETUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 	const SUPPORT_RETRY: Duration = Duration::from_secs(30);
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
 
@@ -806,7 +805,7 @@ impl CameraHandle {
 		// Before `Connected`, so that the watchdog always finds a session to cancel.
 		let session = self.begin_session();
 		// First: the power source decides the defaults of the streams that start once `Connected`.
-		let support = self.fetch_support(&*driver, &session).await;
+		let support = session.run_until_cancelled(driver.get_support()).await;
 		if let Some(Err(e)) = &support {
 			tracing::warn!(
 				camera = %self.config.name,
@@ -975,21 +974,6 @@ impl CameraHandle {
 		);
 	}
 
-	/// `None`: the session ended first.
-	async fn fetch_support(
-		&self,
-		driver: &dyn CameraDriver,
-		session: &CancellationToken,
-	) -> Option<anyhow::Result<bairelay_neolink_core::bc::xml::Support>> {
-		let reply =
-			camera_tasks::cancellable(session, Self::SETUP_REQUEST_TIMEOUT, driver.get_support())
-				.await?;
-		Some(match reply {
-			Ok(support) => support.map_err(Into::into),
-			Err(_) => Err(anyhow::anyhow!("no answer in time")),
-		})
-	}
-
 	/// For a session that started without a `<Support>` reply: catches up on what depends on it.
 	async fn repeat_support(
 		self: Arc<Self>,
@@ -1003,7 +987,7 @@ impl CameraHandle {
 				_ = session.cancelled() => return,
 				_ = timer.tick() => {}
 			}
-			match self.fetch_support(&*driver, &session).await {
+			match session.run_until_cancelled(driver.get_support()).await {
 				None => return,
 				Some(Ok(support)) => break support,
 				Some(Err(e)) => {
@@ -3951,11 +3935,7 @@ mod tests {
 		.expect("a stalled setup request held the session");
 		requester.await.unwrap();
 
-		assert!(
-			started.elapsed() < CameraHandle::SETUP_REQUEST_TIMEOUT,
-			"session held for {:?}",
-			started.elapsed()
-		);
+		assert_eq!(started.elapsed(), Duration::from_secs(1));
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 

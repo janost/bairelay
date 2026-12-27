@@ -1,4 +1,4 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Result};
 use crate::bc::{model::*, xml::*};
 use log::*;
 
@@ -37,53 +37,23 @@ impl AbilityInfo {
 impl BcCamera {
 	/// The abilities of the logged-in user.
 	pub async fn get_abilityinfo(&self) -> Result<AbilityInfo> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection.subscribe(MSG_ID_ABILITY_INFO, msg_num).await?;
-		let get = Bc {
-            meta: BcMeta {
-                msg_id: MSG_ID_ABILITY_INFO,
-                channel_id: self.channel_id,
-                msg_num,
-                response_code: 0,
-                stream_type: 0,
-                class: 0x6414,
-            },
-            body: BcBody::ModernMsg(ModernMsg {
-                extension: Some(Extension {
-                    user_name: Some(self.get_credentials().username.clone()),
-                    token: Some("system, streaming, PTZ, IO, security, replay, disk,  network, alarm, record, video, image".to_string()),
-                    ..Default::default()
-                }),
-                payload: None,
-            }),
-        };
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload:
-				Some(BcPayloads::BcXml(BcXml {
-					ability_info: Some(ability_info),
-					..
-				})),
-			..
-		}) = msg.body
-		{
-			Ok(ability_info)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "Expected AbilityInfo xml but it was not received",
-			})
-		}
+		let user = Extension {
+			user_name: Some(self.get_credentials().username.clone()),
+			token: Some(
+				"system, streaming, PTZ, IO, security, replay, disk,  network, alarm, record, \
+				 video, image"
+					.to_string(),
+			),
+			..Default::default()
+		};
+		let why = "Expected AbilityInfo xml but it was not received";
+		self.request_xml(
+			MSG_ID_ABILITY_INFO,
+			Some(user),
+			|xml| xml.ability_info.take(),
+			why,
+		)
+		.await
 	}
 
 	/// Fetch the abilities and store them for `check_ability`.
@@ -109,6 +79,7 @@ impl BcCamera {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::Error;
 
 	#[tokio::test]
 	async fn populate_abilities_parses_ro_rw_and_skips_garbage() {

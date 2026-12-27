@@ -15,104 +15,41 @@ impl BcCamera {
 
 	async fn pir_settings(&self) -> Result<Settings> {
 		self.has_ability_ro("rfAlarm").await?;
-		let connection = self.get_connection();
 		let mut reties: usize = 0;
 		let mut retry_interval = interval(Duration::from_millis(500));
 		loop {
 			retry_interval.tick().await;
-			let msg_num = self.new_message_num();
-			let mut sub_get = connection.subscribe(MSG_ID_GET_PIR_ALARM, msg_num).await?;
-			let get = Bc {
-				meta: BcMeta {
-					msg_id: MSG_ID_GET_PIR_ALARM,
-					channel_id: self.channel_id,
-					msg_num,
-					response_code: 0,
-					stream_type: 0,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg {
-					extension: Some(Extension {
-						rf_id: Some(self.channel_id),
-						..Default::default()
-					}),
-					payload: None,
-				}),
-			};
-
-			sub_get.send(get).await?;
-			let msg = sub_get.recv().await?;
-			if msg.meta.response_code == 400 {
-				if reties < 5 {
-					reties += 1;
-					continue;
-				} else {
-					return Err(Error::CameraServiceUnavailable {
-						id: msg.meta.msg_id,
-						code: msg.meta.response_code,
-					});
-				}
-			} else if msg.meta.response_code != 200 {
-				return Err(Error::CameraServiceUnavailable {
-					id: msg.meta.msg_id,
-					code: msg.meta.response_code,
-				});
-			} else {
-				if let BcBody::ModernMsg(ModernMsg {
-					payload:
-						Some(BcPayloads::BcXml(BcXml {
-							rf_alarm_cfg: Some(pirstate),
-							..
-						})),
-					..
-				}) = msg.body
-				{
-					return Ok(pirstate);
-				} else {
-					return Err(Error::UnintelligibleReply {
-						reply: std::sync::Arc::new(msg),
-						why: "Expected PirSate xml but it was not received",
-					});
-				}
+			let why = "Expected PirState xml but it was not received";
+			let reply = self
+				.request_xml(
+					MSG_ID_GET_PIR_ALARM,
+					Some(self.pir_extension()),
+					|xml| xml.rf_alarm_cfg.take(),
+					why,
+				)
+				.await;
+			match reply {
+				Err(Error::CameraServiceUnavailable { code: 400, .. }) if reties < 5 => reties += 1,
+				reply => return reply,
 			}
 		}
 	}
 
 	async fn set_pir_settings(&self, rf_alarm_cfg: Settings) -> Result<()> {
 		self.has_ability_rw("rfAlarm").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection
-			.subscribe(MSG_ID_START_PIR_ALARM, msg_num)
-			.await?;
-
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_START_PIR_ALARM,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					rf_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					rf_alarm_cfg: Some(rf_alarm_cfg),
-					..Default::default()
-				})),
-			}),
+		let xml = BcXml {
+			rf_alarm_cfg: Some(rf_alarm_cfg),
+			..Default::default()
 		};
+		self.request_set(MSG_ID_START_PIR_ALARM, Some(self.pir_extension()), xml)
+			.await
+	}
 
-		sub_set.send(get).await?;
-		super::set_helpers::await_set_reply_with_quirk(
-			&mut sub_set,
-			super::set_helpers::SET_QUIRK_TIMEOUT,
-		)
-		.await
+	fn pir_extension(&self) -> Extension {
+		Extension {
+			rf_id: Some(self.channel_id),
+			..Default::default()
+		}
 	}
 
 	/// Turns the PIR sensor on or off.

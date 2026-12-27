@@ -36,14 +36,12 @@ Day-to-day implementation knowledge: API gotchas, design decisions and their rea
 
 ### Calls that can hang
 
-Every async `BcCamera` method can hang indefinitely if the camera drops the TCP connection without sending RST. Always wrap in `tokio::time::timeout`:
+A command sends its requests through `BcCamera::request` (`bc_protocol/request.rs`), which gives up after 10 s without a reply (`Timeout`). `request_set` counts 500 ms without a reply as accepted, because some firmwares stay silent after a changed setting. The login, `start_video`, `stop_video` and `get_snapshot` have no limit of their own: they hang indefinitely when the camera drops the TCP connection without sending RST. A command can also send several requests, so its caller has a limit too. A task of the session needs none, it only drops its request when the session ends:
 
 | Operation         | Deadline |
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`) |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
-| Pollers           | 10 s     |
-| Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, `listen_on_motion`, PIR read, LED read), abandoned on session cancel |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
 | SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |
 | Media stall       | 30 s without video ends the reader when gap bridging is off |
@@ -90,6 +88,7 @@ A SET replaces a whole settings block on the camera. So the blocks that a comman
 ### Error variants of note
 
 - `MissingAbility` — camera doesn't expose the feature. Maps to CLI exit code 6 ("unsupported"), distinct from a real protocol bug. Display: `camera does not support 'X': requested Y permission, has Z`. Raised only after the login-time `abilityInfo` report arrived. Without one (account cameras get 421) gated calls go to the camera, which answers for itself.
+- `CameraServiceUnavailable { id, code }` — the camera refused request `id`. Every command returns it for a code other than 200.
 - `UnintelligibleReply { reply, why }` / `UnintelligibleXml { reply, why }` — camera replied but the bytes don't parse. Display surfaces `why` (`unexpected camera reply: {why}`).
 
 ### `ptzMode = "none"` is fixed-mount, not PTZ

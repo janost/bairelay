@@ -222,13 +222,15 @@ impl BcCamera {
 		}
 	}
 
-	/// The abilities are advisory, and account cameras refuse the query with 421: that must not fail
-	/// a login that the camera has accepted.
+	/// The abilities are advisory, and account cameras refuse the query with 421: neither that nor
+	/// silence may fail a login that the camera has accepted.
 	async fn finish_login(&self, device_info: DeviceInfo) -> Result<DeviceInfo> {
 		log::debug!("Populating abilities");
 		match self.populate_abilities().await {
 			Err(
-				e @ (Error::CameraServiceUnavailable { .. } | Error::UnintelligibleReply { .. }),
+				e @ (Error::CameraServiceUnavailable { .. }
+				| Error::UnintelligibleReply { .. }
+				| Error::Timeout(_)),
 			) => log::warn!("AbilityInfo unavailable ({e}); continuing without it"),
 			populated => populated?,
 		}
@@ -536,22 +538,28 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn only_a_lost_connection_in_the_ability_query_ends_the_login() {
-		for (answered, want) in [(true, true), (false, false)] {
+		type Replies = fn(&Bc) -> Vec<Bc>;
+		let rows: [(&str, Option<Replies>, bool); 3] = [
+			("refused", Some(|req| vec![reply_err_code(req, 400)]), true),
+			("no reply", Some(|_| vec![]), true),
+			("connection lost", None, false),
+		];
+		for (name, replies, logged_in) in rows {
 			let mut mock = MockConnection::new()
 				.expect_msg(MSG_ID_LOGIN)
 				.reply_with(|req| reply_encryption(req, encryption("1")))
 				.expect_msg(MSG_ID_LOGIN)
 				.reply_with(reply_device_info);
-			if answered {
+			if let Some(replies) = replies {
 				mock = mock
 					.expect_msg(MSG_ID_ABILITY_INFO)
-					.reply_with(|req| reply_err_code(req, 400));
+					.reply_with_many(replies);
 			}
 			let cam = camera(mock.build().await).await;
 			let login = cam.login_with_maxenc(MaxEncryption::Aes).await;
-			assert_eq!(login.is_ok(), want, "{login:?}");
+			assert_eq!(login.is_ok(), logged_in, "{name}: {login:?}");
 		}
 	}
 }

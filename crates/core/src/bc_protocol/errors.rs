@@ -1,4 +1,4 @@
-use super::bc::model::{Bc, BcXml, MSG_ID_SNAP};
+use super::bc::model::{Bc, BcXml, MSG_ID_SNAP, MSG_ID_TALKCONFIG};
 use crate::NomErrorType;
 use thiserror::Error;
 
@@ -29,7 +29,7 @@ pub enum Error {
 	},
 
 	/// Raised when the camera responds with a status code over than OK
-	#[error("the camera refused request {id} with code {code}{}", waking_hint(*id, *code))]
+	#[error("the camera refused request {id} with code {code}{}", refusal_hint(*id, *code))]
 	CameraServiceUnavailable {
 		/// The message ID
 		id: u32,
@@ -211,11 +211,11 @@ pub enum Error {
 
 /// An Argus answers the snapshot request with 400 for some seconds after it woke. For other requests
 /// 400 can also mean that the camera lacks the feature.
-fn waking_hint(id: u32, code: u16) -> &'static str {
-	if (id, code) == (MSG_ID_SNAP, 400) {
-		" (the camera may still be waking up)"
-	} else {
-		""
+fn refusal_hint(id: u32, code: u16) -> &'static str {
+	match (id, code) {
+		(MSG_ID_SNAP, 400) => " (the camera may still be waking up)",
+		(MSG_ID_TALKCONFIG, _) => " (it may not take this audio format)",
+		_ => "",
 	}
 }
 

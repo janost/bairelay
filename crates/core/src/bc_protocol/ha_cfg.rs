@@ -18,37 +18,9 @@ impl BcCamera {
 	}
 
 	async fn ha_cfg_settings(&self) -> Result<Option<Settings>> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection.subscribe(MSG_ID_GET_HA_CFG, msg_num).await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_GET_HA_CFG,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
-		Ok(match msg.body {
+		let channel = Some(self.channel_extension());
+		let reply = self.request(MSG_ID_GET_HA_CFG, channel, None).await?;
+		Ok(match reply.body {
 			BcBody::ModernMsg(ModernMsg {
 				payload: Some(BcPayloads::BcXml(BcXml { ha_cfg, .. })),
 				..
@@ -68,37 +40,12 @@ impl BcCamera {
 		settings.set("url", &cfg.url);
 		settings.set("verify_cert", cfg.verify_cert);
 
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection.subscribe(MSG_ID_SET_HA_CFG, msg_num).await?;
-		let set = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_SET_HA_CFG,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					ha_cfg: Some(settings),
-					..Default::default()
-				})),
-			}),
+		let xml = BcXml {
+			ha_cfg: Some(settings),
+			..Default::default()
 		};
-
-		sub_set.send(set).await?;
-		super::set_helpers::await_set_reply_with_quirk(
-			&mut sub_set,
-			super::set_helpers::SET_QUIRK_TIMEOUT,
-		)
-		.await?;
-		drop(sub_set);
+		let channel = Some(self.channel_extension());
+		self.request_set(MSG_ID_SET_HA_CFG, channel, xml).await?;
 		self.get_ha_cfg().await
 	}
 }

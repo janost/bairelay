@@ -211,6 +211,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a camera that offers the cloud login but accepts its password no longer logs a warning at every connect
 - a camera that accepts the password but refuses the list of its abilities stays connected; bairelay dropped the session and tried again for ever
 - a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`
+- a refused pan, zoom, preset, reboot, clock, motion or talk request names the code of the camera too; the message said only `unexpected camera reply`
+- a request that the camera never answers fails after 10 s, so an MQTT command replies `FAIL` after 10 s and not after 30 s. When the camera does not answer the question for its abilities, the session starts without them; the login failed
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag

@@ -13,41 +13,20 @@ impl BcCamera {
 	pub async fn logout(&self) -> Result<()> {
 		if self.logged_in.swap(false, Ordering::Relaxed) {
 			let credentials = self.get_credentials();
-			let connection = self.get_connection();
-			let msg_num = self.new_message_num();
-
-			let username = credentials.username.clone();
-			// `BcCodex` removes it unless the session key comes from it.
-			let password = credentials.password.as_ref().cloned().unwrap_or_default();
-
-			let modern_logout = Bc::new_from_xml(
-				BcMeta {
-					msg_id: MSG_ID_LOGOUT,
-					channel_id: self.channel_id,
-					msg_num,
-					stream_type: 0,
-					response_code: 0,
-					class: 0x6414,
-				},
-				BcXml {
-					login_user: Some(LoginUser {
-						version: xml_ver(),
-						user_name: username,
-						password,
-						user_ver: 1,
-						..Default::default()
-					}),
-					login_net: Some(LoginNet::default()),
+			let xml = BcXml {
+				login_user: Some(LoginUser {
+					version: xml_ver(),
+					user_name: credentials.username.clone(),
+					// `BcCodex` removes it unless the session key comes from it.
+					password: credentials.password.clone().unwrap_or_default(),
+					user_ver: 1,
 					..Default::default()
-				},
-			);
-
-			connection.expect_hang_up();
-			let told = async {
-				let mut sub_logout = connection.subscribe(MSG_ID_LOGOUT, msg_num).await?;
-				sub_logout.send(modern_logout).await?;
-				sub_logout.recv().await
+				}),
+				login_net: Some(LoginNet::default()),
+				..Default::default()
 			};
+			self.connection.expect_hang_up();
+			let told = self.request(MSG_ID_LOGOUT, None, Some(xml));
 			timeout(Duration::from_secs(1), told).await??;
 		}
 		Ok(())

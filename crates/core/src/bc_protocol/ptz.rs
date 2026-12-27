@@ -28,218 +28,72 @@ impl BcCamera {
 				"send_ptz: amount must be a finite, non-negative f32",
 			));
 		}
-		self.has_ability_rw("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection.subscribe(MSG_ID_PTZ_CONTROL, msg_num).await?;
-
-		let direction_str = match direction {
+		let command = match direction {
 			Direction::Up => "up",
 			Direction::Down => "down",
 			Direction::Left => "left",
 			Direction::Right => "right",
 			Direction::Stop => "stop",
-		}
-		.to_string();
-		let send = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_PTZ_CONTROL,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					ptz_control: Some(PtzControl {
-						version: xml_ver(),
-						channel_id: self.channel_id,
-						speed: amount,
-						command: direction_str,
-					}),
-					..Default::default()
-				})),
-			}),
 		};
-
-		sub_set.send(send).await?;
-		let msg = sub_set.recv().await?;
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-			Ok(())
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the PtzControl xml",
-			})
-		}
+		let xml = BcXml {
+			ptz_control: Some(PtzControl {
+				version: xml_ver(),
+				channel_id: self.channel_id,
+				speed: amount,
+				command: command.to_string(),
+			}),
+			..Default::default()
+		};
+		self.control(MSG_ID_PTZ_CONTROL, xml).await
 	}
 
 	/// Get the [PtzPreset] XML which contains the list of the preset positions known to the camera
 	pub async fn get_ptz_preset(&self) -> Result<PtzPreset> {
 		self.has_ability_ro("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection.subscribe(MSG_ID_GET_PTZ_PRESET, msg_num).await?;
-
-		let send = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_GET_PTZ_PRESET,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub_set.send(send).await?;
-		let msg = sub_set.recv().await?;
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload: Some(BcPayloads::BcXml(BcXml {
-				ptz_preset: Some(ptz_preset),
-				..
-			})),
-			..
-		}) = msg.body
-		{
-			Ok(ptz_preset)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not return a valid PtzPreset xml",
-			})
-		}
+		let channel = Some(self.channel_extension());
+		let why = "The camera did not return a valid PtzPreset xml";
+		self.request_xml(
+			MSG_ID_GET_PTZ_PRESET,
+			channel,
+			|xml| xml.ptz_preset.take(),
+			why,
+		)
+		.await
 	}
 
 	/// Saves the current position as preset `preset_id`.
 	pub async fn set_ptz_preset(&self, preset_id: u8, name: String) -> Result<()> {
-		self.has_ability_rw("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection
-			.subscribe(MSG_ID_PTZ_CONTROL_PRESET, msg_num)
-			.await?;
-
-		let preset = Preset {
-			id: preset_id,
-			name: Some(name),
-			command: "setPos".to_owned(),
-		};
-		let send = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_PTZ_CONTROL_PRESET,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					ptz_preset: Some(PtzPreset {
-						preset_list: PresetList {
-							preset: vec![preset],
-						},
-						..Default::default()
-					}),
-					..Default::default()
-				})),
-			}),
-		};
-
-		sub_set.send(send).await?;
-		let msg = sub_set.recv().await?;
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-			Ok(())
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the PtzPreset xml",
-			})
-		}
+		self.control_preset(preset_id, Some(name), "setPos").await
 	}
 
 	/// Moves to the preset with the given ID.
 	pub async fn moveto_ptz_preset(&self, preset_id: u8) -> Result<()> {
-		self.has_ability_rw("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection
-			.subscribe(MSG_ID_PTZ_CONTROL_PRESET, msg_num)
-			.await?;
+		self.control_preset(preset_id, None, "toPos").await
+	}
 
+	async fn control_preset(&self, id: u8, name: Option<String>, command: &str) -> Result<()> {
 		let preset = Preset {
-			id: preset_id,
-			name: None,
-			command: "toPos".to_owned(),
+			id,
+			name,
+			command: command.to_owned(),
 		};
-		let send = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_PTZ_CONTROL_PRESET,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					ptz_preset: Some(PtzPreset {
-						preset_list: PresetList {
-							preset: vec![preset],
-						},
-						..Default::default()
-					}),
-					..Default::default()
-				})),
+		let xml = BcXml {
+			ptz_preset: Some(PtzPreset {
+				preset_list: PresetList {
+					preset: vec![preset],
+				},
+				..Default::default()
 			}),
+			..Default::default()
 		};
+		self.control(MSG_ID_PTZ_CONTROL_PRESET, xml).await
+	}
 
-		sub_set.send(send).await?;
-		let msg = sub_set.recv().await?;
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-			Ok(())
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the PtzPreset xml",
-			})
-		}
+	async fn control(&self, msg_id: u32, xml: BcXml) -> Result<()> {
+		self.has_ability_rw("control").await?;
+		let channel = Some(self.channel_extension());
+		self.request(msg_id, channel, Some(xml)).await?;
+		Ok(())
 	}
 
 	/// Zooms to `zoom_pos`. 1000 seems to be 1x and 2000 to be 2x.
@@ -249,102 +103,30 @@ impl BcCamera {
 		// bound each side on its own (max wins on an inverted range).
 		let zoom_pos = zoom_pos.max(current.zoom.min_pos).min(current.zoom.max_pos);
 
-		self.has_ability_rw("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection.subscribe(MSG_ID_SET_ZOOM_FOCUS, msg_num).await?;
-		let send = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_SET_ZOOM_FOCUS,
+		let xml = BcXml {
+			start_zoom_focus: Some(StartZoomFocus {
+				version: xml_ver(),
 				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					start_zoom_focus: Some(StartZoomFocus {
-						version: xml_ver(),
-						channel_id: self.channel_id,
-						command: "zoomPos".to_string(),
-						move_pos: zoom_pos,
-					}),
-					..Default::default()
-				})),
+				command: "zoomPos".to_string(),
+				move_pos: zoom_pos,
 			}),
+			..Default::default()
 		};
-
-		sub_set.send(send).await?;
-
-		let msg = sub_set.recv().await?;
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-			Ok(())
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the StartZoomFocus xml",
-			})
-		}
+		self.control(MSG_ID_SET_ZOOM_FOCUS, xml).await
 	}
 
 	/// The current zoom and focus positions and their limits.
 	pub async fn get_zoom(&self) -> Result<PtzZoomFocus> {
 		self.has_ability_ro("control").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection.subscribe(MSG_ID_GET_ZOOM_FOCUS, msg_num).await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_GET_ZOOM_FOCUS,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload: Some(BcPayloads::BcXml(BcXml {
-				ptz_zoom_focus: Some(xml),
-				..
-			})),
-			..
-		}) = msg.body
-		{
-			Ok(xml)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "Expected PtzZoomFocus xml but it was not received",
-			})
-		}
+		let channel = Some(self.channel_extension());
+		let why = "Expected PtzZoomFocus xml but it was not received";
+		self.request_xml(
+			MSG_ID_GET_ZOOM_FOCUS,
+			channel,
+			|xml| xml.ptz_zoom_focus.take(),
+			why,
+		)
+		.await
 	}
 }
 

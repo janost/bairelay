@@ -299,16 +299,11 @@ pub async fn motion_listener(
 	};
 
 	loop {
-		let Some(subscribed) = cancellable(
-			&cancel,
-			Duration::from_secs(10),
-			bc_camera.listen_on_motion(),
-		)
-		.await
-		else {
+		let subscribing = bc_camera.listen_on_motion();
+		let Some(subscribed) = cancel.run_until_cancelled(subscribing).await else {
 			return;
 		};
-		let mut motion_data = match subscribed.unwrap_or_else(|e| Err(e.into())) {
+		let mut motion_data = match subscribed {
 			Ok(md) => md,
 			Err(e @ CoreError::MissingAbility { .. }) => {
 				// Retrying can't grant the ability.
@@ -453,24 +448,19 @@ pub async fn battery_poller(
 		tokio::select! {
 			_ = cancel.cancelled() => break,
 			_ = timer.tick() => {
-				let Some(tick) =
-					cancellable(&cancel, BATTERY_INFO_TIMEOUT, bc_camera.battery_info()).await
-				else {
+				let Some(tick) = cancel.run_until_cancelled(bc_camera.battery_info()).await else {
 					break;
 				};
-				timer.polled(matches!(tick, Ok(Ok(_))));
+				timer.polled(tick.is_ok());
 				match tick {
-					Ok(Ok(info)) => {
+					Ok(info) => {
 						let level = info.battery_percent.min(100) as u8;
 						tracing::debug!(camera = %camera_name, battery = level, "Battery level");
 						status_cache.set_battery_level(level);
 						let _ = publisher.publish_battery_level(level).await;
 					}
-					Ok(Err(e)) => {
+					Err(e) => {
 						tracing::debug!(camera = %camera_name, error = %e, "Battery poll failed");
-					}
-					Err(_) => {
-						tracing::debug!(camera = %camera_name, "Battery poll timed out");
 					}
 				}
 			}
@@ -604,21 +594,18 @@ pub async fn floodlight_poller(
 			_ = cancel.cancelled() => break,
 			_ = timer.tick() => {
 				let request = bc_camera.is_floodlight_tasks_enabled();
-				let Some(result) = cancellable(&cancel, Duration::from_secs(10), request).await else {
+				let Some(result) = cancel.run_until_cancelled(request).await else {
 					break;
 				};
-				timer.polled(matches!(result, Ok(Ok(_))));
+				timer.polled(result.is_ok());
 				match result {
-					Ok(Ok(enabled)) => {
+					Ok(enabled) => {
 						tracing::debug!(camera = %camera_name, enabled, "Floodlight tasks");
 						status_cache.set_floodlight_tasks(enabled);
 						let _ = publisher.publish_floodlight_tasks_enabled(enabled).await;
 					}
-					Ok(Err(e)) => {
+					Err(e) => {
 						tracing::debug!(camera = %camera_name, error = %e, "Floodlight poll failed");
-					}
-					Err(_) => {
-						tracing::debug!(camera = %camera_name, "Floodlight poll timed out");
 					}
 				}
 			}
@@ -697,8 +684,7 @@ where
 {
 	let started = tokio::time::Instant::now();
 	loop {
-		let reply = cancellable(cancel, Duration::from_secs(10), request()).await?;
-		match reply.unwrap_or_else(|e| Err(e.into())) {
+		match cancel.run_until_cancelled(request()).await? {
 			Ok(answer) => return Some(answer),
 			Err(e) => {
 				tracing::debug!(camera = %camera, error = %e, "{what} query failed");
@@ -1096,10 +1082,7 @@ pub(crate) async fn publish_after_led_write(
 	status_cache: &StatusCache,
 	written: LedWrite,
 ) -> bool {
-	let reread = tokio::time::timeout(Duration::from_secs(10), bc_camera.get_ledstate())
-		.await
-		.ok()
-		.and_then(Result::ok);
+	let reread = bc_camera.get_ledstate().await.ok();
 	match written {
 		LedWrite::Ir(requested) => {
 			let mode = reread
@@ -2170,8 +2153,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn motion_listener_subscribes_again_when_no_answer_comes() {
-		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+	async fn motion_listener_abandons_a_subscription_in_flight_on_cancel() {
 		let cancel = CancellationToken::new();
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 		let task = tokio::spawn(motion_listener(
@@ -2189,14 +2171,7 @@ mod tests {
 			None,
 			Arc::default(),
 		));
-		// Subscribes at 0, 11 and 23 s, each for 10 s. The third is in flight.
-		tokio::time::sleep(Duration::from_secs(25)).await;
-		let text = logs.text();
-		assert_eq!(
-			text.matches("Failed to start motion listener").count(),
-			2,
-			"{text}"
-		);
+		tokio::time::sleep(Duration::from_secs(1)).await;
 		let cancelled = tokio::time::Instant::now();
 		cancel.cancel();
 		task.await.unwrap();
@@ -2347,30 +2322,6 @@ mod tests {
 			"subscribe error must not publish; got {:?}",
 			mock.published_topics()
 		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn battery_poller_timeout_branch_logs_and_continues() {
-		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
-		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let task = tokio::spawn(battery_poller(
-			"cam-bt".to_string(),
-			fake,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-		));
-		// Two polls that wait 10 s each. The third is in flight.
-		tokio::time::sleep(Duration::from_secs(25)).await;
-		cancel.cancel();
-		task.await.unwrap();
-		let text = logs.text();
-		assert_eq!(text.matches("Battery poll timed out").count(), 2, "{text}");
-		assert!(mock.published().is_empty());
 	}
 
 	#[test]

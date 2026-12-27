@@ -1,6 +1,6 @@
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
 
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
@@ -35,136 +35,43 @@ impl BcCamera {
 
 	/// Switch the floodlight on or off for `duration` seconds
 	pub async fn set_floodlight_manual(&self, state: bool, duration: u16) -> Result<()> {
-		let connection = self.get_connection();
-
-		let msg_num = self.new_message_num();
-		let mut sub_set = connection
-			.subscribe(MSG_ID_FLOODLIGHT_MANUAL, msg_num)
-			.await?;
-
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_FLOODLIGHT_MANUAL,
+		let xml = BcXml {
+			floodlight_manual: Some(FloodlightManual {
+				version: "1".to_string(),
 				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					floodlight_manual: Some(FloodlightManual {
-						version: "1".to_string(),
-						channel_id: self.channel_id,
-						status: match state {
-							true => 1,
-							false => 0,
-						},
-						duration,
-					}),
-					..Default::default()
-				})),
+				status: match state {
+					true => 1,
+					false => 0,
+				},
+				duration,
 			}),
+			..Default::default()
 		};
+		let channel = Some(self.channel_extension());
+		self.request_set(MSG_ID_FLOODLIGHT_MANUAL, channel, xml)
+			.await
+	}
 
-		sub_set.send(get).await?;
-		super::set_helpers::await_set_reply_with_quirk(
-			&mut sub_set,
-			super::set_helpers::SET_QUIRK_TIMEOUT,
+	async fn get_floodlight_tasks(&self) -> Result<Settings> {
+		let channel = Some(self.channel_extension());
+		let why = "Expected FloodlightTask xml but it was not received";
+		self.request_xml(
+			MSG_ID_FLOODLIGHT_TASKS_READ,
+			channel,
+			|xml| xml.floodlight_task.take(),
+			why,
 		)
 		.await
 	}
 
-	async fn get_floodlight_tasks(&self) -> Result<Settings> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection
-			.subscribe(MSG_ID_FLOODLIGHT_TASKS_READ, msg_num)
-			.await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_FLOODLIGHT_TASKS_READ,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload: Some(BcPayloads::BcXml(BcXml {
-				floodlight_task: Some(xml),
-				..
-			})),
-			..
-		}) = msg.body
-		{
-			Ok(xml)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "Expected FloodlightTask xml but it was not received",
-			})
-		}
-	}
-
 	async fn set_floodlight_tasks(&self, new_xml: Settings) -> Result<()> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection
-			.subscribe(MSG_ID_FLOODLIGHT_TASKS_WRITE, msg_num)
-			.await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_FLOODLIGHT_TASKS_WRITE,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					floodlight_task: Some(new_xml),
-					..Default::default()
-				})),
-			}),
+		let xml = BcXml {
+			floodlight_task: Some(new_xml),
+			..Default::default()
 		};
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
+		let channel = Some(self.channel_extension());
+		self.request(MSG_ID_FLOODLIGHT_TASKS_WRITE, channel, Some(xml))
+			.await?;
 		Ok(())
 	}
 

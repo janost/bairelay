@@ -12,29 +12,7 @@ impl BcCamera {
 	/// Fails on older firmware, which has no DST settings. Some firmwares flag the XML reply as binary,
 	/// so both payload shapes are parsed.
 	pub async fn get_dst(&self) -> Result<Dst> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(MSG_ID_GET_DST, msg_num).await?;
-		let req = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_GET_DST,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg::default()),
-		};
-		sub.send(req).await?;
-		let msg = sub.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
+		let msg = self.request(MSG_ID_GET_DST, None, None).await?;
 		let dst = match msg.body {
 			BcBody::ModernMsg(ModernMsg {
 				payload: Some(BcPayloads::BcXml(BcXml { dst: Some(d), .. })),
@@ -66,45 +44,14 @@ impl BcCamera {
 	}
 
 	async fn get_system_general(&self) -> Result<Settings> {
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get_general = connection.subscribe(MSG_ID_GET_GENERAL, msg_num).await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_GET_GENERAL,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg::default()),
-		};
-
-		sub_get_general.send(get).await?;
-		let msg = sub_get_general.recv().await?;
-		if msg.meta.response_code != 200 {
-			return Err(Error::CameraServiceUnavailable {
-				id: msg.meta.msg_id,
-				code: msg.meta.response_code,
-			});
-		}
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload: Some(BcPayloads::BcXml(BcXml {
-				system_general: Some(general),
-				..
-			})),
-			..
-		}) = msg.body
-		{
-			Ok(general)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "Reply did not contain a SystemGeneral block",
-			})
-		}
+		let why = "Reply did not contain a SystemGeneral block";
+		self.request_xml(
+			MSG_ID_GET_GENERAL,
+			None,
+			|xml| xml.system_general.take(),
+			why,
+		)
+		.await
 	}
 
 	/// Sets the camera's clock and time zone.
@@ -118,6 +65,8 @@ impl BcCamera {
 				let local = PrimitiveDateTime::new(timestamp.date(), timestamp.time());
 				dst_offset_seconds(&dst, local)
 			}
+			// Without an answer the clock could end up an hour off.
+			Err(e @ Error::Timeout(_)) => return Err(e),
 			Err(_) => 0,
 		};
 
@@ -139,37 +88,11 @@ impl BcCamera {
 		general.set("minute", clock.minute());
 		general.set("second", clock.second());
 
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_set_general = connection.subscribe(MSG_ID_SET_GENERAL, msg_num).await?;
-		let set = Bc::new_from_xml(
-			BcMeta {
-				msg_id: MSG_ID_SET_GENERAL,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			BcXml {
-				system_general: Some(general),
-				..Default::default()
-			},
-		);
-
-		sub_set_general.send(set).await?;
-		let msg = sub_set_general.recv().await?;
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-		} else {
-			return Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the set time command.",
-			});
-		}
-
+		let xml = BcXml {
+			system_general: Some(general),
+			..Default::default()
+		};
+		self.request(MSG_ID_SET_GENERAL, None, Some(xml)).await?;
 		Ok(())
 	}
 }
@@ -489,6 +412,18 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("general", true).await;
 		cam.set_time(dt).await.expect("ok");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn set_time_without_an_answer_about_dst_changes_nothing() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_GET_DST)
+			.reply_none()
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let err = cam.set_time(OffsetDateTime::UNIX_EPOCH).await;
+		assert!(matches!(err, Err(Error::Timeout(_))), "{err:?}");
 	}
 
 	#[test]

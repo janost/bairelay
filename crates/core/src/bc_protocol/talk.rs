@@ -5,99 +5,28 @@ impl BcCamera {
 	/// Tell the camera that the talk is over. Checks no ability: battery doorbells talk without
 	/// advertising `two_way_audio`.
 	pub async fn talk_stop(&self) -> Result<()> {
-		let connection = self.get_connection();
-
-		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(MSG_ID_TALKRESET, msg_num).await?;
-
-		let msg = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_TALKRESET,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub.send(msg).await?;
-		let msg = sub.recv().await?;
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-		} else {
-			return Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the talk stop command.",
-			});
-		}
-
+		let channel = Some(self.channel_extension());
+		self.request(MSG_ID_TALKRESET, channel, None).await?;
 		Ok(())
 	}
 
 	/// Request the [`TalkAbility`] xml
 	pub async fn talk_ability(&self) -> Result<TalkAbility> {
 		self.has_ability_ro("two_way_audio").await?;
-		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub_get = connection.subscribe(MSG_ID_TALKABILITY, msg_num).await?;
-		let get = Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_TALKABILITY,
-				channel_id: self.channel_id,
-				msg_num,
-				response_code: 0,
-				stream_type: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: None,
-			}),
-		};
-
-		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
-
-		if let BcBody::ModernMsg(ModernMsg {
-			payload:
-				Some(BcPayloads::BcXml(BcXml {
-					talk_ability: Some(talk_ability),
-					..
-				})),
-			..
-		}) = msg.body
-		{
-			Ok(talk_ability)
-		} else {
-			Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "Expected TalkAbility xml but it was not received",
-			})
-		}
+		let channel = Some(self.channel_extension());
+		let why = "Expected TalkAbility xml but it was not received";
+		self.request_xml(
+			MSG_ID_TALKABILITY,
+			channel,
+			|xml| xml.talk_ability.take(),
+			why,
+		)
+		.await
 	}
 
 	/// Play DVI-4 ADPCM as `talk_config` describes it, paced at real time. Checks no ability, like
 	/// [`talk_stop`](Self::talk_stop).
 	pub async fn talk(&self, adpcm: &[u8], talk_config: TalkConfig) -> Result<()> {
-		let connection = self.get_connection();
-
-		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(MSG_ID_TALKCONFIG, msg_num).await?;
-
 		if &talk_config.audio_config.audio_type != "adpcm" {
 			return Err(Error::UnknownTalkEncoding);
 		}
@@ -109,53 +38,26 @@ impl BcCamera {
 			return Err(Error::Other("talk sample_rate must be greater than 0"));
 		}
 
-		let build_talk_config_msg = |talk_config: TalkConfig| Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_TALKCONFIG,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					talk_config: Some(talk_config),
-					..Default::default()
-				})),
-			}),
+		let configure = || {
+			let xml = BcXml {
+				talk_config: Some(talk_config.clone()),
+				..Default::default()
+			};
+			let channel = Some(self.channel_extension());
+			self.request(MSG_ID_TALKCONFIG, channel, Some(xml))
+		};
+		match configure().await {
+			// Another client talks, or a talk was never stopped. Like the official client, stop it and
+			// ask again.
+			Err(Error::CameraServiceUnavailable { code: 422, .. }) => {
+				self.talk_stop().await?;
+				configure().await?
+			}
+			reply => reply?,
 		};
 
-		sub.send(build_talk_config_msg(talk_config.clone())).await?;
-		let mut msg = sub.recv().await?;
-
-		// 422: another client talks, or a talk was never stopped. Like the official client, stop it
-		// and ask again.
-		if let BcMeta {
-			response_code: 422, ..
-		} = msg.meta
-		{
-			self.talk_stop().await?;
-			sub.send(build_talk_config_msg(talk_config)).await?;
-			msg = sub.recv().await?;
-		}
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-		} else {
-			return Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why: "The camera did not accept the TalkConfig xml. Audio format is likely incorrect",
-			});
-		}
-
 		let full_block_size = block_size + 4; // Block size + predictor state
+		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
 
@@ -185,9 +87,8 @@ impl BcCamera {
 				},
 				body: BcBody::ModernMsg(ModernMsg {
 					extension: Some(Extension {
-						channel_id: Some(self.channel_id),
 						binary_data: Some(1),
-						..Default::default()
+						..self.channel_extension()
 					}),
 					payload: Some(BcPayloads::Binary(payload)),
 				}),
@@ -245,7 +146,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn talk_stop_non_200_returns_unintelligible() {
+	async fn a_refused_talk_stop_names_its_code() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKRESET)
 			.reply_with(|req| reply_err_code(req, 500))
@@ -254,7 +155,16 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("two_way_audio", true).await;
 		let err = cam.talk_stop().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+		assert!(
+			matches!(
+				err,
+				Error::CameraServiceUnavailable {
+					id: MSG_ID_TALKRESET,
+					code: 500
+				}
+			),
+			"{err:?}"
+		);
 	}
 
 	#[tokio::test]
