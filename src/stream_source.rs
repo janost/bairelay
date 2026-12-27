@@ -228,13 +228,14 @@ struct StreamTranslatorState {
 	video_us: u64,
 	/// PTS of the last replay; `None` again with the next keyframe of the camera.
 	replayed_to_90khz: Option<u32>,
-	/// The pacer had no room for a frame that the next P-frames refer to.
+	/// There was no room for a frame that the next P-frames refer to.
 	reference_lost: bool,
+	video_room: VideoRoom,
 	video_drops: PacerDrops,
 	audio_drops: PacerDrops,
 }
 
-/// Frames that found the queue of one pacer full.
+/// Frames that found no room.
 #[derive(Debug, Default)]
 struct PacerDrops {
 	since_warning: u64,
@@ -253,7 +254,7 @@ impl PacerDrops {
 			tracing::warn!(
 				kind,
 				dropped = self.since_warning,
-				"pacer queue full; dropping frames"
+				"too much waits to be sent; dropping frames"
 			);
 			self.since_warning = 0;
 			self.warned_at = Some(tokio::time::Instant::now());
@@ -262,6 +263,12 @@ impl PacerDrops {
 }
 
 impl StreamTranslatorState {
+	/// The frames until the next keyframe refer to it.
+	fn lose_video_frame(&mut self) {
+		self.reference_lost = true;
+		self.video_drops.record("video");
+	}
+
 	/// The camera's u32 µs clock wraps every 71.6 min, so it is widened before the conversion. A
 	/// step back (reordering, clock reset) holds the time instead of adding most of 2^32.
 	fn video_pts_90khz(&mut self, raw_us: u32) -> u32 {
@@ -556,31 +563,66 @@ fn map_stream_kind(kind: RtspStreamKind) -> CoreStreamKind {
 	}
 }
 
+/// One permit for each byte of video that a stream may hold: its last keyframe, and what waits in
+/// the pacer or for a viewer. By count alone, 364 frames of the largest size would take 5.8 GB.
+#[derive(Debug)]
+struct VideoRoom(Arc<Semaphore>);
+
+impl Default for VideoRoom {
+	fn default() -> Self {
+		Self(Arc::new(Semaphore::new(MAX_VIDEO_BYTES)))
+	}
+}
+
+impl VideoRoom {
+	/// Copies the NAL units of a frame, so that they do not hold the memory of a dropped one.
+	/// `None` without room for them.
+	fn copy(&self, nals: &[&[u8]]) -> Option<Vec<Bytes>> {
+		struct Copied {
+			data: Vec<u8>,
+			/// Free again with the last clone of the last NAL unit.
+			_share: OwnedSemaphorePermit,
+		}
+		impl AsRef<[u8]> for Copied {
+			fn as_ref(&self) -> &[u8] {
+				&self.data
+			}
+		}
+
+		let data = nals.concat();
+		let share = Arc::clone(&self.0).try_acquire_many_owned(data.len() as u32);
+		let mut rest = Bytes::from_owner(Copied {
+			data,
+			_share: share.ok()?,
+		});
+		Some(nals.iter().map(|n| rest.split_to(n.len())).collect())
+	}
+}
+
 #[derive(Debug)]
 pub struct PacedFrame {
 	frame: Frame,
 	arrived_at: tokio::time::Instant,
-	/// The frame's share of the video budget, free again when the frame is sent or dropped.
-	_budget: Option<OwnedSemaphorePermit>,
+	/// Shows [`VideoPaceQueue::is_empty`] that the frame is not sent yet.
+	_waiting: Option<Arc<()>>,
 }
 
-/// Sender of the video pacer. `budget` holds one permit per byte: 300 frames of the largest size
-/// that the parser accepts would take 4.8 GB.
+/// Sender of the video pacer.
 pub struct VideoPaceQueue {
 	tx: mpsc::Sender<PacedFrame>,
-	budget: Arc<Semaphore>,
+	waiting: Arc<()>,
 }
 
 impl VideoPaceQueue {
 	fn new(slots: usize) -> (Self, mpsc::Receiver<PacedFrame>) {
 		let (tx, rx) = mpsc::channel(slots);
-		let budget = Arc::new(Semaphore::new(VIDEO_PACER_BYTES));
-		(Self { tx, budget }, rx)
+		let waiting = Arc::default();
+		(Self { tx, waiting }, rx)
 	}
 
 	/// Also counts the frame that the pacer holds until its time.
 	fn is_empty(&self) -> bool {
-		self.budget.available_permits() == VIDEO_PACER_BYTES
+		Arc::strong_count(&self.waiting) == 1
 	}
 }
 
@@ -741,8 +783,9 @@ const AUDIO_PACER_QUEUE: usize = 200;
 /// 10 s of video at 30 fps.
 const VIDEO_PACER_QUEUE: usize = 300;
 
-/// Two frames of the largest size that the parser accepts; 5 s of video at 50 Mbit/s.
-const VIDEO_PACER_BYTES: usize = 32 * 1024 * 1024;
+/// Two frames of the largest size that the parser accepts. A full pacer and a viewer that is about
+/// to lag hold 29 MB of a 16 Mbit/s stream.
+const MAX_VIDEO_BYTES: usize = 32 * 1024 * 1024;
 
 fn check_gap_and_update_state(
 	last_live_frame_at: &Mutex<tokio::time::Instant>,
@@ -1219,10 +1262,15 @@ fn handle_iframe(
 		state.detected_codec = Some(codec);
 	}
 
-	let mut nals = decodable_nals(&nals, codec);
+	let nals = decodable_nals(&nals, codec);
 	if nals.is_empty() {
 		return None;
 	}
+	let Some(mut nals) = state.video_room.copy(&nals) else {
+		state.keyframe_pts_90khz(iframe.microseconds);
+		state.lose_video_frame();
+		return None;
+	};
 
 	let (iframe_nals, sps_bytes, pps_bytes, vps_bytes) = extract_iframe_parts(codec, &nals);
 
@@ -1261,17 +1309,19 @@ fn handle_iframe(
 		pts_90khz,
 		keyframe: true,
 	};
-	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame, &mut state.video_drops);
+	state.reference_lost = false;
+	if !dispatch_paced_video(video_pace_tx, tx, frame) {
+		state.lose_video_frame();
+	}
 	Some(pts_90khz)
 }
 
 /// Slices come last: the packetizer puts the marker bit on the last NAL, and strict decoders need it
-/// on a slice. Copies each NAL, so that a kept one does not hold the memory of a dropped one.
-fn decodable_nals(nals: &[&[u8]], codec: VideoCodec) -> Vec<Bytes> {
-	let (mut ordered, slices): (Vec<Bytes>, Vec<Bytes>) = nals
+/// on a slice.
+fn decodable_nals<'a>(nals: &[&'a [u8]], codec: VideoCodec) -> Vec<&'a [u8]> {
+	let (mut ordered, slices): (Vec<&[u8]>, Vec<&[u8]>) = nals
 		.iter()
 		.filter(|n| is_decodable_nal(n, codec))
-		.map(|n| Bytes::copy_from_slice(n))
 		.partition(|n| !is_slice_nal(n, codec));
 	ordered.extend(slices);
 	ordered
@@ -1408,13 +1458,19 @@ fn handle_pframe(
 	if state.replayed_to_90khz.is_some() || state.reference_lost {
 		return None;
 	}
+	let Some(nals) = state.video_room.copy(&nals) else {
+		state.lose_video_frame();
+		return None;
+	};
 	let frame = Frame::Video {
 		codec,
 		nals,
 		pts_90khz,
 		keyframe: false,
 	};
-	state.reference_lost = !dispatch_paced_video(video_pace_tx, tx, frame, &mut state.video_drops);
+	if !dispatch_paced_video(video_pace_tx, tx, frame) {
+		state.lose_video_frame();
+	}
 	Some(pts_90khz)
 }
 
@@ -1423,32 +1479,18 @@ fn dispatch_paced_video(
 	video_pace_tx: Option<&VideoPaceQueue>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
-	drops: &mut PacerDrops,
 ) -> bool {
 	let Some(queue) = video_pace_tx else {
 		let _ = tx.send(frame);
 		return true;
 	};
-	let bytes = match &frame {
-		Frame::Video { nals, .. } => nals.iter().map(|n| n.len()).sum::<usize>(),
-		Frame::Audio { .. } => 0,
+	let item = PacedFrame {
+		frame,
+		arrived_at: tokio::time::Instant::now(),
+		_waiting: Some(Arc::clone(&queue.waiting)),
 	};
-	let permit = Arc::clone(&queue.budget).try_acquire_many_owned(bytes as u32);
-	let sent = permit.is_ok_and(|permit| {
-		let item = PacedFrame {
-			frame,
-			arrived_at: tokio::time::Instant::now(),
-			_budget: Some(permit),
-		};
-		!matches!(
-			queue.tx.try_send(item),
-			Err(mpsc::error::TrySendError::Full(_))
-		)
-	});
-	if !sent {
-		drops.record("video");
-	}
-	sent
+	let sent = queue.tx.try_send(item);
+	!matches!(sent, Err(mpsc::error::TrySendError::Full(_)))
 }
 
 fn handle_aac(
@@ -1563,7 +1605,7 @@ fn dispatch_paced_audio(
 	let sent = pace_tx.try_send(PacedFrame {
 		frame,
 		arrived_at: tokio::time::Instant::now(),
-		_budget: None,
+		_waiting: None,
 	});
 	if matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
 		drops.record("audio");
@@ -1663,12 +1705,7 @@ mod tests {
 					dispatch_paced_audio(audio_queue.as_ref(), &tx, frame, &mut drops);
 				} else {
 					let frame = video_frame(pts as u32 * 90);
-					assert!(dispatch_paced_video(
-						video_queue.as_ref(),
-						&tx,
-						frame,
-						&mut drops
-					));
+					assert!(dispatch_paced_video(video_queue.as_ref(), &tx, frame));
 				}
 			}
 		});
@@ -1723,7 +1760,7 @@ mod tests {
 			let item = PacedFrame {
 				frame: video_frame(pts),
 				arrived_at,
-				_budget: None,
+				_waiting: None,
 			};
 			assert_eq!(schedule.due(&item) - arrived_at, Duration::from_millis(due));
 			tokio::time::advance(Duration::from_secs(1)).await;
@@ -2665,8 +2702,8 @@ mod tests {
 		apply_bcmedia_packet(
 			packet,
 			&args.tx,
-			None,
-			None,
+			args.audio_pace_tx.as_ref(),
+			args.video_pace_tx.as_ref(),
 			&args.last_frame,
 			&args.sdp_params,
 			&args.audio_presence,
@@ -2946,7 +2983,7 @@ mod tests {
 		let (tx, _) = broadcast::channel(1);
 		let drops = &mut PacerDrops::default();
 		dispatch_paced_audio(Some(&audio_full), &tx, audio_frame(0), drops);
-		dispatch_paced_video(Some(&video_full), &tx, video_frame(0), drops);
+		dispatch_paced_video(Some(&video_full), &tx, video_frame(0));
 		let (audio_closed, _) = mpsc::channel(1);
 		let (video_closed, _) = VideoPaceQueue::new(1);
 		let (audio_none, video_none) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
@@ -2958,30 +2995,55 @@ mod tests {
 			let (tx, mut rx) = broadcast::channel(1);
 			dispatch_paced_audio(audio, &tx, audio_frame(0), drops);
 			assert_eq!(rx.try_recv().is_ok(), sent, "audio, queue {queue}");
-			dispatch_paced_video(video, &tx, video_frame(0), drops);
+			dispatch_paced_video(video, &tx, video_frame(0));
 			assert_eq!(rx.try_recv().is_ok(), sent, "video, queue {queue}");
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_paced_video_drops_when_slots_or_bytes_run_out() {
-		let (broadcast_tx, _) = broadcast::channel::<Frame>(1);
-		let drops = &mut PacerDrops::default();
-		for (slots, bytes_per_frame) in [(2, 0), (300, VIDEO_PACER_BYTES / 2)] {
-			let (queue, mut rx) = VideoPaceQueue::new(slots);
-			let frame = Frame::Video {
-				codec: VideoCodec::H264,
-				nals: vec![Bytes::from(vec![0; bytes_per_frame])],
-				pts_90khz: 0,
-				keyframe: false,
-			};
-			for _ in 0..3 {
-				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone(), drops);
+	/// Two packets of half the limit fill it. The last keyframe counts too.
+	#[tokio::test(start_paused = true)]
+	async fn video_that_a_viewer_does_not_read_takes_a_limited_number_of_bytes() {
+		const HALF: usize = MAX_VIDEO_BYTES / 2;
+		for latency in [Duration::ZERO, Duration::from_millis(200)] {
+			let (mut args, mut viewer) = translator();
+			args.video_pace_tx = spawn_pacers(&args.tx, &args.cancel, latency).1;
+			let mut second = 0;
+			for (packets, received) in [
+				(&[(true, HALF), (false, HALF), (false, 1)][..], &[1, 2][..]),
+				// The first one refers to the lost one.
+				(
+					&[(false, 1), (true, HALF), (true, HALF), (true, HALF)],
+					&[5, 6],
+				),
+				(&[(false, 1), (true, HALF)], &[9]),
+			] {
+				for &(keyframe, bytes) in packets {
+					second += 1;
+					let mut data = vec![0xaa; 3 + bytes];
+					let header = if keyframe { 0x65 } else { 0x41 };
+					data[..4].copy_from_slice(&[0, 0, 1, header]);
+					let (video_type, microseconds) = (VideoType::H264, second * 1_000_000);
+					let packet = if keyframe {
+						BcMedia::Iframe(BcMediaIframe {
+							video_type,
+							microseconds,
+							time: None,
+							data,
+						})
+					} else {
+						BcMedia::Pframe(BcMediaPframe {
+							video_type,
+							microseconds,
+							data,
+						})
+					};
+					apply(&args, &packet);
+					tokio::time::sleep(Duration::from_secs(1)).await;
+				}
+				let read = std::iter::from_fn(|| viewer.try_recv().ok());
+				let read = read.map(|frame| frame_clock(&frame).0 / 90_000);
+				assert_eq!(read.collect::<Vec<_>>(), received, "{latency:?}");
 			}
-			assert_eq!(rx.len(), 2, "the third frame of {bytes_per_frame} bytes");
-			drop(rx.recv().await);
-			dispatch_paced_video(Some(&queue), &broadcast_tx, frame, drops);
-			assert_eq!(rx.len(), 2, "a frame that left the queue frees its share");
 		}
 	}
 

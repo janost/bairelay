@@ -107,7 +107,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - FullAes: keep the clear tail of binary payloads past `encryptLen`
 - TCP: a clean EOF fails subscribers immediately; a stalled subscriber no longer blocks routing for the whole connection
 - BcMedia: cap frame size fields, resync on the next magic instead of clearing the buffer, reject AAC frames with mismatched size fields
-- BcMedia: drop a video frame with more than 1024 NAL units and limit the video that waits in the pacer to 32 MiB per stream; a hostile camera could use up the host's memory
+- BcMedia: drop a video frame with more than 1024 NAL units and limit the video that waits in the pacer or for a slow viewer to 32 MiB per stream, together with the last keyframe; a hostile camera could use up the host's memory
 - XML from a camera is read up to 256 KiB, and a snapshot ends when it is longer than announced; one message of 8 MiB could take 320 MB of memory, also before the login
 - an empty, negative or repeated value in a part of a camera message that bairelay does not use no longer loses the whole message, such as the login reply, the capabilities or a motion event
 - an XML payload that fails to parse no longer ends the connection; legacy frames consume their body; binary mode keyed by (msg_id, msg_num)
@@ -181,7 +181,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - log: a camera that offers no motion to its account gets one warning; the sensor stayed unknown without a word. A floodlight listener that fails is a warning too
 - log: a lost connection is logged with its cause, and the keepalive warnings carry the last error
 - log: a sleep and wake cycle of a battery camera has three lines, `Waking the camera`, `Connected` and `Disconnected` with the reason, no longer ten; a camera that is away has one warning per try. The steps of the search and the login are at debug (`-v`)
-- log: `pacer queue full` counts the frames that found no room for each stream, and picture and sound apart; the losses of one camera could keep those of another out of the log for a minute
+- log: `too much waits to be sent; dropping frames` counts the frames that found no room for each stream, and picture and sound apart; the losses of one camera could keep those of another out of the log for a minute
 - log: `Startup wake cycle complete` no longer comes when Ctrl+C or a port that is in use ended the start before that
 - battery: the level is polled, and its Home Assistant entity shown, only for a camera that reports a battery or has `power = "battery"`, and then also after refusals; a camera that refused three times while it woke up used to lose its level until a restart. A camera that does not name its power source needs the setting and gets a warning
 - a watchdog disconnect request can no longer kill the next session
