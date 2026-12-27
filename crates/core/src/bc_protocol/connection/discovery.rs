@@ -1917,6 +1917,8 @@ mod internal_tests {
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
+	// macOS hands the error of a closed port to the next `connect`, not to the receive.
+	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn a_broken_discovery_socket_ends_every_wait_with_its_error() {
 		let (peer, peer_addr) = scripted_peer().await;
