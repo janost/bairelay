@@ -213,7 +213,7 @@ bairelay publishes:
 | `status/pir` | `on`, `off`; XML after `query/pir` | yes; the XML no | the setting, not the detection |
 | `status/ir` | `on`, `off`, `auto` | yes | the mode of the IR LEDs |
 | `status/led` | `on`, `off` | yes | the status LED |
-| `status/ptz/preset` | name of the preset | yes | the last one that bairelay moved to; empty when it does not know |
+| `status/ptz/preset` | name of the preset | yes | the last one that bairelay moved to or saved; empty when it does not know, for example after a pan |
 | `status/talk` | `playing`, `done`, `error: <code>` | no | codes: `disabled`, `not_found`, `not_a_file`, `outside_talk_dir`, `decode`, `timeout`, `busy`, `camera` |
 
 `enable_motion` (also for `status/ai` and `status/doorbell`), `enable_battery`, `enable_preview`, `enable_floodlight` and `enable_pir` in `[cameras.mqtt]` decide whether bairelay reads these states; the last two are off by default. A query gets its answer in any case.
@@ -232,7 +232,7 @@ bairelay takes these commands:
 | `control/reboot` | any | |
 | `control/ptz` | `up`, `down`, `left`, `right`, `left 64` | moves for the number divided by 32, in seconds: 32 without a number, at most 10 s |
 | `control/ptz/preset` | `Front door`, `2` | moves to a preset by its name, else by its id |
-| `control/ptz/assign` | `2 Front door` | saves the current position as a preset with this id and name |
+| `control/ptz/assign` | `2 Front door` | saves the current position as a preset with this id and name, and updates the Home Assistant select |
 | `control/zoom` | `0`, `2.5` | the zoom level; `1` is position 1000 of the camera |
 | `control/siren` | `on`, `off` | sounds once; `off` does nothing |
 | `control/wakeup` | `1` to `1440` | keeps the camera awake for so many minutes after it has connected |

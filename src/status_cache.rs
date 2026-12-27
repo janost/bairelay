@@ -40,7 +40,8 @@ pub struct StatusCache {
 	pir: RwLock<Option<bool>>,
 	ir: RwLock<Option<IrMode>>,
 	led: RwLock<Option<bool>>,
-	/// Of the last move: the camera never tells it. Empty when a new list does not have it there.
+	/// Of the last move or save: the camera never tells it. Empty after a pan, and when a new list
+	/// does not have it there.
 	ptz_preset: RwLock<Option<String>>,
 	ai_objects: RwLock<Option<AiObjects>>,
 	ai_publish: tokio::sync::Mutex<()>,
