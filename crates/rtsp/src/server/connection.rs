@@ -39,6 +39,9 @@ const NONCE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// Limits each connection to one password guess per second.
 const LOGIN_REFUSED_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// ffmpeg opens the second one when no UDP packet arrives and it goes on over TCP.
+const MAX_SESSIONS: usize = 2;
+
 /// Time that a connection without a session has for each next request, so that a silent client does
 /// not hold an accept slot.
 const INITIAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -550,13 +553,22 @@ async fn handle_setup(
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	use crate::rtsp::session::random_hex_id;
-	use crate::rtsp::transport as transport_mod;
-	use crate::server::registry::{TrackEntry, TrackKind};
+	use crate::rtsp::transport::TransportSpec;
+	use crate::server::registry::{SessionEntry, TrackEntry, TrackKind};
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
 		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
 		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
+	};
+	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
+	let kind = match track_id_num.unwrap_or(0) {
+		0 => TrackKind::Video,
+		1 => TrackKind::Audio,
+		track => {
+			tracing::info!(track, "no such track (video is 0, audio is 1)");
+			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
+		}
 	};
 
 	let user = match require_user(state, parsed).await {
@@ -569,7 +581,7 @@ async fn handle_setup(
 	let Some(transport_header) = parsed.transport.as_deref() else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let transport_spec = match transport_mod::parse(transport_header) {
+	let transport_spec = match crate::rtsp::transport::parse(transport_header) {
 		Ok(t) => t,
 		Err(e) => {
 			tracing::info!(reason = ?clip(&e.to_string()), "transport not supported");
@@ -577,115 +589,112 @@ async fn handle_setup(
 		}
 	};
 
-	// 454 for an unknown session: never mint one under an ID the client chose. 459 for another
-	// stream. Checked before `build_transport`, so that a refused SETUP binds no UDP port.
-	let existing_session = match parsed.session.as_deref() {
-		None => None,
-		Some(sid) => {
-			let status = match state.sessions.path(sid) {
-				None => Some(StatusCode::SessionNotFound),
-				Some(path) if path != resolved => Some(StatusCode::AggregateOperationNotAllowed),
-				Some(_) => None,
-			};
-			if let Some(status) = status {
+	// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
+	if state.is_tls && matches!(transport_spec, TransportSpec::UdpUnicast { .. }) {
+		tracing::info!(reason = "UDP on the TLS port", "transport not supported");
+		return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
+	}
+
+	// Every refusal comes before `build_transport`, so that it binds no UDP port.
+	let no_sound = || {
+		tracing::info!(camera = ?clip(&resolved.camera), "the camera sends no sound");
+		StatusCode::NotFound
+	};
+	let subscription = if let Some(sid) = &parsed.session {
+		let refusal = state.sessions.with_entry(sid, |e| {
+			if e.path != resolved {
+				Some(StatusCode::AggregateOperationNotAllowed)
+			} else if kind == TrackKind::Audio && !e.has_audio {
+				Some(no_sound())
+			} else if e.play.is_open() && e.has_track(kind) {
+				// The send loop has taken the transport of this track.
+				Some(StatusCode::MethodNotValidInThisState)
+			} else {
+				None
+			}
+		});
+		// Never mint a session under an ID that the client chose.
+		if let Some(status) = refusal.unwrap_or(Some(StatusCode::SessionNotFound)) {
+			return respond(state, cseq, status, &[], None).await;
+		}
+		// The session already holds the wake lock.
+		None
+	} else {
+		if state.sessions.len() >= MAX_SESSIONS {
+			tracing::info!("the connection already has {MAX_SESSIONS} sessions");
+			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
+		}
+		let subscription = match subscribe_with_extern_fallback(
+			state,
+			&resolved.camera,
+			resolved.stream,
+			user.as_deref(),
+		)
+		.await
+		{
+			Ok(s) => s,
+			Err(e) => {
+				let status = stream_error_status(&e, &resolved.camera, user.as_deref());
 				return respond(state, cseq, status, &[], None).await;
 			}
-			Some(sid.to_string())
+		};
+		if kind == TrackKind::Audio && subscription.sdp_params.audio.is_none() {
+			return respond(state, cseq, no_sound(), &[], None).await;
 		}
+		Some(subscription)
 	};
 
 	// The SETUP response promises this SSRC (RFC 2326 §12.39), so the RTP packets must carry it.
-	let track_ssrc: u32 = rand::random();
-
-	let (transport_impl, transport_response) =
-		match build_transport(state, transport_spec, track_ssrc).await {
-			Ok(v) => v,
-			Err(status) => {
-				return respond(state, cseq, status, &[], None).await;
-			}
-		};
-
-	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
-	let track_kind = if track_id_num.unwrap_or(0) == 0 {
-		TrackKind::Video
-	} else {
-		TrackKind::Audio
-	};
-
-	if let Some(session_id) = existing_session {
-		// The session already holds the wake lock, so do not subscribe again.
-		let track = TrackEntry {
-			kind: track_kind,
-			transport: Arc::clone(&transport_impl),
-			ssrc: track_ssrc,
-			initial_seq: rand::random(),
-			control_uri: parsed.uri.clone(),
-		};
-		state.sessions.append_track(&session_id, track);
-		return respond(
-			state,
-			cseq,
-			StatusCode::Ok,
-			&[
-				("Transport", transport_response),
-				("Session", format!("{session_id};timeout=30")),
-			],
-			None,
-		)
-		.await;
-	}
-
-	let session_id = random_hex_id();
-	let subscription = match subscribe_with_extern_fallback(
-		state,
-		&resolved.camera,
-		resolved.stream,
-		user.as_deref(),
-	)
-	.await
-	{
-		Ok(s) => s,
-		Err(e) => {
-			let status = stream_error_status(&e, &resolved.camera, user.as_deref());
+	let ssrc: u32 = rand::random();
+	let (transport, transport_response) = match build_transport(state, transport_spec, ssrc).await {
+		Ok(v) => v,
+		Err(status) => {
 			return respond(state, cseq, status, &[], None).await;
 		}
 	};
-
-	// The loop sends nothing until PLAY and sees the tracks that a later SETUP appends.
-	let first_track = TrackEntry {
-		kind: track_kind,
-		transport: Arc::clone(&transport_impl),
-		ssrc: track_ssrc,
+	let track = TrackEntry {
+		kind,
+		transport,
+		ssrc,
 		initial_seq: rand::random(),
 		control_uri: parsed.uri.clone(),
 	};
-	let cancel = CancellationToken::new();
+
+	let session_id = parsed.session.clone().unwrap_or_else(random_hex_id);
 	// The entry must not keep `frames`: a receiver that nobody reads holds the last 64 frames.
-	let SubscriptionHandle {
+	if let Some(SubscriptionHandle {
 		frames,
+		sdp_params,
 		last_frame,
 		guard,
-		..
-	} = subscription;
-	let entry = crate::server::registry::SessionEntry::new(
-		cancel.clone(),
-		last_frame,
-		guard,
-		resolved,
-		vec![first_track],
-	);
-	let tracks = Arc::clone(&entry.tracks);
-	let play = Arc::clone(&entry.play);
-	state.sessions.insert(session_id.clone(), entry);
-	tokio::spawn(crate::server::session_task::run(
-		frames,
-		tracks,
-		Arc::clone(&state.sessions),
-		session_id.clone(),
-		play,
-		cancel,
-		state.closing.clone(),
-	));
+	}) = subscription
+	{
+		let cancel = CancellationToken::new();
+		let has_audio = sdp_params.audio.is_some();
+		let entry = SessionEntry::new(
+			cancel.clone(),
+			last_frame,
+			guard,
+			resolved,
+			has_audio,
+			vec![track],
+		);
+		let tracks = Arc::clone(&entry.tracks);
+		let play = Arc::clone(&entry.play);
+		state.sessions.insert(session_id.clone(), entry);
+		// The loop sends nothing until PLAY and sees the tracks that a later SETUP adds.
+		tokio::spawn(crate::server::session_task::run(
+			frames,
+			tracks,
+			Arc::clone(&state.sessions),
+			session_id.clone(),
+			play,
+			cancel,
+			state.closing.clone(),
+		));
+	} else {
+		state.sessions.set_track(&session_id, track);
+	}
 
 	respond(
 		state,
@@ -717,11 +726,6 @@ async fn build_transport(
 			);
 			let response = transport_mod::build_tcp_response(channel_rtp, channel_rtcp, track_ssrc);
 			Ok((Arc::new(t), response))
-		}
-		// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
-		transport_mod::TransportSpec::UdpUnicast { .. } if state.is_tls => {
-			tracing::info!(reason = "UDP on the TLS port", "transport not supported");
-			Err(StatusCode::UnsupportedTransport)
 		}
 		transport_mod::TransportSpec::UdpUnicast {
 			client_rtp_port,
@@ -909,7 +913,7 @@ mod tests {
 	use crate::buffer::LastFrameBuffer;
 	use crate::provider::{Frame, StreamError};
 	use crate::rtsp::auth::Nonce;
-	use crate::sdp::{SdpParams, VideoParams};
+	use crate::sdp::{AudioParams, SdpParams, VideoParams};
 	use crate::server::registry::TrackKind;
 	use std::net::Ipv4Addr;
 
@@ -974,7 +978,13 @@ mod tests {
 						vps: None,
 						profile_level_id: [0x42, 0x00, 0x1f],
 					}),
-					audio: None,
+					audio: (camera != "silent").then_some(AudioParams {
+						codec: crate::codec::AudioCodec::G711Ulaw,
+						payload_type: 0,
+						sample_rate: 8_000,
+						channels: 1,
+						asc_hex: None,
+					}),
 				},
 				last_frame,
 				guard: Box::new(()),
@@ -1062,6 +1072,20 @@ mod tests {
 			}
 		}
 		panic!("no response");
+	}
+
+	fn stored_keyframe() -> crate::buffer::VideoBurst {
+		crate::buffer::VideoBurst {
+			codec: crate::codec::VideoCodec::H264,
+			iframe_nals: vec![bytes::Bytes::from_static(&[0x65, 0xaa, 0xbb])],
+			captured_pts_90khz: 12_345,
+			audio_pts: 6_789,
+		}
+	}
+
+	fn free_port_pairs(state: &ConnectionState) -> usize {
+		let leases = std::iter::from_fn(|| state.udp_pool.acquire().ok());
+		leases.collect::<Vec<_>>().len()
 	}
 
 	fn status_of(head: &str) -> u16 {
@@ -1736,12 +1760,7 @@ mod tests {
 	async fn play_response_precedes_replay_and_rtp_info_describes_it() {
 		use tokio::io::AsyncWriteExt;
 		let provider = MockProv::with_cameras(&["cam1"]);
-		*provider.burst.lock().unwrap() = Some(crate::buffer::VideoBurst {
-			codec: crate::codec::VideoCodec::H264,
-			iframe_nals: vec![bytes::Bytes::from_static(&[0x65, 0xaa, 0xbb])],
-			captured_pts_90khz: 12_345,
-			audio_pts: 6_789,
-		});
+		*provider.burst.lock().unwrap() = Some(stored_keyframe());
 		let (mut client, cancel, task) = spawn_connection(provider.clone());
 		let mut rr = ResponseReader::default();
 		let video_uri = "rtsp://x/cam1/main/trackID=0";
@@ -1814,23 +1833,90 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn setup_udp_transport_happy_path() {
+	async fn a_repeated_setup_moves_the_stream_to_the_new_port() {
 		let provider = MockProv::with_cameras(&["cam1"]);
+		*provider.burst.lock().unwrap() = Some(stored_keyframe());
 		let (state, mut client) = make_state(provider);
-		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("server_port="));
+		let free = free_port_pairs(&state);
+		let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let mut session = String::new();
+		for socket in [&old, &new] {
+			let port = socket.local_addr().unwrap().port();
+			let req = format!(
+				"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port={port}-{port}\r\n{session}\r\n"
+			);
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200);
+			assert!(head.contains("server_port="), "{head}");
+			session = format!("Session: {}\r\n", session_of(&head));
+		}
+		assert_eq!(free_port_pairs(&state), free - 1);
+
+		let req = format!("PLAY rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 6\r\n{session}\r\n");
+		dispatch_request(&state, req.as_bytes()).await.unwrap();
+		let mut rtp = [0u8; 64];
+		tokio::time::timeout(std::time::Duration::from_secs(2), new.recv(&mut rtp))
+			.await
+			.expect("no video on the new port")
+			.unwrap();
+		assert!(old.try_recv(&mut rtp).is_err(), "video on the old port");
+	}
+
+	#[tokio::test]
+	async fn a_refused_setup_takes_no_port_and_no_subscription() {
+		let provider = MockProv::with_cameras(&["cam1", "silent"]);
+		let (state, mut client) = make_state(provider.clone());
+		let (mut free, mut subscribed) = (free_port_pairs(&state), 0);
+		let mut sessions: Vec<String> = Vec::new();
+		for (method, path, session, status, subscribes) in [
+			("SETUP", "cam1/main/trackID=0", None, 200, true),
+			("SETUP", "cam1/main/trackID=2", Some(0), 404, false),
+			("SETUP", "cam1/main/trackID=1", Some(0), 200, false),
+			("PLAY", "cam1/main", Some(0), 200, false),
+			("SETUP", "cam1/main/trackID=0", Some(0), 455, false),
+			("SETUP", "cam1/main/trackID=1", Some(0), 455, false),
+			// Only the subscription tells that the camera sends no sound.
+			("SETUP", "silent/main/trackID=1", None, 404, true),
+			("SETUP", "silent/main/trackID=0", None, 200, true),
+			("SETUP", "silent/main/trackID=1", Some(1), 404, false),
+			("SETUP", "cam1/main/trackID=0", None, 503, false),
+		] {
+			let case = format!("{method} {path}, session {session:?}");
+			let session = session.map_or(String::new(), |i: usize| {
+				format!("Session: {}\r\n", sessions[i])
+			});
+			let req = format!(
+				"{method} rtsp://x/{path} RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n{session}\r\n"
+			);
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), status, "{case}");
+			if status == 200 && method == "SETUP" {
+				free -= 1;
+				if session.is_empty() {
+					sessions.push(session_of(&head));
+				}
+			}
+			subscribed += usize::from(subscribes);
+			assert_eq!(free_port_pairs(&state), free, "{case}");
+			assert_eq!(
+				provider.requested.lock().unwrap().len(),
+				subscribed,
+				"{case}"
+			);
+		}
 	}
 
 	#[tokio::test]
 	async fn setup_udp_over_tls_returns_461() {
 		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state_full(provider, vec![], true);
+		let (state, mut client) = make_state_full(provider.clone(), vec![], true);
 		let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 461);
+		assert!(provider.requested.lock().unwrap().is_empty());
 	}
 }

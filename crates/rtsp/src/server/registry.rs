@@ -95,8 +95,9 @@ pub struct SessionEntry {
 	_guard: SessionGuard,
 	/// What the first SETUP asked for, before any fallback from `Extern` to `Sub`.
 	pub path: crate::url::ResolvedPath,
+	pub has_audio: bool,
 	pub last_activity: Mutex<Instant>,
-	/// Shared with the send loop, which sees the tracks that a later SETUP appends.
+	/// One of each kind. Shared with the send loop, which sees the tracks that a later SETUP adds.
 	pub tracks: Arc<Mutex<Vec<TrackEntry>>>,
 	pub play: Arc<PlayGate>,
 }
@@ -107,6 +108,7 @@ impl SessionEntry {
 		last_frame: Arc<LastFrameBuffer>,
 		guard: SessionGuard,
 		path: crate::url::ResolvedPath,
+		has_audio: bool,
 		tracks: Vec<TrackEntry>,
 	) -> Self {
 		Self {
@@ -114,17 +116,16 @@ impl SessionEntry {
 			last_frame,
 			_guard: guard,
 			path,
+			has_audio,
 			last_activity: Mutex::new(Instant::now()),
 			tracks: Arc::new(Mutex::new(tracks)),
 			play: Arc::new(PlayGate::new()),
 		}
 	}
 
-	pub fn append_track(&self, track: TrackEntry) {
-		self.tracks
-			.lock()
-			.expect("tracks lock poisoned")
-			.push(track);
+	pub fn has_track(&self, kind: TrackKind) -> bool {
+		let tracks = self.tracks.lock().expect("tracks lock poisoned");
+		tracks.iter().any(|t| t.kind == kind)
 	}
 }
 
@@ -184,9 +185,8 @@ impl SessionRegistry {
 			.is_empty()
 	}
 
-	pub fn path(&self, id: &str) -> Option<crate::url::ResolvedPath> {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		entries.get(id).map(|e| e.path.clone())
+	pub fn len(&self) -> usize {
+		self.entries.lock().expect("registry lock poisoned").len()
 	}
 
 	/// Runs `f` under the registry lock, so `f` must not call the registry.
@@ -200,12 +200,14 @@ impl SessionRegistry {
 		entries.get(id).map(|e| Arc::clone(&e.tracks))
 	}
 
-	/// Does nothing when the session is unknown.
-	pub fn append_track(&self, id: &str, track: TrackEntry) {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		if let Some(entry) = entries.get(id) {
-			entry.append_track(track);
-		}
+	/// Replaces the track of the same kind, which closes its sockets. Does nothing when the session
+	/// is unknown.
+	pub fn set_track(&self, id: &str, track: TrackEntry) {
+		self.with_entry(id, |entry| {
+			let mut tracks = entry.tracks.lock().expect("tracks lock poisoned");
+			tracks.retain(|t| t.kind != track.kind);
+			tracks.push(track);
+		});
 	}
 
 	pub fn touch(&self, id: &str) {
@@ -284,6 +286,7 @@ pub(crate) mod tests {
 			Arc::new(LastFrameBuffer::new()),
 			Box::new(()),
 			path,
+			true,
 			tracks,
 		)
 	}
