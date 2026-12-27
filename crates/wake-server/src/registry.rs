@@ -181,136 +181,64 @@ mod tests {
 		Instant::now()
 	}
 
+	const CAM: &str = "9527000TESTCAM01";
+	const STALE: Duration = Duration::from_secs(60);
+
 	#[test]
-	fn upsert_then_lookup_returns_entry() {
+	fn upsert_keeps_the_last_sender_and_reports_the_first_move_to_another_ip() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 42, t);
-		let e = reg
-			.lookup_fresh("9527000TESTCAM01", t, Duration::from_secs(60))
-			.unwrap();
-		assert_eq!(e.addr, addr("10.0.0.1:5000"));
-		assert_eq!(e.token, 42);
-	}
-
-	#[test]
-	fn lookup_missing_returns_none() {
-		let reg = CameraRegistry::new();
-		assert!(
-			reg.lookup_fresh("NOPE", now(), Duration::from_secs(60))
-				.is_none()
-		);
-	}
-
-	#[test]
-	fn upsert_overwrites_address_and_token() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 42, t);
-		let t2 = t + Duration::from_secs(1);
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.2:6000"), 99, t2);
-		let e = reg
-			.lookup_fresh("9527000TESTCAM01", t2, Duration::from_secs(60))
-			.unwrap();
-		assert_eq!(e.addr, addr("10.0.0.2:6000"));
-		assert_eq!(e.token, 99);
-	}
-
-	#[test]
-	fn lookup_returns_none_past_ttl() {
-		let reg = CameraRegistry::new();
-		let inserted = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, inserted);
-		let later = inserted + Duration::from_secs(120);
-		let stale = Duration::from_secs(60);
-		assert!(reg.lookup_fresh("9527000TESTCAM01", later, stale).is_none());
-	}
-
-	#[test]
-	fn lookup_at_ttl_boundary_returns_some() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, t);
-		let stale = Duration::from_secs(60);
-		let on_edge = t + stale;
-		assert!(
-			reg.lookup_fresh("9527000TESTCAM01", on_edge, stale)
-				.is_some()
-		);
-	}
-
-	#[test]
-	fn is_empty_returns_true_when_unpopulated_then_false_after_upsert() {
-		let reg = CameraRegistry::new();
-		assert!(reg.is_empty());
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, now());
-		assert!(!reg.is_empty());
-	}
-
-	#[test]
-	fn lookup_by_ip_finds_entry_when_ip_matches() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, t);
-		reg.upsert("UID2", addr("10.0.0.2:6000"), 2, t);
-		let (uid, entry) = reg
-			.lookup_by_ip("10.0.0.2".parse().unwrap(), t, Duration::from_secs(60))
-			.expect("entry for 10.0.0.2");
-		assert_eq!(uid, "UID2");
-		assert_eq!(entry.token, 2);
-	}
-
-	#[test]
-	fn lookup_by_ip_returns_none_when_no_ip_matches() {
-		let reg = CameraRegistry::new();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, now());
-		assert!(
-			reg.lookup_by_ip("10.0.0.9".parse().unwrap(), now(), Duration::from_secs(60))
-				.is_none()
-		);
-	}
-
-	#[test]
-	fn lookup_by_ip_skips_stale_entries() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:5000"), 1, t);
-		let later = t + Duration::from_secs(120);
-		assert!(
-			reg.lookup_by_ip("10.0.0.1".parse().unwrap(), later, Duration::from_secs(60))
-				.is_none()
-		);
-	}
-
-	#[test]
-	fn len_tracks_distinct_uids() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("A", addr("10.0.0.1:1"), 1, t);
-		reg.upsert("B", addr("10.0.0.2:2"), 2, t);
-		reg.upsert("A", addr("10.0.0.3:3"), 3, t);
+		assert!(reg.is_empty() && reg.lookup_fresh(CAM, t, STALE).is_none());
+		let moved = Upsert::Moved {
+			from: addr("10.0.0.1:2"),
+		};
+		for (token, from, expected) in [
+			(1, "10.0.0.1:1", Upsert::New),
+			(2, "10.0.0.1:2", Upsert::Refreshed),
+			(3, "10.0.0.2:3", moved),
+			(4, "10.0.0.1:2", Upsert::Refreshed),
+			(5, "10.0.0.2:3", Upsert::Refreshed),
+		] {
+			// Each heartbeat comes before the last one is stale.
+			let now = t + Duration::from_secs(50 * token);
+			assert_eq!(reg.upsert(CAM, addr(from), token, now), expected, "{from}");
+			let entry = reg.lookup_fresh(CAM, now, STALE).unwrap();
+			assert_eq!((entry.addr, entry.token), (addr(from), token));
+			assert_eq!(reg.len(), 1);
+		}
+		reg.upsert("UID2", addr("10.0.0.3:1"), 6, t);
 		assert_eq!(reg.len(), 2);
 	}
 
 	#[test]
-	fn upsert_reports_a_new_uid_and_the_first_move_to_another_ip() {
+	fn a_camera_is_found_until_it_is_stale() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		for (from, expected) in [
-			("10.0.0.1:1", Upsert::New),
-			("10.0.0.1:2", Upsert::Refreshed),
-			(
-				"10.0.0.2:3",
-				Upsert::Moved {
-					from: addr("10.0.0.1:2"),
-				},
-			),
-			("10.0.0.1:2", Upsert::Refreshed),
-			("10.0.0.2:3", Upsert::Refreshed),
-		] {
-			let got = reg.upsert("9527000TESTCAM01", addr(from), 1, t);
-			assert_eq!(got, expected, "{from}");
-		}
+		reg.upsert(CAM, addr("10.0.0.1:5000"), 1, t);
+		reg.upsert("UID2", addr("10.0.0.2:6000"), 2, t);
+		let by_ip = |ip: &str, now| {
+			let found = reg.lookup_by_ip(ip.parse().unwrap(), now, STALE);
+			found.map(|(uid, entry)| (uid, entry.token))
+		};
+		let (edge, past) = (t + STALE, t + STALE + Duration::from_millis(1));
+		assert!(reg.lookup_fresh(CAM, edge, STALE).is_some());
+		assert!(reg.lookup_fresh(CAM, past, STALE).is_none());
+		assert_eq!(by_ip("10.0.0.2", edge), Some(("UID2".to_string(), 2)));
+		assert_eq!(by_ip("10.0.0.2", past), None);
+		assert_eq!(by_ip("10.0.0.9", t), None);
+	}
+
+	#[test]
+	fn purge_stale_evicts_only_stale_cameras_and_returns_their_uids() {
+		let reg = CameraRegistry::new();
+		let t = now();
+		reg.upsert("OLD", addr("10.0.0.1:1"), 1, t);
+		reg.upsert(CAM, addr("10.0.0.2:2"), 2, t + Duration::from_secs(50));
+		assert!(reg.purge_stale(t + STALE, STALE).is_empty());
+		let later = t + Duration::from_secs(80);
+		assert_eq!(reg.purge_stale(later, STALE), ["OLD"]);
+		assert_eq!(reg.len(), 1);
+		assert!(reg.lookup_fresh(CAM, later, STALE).is_some());
 	}
 
 	#[test]
@@ -322,35 +250,5 @@ mod tests {
 		let ac_at = |now| anchors.lookup("9527000TESTCAM01", now, stale).map(|a| a.ac);
 		assert_eq!(ac_at(t + stale), Some(2));
 		assert_eq!(ac_at(t + stale + Duration::from_millis(1)), None);
-	}
-
-	#[test]
-	fn purge_stale_evicts_only_past_ttl_and_returns_uids() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("OLD", addr("10.0.0.1:1"), 1, t);
-		reg.upsert(
-			"9527000TESTFRESH",
-			addr("10.0.0.2:2"),
-			2,
-			t + Duration::from_secs(50),
-		);
-		let later = t + Duration::from_secs(80);
-		let evicted = reg.purge_stale(later, Duration::from_secs(60));
-		assert_eq!(evicted, vec!["OLD".to_string()]);
-		assert_eq!(reg.len(), 1);
-		assert!(
-			reg.lookup_fresh("9527000TESTFRESH", later, Duration::from_secs(60))
-				.is_some()
-		);
-	}
-
-	#[test]
-	fn purge_stale_is_noop_when_nothing_is_stale() {
-		let reg = CameraRegistry::new();
-		let t = now();
-		reg.upsert("9527000TESTCAM01", addr("10.0.0.1:1"), 1, t);
-		assert!(reg.purge_stale(t, Duration::from_secs(60)).is_empty());
-		assert_eq!(reg.len(), 1);
 	}
 }

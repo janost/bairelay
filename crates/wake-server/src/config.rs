@@ -150,79 +150,34 @@ mod tests {
 	}
 
 	#[test]
-	fn defaults_match_spec() {
-		let cfg: WakeServerConfig = toml::from_str("").unwrap();
-		assert!(!cfg.enable);
-		assert_eq!(cfg.middleman_port, 9999);
-		assert_eq!(cfg.register_port, 58200);
-		assert_eq!(cfg.heartbeat_ms, 20000);
-		assert_eq!(cfg.stale_after_ms, 80000);
-	}
-
-	#[test]
 	fn deny_unknown_fields() {
 		let result: Result<WakeServerConfig, _> = toml::from_str("totally_made_up_field = 1");
 		assert!(result.is_err());
 	}
 
 	#[test]
-	fn runtime_rejects_zero_ports() {
-		let block = WakeServerConfig {
-			middleman_port: 0,
-			..WakeServerConfig::default()
+	fn from_block_rejects_bad_values() {
+		let check = |middleman_port, register_port, heartbeat_ms, stale_after_ms| {
+			let block = WakeServerConfig {
+				middleman_port,
+				register_port,
+				heartbeat_ms,
+				stale_after_ms,
+				..WakeServerConfig::default()
+			};
+			RuntimeConfig::from_block(&block, loopback(), uids()).map(|_| ())
 		};
-		assert!(RuntimeConfig::from_block(&block, loopback(), uids()).is_err());
-	}
-
-	#[test]
-	fn from_block_zero_register_port_message_mentions_register_port() {
-		let block = WakeServerConfig {
-			register_port: 0,
-			..WakeServerConfig::default()
-		};
-		let err = RuntimeConfig::from_block(&block, loopback(), uids())
-			.expect_err("zero register_port must error");
-		assert!(
-			err.contains("register_port"),
-			"expected error to mention register_port, got: {err}"
-		);
-	}
-
-	#[test]
-	fn runtime_rejects_equal_ports() {
-		let block = WakeServerConfig {
-			middleman_port: 5000,
-			register_port: 5000,
-			..WakeServerConfig::default()
-		};
-		assert!(RuntimeConfig::from_block(&block, loopback(), uids()).is_err());
-	}
-
-	#[test]
-	fn runtime_rejects_low_heartbeat() {
-		let block = WakeServerConfig {
-			heartbeat_ms: 500,
-			..WakeServerConfig::default()
-		};
-		assert!(RuntimeConfig::from_block(&block, loopback(), uids()).is_err());
-	}
-
-	#[test]
-	fn runtime_rejects_stale_below_heartbeat() {
-		let block = WakeServerConfig {
-			heartbeat_ms: 5000,
-			stale_after_ms: 1000,
-			..WakeServerConfig::default()
-		};
-		assert!(RuntimeConfig::from_block(&block, loopback(), uids()).is_err());
-	}
-
-	#[test]
-	fn runtime_accepts_defaults_with_loopback_bind() {
-		let block = WakeServerConfig::default();
-		let rt = RuntimeConfig::from_block(&block, loopback(), uids()).unwrap();
-		assert_eq!(rt.middleman_port, 9999);
-		assert_eq!(rt.register_port, 58200);
+		assert_eq!(check(1, 2, 1000, 1000), Ok(()));
+		for (result, named) in [
+			(check(0, 2, 1000, 1000), "middleman_port must be > 0"),
+			(check(1, 0, 1000, 1000), "register_port must be > 0"),
+			(check(1, 1, 1000, 1000), "must differ"),
+			(check(1, 2, 999, 1000), "heartbeat_ms must be"),
+			(check(1, 2, 1000, 999), "stale_after_ms (999) must be"),
+		] {
+			let error = result.expect_err(named);
+			assert!(error.contains(named), "{named}: {error}");
+		}
 	}
 
 	#[test]

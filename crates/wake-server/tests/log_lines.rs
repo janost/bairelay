@@ -148,4 +148,7 @@ async fn an_unknown_camera_is_named_once_and_text_from_packets_is_quoted() {
 	assert_eq!(log.matches("claimed_cli_ip").count(), 1, "{log}");
 	assert!(!log.contains("\nLINE"), "{log}");
 	assert!(!log.contains(" WARN "), "{log}");
+	// Info lines end up in bug reports, so they show only the end of a UID.
+	let mut info = log.lines().filter(|l| l.contains(" INFO "));
+	assert!(!info.any(|l| l.contains(CAM) || l.contains("UID")), "{log}");
 }

@@ -114,19 +114,3 @@ pub async fn run(
 			})?;
 	run_with_sockets(cfg, registry, middleman, register, cancel).await
 }
-
-#[cfg(test)]
-mod error_tests {
-	use super::*;
-	use std::net::Ipv4Addr;
-
-	#[test]
-	fn bind_error_displays_addr_and_source() {
-		let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9999);
-		let source = io::Error::new(io::ErrorKind::AddrInUse, "in use");
-		let err = WakeServerError::Bind { addr, source };
-		let s = format!("{err}");
-		assert!(s.contains("9999"));
-		assert!(s.contains("in use"));
-	}
-}

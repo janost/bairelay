@@ -41,20 +41,11 @@ mod tests {
 	}
 
 	#[test]
-	fn loopback_peer_resolves_to_loopback() {
-		let bind: IpAddr = Ipv4Addr::UNSPECIFIED.into();
-		let peer: SocketAddr = "127.0.0.1:9999".parse().unwrap();
-		let ip = advertise_ip(bind, peer);
-		assert!(!ip.is_unspecified(), "advertise_ip returned wildcard");
-		assert!(ip.is_loopback(), "expected loopback, got {ip}");
-	}
-
-	#[test]
-	fn ipv6_loopback_peer_resolves_to_v6_loopback() {
-		let bind: IpAddr = Ipv6Addr::UNSPECIFIED.into();
-		let peer: SocketAddr = "[::1]:9999".parse().unwrap();
-		let ip = advertise_ip(bind, peer);
-		assert!(!ip.is_unspecified(), "advertise_ip returned ::");
-		assert!(ip.is_loopback(), "expected v6 loopback, got {ip}");
+	fn a_wildcard_bind_gives_the_address_that_routes_to_the_peer() {
+		for (bind, peer) in [("0.0.0.0", "127.0.0.1"), ("::", "::1")] {
+			let peer: IpAddr = peer.parse().unwrap();
+			let ip = advertise_ip(bind.parse().unwrap(), (peer, 9999).into());
+			assert_eq!(ip, peer);
+		}
 	}
 }

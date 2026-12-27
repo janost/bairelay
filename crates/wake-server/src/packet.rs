@@ -30,77 +30,25 @@ pub fn random_sid() -> u32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_neolink_core::bcudp::xml::{C2mQ, IpPort, M2cQr};
 
 	#[test]
-	fn encode_decode_round_trip_preserves_payload() {
-		let payload = UdpXml::C2mQ(C2mQ {
-			uid: "TESTUID".into(),
-			os: "MAC".into(),
-		});
-		let bytes = encode_discovery(0xdeadbeef, payload.clone()).unwrap();
-		let (tid, decoded) = decode_discovery(&bytes).unwrap();
-		assert_eq!(tid, 0xdeadbeef);
-		assert_eq!(decoded, payload);
-	}
-
-	#[test]
-	fn decode_rejects_random_garbage() {
-		assert!(decode_discovery(&[0u8; 4]).is_err());
-		assert!(decode_discovery(&[0xff; 32]).is_err());
-	}
-
-	#[test]
-	fn decode_rejects_ack_packet_with_kind_label() {
-		use bairelay_neolink_core::bcudp::model::{BcUdp, UdpAck};
-		let ack = BcUdp::Ack(UdpAck::empty(7));
-		let bytes = ack.serialize(Vec::new()).expect("serialize ack");
-		let err = decode_discovery(&bytes).expect_err("decode should reject ack");
-		match err {
-			WakeServerError::UnexpectedPacketKind { kind } => assert_eq!(kind, "Ack"),
-			other => panic!("expected UnexpectedPacketKind, got {other:?}"),
-		}
-	}
-
-	#[test]
-	fn decode_rejects_data_packet_with_kind_label() {
-		use bairelay_neolink_core::bcudp::model::{BcUdp, UdpData};
-		let data = BcUdp::Data(UdpData {
+	fn decode_rejects_the_other_packet_kinds() {
+		use bairelay_neolink_core::bcudp::model::{UdpAck, UdpData};
+		let data = UdpData {
 			connection_id: 7,
 			packet_id: 1,
 			payload: vec![0xab, 0xcd],
-		});
-		let bytes = data.serialize(Vec::new()).expect("serialize data");
-		let err = decode_discovery(&bytes).expect_err("decode should reject data");
-		match err {
-			WakeServerError::UnexpectedPacketKind { kind } => assert_eq!(kind, "Data"),
-			other => panic!("expected UnexpectedPacketKind, got {other:?}"),
+		};
+		for (packet, name) in [
+			(BcUdp::Ack(UdpAck::empty(7)), "Ack"),
+			(BcUdp::Data(data), "Data"),
+		] {
+			let bytes = packet.serialize(Vec::new()).unwrap();
+			let result = decode_discovery(&bytes);
+			assert!(
+				matches!(result, Err(WakeServerError::UnexpectedPacketKind { kind }) if kind == name),
+				"{name}: {result:?}"
+			);
 		}
-	}
-
-	#[test]
-	fn encode_discovery_round_trips_m2c_q_r() {
-		let payload = UdpXml::M2cQr(M2cQr {
-			reg: Some(IpPort {
-				ip: "127.0.0.1".into(),
-				port: 58200,
-			}),
-			relay: Some(IpPort {
-				ip: "127.0.0.1".into(),
-				port: 58200,
-			}),
-			log: Some(IpPort {
-				ip: "127.0.0.1".into(),
-				port: 58200,
-			}),
-			t: Some(IpPort {
-				ip: "127.0.0.1".into(),
-				port: 58200,
-			}),
-		});
-		let bytes = encode_discovery(0x42, payload.clone()).unwrap();
-		let (tid, decoded) = decode_discovery(&bytes).unwrap();
-		assert_eq!(tid, 0x42);
-		assert_eq!(decoded, payload);
 	}
 }
