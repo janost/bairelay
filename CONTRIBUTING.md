@@ -60,17 +60,15 @@ Before releases, check with `reprotest` where available. `docs/architecture.md` 
 
 ## Commit style
 
-Subject ≤72 chars, followed by a blank line, then a number of bullet points detailing the changes, **each one line ≤72 chars** — never wrap a bullet onto a second line. The diff documents *what*; the body documents *why* and any non-obvious *how*.
+`type(area): subject`, for example `fix(rtsp): ...` or `docs: ...`. The subject says what now works, in about 72 characters. After a blank line comes a body of `- ` bullets, each on one line, however long it gets. The diff documents *what*; the body documents *why* and any non-obvious *how*.
 
 Good:
 
 ```
-session_task: split video and audio dispatch loops
+fix(log): each stream reports its own dropped frames
 
-- single broadcast::Receiver let 4K HEVC IDRs starve audio writes
-- video_dispatch_loop owns the original receiver; audio resubscribes
-- TCP-interleaved write mutex still holds for one $-framed packet
-- audio bursting fix needs the pacer change too (see #...)
+- the count of dropped frames was shared by the whole process, so the losses of a second camera could stay out of the log
+- the warning says how many frames found no room since the last one
 ```
 
 ## Real cameras
@@ -95,7 +93,7 @@ Bairelay is built for Reolink battery cameras first. Battery doorbells and mains
 
 ## Reporting issues
 
-Use the GitHub issue tracker. The templates under `.github/ISSUE_TEMPLATE/` cover bug reports and feature requests. For protocol-level bugs, a pcap capture of the camera ↔ bairelay traffic is worth a thousand words — but **scrub camera UIDs, IPs, and credentials** before sharing.
+Use the [issue tracker of mgc8/bairelay](https://github.com/mgc8/bairelay/issues), the project this fork comes from. Its templates cover bug reports and feature requests. For protocol-level bugs, a pcap capture of the camera ↔ bairelay traffic is worth a thousand words — but **scrub camera UIDs, IPs, and credentials** before sharing.
 
 ## License
 
