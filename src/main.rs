@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use bairelay::mqtt_loop::{
 	resolve_topic_prefix, run_event_loop,
 };
 use bairelay::orchestrator::Orchestrator;
-use bairelay::run_support::{bind_service_listener, camera_names, load_config, resolve_bind_ip};
+use bairelay::run_support::{bind_service_listener, camera_names, load_config};
 use bairelay::watchdog::Watchdog;
 
 /// Caps the file descriptors that a flood of connections can use.
@@ -139,7 +140,7 @@ async fn async_main() -> Result<()> {
 		None => (None, None),
 	};
 
-	let rtsp_bind_addr = config.bind_addr.clone();
+	let rtsp_bind_addr = config.bind_addr;
 	let rtsp_bind_port = config.bind_port;
 	let stream_prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
 	let rtsp_users = build_rtsp_users(&config);
@@ -285,14 +286,10 @@ async fn async_main() -> Result<()> {
 		);
 
 		if rtsp_bind_port > 0 {
-			let bind = format!("{}:{}", rtsp_bind_addr, rtsp_bind_port)
-				.parse::<std::net::SocketAddr>()
-				.with_context(|| {
-					format!("Invalid bind address {}:{}", rtsp_bind_addr, rtsp_bind_port)
-				})?;
-			let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| {
-				format!("RTSP bind failed on {}:{}", rtsp_bind_addr, rtsp_bind_port)
-			})?;
+			let bind = SocketAddr::new(rtsp_bind_addr, rtsp_bind_port);
+			let listener = tokio::net::TcpListener::bind(bind)
+				.await
+				.with_context(|| format!("RTSP bind failed on {bind}"))?;
 			let server_config = bairelay_rtsp::server::ServerConfig {
 				bind,
 				realm: "bairelay".to_string(),
@@ -313,26 +310,14 @@ async fn async_main() -> Result<()> {
 					tracing::error!(error = %e, "RTSP server exited");
 				}
 			});
-			info!(
-				"RTSP server started on {}:{}",
-				rtsp_bind_addr, rtsp_bind_port
-			);
+			info!("RTSP server started on {bind}");
 		}
 
 		if let Some(loaded) = tls_loaded {
-			let tls_bind = format!("{}:{}", rtsp_bind_addr, tls_bind_port)
-				.parse::<std::net::SocketAddr>()
-				.with_context(|| {
-					format!(
-						"Invalid TLS bind address {}:{}",
-						rtsp_bind_addr, tls_bind_port
-					)
-				})?;
+			let tls_bind = SocketAddr::new(rtsp_bind_addr, tls_bind_port);
 			let listener = tokio::net::TcpListener::bind(tls_bind)
 				.await
-				.with_context(|| {
-					format!("RTSPS bind failed on {}:{}", rtsp_bind_addr, tls_bind_port)
-				})?;
+				.with_context(|| format!("RTSPS bind failed on {tls_bind}"))?;
 			let server_config = bairelay_rtsp::server::ServerConfig {
 				bind: tls_bind,
 				realm: "bairelay".to_string(),
@@ -353,10 +338,7 @@ async fn async_main() -> Result<()> {
 					tracing::error!(error = %e, "RTSP TLS server exited");
 				}
 			});
-			info!(
-				"RTSP TLS (rtsps://) server started on {}:{}",
-				rtsp_bind_addr, tls_bind_port
-			);
+			info!("RTSP TLS (rtsps://) server started on {tls_bind}");
 		}
 	}
 
@@ -369,17 +351,16 @@ async fn async_main() -> Result<()> {
 			.cloned()
 			.filter(|w| w.enable)
 		{
-			let bind_ip: std::net::IpAddr = rtsp_bind_addr
-				.parse()
-				.with_context(|| format!("Invalid wake-server bind IP {}", rtsp_bind_addr))?;
 			let uids = orchestrator
 				.cameras()
 				.filter_map(|c| c.config().uid.clone());
-			let runtime =
-				bairelay_wake_server::config::RuntimeConfig::from_block(&ws_block, bind_ip, uids)
-					.map_err(|e| anyhow::anyhow!("[wake_server] {e}"))?;
-			let middleman_addr = std::net::SocketAddr::new(runtime.bind, runtime.middleman_port);
-			let register_addr = std::net::SocketAddr::new(runtime.bind, runtime.register_port);
+			let runtime = bairelay_wake_server::config::RuntimeConfig::from_block(
+				&ws_block,
+				rtsp_bind_addr,
+				uids,
+			);
+			let middleman_addr = SocketAddr::new(runtime.bind, runtime.middleman_port);
+			let register_addr = SocketAddr::new(runtime.bind, runtime.register_port);
 			let middleman_sock = tokio::net::UdpSocket::bind(middleman_addr)
 				.await
 				.with_context(|| format!("wake server bind failed on {}", middleman_addr))?;
@@ -415,11 +396,7 @@ async fn async_main() -> Result<()> {
 			.cloned()
 			.filter(|p| p.enable)
 		{
-			let bind_addr = resolve_bind_ip(
-				"push_listener_addr",
-				pl_block.push_listener_addr.as_deref(),
-				&rtsp_bind_addr,
-			)?;
+			let bind_addr = pl_block.push_listener_addr.unwrap_or(rtsp_bind_addr);
 			// 80 s is the wake server's own default.
 			let stale_after = orchestrator
 				.wake_server_config()
@@ -460,18 +437,14 @@ async fn async_main() -> Result<()> {
 		}
 
 		if let Some(wh_block) = orchestrator.webhook_config().cloned().filter(|w| w.enable) {
-			let bind_addr = resolve_bind_ip(
-				"webhook_addr",
-				wh_block.webhook_addr.as_deref(),
-				&rtsp_bind_addr,
-			)?;
+			let bind_addr = wh_block.webhook_addr.unwrap_or(rtsp_bind_addr);
 			let listener =
 				bind_service_listener("webhook listener", bind_addr, wh_block.webhook_port).await?;
 			let cameras_for_wh = orchestrator.cameras_arc();
 			let mqtt_for_wh = orchestrator.mqtt_client().cloned();
 			let prefix_for_wh = orchestrator.topic_prefix().to_string();
 			let hold =
-				bairelay::webhook_listener::WebhookTarget::from_config(&wh_block, &rtsp_bind_addr)?
+				bairelay::webhook_listener::WebhookTarget::from_config(&wh_block, rtsp_bind_addr)?
 					.hold();
 			sup.spawn("webhook_listener", move |cancel| async move {
 				bairelay::webhook_listener::run_with_listener(

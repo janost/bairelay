@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use bairelay_neolink_core::bcudp::xml::{C2mQ, IpPort, M2cQr, UdpXml};
@@ -721,6 +721,73 @@ async fn concurrent_wake_requests_share_one_burst() {
 		.unwrap();
 	assert_eq!(try_recv_all(&client).await.len(), 2);
 	assert_eq!(try_recv_all(&cam).await.len(), 1);
+
+	cancel.cancel();
+	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
+}
+
+/// An IPv4 peer of a `::` socket reads as `::ffff:127.0.0.1`.
+#[tokio::test]
+async fn a_dual_stack_socket_names_ipv4_addresses_to_ipv4_peers() {
+	let cancel = CancellationToken::new();
+	let any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+	let middleman = UdpSocket::bind((any, 0)).await.unwrap();
+	let register = UdpSocket::bind((any, 0)).await.unwrap();
+	let mid_addr = SocketAddr::new(LOOPBACK, middleman.local_addr().unwrap().port());
+	let reg_addr = SocketAddr::new(LOOPBACK, register.local_addr().unwrap().port());
+	let registry = bairelay_wake_server::make_registry();
+	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
+		RuntimeConfig {
+			bind: any,
+			..runtime(mid_addr, reg_addr)
+		},
+		registry.clone(),
+		middleman,
+		register,
+		cancel.clone(),
+	));
+
+	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	cam.send_to(&heartbeat(1, CAM), reg_addr).await.unwrap();
+	let _ = recv_one(&cam).await;
+	let now = std::time::Instant::now();
+	let by_ip = registry.lookup_by_ip(LOOPBACK, now, Duration::from_secs(80));
+	assert_eq!(by_ip, [CAM]);
+
+	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	let q = C2mQ {
+		uid: CAM.into(),
+		os: "MAC".into(),
+	};
+	let q = encode_discovery(2, UdpXml::C2mQ(q)).unwrap();
+	client.send_to(&q, mid_addr).await.unwrap();
+	let (_, query) = decode_discovery(&recv_one(&client).await.0).unwrap();
+	client
+		.send_to(&wake_request(3, CAM, reg_addr.port()), reg_addr)
+		.await
+		.unwrap();
+	let (_, connect) = decode_discovery(&recv_one(&client).await.0).unwrap();
+	let (_, target) = decode_discovery(&recv_one(&client).await.0).unwrap();
+	let (_, wake) = decode_discovery(&recv_one(&cam).await.0).unwrap();
+	let (UdpXml::M2cQr(query), UdpXml::R2cCr(connect)) = (query, connect) else {
+		panic!("expected M2cQr and R2cCr");
+	};
+	let (UdpXml::R2cT(target), UdpXml::R2dC(wake)) = (target, wake) else {
+		panic!("expected R2cT and R2dC");
+	};
+	for (name, place) in [
+		("M2C_Q_R reg", query.reg),
+		("R2C_C_R dev", connect.dev),
+		("R2C_C_R dmap", connect.dmap),
+		("R2C_C_R relay", connect.relay),
+		("R2C_T dev", target.dev),
+		("R2C_T dmap", target.dmap),
+		("R2D_C cli", Some(wake.cli)),
+		("R2D_C cmap", Some(wake.cmap)),
+		("R2D_C relay", Some(wake.relay)),
+	] {
+		assert_eq!(place.unwrap().ip, "127.0.0.1", "{name}");
+	}
 
 	cancel.cancel();
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;

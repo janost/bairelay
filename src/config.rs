@@ -1,6 +1,7 @@
 use bairelay_mqtt::discovery::Feature;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -51,8 +52,12 @@ pub enum MaxEncryption {
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-	#[serde(rename = "bind", default = "default_bind_addr")]
-	pub bind_addr: String,
+	#[serde(
+		rename = "bind",
+		default = "default_bind_addr",
+		deserialize_with = "deserialize_ip"
+	)]
+	pub bind_addr: IpAddr,
 
 	#[serde(default = "default_bind_port")]
 	pub bind_port: u16,
@@ -145,8 +150,8 @@ pub struct PushListenerConfig {
 	pub enable: bool,
 
 	/// Unset uses the top-level `bind`.
-	#[serde(default)]
-	pub push_listener_addr: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_ip")]
+	pub push_listener_addr: Option<IpAddr>,
 
 	/// Cameras connect to `pushx.reolink.com:443`.
 	#[serde(default = "default_push_listener_port")]
@@ -182,8 +187,8 @@ pub struct WebhookConfig {
 	pub enable: bool,
 
 	/// Unset uses the top-level `bind`.
-	#[serde(default)]
-	pub webhook_addr: Option<String>,
+	#[serde(default, deserialize_with = "deserialize_ip")]
+	pub webhook_addr: Option<IpAddr>,
 
 	#[serde(default = "default_webhook_port")]
 	pub webhook_port: u16,
@@ -777,8 +782,22 @@ impl Default for PauseConfig {
 	}
 }
 
-fn default_bind_addr() -> String {
-	"0.0.0.0".to_string()
+fn default_bind_addr() -> IpAddr {
+	Ipv4Addr::UNSPECIFIED.into()
+}
+
+/// Takes an IPv6 address with or without the brackets that it has in a URL.
+fn deserialize_ip<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: From<IpAddr>,
+{
+	let raw = String::deserialize(deserializer)?;
+	let bare = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
+	bare.unwrap_or(&raw)
+		.parse::<IpAddr>()
+		.map(T::from)
+		.map_err(|_| serde::de::Error::custom("expected an IP address"))
 }
 
 fn default_bind_port() -> u16 {
@@ -1176,15 +1195,8 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 
 	// Without `certificate` the other TLS keys are ignored, as in neolink.
 	if config.certificate.is_some() {
-		let tls_port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
-		if tls_port == 0 {
+		if config.tls_bind_port == Some(0) {
 			return Err("tls_bind_port must be greater than 0".to_string());
-		}
-		if config.bind_port != 0 && config.bind_port == tls_port {
-			return Err(format!(
-				"bind_port ({}) and tls_bind_port ({}) must differ",
-				config.bind_port, tls_port
-			));
 		}
 		if matches!(
 			config.tls_client_auth,
@@ -1386,43 +1398,11 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		if wh.webhook_port == 0 {
 			return Err("[webhook]: webhook_port must be greater than 0".to_string());
 		}
-		let tls_port = config
-			.certificate
-			.as_ref()
-			.map(|_| config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT));
-		let push_port = config
-			.push_listener
-			.as_ref()
-			.filter(|p| p.enable)
-			.map(|p| p.push_listener_port);
-		let others = [
-			(
-				"bind_port",
-				(config.bind_port != 0).then_some(config.bind_port),
-			),
-			("tls_bind_port", tls_port),
-			("[push_listener] push_listener_port", push_port),
-		];
-		for (key, port) in others {
-			if port == Some(wh.webhook_port) {
-				return Err(format!(
-					"[webhook]: webhook_port ({}) and {key} must differ",
-					wh.webhook_port
-				));
-			}
-		}
 		check_duration_secs(
 			"[webhook]: motion_wake_hold_secs",
 			wh.motion_wake_hold_secs,
 			true,
 		)?;
-		if let Some(addr) = &wh.webhook_addr
-			&& addr.parse::<std::net::IpAddr>().is_err()
-		{
-			return Err(format!(
-				"[webhook]: webhook_addr '{addr}' must be an IP address"
-			));
-		}
 		if let Some(adv) = &wh.webhook_advertise
 			&& let Err(e) = parse_webhook_advertise(adv)
 		{
@@ -1436,6 +1416,11 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			"Camera '{}': webhook = true requires [webhook] enable = true",
 			cam.name
 		));
+	}
+
+	check_tcp_ports(config)?;
+	if let Some(ws) = config.wake_server.as_ref().filter(|w| w.enable) {
+		ws.validate().map_err(|e| format!("[wake_server]: {e}"))?;
 	}
 
 	let user_names: HashSet<&str> = config.users.iter().map(|u| u.name.as_str()).collect();
@@ -1472,6 +1457,39 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		}
 	}
 
+	Ok(())
+}
+
+/// Two listeners may share a port on different addresses. `0.0.0.0` overlaps each IPv4 address, `::`
+/// each address.
+fn check_tcp_ports(config: &Config) -> Result<(), String> {
+	let covers = |wide: IpAddr, ip: IpAddr| {
+		wide == ip || wide.is_unspecified() && (wide.is_ipv6() || ip.is_ipv4())
+	};
+	let bind = config.bind_addr;
+	let mut listeners = Vec::new();
+	if config.bind_port != 0 {
+		listeners.push(("bind_port", bind, config.bind_port));
+	}
+	if config.certificate.is_some() {
+		let port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
+		listeners.push(("tls_bind_port", bind, port));
+	}
+	if let Some(p) = config.push_listener.as_ref().filter(|p| p.enable) {
+		let ip = p.push_listener_addr.unwrap_or(bind);
+		listeners.push(("push_listener_port", ip, p.push_listener_port));
+	}
+	if let Some(w) = config.webhook.as_ref().filter(|w| w.enable) {
+		let ip = w.webhook_addr.unwrap_or(bind);
+		listeners.push(("webhook_port", ip, w.webhook_port));
+	}
+	for (i, &(key, ip, port)) in listeners.iter().enumerate() {
+		for &(other, other_ip, other_port) in &listeners[..i] {
+			if port == other_port && (covers(ip, other_ip) || covers(other_ip, ip)) {
+				return Err(format!("{other} and {key} must differ (both {port})"));
+			}
+		}
+	}
 	Ok(())
 }
 
@@ -1563,7 +1581,12 @@ mod tests {
 				"",
 				"tls_bind_port must",
 			),
-			("certificate = 'c'\nbind_port = 8555", "", "must differ"),
+			("bind = 'not-an-ip'", "", "column 8: expected an IP address"),
+			(
+				"certificate = 'c'\nbind_port = 8555",
+				"",
+				"bind_port and tls_bind_port must differ (both 8555)",
+			),
 			(
 				"certificate = 'c'\ntls_client_auth = 'request'",
 				"",
@@ -1681,9 +1704,14 @@ mod tests {
 				"webhook_port",
 			),
 			(
-				"[webhook]\nenable = true\nwebhook_addr = 'not-an-ip'",
+				"[webhook]\nwebhook_addr = 'not-an-ip'",
 				"",
-				"webhook_addr 'not-an-ip'",
+				"line 2, column 16: expected an IP address",
+			),
+			(
+				"[push_listener]\npush_listener_addr = 'not-an-ip'",
+				"",
+				"line 2, column 22: expected an IP address",
 			),
 			(
 				"",
@@ -1698,22 +1726,32 @@ mod tests {
 			(
 				"bind_port = 8780\n[webhook]\nenable = true",
 				"",
-				"webhook_port (8780) and bind_port must differ",
+				"bind_port and webhook_port must differ (both 8780)",
 			),
 			(
 				"certificate = 'c'\n[webhook]\nenable = true\nwebhook_port = 8555",
 				"",
-				"webhook_port (8555) and tls_bind_port must differ",
+				"tls_bind_port and webhook_port must differ (both 8555)",
 			),
 			(
-				"certificate = 'c'\ntls_bind_port = 9443\n[webhook]\nenable = true\nwebhook_port = 9443",
+				"[push_listener]\nenable = true\npush_listener_port = 8554",
 				"",
-				"webhook_port (9443) and tls_bind_port must differ",
+				"bind_port and push_listener_port must differ (both 8554)",
+			),
+			(
+				"certificate = 'c'\nbind = '192.0.2.1'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '::'",
+				"",
+				"tls_bind_port and push_listener_port must differ (both 443)",
+			),
+			(
+				"[wake_server]\nenable = true\nmiddleman_port = 9\nregister_port = 9",
+				"",
+				"[wake_server]: middleman_port and register_port must differ",
 			),
 			(
 				"[push_listener]\nenable = true\npush_listener_port = 8780\n[webhook]\nenable = true",
 				"",
-				"webhook_port (8780) and [push_listener] push_listener_port must differ",
+				"push_listener_port and webhook_port must differ (both 8780)",
 			),
 			("typo = 1", "", "unknown field `typo`"),
 			(
@@ -1826,6 +1864,15 @@ mod tests {
 				"[webhook]\nenable = true\nwebhook_addr = '192.0.2.1'\nmotion_wake_hold_secs = 0",
 				"webhook = true",
 			),
+			(
+				"certificate = 'c'\nbind = '192.0.2.1'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '192.0.2.2'",
+				"",
+			),
+			(
+				"certificate = 'c'\ntls_bind_port = 443\n[push_listener]\nenable = true\npush_listener_addr = '2001:db8::1'",
+				"",
+			),
+			("[wake_server]\nmiddleman_port = 9\nregister_port = 9", ""),
 			// The webhook port may equal the port of a listener that is off.
 			("tls_bind_port = 8780\n[webhook]\nenable = true", ""),
 			(
@@ -1913,7 +1960,7 @@ gap_threshold_secs = 2.0
 preview_overlay = false
 "#;
 		let config = parse_config(toml_str).expect("should parse full config");
-		assert_eq!(config.bind_addr, "192.168.1.10");
+		assert_eq!(config.bind_addr, IpAddr::from([192, 168, 1, 10]));
 		assert_eq!(config.bind_port, 9000);
 
 		let mqtt_server = config.mqtt.as_ref().expect("mqtt should be present");
@@ -1971,13 +2018,14 @@ preview_overlay = false
 	}
 
 	#[test]
-	fn neolink_spelling_sets_the_same_field() {
+	fn another_spelling_sets_the_same_field() {
 		for (neolink, ours) in [
 			(
 				"tls_client_auth = 'required'",
 				"tls_client_auth = 'require'",
 			),
 			("[mqtt]\nserver = 'b'", "[mqtt]\nbroker_addr = 'b'"),
+			("bind = '[::]'", "bind = '::'"),
 			(
 				"[[users]]\nusername = 'u'\npassword = 'p'",
 				"[[users]]\nname = 'u'\npass = 'p'",

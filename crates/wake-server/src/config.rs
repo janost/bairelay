@@ -41,6 +41,36 @@ impl Default for WakeServerConfig {
 	}
 }
 
+impl WakeServerConfig {
+	pub fn validate(&self) -> Result<(), String> {
+		if self.middleman_port == 0 {
+			return Err("middleman_port must be > 0".into());
+		}
+		if self.register_port == 0 {
+			return Err("register_port must be > 0".into());
+		}
+		if self.middleman_port == self.register_port {
+			return Err(format!(
+				"middleman_port and register_port must differ (both {})",
+				self.middleman_port
+			));
+		}
+		if self.heartbeat_ms < 1000 {
+			return Err(format!(
+				"heartbeat_ms must be >= 1000 (got {})",
+				self.heartbeat_ms
+			));
+		}
+		if self.stale_after_ms < self.heartbeat_ms as u64 {
+			return Err(format!(
+				"stale_after_ms ({}) must be >= heartbeat_ms ({})",
+				self.stale_after_ms, self.heartbeat_ms
+			));
+		}
+		Ok(())
+	}
+}
+
 fn default_middleman_port() -> u16 {
 	9999
 }
@@ -71,31 +101,7 @@ impl RuntimeConfig {
 		block: &WakeServerConfig,
 		bind: IpAddr,
 		allowed_uids: impl IntoIterator<Item = String>,
-	) -> Result<Self, String> {
-		if block.middleman_port == 0 {
-			return Err("middleman_port must be > 0".into());
-		}
-		if block.register_port == 0 {
-			return Err("register_port must be > 0".into());
-		}
-		if block.middleman_port == block.register_port {
-			return Err(format!(
-				"middleman_port and register_port must differ (both {})",
-				block.middleman_port
-			));
-		}
-		if block.heartbeat_ms < 1000 {
-			return Err(format!(
-				"heartbeat_ms must be >= 1000 (got {})",
-				block.heartbeat_ms
-			));
-		}
-		if block.stale_after_ms < block.heartbeat_ms as u64 {
-			return Err(format!(
-				"stale_after_ms ({}) must be >= heartbeat_ms ({})",
-				block.stale_after_ms, block.heartbeat_ms
-			));
-		}
+	) -> Self {
 		let (allowed_uids, short): (Vec<String>, Vec<String>) = allowed_uids
 			.into_iter()
 			.partition(|uid| uid.len() >= MIN_UID_LEN);
@@ -108,14 +114,14 @@ impl RuntimeConfig {
 		if allowed_uids.is_empty() {
 			tracing::warn!("wake server: no camera has a usable uid; every camera is ignored");
 		}
-		Ok(Self {
+		Self {
 			bind,
 			middleman_port: block.middleman_port,
 			register_port: block.register_port,
 			heartbeat_ms: block.heartbeat_ms,
 			stale_after_ms: block.stale_after_ms,
 			allowed_uids,
-		})
+		}
 	}
 
 	/// `reported` may carry the firmware suffix. A looser prefix match would let an empty or
@@ -137,14 +143,6 @@ mod tests {
 	use super::*;
 	use std::net::Ipv4Addr;
 
-	fn loopback() -> IpAddr {
-		Ipv4Addr::LOCALHOST.into()
-	}
-
-	fn uids() -> Vec<String> {
-		vec!["9527000TESTCAM01".into()]
-	}
-
 	#[test]
 	fn deny_unknown_fields() {
 		let result: Result<WakeServerConfig, _> = toml::from_str("totally_made_up_field = 1");
@@ -152,16 +150,16 @@ mod tests {
 	}
 
 	#[test]
-	fn from_block_rejects_bad_values() {
+	fn validate_rejects_bad_values() {
 		let check = |middleman_port, register_port, heartbeat_ms, stale_after_ms| {
-			let block = WakeServerConfig {
+			WakeServerConfig {
 				middleman_port,
 				register_port,
 				heartbeat_ms,
 				stale_after_ms,
 				..WakeServerConfig::default()
-			};
-			RuntimeConfig::from_block(&block, loopback(), uids()).map(|_| ())
+			}
+			.validate()
 		};
 		assert_eq!(check(1, 2, 1000, 1000), Ok(()));
 		for (result, named) in [
@@ -181,10 +179,9 @@ mod tests {
 		let uids = ["9527000TESTCAM01", "9527000TESTCAM010123", "9527000TESTCAM"];
 		let rt = RuntimeConfig::from_block(
 			&WakeServerConfig::default(),
-			loopback(),
+			Ipv4Addr::LOCALHOST.into(),
 			uids.map(String::from),
-		)
-		.unwrap();
+		);
 		for (reported, configured) in [
 			("9527000TESTCAM01", Some("9527000TESTCAM01")),
 			("9527000TESTCAM019999", Some("9527000TESTCAM01")),

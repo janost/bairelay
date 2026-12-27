@@ -92,7 +92,7 @@ Local replacement for Reolink's P2P cloud. Full wire-level reference: `docs/clou
 - Middleman: `C2M_Q` (clients) → `M2C_Q_R`; `D2M_Q` (cameras on boot) → `M2D_Q_R` issuing a fresh session token + ac.
 - Register: `D2R_R` (camera registration) → `R2D_R_R{rsp:-4, ac}`; `D2R_HB` upserts UID → source-addr at `Instant::now()`; `C2R_C` for a fresh entry spawns 10 × `R2D_C` at 100 ms then replies `R2C_C_R` + `R2C_T`; `D2R_DISC` acked with `R2D_DC_R`.
 - Lazy stale-on-lookup registry (default 80 s TTL, ≈ 4 × heartbeat). No background sweep. `RuntimeConfig::configured_uid` turns the firmware-suffixed UID of a camera into the configured one where a packet enters; the registry and the anchors are keyed by that.
-- One public entrypoint, `run_with_sockets`; `src/main.rs` binds the two sockets, to the top-level `bind`; `route::advertise_ip` derives the per-peer local IP when `bind = 0.0.0.0` so we never advertise the wildcard.
+- One public entrypoint, `run_with_sockets`; `src/main.rs` binds the two sockets, to the top-level `bind`; `route::advertise_ip` derives the per-peer local IP when `bind` is a wildcard so we never advertise it. On a `::` socket an IPv4 peer reads as `::ffff:a.b.c.d`: the registry keeps that form for `send_to`, replies and comparisons use the plain IPv4 address.
 
 ## Dependencies
 

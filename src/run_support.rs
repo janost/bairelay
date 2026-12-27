@@ -74,21 +74,6 @@ pub async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> boo
 	}
 }
 
-pub fn resolve_bind_ip(
-	key: &str,
-	explicit: Option<&str>,
-	top_level: &str,
-) -> Result<std::net::IpAddr> {
-	match explicit {
-		Some(addr) => addr
-			.parse()
-			.with_context(|| format!("Invalid {key} {addr}")),
-		None => top_level
-			.parse()
-			.with_context(|| format!("Invalid bind address {top_level}")),
-	}
-}
-
 pub async fn bind_service_listener(
 	name: &str,
 	ip: std::net::IpAddr,
@@ -179,10 +164,9 @@ pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 	crate::config::warn_wire_debug_enabled(&config);
 	crate::config::warn_loopback_webhook_advertise(&config);
 	let summary = format!(
-		"config OK: {} camera(s), bind {}:{}\n",
+		"config OK: {} camera(s), bind {}\n",
 		config.cameras.len(),
-		config.bind_addr,
-		config.bind_port,
+		std::net::SocketAddr::new(config.bind_addr, config.bind_port),
 	);
 	match mode {
 		Mode::Json => {
@@ -463,23 +447,6 @@ discovery = "cloud"
 			let (got, ()) = tokio::join!(sleep, cancel);
 			assert_eq!(got, (slept, ms(after)), "cancel at {cancel_at} ms");
 		}
-	}
-
-	#[test]
-	fn resolve_bind_ip_prefers_the_listener_key() {
-		let top = "0.0.0.0";
-		assert_eq!(
-			resolve_bind_ip("webhook_addr", Some("127.0.0.1"), top).unwrap(),
-			std::net::IpAddr::from([127, 0, 0, 1])
-		);
-		assert_eq!(
-			resolve_bind_ip("webhook_addr", None, top).unwrap(),
-			std::net::IpAddr::from([0, 0, 0, 0])
-		);
-		let err = resolve_bind_ip("webhook_addr", Some("nope"), top).unwrap_err();
-		assert!(format!("{err:#}").contains("webhook_addr"), "{err:#}");
-		let err = resolve_bind_ip("webhook_addr", None, "nope").unwrap_err();
-		assert!(format!("{err:#}").contains("nope"), "{err:#}");
 	}
 
 	#[tokio::test]

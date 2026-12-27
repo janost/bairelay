@@ -264,7 +264,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 | UID discovery when `address` is set | fallback | fallback, on the local network only (none with `discovery = "cloud"`) | fallback |
 
 
-- **`bind = "0.0.0.0"`** — listen on all interfaces. The advertise IP for the wake server is computed per peer at runtime, so you don't have to nail the LAN address.
+- **`bind = "0.0.0.0"`** — listen on all interfaces; `"::"` does the same for IPv4 and IPv6. The advertise IP for the wake server is computed per peer at runtime, so you don't have to nail the LAN address.
 - **`bind_port = 8554`** — RTSP standard. Plain RTSP. If you set `certificate`, TLS RTSP gets a parallel listener on `tls_bind_port = 8555`.
 - **`power = "auto"`** — detect battery vs mains from the camera's Support XML at connect; the `Connected` log line shows the result (`power`, `power_from`, `support_battery`). Set `battery` or `mains` when detection reports `unknown`. Before the first detection a camera counts as unknown, so a battery camera is connected once (the startup wake), detected, and parks from the next session on.
 - **`idle_disconnect`** — on for battery cams, so they sleep; off for mains. With it off, bairelay holds the Baichuan session open and a battery camera never enters its low-power state. After a start bairelay first connects every camera once: while a battery camera cannot be reached it tries again after 2 to 60 s, and after a refused login after 5 to 30 min, which wakes the camera each time.

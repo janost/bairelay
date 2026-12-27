@@ -213,7 +213,7 @@ mod tests {
 	#[test]
 	fn overlay_overrides_top_level_fields() {
 		let base = Config {
-			bind_addr: "0.0.0.0".into(),
+			bind_addr: std::net::Ipv4Addr::UNSPECIFIED.into(),
 			bind_port: 8554,
 			..Config::default()
 		};
@@ -227,7 +227,7 @@ mod tests {
 		"#;
 		let overlay = parse_overlay(overlay_src).unwrap();
 		let merged = merge_top_level(base, overlay);
-		assert_eq!(merged.bind_addr, "127.0.0.1", "overlay overrides bind_addr");
+		assert_eq!(merged.bind_addr, std::net::Ipv4Addr::LOCALHOST);
 		assert_eq!(merged.bind_port, 8554, "base bind_port preserved");
 		assert_eq!(merged.stream_prune_grace_secs, 60);
 		assert_eq!(merged.cloud_account.as_deref(), Some("me@example.com"));

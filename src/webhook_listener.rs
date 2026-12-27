@@ -61,12 +61,7 @@ pub struct WebhookTarget {
 }
 
 impl WebhookTarget {
-	pub fn from_config(cfg: &WebhookConfig, top_level_bind: &str) -> anyhow::Result<Self> {
-		let bind_ip = crate::run_support::resolve_bind_ip(
-			"webhook_addr",
-			cfg.webhook_addr.as_deref(),
-			top_level_bind,
-		)?;
+	pub fn from_config(cfg: &WebhookConfig, top_level_bind: IpAddr) -> anyhow::Result<Self> {
 		let advertise = cfg
 			.webhook_advertise
 			.as_deref()
@@ -83,7 +78,7 @@ impl WebhookTarget {
 		})?;
 		Ok(Self {
 			advertise,
-			bind_ip,
+			bind_ip: cfg.webhook_addr.unwrap_or(top_level_bind),
 			port: cfg.webhook_port,
 			hold,
 		})
@@ -871,11 +866,11 @@ mod tests {
 		] {
 			let block = WebhookConfig {
 				enable: true,
-				webhook_addr: webhook_addr.map(str::to_string),
+				webhook_addr: webhook_addr.map(|ip| ip.parse().unwrap()),
 				webhook_advertise: advertise.map(str::to_string),
 				..WebhookConfig::default()
 			};
-			let target = WebhookTarget::from_config(&block, bind).unwrap();
+			let target = WebhookTarget::from_config(&block, bind.parse().unwrap()).unwrap();
 			assert_eq!(
 				target.url(camera, "abc"),
 				want.map(|host: &str| format!("http://{host}/hook/abc")),

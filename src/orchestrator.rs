@@ -47,9 +47,9 @@ impl Orchestrator {
 		let wake_server_config = config.wake_server.clone();
 		let push_listener_config = config.push_listener.clone();
 		let webhook_config = config.webhook.clone();
-		// An unparseable address only turns arming off here: binding the listener stops startup.
+		// Fails only for a config that `validate_config` has not checked.
 		let webhook_target = webhook_config.as_ref().filter(|w| w.enable).and_then(|w| {
-			crate::webhook_listener::WebhookTarget::from_config(w, &config.bind_addr)
+			crate::webhook_listener::WebhookTarget::from_config(w, config.bind_addr)
 				.map_err(|e| tracing::warn!(error = %format!("{e:#}"), "Webhook arming disabled"))
 				.ok()
 		});
@@ -202,15 +202,13 @@ mod tests {
 
 	#[tokio::test]
 	async fn webhook_target_follows_the_enabled_block() {
-		let block = |enable: bool, addr: &str| crate::config::WebhookConfig {
+		let block = |enable: bool| crate::config::WebhookConfig {
 			enable,
-			webhook_addr: Some(addr.to_string()),
 			..Default::default()
 		};
 		for (webhook, want) in [
-			(Some(block(true, "192.0.2.5")), true),
-			(Some(block(false, "192.0.2.5")), false),
-			(Some(block(true, "nope")), false),
+			(Some(block(true)), true),
+			(Some(block(false)), false),
 			(None, false),
 		] {
 			let mut cfg = crate::config::test_helpers::two_camera_config();

@@ -162,6 +162,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - wake server: a crash in it ends only the wake server, with an error in the log; it used to stop bairelay with exit code 0
 - push listener: a push from an address that several cameras share, for example behind one NAT, counts for none of them; it used to wake a random one and report motion for it
 - webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart
+- config: `bind`, `push_listener_addr` and `webhook_addr` take an IPv6 address with or without brackets; before, no spelling of `::` worked for RTSP and the wake server together. On a `::` socket the wake server gives cameras plain IPv4 addresses
+- config: `check-config` refuses an address that is no IP address, two TCP listeners on one port and a `[wake_server]` that cannot start; it said `config OK` and bairelay stopped at start
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)

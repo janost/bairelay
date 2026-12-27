@@ -223,7 +223,7 @@ async fn handle_connect(
 			}
 			// The IP is the UDP source, not `c.cli`: a client could aim the camera at any host.
 			// The port stays: a client may listen on another one.
-			let cli_src_ip = src.ip().to_string();
+			let cli_src_ip = src.ip().to_canonical().to_string();
 			if c.cli.ip != cli_src_ip {
 				debug!(
 					%src, claimed_cli_ip = ?c.cli.ip, actual_src_ip = %cli_src_ip,
@@ -262,7 +262,7 @@ async fn handle_connect(
 				}
 			}
 
-			let cam_ip = entry.addr.ip().to_string();
+			let cam_ip = entry.addr.ip().to_canonical().to_string();
 			let cam_port = entry.addr.port();
 			let reply = UdpXml::R2cCr(R2cCr {
 				dev: Some(IpPort {

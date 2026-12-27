@@ -1,6 +1,7 @@
 # Bairelay sample configuration. Copy to config.toml and edit.
 # Every commented-out key shows its default.
 
+# Use "::" to listen on IPv6 as well.
 bind = "0.0.0.0"
 # bind_port = 8554
 

@@ -2819,10 +2819,10 @@ mod tests {
 		config.address = Some(address.into());
 		let block = crate::config::WebhookConfig {
 			enable: true,
-			webhook_addr: Some(bind.to_string()),
+			webhook_addr: Some(bind.parse().unwrap()),
 			..Default::default()
 		};
-		let target = WebhookTarget::from_config(&block, "0.0.0.0").unwrap();
+		let target = WebhookTarget::from_config(&block, IpAddr::from([0; 4])).unwrap();
 		Arc::new(
 			CameraHandle::new(config, CancellationToken::new(), None).with_webhook_target(target),
 		)

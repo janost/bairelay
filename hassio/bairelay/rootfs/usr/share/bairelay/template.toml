@@ -7,6 +7,7 @@
 # you own it — bairelay never rewrites it. Every commented-out key shows
 # its default value.
 
+# Use "::" to listen on IPv6 as well.
 bind = "0.0.0.0"
 # bind_port = 8554
 

@@ -368,7 +368,8 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 
 - Camera names: `[A-Za-z0-9_-]` only (MQTT topic safety).
 - Password: required (`None` rejected).
-- `bind_port = 0` rejected.
+- `bind_port = 0` rejected without a `certificate`.
+- `bind`, `push_listener_addr`, `webhook_addr`: an IP address, IPv6 with or without brackets. Two TCP listeners need different ports, unless each has an address of its own.
 - Update intervals (`battery_update`, `preview_update`, `floodlight_update`): ≥ 500 ms.
 - `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps`, `[cameras.mqtt] preview_update`: unset follows the effective power source (architecture.md, "Power source"). `stream_latency_ms` at most 5000.
 - `power`: `auto` (default), `battery` or `mains`.

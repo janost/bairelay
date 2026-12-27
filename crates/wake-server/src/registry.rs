@@ -137,7 +137,8 @@ impl CameraRegistry {
 		let map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
 		map.iter()
 			.filter(|(_, e)| {
-				e.addr.ip() == ip && now.saturating_duration_since(e.last_seen) <= stale_after
+				e.addr.ip().to_canonical() == ip
+					&& now.saturating_duration_since(e.last_seen) <= stale_after
 			})
 			.map(|(uid, _)| uid.clone())
 			.collect()

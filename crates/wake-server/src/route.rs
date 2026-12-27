@@ -10,6 +10,7 @@ pub fn advertise_ip(bind: IpAddr, peer: SocketAddr) -> IpAddr {
 	if !bind.is_unspecified() {
 		return bind;
 	}
+	let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
 	local_ip_towards(peer).unwrap_or_else(|e| {
 		let loopback: IpAddr = if peer.is_ipv4() {
 			Ipv4Addr::LOCALHOST.into()
