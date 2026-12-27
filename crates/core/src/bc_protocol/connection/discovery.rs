@@ -56,6 +56,20 @@ struct ConnectResult {
 	pl: Option<String>,
 }
 
+impl ConnectResult {
+	fn into_result(self, socket: Arc<UdpSocket>) -> DiscoveryResult {
+		DiscoveryResult {
+			socket,
+			addr: self.addr,
+			client_id: self.client_id,
+			camera_id: self.camera_id,
+			tid: self.tid,
+			nc: self.nc,
+			pl: self.pl,
+		}
+	}
+}
+
 #[derive(Debug, Clone)]
 struct UidLookupResults {
 	reg: SocketAddr,
@@ -212,10 +226,6 @@ impl Discoverer {
 			cancel,
 			sigv3,
 		})
-	}
-
-	async fn get_socket(&self) -> Arc<UdpSocket> {
-		self.socket.clone()
 	}
 
 	async fn subscribe(&self, tid: u32) -> Result<Receiver<Result<(UdpDiscovery, SocketAddr)>>> {
@@ -547,36 +557,34 @@ impl Discoverer {
 		})
 	}
 
-	async fn device_initiated_dev(
+	/// Waits for a camera that dials us. With `conn` "local" it does that from its own or its public
+	/// address, with "map" only from its public one.
+	async fn device_initiated(
 		&self,
 		register_result: &RegisterResult,
+		conn: &'static str,
 	) -> Result<ConnectResult> {
+		let dials_from = match conn {
+			"map" => [None, register_result.dmap],
+			_ => [register_result.dev, register_result.dmap],
+		};
 		let (addr, local_tid, local_did) = self
 			.handle_incoming(|bc, addr| {
 				trace!("bc: {:?}", bc);
-				match (bc, register_result) {
-					(
-						UdpDiscovery {
-							tid,
-							payload:
-								UdpXml::D2cT(D2cT {
-									sid,
-									cid,
-									did,
-									conn,
-									..
-								}),
-						},
-						RegisterResult {
-							dev,
-							dmap,
-							sid: register_sid,
-							..
-						},
-					) if cid == register_result.client_id
-						&& &sid == register_sid
-						&& [dev, dmap].contains(&&Some(addr))
-						&& &conn == "local" =>
+				match bc {
+					UdpDiscovery {
+						tid,
+						payload:
+							UdpXml::D2cT(D2cT {
+								sid,
+								cid,
+								did,
+								conn: dialed,
+							}),
+					} if cid == register_result.client_id
+						&& sid == register_result.sid
+						&& dials_from.contains(&Some(addr))
+						&& dialed == conn =>
 					{
 						Some((addr, tid, did))
 					}
@@ -589,7 +597,7 @@ impl Discoverer {
 			tid: local_tid,
 			payload: UdpXml::C2dA(C2dA {
 				sid: register_result.sid,
-				conn: "local".to_string(),
+				conn: conn.to_string(),
 				cid: register_result.client_id,
 				did: local_did,
 				mtu: MTU,
@@ -607,13 +615,13 @@ impl Discoverer {
 							sid,
 							cid,
 							did,
-							conn,
+							conn: confirmed,
 							..
 						}),
 				} if sid == register_result.sid
 					&& did == local_did
 					&& cid == register_result.client_id
-					&& &conn == "local" =>
+					&& confirmed == conn =>
 				{
 					Some(())
 				}
@@ -639,110 +647,7 @@ impl Discoverer {
 				cid: result.client_id,
 				did: result.camera_id,
 				rsp: 0,
-				conn: "local".to_string(),
-			}),
-		};
-
-		self.send_and_forget(msg, register_result.reg).await;
-
-		Ok(result)
-	}
-
-	async fn device_initiated_map(
-		&self,
-		register_result: &RegisterResult,
-	) -> Result<ConnectResult> {
-		let (addr, local_tid, local_did) = self
-			.handle_incoming(|bc, addr| {
-				trace!("bc: {:?}", bc);
-				match (bc, register_result) {
-					(
-						UdpDiscovery {
-							tid,
-							payload:
-								UdpXml::D2cT(D2cT {
-									sid,
-									cid,
-									did,
-									conn,
-									..
-								}),
-						},
-						RegisterResult {
-							dmap: register_dmap,
-							sid: register_sid,
-							..
-						},
-					) if cid == register_result.client_id
-						&& &sid == register_sid
-						&& register_dmap
-							.as_ref()
-							.map(|dmap| &addr == dmap)
-							.unwrap_or(false)
-						&& &conn == "map" =>
-					{
-						Some((addr, tid, did))
-					}
-					_ => None,
-				}
-			})
-			.await?;
-
-		let msg = UdpDiscovery {
-			tid: local_tid,
-			payload: UdpXml::C2dA(C2dA {
-				sid: register_result.sid,
-				conn: "map".to_string(),
-				cid: register_result.client_id,
-				did: local_did,
-				mtu: MTU,
-			}),
-		};
-
-		let _accepting = self.accepting.lock().await;
-		self.retry_send(msg, addr, |bc, _| {
-			trace!("msg: {:?}", bc);
-			match bc {
-				UdpDiscovery {
-					tid: _,
-					payload:
-						UdpXml::D2cCfm(D2cCfm {
-							sid,
-							cid,
-							did,
-							conn,
-							..
-						}),
-				} if sid == register_result.sid
-					&& did == local_did
-					&& cid == register_result.client_id
-					&& &conn == "map" =>
-				{
-					Some(())
-				}
-				_ => None,
-			}
-		})
-		.await?;
-
-		let result = ConnectResult {
-			tid: local_tid,
-			addr,
-			client_id: register_result.client_id,
-			sid: register_result.sid,
-			camera_id: local_did,
-			nc: None,
-			pl: None,
-		};
-
-		let msg = UdpDiscovery {
-			tid: 0,
-			payload: UdpXml::C2rCfm(C2rCfm {
-				sid: result.sid,
-				cid: result.client_id,
-				did: result.camera_id,
-				rsp: 0,
-				conn: "map".to_string(),
+				conn: conn.to_string(),
 			}),
 		};
 
@@ -918,15 +823,6 @@ impl Discovery {
 		})
 	}
 
-	/// `Err` says why each server did not help.
-	pub(crate) async fn get_registration(
-		&self,
-		uid: &str,
-	) -> std::result::Result<RegisterResult, String> {
-		self.register_via(uid, &P2P_RELAY_HOSTNAMES.map(|host| (host, 9999)))
-			.await
-	}
-
 	async fn register_via(
 		&self,
 		uid: &str,
@@ -964,8 +860,55 @@ impl Discovery {
 		.map_err(describe_failures)
 	}
 
+	async fn local_to(&self, uid: &str, dests: Vec<SocketAddr>) -> Result<DiscoveryResult> {
+		let discoverer_ref = &self.discoverer;
+		let client_id = self.client_id;
+		let mut futures = FuturesUnordered::new();
+		for addr in dests {
+			futures.push(async move {
+				discoverer_ref
+					.client_initiated_direct(uid, client_id, addr)
+					.await
+			})
+		}
+
+		let mut failure = Error::DiscoveryTimeout;
+		let connect_result = loop {
+			match futures.next().await {
+				Some(Ok(good_result)) => break good_result,
+				Some(Err(e)) => failure = e,
+				None => return Err(failure),
+			}
+		};
+		drop(futures);
+
+		Ok(connect_result.into_result(self.discoverer.socket.clone()))
+	}
+}
+
+#[async_trait::async_trait]
+pub(crate) trait CameraDiscoverer: Send + Sync {
+	async fn check_tcp(
+		&self,
+		addr: SocketAddr,
+		channel_id: u8,
+		connect_limit: Duration,
+	) -> Result<()>;
+	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String>;
+	async fn local(
+		&self,
+		uid: &str,
+		optional_addrs: Option<Vec<SocketAddr>>,
+	) -> Result<DiscoveryResult>;
+	async fn remote(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
+	async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
+	async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
+}
+
+#[async_trait::async_trait]
+impl CameraDiscoverer for Discovery {
 	// Send a dummy login: any Bc packet in reply means that TCP works.
-	pub(crate) async fn check_tcp(
+	async fn check_tcp(
 		&self,
 		addr: SocketAddr,
 		channel_id: u8,
@@ -1007,7 +950,13 @@ impl Discovery {
 		Ok(())
 	}
 
-	pub(crate) async fn local(
+	/// `Err` says why each server did not help.
+	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
+		self.register_via(uid, &P2P_RELAY_HOSTNAMES.map(|host| (host, 9999)))
+			.await
+	}
+
+	async fn local(
 		&self,
 		uid: &str,
 		mut optional_addrs: Option<Vec<SocketAddr>>,
@@ -1020,154 +969,41 @@ impl Discovery {
 		self.local_to(uid, dests).await
 	}
 
-	async fn local_to(&self, uid: &str, dests: Vec<SocketAddr>) -> Result<DiscoveryResult> {
-		let discoverer_ref = &self.discoverer;
-		let client_id = self.client_id;
-		let mut futures = FuturesUnordered::new();
-		for addr in dests {
-			futures.push(async move {
-				discoverer_ref
-					.client_initiated_direct(uid, client_id, addr)
-					.await
-			})
-		}
-
-		let mut failure = Error::DiscoveryTimeout;
-		let connect_result = loop {
-			match futures.next().await {
-				Some(Ok(good_result)) => break good_result,
-				Some(Err(e)) => failure = e,
-				None => return Err(failure),
-			}
-		};
-		drop(futures);
-
-		let socket = self.discoverer.get_socket().await;
-		Ok(DiscoveryResult {
-			socket,
-			nc: connect_result.nc,
-			pl: connect_result.pl,
-			addr: connect_result.addr,
-			camera_id: connect_result.camera_id,
-			client_id: connect_result.client_id,
-			tid: connect_result.tid,
-		})
-	}
-
 	// Once we are registered, race connecting to the camera and being connected to by it.
 	// For networks where broadcasts do not reach the camera, but unicast does.
-	pub(crate) async fn remote(
-		&self,
-		_uid: &str,
-		reg_result: &RegisterResult,
-	) -> Result<DiscoveryResult> {
+	async fn remote(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
 		trace!("Start remote");
 		// Only the paths that have an address, and the first success wins: one that fails at once must
 		// not end the other.
 		if reg_result.dev.is_none() && reg_result.dmap.is_none() {
 			return Err(Error::NoDev);
 		}
-		let mut attempts = vec![self.discoverer.device_initiated_dev(reg_result).boxed()];
+		let mut attempts = vec![
+			self.discoverer
+				.device_initiated(reg_result, "local")
+				.boxed(),
+		];
 		if reg_result.dev.is_some() {
 			attempts.push(self.discoverer.client_initiated_dev(reg_result).boxed());
 		}
 		let (connect_result, _) = futures::future::select_ok(attempts).await?;
 		trace!("connect_result: {:?}", connect_result);
-		let socket = self.discoverer.get_socket().await;
-		Ok(DiscoveryResult {
-			socket,
-			nc: connect_result.nc,
-			pl: connect_result.pl,
-			addr: connect_result.addr,
-			client_id: self.client_id,
-			camera_id: connect_result.camera_id,
-			tid: connect_result.tid,
-		})
+		Ok(connect_result.into_result(self.discoverer.socket.clone()))
 	}
 
 	// Like `remote`, but the camera connects to us from its public address: for a camera behind
 	// a NAT when we are reachable.
-	pub(crate) async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
-		let connect_result = self.discoverer.device_initiated_map(reg_result).await?;
+	async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
+		let connect_result = self.discoverer.device_initiated(reg_result, "map").await?;
 		trace!("connect_result: {:?}", connect_result);
-
-		let socket = self.discoverer.get_socket().await;
-		Ok(DiscoveryResult {
-			socket,
-			nc: connect_result.nc,
-			pl: connect_result.pl,
-			addr: connect_result.addr,
-			client_id: self.client_id,
-			camera_id: connect_result.camera_id,
-			tid: connect_result.tid,
-		})
+		Ok(connect_result.into_result(self.discoverer.socket.clone()))
 	}
 
 	// All traffic goes through Reolink's relay servers.
-	pub(crate) async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
+	async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
 		let connect_result = self.discoverer.client_initiated_relay(reg_result).await?;
 		trace!("connect_result: {:?}", connect_result);
-
-		let socket = self.discoverer.get_socket().await;
-		Ok(DiscoveryResult {
-			socket,
-			nc: connect_result.nc,
-			pl: connect_result.pl,
-			addr: connect_result.addr,
-			client_id: self.client_id,
-			camera_id: connect_result.camera_id,
-			tid: connect_result.tid,
-		})
-	}
-}
-
-#[async_trait::async_trait]
-pub(crate) trait CameraDiscoverer: Send + Sync {
-	async fn check_tcp(
-		&self,
-		addr: SocketAddr,
-		channel_id: u8,
-		connect_limit: Duration,
-	) -> Result<()>;
-	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String>;
-	async fn local(
-		&self,
-		uid: &str,
-		optional_addrs: Option<Vec<SocketAddr>>,
-	) -> Result<DiscoveryResult>;
-	async fn remote(&self, uid: &str, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
-	async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
-	async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
-}
-
-#[async_trait::async_trait]
-impl CameraDiscoverer for Discovery {
-	async fn check_tcp(
-		&self,
-		addr: SocketAddr,
-		channel_id: u8,
-		connect_limit: Duration,
-	) -> Result<()> {
-		Discovery::check_tcp(self, addr, channel_id, connect_limit).await
-	}
-	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
-		Discovery::get_registration(self, uid).await
-	}
-	async fn local(
-		&self,
-		uid: &str,
-		optional_addrs: Option<Vec<SocketAddr>>,
-	) -> Result<DiscoveryResult> {
-		Discovery::local(self, uid, optional_addrs).await
-	}
-	async fn remote(&self, uid: &str, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
-		Discovery::remote(self, uid, reg_result).await
-	}
-	async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
-		Discovery::map(self, reg_result).await
-	}
-	async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
-		Discovery::relay(self, reg_result).await
+		Ok(connect_result.into_result(self.discoverer.socket.clone()))
 	}
 }
 
@@ -1364,12 +1200,12 @@ pub(crate) mod test_support {
 				.push(("local", uid.to_string()));
 			self.on_local.discovery().await
 		}
-		async fn remote(&self, uid: &str, _r: &RegisterResult) -> Result<DiscoveryResult> {
+		async fn remote(&self, _r: &RegisterResult) -> Result<DiscoveryResult> {
 			self.log
 				.entries
 				.lock()
 				.unwrap()
-				.push(("remote", uid.to_string()));
+				.push(("remote", String::new()));
 			self.on_remote.discovery().await
 		}
 		async fn map(&self, _r: &RegisterResult) -> Result<DiscoveryResult> {
@@ -1394,10 +1230,11 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod internal_tests {
 	use super::*;
-	use crate::bcudp::codex::BcUdpCodex;
+	use crate::Credentials;
+	use crate::bc::codex::BcCodex;
 	use bytes::BytesMut;
 	use tokio::time::timeout as t_timeout;
-	use tokio_util::codec::{Decoder, Encoder};
+	use tokio_util::codec::{Decoder, Encoder, Framed};
 
 	// Real time: GitHub's macOS runner stalls loopback UDP for several seconds at a time.
 	const T: Duration = Duration::from_millis(10_000);
@@ -1997,13 +1834,8 @@ mod internal_tests {
 
 			let camera = tokio::spawn(drive_device_initiated(peer, d_addr, conn));
 
-			let found = async {
-				match conn {
-					"local" => d.device_initiated_dev(&reg).await,
-					_ => d.device_initiated_map(&reg).await,
-				}
-			};
-			let found = t_timeout(T, found).await.expect(conn).expect(conn);
+			let found = t_timeout(T, d.device_initiated(&reg, conn)).await;
+			let found = found.expect(conn).expect(conn);
 			assert_eq!((found.addr, found.camera_id), (peer_addr, 7), "{conn}");
 			assert_eq!((found.client_id, found.sid), (500, 1234), "{conn}");
 			assert_eq!((found.nc, found.pl), (None, None), "{conn}");
@@ -2031,15 +1863,16 @@ mod internal_tests {
 					rsp: 0,
 					cid: client_id,
 					did: 7777,
-					pl: None,
-					nc: None,
+					pl: Some("P2=v3".into()),
+					nc: Some(5),
 				}),
 			});
 			peer_send(&peer, reply, from).await;
+			tid
 		});
 
 		// Longer than MAXIMUM_WAIT, for the loopback stalls described at `T`.
-		let res = t_timeout(
+		let mut res = t_timeout(
 			Duration::from_secs(30),
 			discovery.local_to("UIDZ", vec![peer_addr]),
 		)
@@ -2048,7 +1881,8 @@ mod internal_tests {
 		.unwrap();
 		assert_eq!(res.addr, peer_addr);
 		assert_eq!(res.camera_id, 7777);
-		camera.await.unwrap();
+		assert_eq!(res.tid, camera.await.unwrap());
+		assert_eq!(res.take_sigv3_handshake(), Some((5, "P2=v3".into())));
 	}
 
 	#[tokio::test]
@@ -2063,8 +1897,64 @@ mod internal_tests {
 			client_id: 1,
 			sid: 0,
 		};
-		let r = discovery.remote("X", &reg).await;
+		let r = discovery.remote(&reg).await;
 		assert!(matches!(r, Err(Error::NoDev)), "got {r:?}");
+	}
+
+	#[tokio::test]
+	async fn a_dial_that_is_not_for_us_gets_no_answer() {
+		for (case, waits_for, dials, own, known, sid, cid) in [
+			("unknown address", "local", "local", false, false, 1234, 500),
+			(
+				"map from its own address",
+				"map",
+				"map",
+				true,
+				false,
+				1234,
+				500,
+			),
+			("another way", "map", "local", false, true, 1234, 500),
+			("another session", "local", "local", false, true, 1, 500),
+			("another client", "local", "local", false, true, 1234, 1),
+		] {
+			let (peer, peer_addr) = scripted_peer().await;
+			let d = Discoverer::new(false).await.unwrap();
+			let elsewhere = SocketAddr::from(([203, 0, 113, 45], 57933));
+			let reg = RegisterResult {
+				reg: peer_addr,
+				dev: own.then_some(peer_addr),
+				dmap: Some(if known { peer_addr } else { elsewhere }),
+				relay: None,
+				client_id: 500,
+				sid: 1234,
+			};
+			let dial = UdpDiscovery {
+				tid: 1,
+				payload: UdpXml::D2cT(D2cT {
+					sid,
+					conn: dials.into(),
+					cid,
+					did: 7,
+				}),
+			};
+			let answer = async {
+				loop {
+					peer_send(&peer, BcUdp::Discovery(dial.clone()), loopback_of(&d)).await;
+					let answer = t_timeout(Duration::from_millis(50), peer_recv(&peer));
+					if let Ok((answer, _)) = answer.await {
+						break answer;
+					}
+				}
+			};
+			let accepted = async {
+				tokio::select! {
+					found = d.device_initiated(&reg, waits_for) => panic!("{case}: {found:?}"),
+					answer = answer => panic!("{case}: {answer:?}"),
+				}
+			};
+			let _ = t_timeout(Duration::from_millis(250), accepted).await;
+		}
 	}
 
 	/// The camera dials from its own address or from its public one.
@@ -2089,7 +1979,7 @@ mod internal_tests {
 				sid: 1234,
 			};
 			let camera = tokio::spawn(drive_device_initiated(peer, d_addr, "local"));
-			let res = t_timeout(T, discovery.remote("X", &reg)).await;
+			let res = t_timeout(T, discovery.remote(&reg)).await;
 			assert_eq!(res.expect(known).expect(known).camera_id, 7);
 			camera.await.unwrap();
 		}
@@ -2114,7 +2004,7 @@ mod internal_tests {
 			tokio::select! {
 				biased;
 				found = discovery.relay(&reg) => found,
-				found = discovery.remote("X", &reg) => found,
+				found = discovery.remote(&reg) => found,
 			}
 		});
 		assert_eq!(found.await.expect("in time").unwrap().addr, peer_addr);
@@ -2163,21 +2053,36 @@ mod internal_tests {
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
+	/// A refused login is a sign of a camera too.
 	#[tokio::test]
-	async fn discovery_trait_check_tcp_errors_on_bad_addr() {
-		let d = Discovery::new(false).await.unwrap();
-		let r = t_timeout(
-			Duration::from_secs(6),
-			<Discovery as CameraDiscoverer>::check_tcp(
-				&d,
-				"127.0.0.2:1".parse().unwrap(),
-				0,
-				TCP_WAIT,
-			),
-		)
-		.await
-		.unwrap();
-		assert!(r.is_err(), "expected error, got {r:?}");
+	async fn check_tcp_wants_an_answer_to_its_login() {
+		let discovery = Discovery::new(false).await.unwrap();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		for answers in [true, false] {
+			let camera = async {
+				let (stream, _) = listener.accept().await.unwrap();
+				if answers {
+					let codec = BcCodex::new(Credentials::new("admin", None::<String>));
+					let mut camera = Framed::new(stream, codec);
+					let mut meta = camera.next().await.unwrap().unwrap().meta;
+					assert_eq!(meta.msg_id, MSG_ID_LOGIN);
+					(meta.response_code, meta.class) = (400, 0x6414);
+					camera.send(Bc::new(meta, None, None)).await.unwrap();
+				}
+			};
+			let check = t_timeout(T, discovery.check_tcp(addr, 0, TCP_WAIT));
+			let (found, ()) = tokio::join!(check, camera);
+			let found = found.unwrap();
+			assert_eq!(found.is_ok(), answers, "{found:?}");
+		}
+
+		// Bound, but nobody listens.
+		let closed = tokio::net::TcpSocket::new_v4().unwrap();
+		closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+		let addr = closed.local_addr().unwrap();
+		let found = t_timeout(T, discovery.check_tcp(addr, 0, TCP_WAIT)).await;
+		assert!(matches!(found, Ok(Err(Error::Io(_)))), "{found:?}");
 	}
 
 	/// The reader drops what a full subscriber cannot take, so a flood of one tid delays no other.

@@ -315,7 +315,7 @@ async fn through_servers(
 		.map_err(|why| vec![format!("Reolink's servers: {why}")])?;
 	let mut ways = vec![];
 	if flags.remote {
-		let method = disc.remote(uid, &registered);
+		let method = disc.remote(&registered);
 		ways.push(attempt(uid, SessionPath::Remote, method).boxed());
 	}
 	if flags.map {

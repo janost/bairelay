@@ -288,7 +288,7 @@ When the session ends, the camera sends `D2R_DISC` with diagnostic counters; the
 - The camera opens it, on the LAN (`local`) or through its NAT (`map`): camera -> client `D2C_T`, client -> camera `C2D_A`, camera -> client `D2C_CFM`, client -> register `C2R_CFM`.
 - The client opens it, on the LAN (`local`) or over the relay (`relay`): client -> camera or relay `C2D_T`, the answer is `D2C_CFM`, client -> register `C2R_CFM`.
 
-The register does not answer `C2R_CFM`. In `crates/core/src/bc_protocol/connection/discovery.rs` these are `device_initiated_dev` and `device_initiated_map`, `client_initiated_dev` and `client_initiated_relay`.
+The register does not answer `C2R_CFM`. In `crates/core/src/bc_protocol/connection/discovery.rs` these are `device_initiated`, `client_initiated_dev` and `client_initiated_relay`.
 
 ## I.6 Field-level subtleties
 
