@@ -405,30 +405,17 @@ discovery = "cloud"
 	}
 
 	#[test]
-	fn emit_success_to_routes_snapshot_payload_to_stdout_and_stderr() {
-		let mut out = Vec::new();
-		let mut err = Vec::new();
-		emit_success_to(
-			Mode::Human,
-			&Outcome::Snapshot {
-				bytes: 4,
-				path: Some("/tmp/x.jpg".into()),
-				format: "jpeg".into(),
-			},
-			&mut out,
-			&mut err,
-		);
-		assert!(!out.is_empty() || !err.is_empty());
-		let (expected_out, expected_err) = format_success(
-			Mode::Human,
-			&Outcome::Snapshot {
-				bytes: 4,
-				path: Some("/tmp/x.jpg".into()),
-				format: "jpeg".into(),
-			},
-		);
-		assert_eq!(out, expected_out.as_bytes());
-		assert_eq!(err, expected_err.as_bytes());
+	fn emit_success_to_keeps_the_two_streams_apart() {
+		for (outcome, stdout, stderr) in [
+			(Outcome::Reboot, "", "ok (reboot sent)\n"),
+			(Outcome::Siren, "", "ok (siren triggered)\n"),
+			(Outcome::Floodlight { state: true }, "Floodlight: on\n", ""),
+		] {
+			let (mut out, mut err) = (Vec::new(), Vec::new());
+			emit_success_to(Mode::Human, &outcome, &mut out, &mut err);
+			assert_eq!(out, stdout.as_bytes(), "{outcome:?}");
+			assert_eq!(err, stderr.as_bytes(), "{outcome:?}");
+		}
 	}
 
 	#[test]

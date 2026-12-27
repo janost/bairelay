@@ -268,65 +268,41 @@ mod tests {
 
 	#[test]
 	fn max_encryption_maps_every_variant() {
-		assert!(matches!(max_encryption(&sample_cfg()), MaxEncryption::Aes));
-
-		let none_cfg: CameraConfig = toml::from_str(
-			r#"
-			name = "c"
-			username = "u"
-			address = "1.2.3.4:9000"
-			channel_id = 0
-			stream = "all"
-			discovery = "local"
-			max_encryption = "none"
-			"#,
-		)
-		.unwrap();
-		assert!(matches!(max_encryption(&none_cfg), MaxEncryption::None));
-
-		let bc_cfg: CameraConfig = toml::from_str(
-			r#"
-			name = "c"
-			username = "u"
-			address = "1.2.3.4:9000"
-			channel_id = 0
-			stream = "all"
-			discovery = "local"
-			max_encryption = "bcencrypt"
-			"#,
-		)
-		.unwrap();
-		assert!(matches!(max_encryption(&bc_cfg), MaxEncryption::BcEncrypt));
+		for (setting, want) in [
+			(config::MaxEncryption::None, MaxEncryption::None),
+			(config::MaxEncryption::Aes, MaxEncryption::Aes),
+			(config::MaxEncryption::BcEncrypt, MaxEncryption::BcEncrypt),
+		] {
+			let cfg = CameraConfig {
+				max_encryption: setting,
+				..sample_cfg()
+			};
+			let got = max_encryption(&cfg);
+			assert_eq!(
+				std::mem::discriminant(&got),
+				std::mem::discriminant(&want),
+				"{setting:?}"
+			);
+		}
 	}
 
 	#[test]
 	fn build_bc_opts_maps_each_discovery_variant() {
-		let tests = [
-			("local", DiscoveryMethods::Local),
-			("remote", DiscoveryMethods::Remote),
-			("map", DiscoveryMethods::Map),
-			("relay", DiscoveryMethods::Relay),
-			("cellular", DiscoveryMethods::Cellular),
-			("cloud", DiscoveryMethods::Cloud),
-		];
-		for (name, expected) in tests {
-			let cfg: CameraConfig = toml::from_str(&format!(
-				r#"
-				name = "c"
-				username = "u"
-				address = "1.2.3.4:9000"
-				channel_id = 0
-				stream = "all"
-				discovery = "{name}"
-				max_encryption = "none"
-				"#
-			))
-			.unwrap();
-			let opts = build_bc_opts(&cfg, Power::Unknown);
-			assert!(
-				std::mem::discriminant(&opts.discovery) == std::mem::discriminant(&expected),
-				"discovery {name} should map to {expected:?}"
-			);
+		use config::DiscoveryMethod;
+		for (setting, want) in [
+			(DiscoveryMethod::Local, DiscoveryMethods::Local),
+			(DiscoveryMethod::Remote, DiscoveryMethods::Remote),
+			(DiscoveryMethod::Map, DiscoveryMethods::Map),
+			(DiscoveryMethod::Relay, DiscoveryMethods::Relay),
+			(DiscoveryMethod::Cellular, DiscoveryMethods::Cellular),
+			(DiscoveryMethod::Cloud, DiscoveryMethods::Cloud),
+		] {
+			let cfg = CameraConfig {
+				discovery: setting,
+				..sample_cfg()
+			};
+			let got = build_bc_opts(&cfg, Power::Unknown).discovery;
+			assert_eq!(got, want, "{setting:?}");
 		}
 	}
 

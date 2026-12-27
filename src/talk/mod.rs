@@ -338,6 +338,7 @@ pub async fn play(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::oneshot::classify;
 	use bairelay_neolink_core::bc::xml::{AudioConfigList, AudioStreamModeList, DuplexList};
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
@@ -592,7 +593,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn play_surfaces_talk_error() {
+	async fn play_keeps_the_exit_code_of_a_talk_error() {
 		let fake = FakeCameraBuilder::new()
 			.with_talk_ability(|| Ok(TalkAbility::default()))
 			.with_talk_result(|| Err(BcError::Other("rejected")))
@@ -603,6 +604,6 @@ mod tests {
 			samples: vec![0; 10],
 		};
 		let err = play(&*fake, &cfg, &clip, 1.0).await.unwrap_err();
-		assert!(format!("{err:#}").contains("talk failed"));
+		assert_eq!(classify::classify(&err), classify::EXIT_PROTOCOL, "{err:#}");
 	}
 }

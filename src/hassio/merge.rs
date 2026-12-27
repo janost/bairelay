@@ -405,16 +405,24 @@ mod tests {
 
 	#[test]
 	fn empty_overlay_preserves_base() {
-		let base = Config {
-			bind_addr: "127.0.0.1".into(),
-			bind_port: 9000,
-			stream_prune_grace_secs: 45,
-			..Config::default()
-		};
-		let overlay = parse_overlay("cameras = []").expect("empty parses");
-		let merged = merge_top_level(base, overlay);
-		assert_eq!(merged.bind_addr, "127.0.0.1");
-		assert_eq!(merged.bind_port, 9000);
-		assert_eq!(merged.stream_prune_grace_secs, 45);
+		let base = crate::config::parse_config(
+			r#"
+			bind = "127.0.0.1"
+			bind_port = 9000
+			stream_prune_grace_secs = 45
+			[mqtt]
+			broker_addr = "core-mosquitto"
+			topic_prefix = "neolink"
+			discovery.topic = "homeassistant"
+			[[cameras]]
+			name = "Hallway"
+			username = "operator"
+			password = "pw"
+			uid = "UID1"
+			idle_disconnect = true
+		"#,
+		)
+		.unwrap();
+		assert_eq!(merge(base.clone(), parse_overlay("").unwrap()), base);
 	}
 }

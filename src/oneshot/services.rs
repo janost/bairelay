@@ -296,17 +296,21 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_all_lists_all_six_services() {
-		let fake = all_enabled_fake();
-		let outcome = run_all(&*fake).await.unwrap();
-		let Outcome::ServiceList { services } = outcome else {
-			panic!("wrong variant");
+		let entry = |name: &str, port, on| ServiceEntry {
+			name: name.into(),
+			port,
+			enabled: Some(on),
 		};
-		assert_eq!(services.len(), 6);
-		let names: Vec<_> = services.iter().map(|s| s.name.as_str()).collect();
-		assert_eq!(
-			names,
-			vec!["baichuan", "http", "https", "rtmp", "rtsp", "onvif"]
-		);
+		let services = vec![
+			entry("baichuan", 9000, true),
+			entry("http", 80, true),
+			entry("https", 443, false),
+			entry("rtmp", 1935, true),
+			entry("rtsp", 554, true),
+			entry("onvif", 8000, true),
+		];
+		let outcome = run_all(&*all_enabled_fake()).await.unwrap();
+		assert_eq!(outcome, Outcome::ServiceList { services });
 	}
 
 	#[tokio::test]

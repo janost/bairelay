@@ -196,25 +196,23 @@ pub(crate) fn write_payload_to<W: Write>(
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-	use bairelay_neolink_core::bcmedia::model::BcMediaIframe;
+	use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, BcMediaPframe};
 
 	struct MockVideoStream {
 		steps: std::collections::VecDeque<MockStep>,
-		shutdown_called: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	}
 
 	enum MockStep {
 		Frame(BcMedia),
 		InnerErr(Error),
 		OuterErr(Error),
-		Hang,
+		Wait(Duration),
 	}
 
 	impl MockVideoStream {
 		fn new(steps: Vec<MockStep>) -> Self {
 			Self {
 				steps: steps.into(),
-				shutdown_called: Default::default(),
 			}
 		}
 	}
@@ -224,19 +222,17 @@ mod tests {
 		async fn get_data(
 			&mut self,
 		) -> std::result::Result<std::result::Result<BcMedia, Error>, Error> {
-			match self.steps.pop_front() {
-				Some(MockStep::Frame(f)) => Ok(Ok(f)),
-				Some(MockStep::InnerErr(e)) => Ok(Err(e)),
-				Some(MockStep::OuterErr(e)) => Err(e),
-				Some(MockStep::Hang) | None => {
-					std::future::pending::<()>().await;
-					unreachable!()
+			loop {
+				match self.steps.pop_front() {
+					Some(MockStep::Frame(f)) => return Ok(Ok(f)),
+					Some(MockStep::InnerErr(e)) => return Ok(Err(e)),
+					Some(MockStep::OuterErr(e)) => return Err(e),
+					Some(MockStep::Wait(time)) => tokio::time::sleep(time).await,
+					None => std::future::pending().await,
 				}
 			}
 		}
 		async fn shutdown(&mut self) -> std::result::Result<(), Error> {
-			self.shutdown_called
-				.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			Ok(())
 		}
 	}
@@ -324,13 +320,27 @@ mod tests {
 		assert!(format!("{:#}", err).contains("stream receive error"));
 	}
 
-	#[tokio::test]
-	async fn drain_times_out_when_stream_hangs() {
-		let mut stream = MockVideoStream::new(vec![MockStep::Hang]);
-		let err = drain_first_iframe(&mut stream, Duration::from_millis(50))
+	#[tokio::test(start_paused = true)]
+	async fn drain_ends_at_the_deadline_although_frames_arrive() {
+		let pframe = || BcMediaPframe {
+			video_type: VideoType::H264,
+			microseconds: 0,
+			data: vec![],
+		};
+		let steps = (0..9).flat_map(|_| {
+			let wait = MockStep::Wait(Duration::from_secs(3));
+			[wait, MockStep::Frame(BcMedia::Pframe(pframe()))]
+		});
+		let mut stream = MockVideoStream::new(steps.collect());
+		let start = tokio::time::Instant::now();
+		let err = drain_first_iframe(&mut stream, FIRST_IFRAME_TIMEOUT)
 			.await
-			.expect_err("should time out");
-		assert!(format!("{:#}", err).contains("no I-frame received"));
+			.unwrap_err();
+		assert!(
+			format!("{err:#}").contains("no I-frame received within 10s"),
+			"{err:#}"
+		);
+		assert_eq!(start.elapsed(), FIRST_IFRAME_TIMEOUT);
 	}
 
 	#[tokio::test]
@@ -356,7 +366,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn drain_skips_multiple_non_iframes_then_succeeds() {
-		use bairelay_neolink_core::bcmedia::model::{BcMediaAac, BcMediaPframe};
+		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 		let mut stream = MockVideoStream::new(vec![
 			MockStep::Frame(BcMedia::Aac(BcMediaAac {
 				data: vec![0x01, 0x02],

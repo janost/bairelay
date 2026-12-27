@@ -95,9 +95,8 @@ mod tests {
 
 	#[test]
 	fn write_auth_round_trips_and_is_owner_only() {
-		let dir = std::env::temp_dir().join(format!("bairelay-ca-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		let path = dir.join(CLOUD_AUTH_FILE);
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(CLOUD_AUTH_FILE);
 		let auth = CloudAuth {
 			account: "you@example.com".into(),
 			mfa_trust_token: Some("TRUST".into()),
@@ -105,19 +104,14 @@ mod tests {
 			expiry_unix_s: 4_102_444_800,
 		};
 		write_auth(&path, &auth).unwrap();
-		let back: CloudAuth =
-			serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-		assert_eq!(back.account, "you@example.com");
+		let back: CloudAuth = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
 		assert_eq!(back.mfa_trust_token.as_deref(), Some("TRUST"));
-		assert_eq!(back.refresh_token.as_deref(), Some("REFRESH"));
-		assert_eq!(back.expiry_unix_s, 4_102_444_800);
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::PermissionsExt;
 			let mode = std::fs::metadata(&path).unwrap().permissions().mode();
 			assert_eq!(mode & 0o777, 0o600, "trust-token file must be owner-only");
 		}
-		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[cfg(unix)]

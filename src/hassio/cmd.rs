@@ -104,46 +104,42 @@ fn strip_defaults(value: &mut toml::Value, default: &toml::Value) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::config::PauseConfig;
 
 	#[test]
-	fn minimize_strips_top_level_defaults() {
-		let mut cfg = Config::default();
-		cfg.cameras.push(CameraConfig {
+	fn minimize_drops_defaults_and_loses_nothing() {
+		let camera = CameraConfig {
 			name: "cam1".into(),
 			username: "admin".into(),
 			password: Some("pw".into()),
 			uid: Some("UID1".into()),
 			..CameraConfig::default()
-		});
-		let out = minimize_render(&cfg).unwrap();
-		assert!(!out.contains("bind ="), "stripped: bind\n{out}");
-		assert!(!out.contains("bind_port"), "stripped: bind_port\n{out}");
-		assert!(!out.contains("users"), "stripped: users\n{out}");
-		assert!(!out.contains("tls_client_auth"));
-		assert!(!out.contains("stream_prune_grace_secs"));
-		assert!(out.contains(r#"name = "cam1""#));
-		assert!(out.contains(r#"uid = "UID1""#));
-		assert!(out.contains(r#"username = "admin""#));
-		assert!(out.contains(r#"password = "pw""#));
-		assert!(!out.contains("channel_id"));
-		assert!(!out.contains("discovery"));
-		assert!(!out.contains("max_encryption"));
-		assert!(!out.contains("[cameras.mqtt]"));
-		assert!(!out.contains("[cameras.pause]"));
-		assert!(!out.contains("permitted_users"));
-	}
-
-	#[test]
-	fn minimize_keeps_non_default_overrides() {
-		let mut cfg = Config::default();
-		cfg.cameras.push(CameraConfig {
-			name: "cam1".into(),
-			username: "admin".into(),
-			password: Some("pw".into()),
+		};
+		let overrides = CameraConfig {
 			idle_disconnect: Some(true),
-			..CameraConfig::default()
-		});
-		let out = minimize_render(&cfg).unwrap();
-		assert!(out.contains("idle_disconnect = true"));
+			pause: PauseConfig {
+				gap_threshold_secs: 5.0,
+				..Default::default()
+			},
+			..camera.clone()
+		};
+		for (camera, text) in [
+			(
+				camera,
+				"[[cameras]]\nname = \"cam1\"\npassword = \"pw\"\nuid = \"UID1\"\nusername = \"admin\"\n",
+			),
+			(
+				overrides,
+				"[[cameras]]\nidle_disconnect = true\nname = \"cam1\"\npassword = \"pw\"\nuid = \"UID1\"\nusername = \"admin\"\n\n[cameras.pause]\ngap_threshold_secs = 5.0\n",
+			),
+		] {
+			let cfg = Config {
+				cameras: vec![camera],
+				..Config::default()
+			};
+			let rendered = minimize_render(&cfg).unwrap();
+			assert_eq!(rendered, text);
+			assert_eq!(crate::config::parse_config(&rendered).unwrap(), cfg);
+		}
 	}
 }
