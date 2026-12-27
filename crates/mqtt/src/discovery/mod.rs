@@ -48,11 +48,11 @@ impl Feature {
 	];
 }
 
-/// The binary's `CameraCapabilities`; this crate cannot depend on the binary.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CameraCapabilitiesView {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CameraCapabilities {
 	pub ptz: Presence,
 	pub status_led: Presence,
+	/// IR night-vision LEDs.
 	pub ir_leds: Presence,
 	pub ai: Presence,
 	pub doorbell: Presence,
@@ -63,7 +63,7 @@ pub struct CameraCapabilitiesView {
 	pub idle_disconnect: bool,
 }
 
-impl CameraCapabilitiesView {
+impl CameraCapabilities {
 	/// An unknown `ai` still shows the common objects; face and package follow the doorbell.
 	pub fn ai_object(&self, object: AiObject) -> Presence {
 		match self.ai {
@@ -160,7 +160,7 @@ struct DiscoveryContext<'a> {
 	ha_topic: &'a str,
 	camera_name: &'a str,
 	sw_version: &'a str,
-	capabilities: &'a CameraCapabilitiesView,
+	capabilities: &'a CameraCapabilities,
 	/// `(id, name)`, `None` until the camera has told them.
 	presets: Option<&'a [(u8, String)]>,
 }
@@ -439,7 +439,7 @@ mod tests {
 			}
 		}
 
-		fn ctx<'a>(&'a self, caps: &'a CameraCapabilitiesView) -> DiscoveryContext<'a> {
+		fn ctx<'a>(&'a self, caps: &'a CameraCapabilities) -> DiscoveryContext<'a> {
 			DiscoveryContext {
 				topic_prefix: &self.prefix,
 				ha_topic: &self.ha,
@@ -467,7 +467,7 @@ mod tests {
 	#[test]
 	fn floodlight_light_payload_topic_and_unique_id() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let ctx = f.ctx(&caps);
 		let (topic, v) = first(&ctx, Feature::Floodlight);
 		assert_eq!(
@@ -508,7 +508,7 @@ mod tests {
 		assert_eq!(v["availability_mode"], "all");
 
 		// A camera that disconnects to sleep follows the bridge only.
-		let caps = CameraCapabilitiesView {
+		let caps = CameraCapabilities {
 			idle_disconnect: true,
 			..Default::default()
 		};
@@ -526,7 +526,7 @@ mod tests {
 	#[test]
 	fn neolink_prefix_produces_legacy_paths() {
 		let f = Fixture::new("neolink");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let ctx = f.ctx(&caps);
 		let (topic, v) = first(&ctx, Feature::Camera);
 		assert_eq!(
@@ -542,7 +542,7 @@ mod tests {
 	#[test]
 	fn battery_sensor_has_ha_long_term_stats_fields() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let ctx = f.ctx(&caps);
 		let (_, v) = first(&ctx, Feature::Battery);
 		assert_eq!(v["state_class"], "measurement");
@@ -554,7 +554,7 @@ mod tests {
 	#[test]
 	fn preset_select_follows_the_state_and_shows_an_empty_one_as_unknown() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let (_, v) = first(&f.ctx(&caps), Feature::PtPreset);
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/ptz/preset");
 		assert_eq!(v["value_template"], "{{ value if value else 'None' }}");
@@ -564,7 +564,7 @@ mod tests {
 	#[test]
 	fn motion_uses_md_not_motion_in_unique_id() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let ctx = f.ctx(&caps);
 		let (topic, v) = first(&ctx, Feature::Motion);
 		assert_eq!(
@@ -590,7 +590,7 @@ mod tests {
 			),
 			(Presence::Unknown, None, None),
 		] {
-			let caps = CameraCapabilitiesView {
+			let caps = CameraCapabilities {
 				status_led: presence,
 				ir_leds: presence,
 				..Default::default()
@@ -608,7 +608,7 @@ mod tests {
 	#[test]
 	fn ai_sensor_payload_shape() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let sensors = parsed(&f.ctx(&caps), Feature::Ai);
 		let (topic, v) = &sensors[0];
 		assert_eq!(
@@ -633,7 +633,7 @@ mod tests {
 	#[test]
 	fn doorbell_event_payload() {
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
+		let caps = CameraCapabilities::default();
 		let (topic, v) = first(&f.ctx(&caps), Feature::Doorbell);
 		assert_eq!(
 			topic,

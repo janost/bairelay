@@ -1,19 +1,6 @@
-pub use bairelay_mqtt::discovery::Presence;
+pub use bairelay_mqtt::discovery::{CameraCapabilities, Presence};
 
 use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct CameraCapabilities {
-	pub ptz: Presence,
-	/// `ledCtrl` bit 0 of the channel's `<Support>` item.
-	pub status_led: Presence,
-	/// IR night-vision LEDs: the `ledState` login ability.
-	pub ir_leds: Presence,
-	/// `aitype` of the channel's `<Support>` item.
-	pub ai: Presence,
-	/// `doorbellVersion` of the channel's `<Support>` item, or a login device type naming a bell.
-	pub doorbell: Presence,
-}
 
 /// From nodelink-js; live captures agree: Argus `0x4047`, IR camera without a status LED `0x40`.
 /// `<LedState>` can't tell: cameras return a placeholder for hardware they lack.
@@ -33,6 +20,7 @@ pub async fn led_presence(
 	(status_led, ir_leds)
 }
 
+/// Without the two fields that follow the power source.
 pub async fn camera_capabilities(
 	driver: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
 	support: &Support,
@@ -46,6 +34,7 @@ pub async fn camera_capabilities(
 		ir_leds,
 		ai: support_ai(support, channel),
 		doorbell: doorbell_presence(support, channel, device_type),
+		..Default::default()
 	}
 }
 
@@ -78,21 +67,6 @@ pub fn doorbell_presence(support: &Support, channel: u8, device_type: Option<&st
 		Presence::Absent
 	} else {
 		Presence::Unknown
-	}
-}
-
-impl From<CameraCapabilities> for bairelay_mqtt::discovery::CameraCapabilitiesView {
-	fn from(caps: CameraCapabilities) -> Self {
-		Self {
-			ptz: caps.ptz,
-			status_led: caps.status_led,
-			ir_leds: caps.ir_leds,
-			ai: caps.ai,
-			doorbell: caps.doorbell,
-			// Filled from the power source by `CameraHandle`.
-			battery: Presence::Unknown,
-			idle_disconnect: false,
-		}
 	}
 }
 
@@ -261,20 +235,5 @@ mod tests {
 		let caps = camera_capabilities(&*fake, &Support::default(), 0, None).await;
 		assert_eq!(caps.ptz, Unknown);
 		assert_eq!((caps.ai, caps.doorbell), (Unknown, Unknown));
-	}
-
-	#[test]
-	fn capabilities_view_keeps_each_field() {
-		use Presence::*;
-		let view = bairelay_mqtt::discovery::CameraCapabilitiesView::from(CameraCapabilities {
-			ptz: Present,
-			status_led: Present,
-			ir_leds: Absent,
-			ai: Absent,
-			doorbell: Present,
-		});
-		assert_eq!(view.ptz, Present);
-		assert_eq!((view.status_led, view.ir_leds), (Present, Absent));
-		assert_eq!((view.ai, view.doorbell), (Absent, Present));
 	}
 }

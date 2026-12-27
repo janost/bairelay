@@ -16,7 +16,7 @@ use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 use crate::audio_presence::AudioPresence;
 use crate::bcmedia_dump::BcMediaDumpConfig;
 use crate::camera_tasks;
-use crate::capabilities::CameraCapabilities;
+use crate::capabilities::{CameraCapabilities, Presence};
 use crate::config::{CameraConfig, Power};
 use crate::grace_period::GracePeriod;
 use crate::preview_state::PreviewState;
@@ -256,8 +256,28 @@ impl CameraHandle {
 		Arc::clone(&self.audio_presence)
 	}
 
+	/// `None` until the camera has answered `<Support>`.
 	pub fn capabilities(&self) -> Option<CameraCapabilities> {
-		*self.capabilities.read_recover()
+		let probed = *self.capabilities.read_recover();
+		probed.map(|probed| self.with_power(probed))
+	}
+
+	pub fn capabilities_or_unknown(&self) -> CameraCapabilities {
+		let probed = *self.capabilities.read_recover();
+		self.with_power(probed.unwrap_or_default())
+	}
+
+	/// On each read: the power source can become known after the probe.
+	fn with_power(&self, probed: CameraCapabilities) -> CameraCapabilities {
+		CameraCapabilities {
+			battery: match self.power() {
+				Power::Battery => Presence::Present,
+				Power::Mains => Presence::Absent,
+				Power::Unknown => Presence::Unknown,
+			},
+			idle_disconnect: self.idle_disconnect(),
+			..probed
+		}
 	}
 
 	pub fn preset_cache(&self) -> Option<Vec<(u8, String)>> {
@@ -332,12 +352,7 @@ impl CameraHandle {
 		let flags = bairelay_mqtt::CameraEnableFlags::from(&self.config.mqtt);
 		let presets = self.preset_cache();
 		publisher
-			.publish(
-				&self.config.name,
-				self.discovery_view(caps),
-				&flags,
-				presets.as_deref(),
-			)
+			.publish(&self.config.name, caps, &flags, presets.as_deref())
 			.await
 	}
 
@@ -431,20 +446,6 @@ impl CameraHandle {
 		}
 	}
 
-	fn discovery_view(
-		&self,
-		caps: CameraCapabilities,
-	) -> bairelay_mqtt::discovery::CameraCapabilitiesView {
-		let mut view: bairelay_mqtt::discovery::CameraCapabilitiesView = caps.into();
-		view.battery = match self.power() {
-			Power::Battery => crate::capabilities::Presence::Present,
-			Power::Mains => crate::capabilities::Presence::Absent,
-			Power::Unknown => crate::capabilities::Presence::Unknown,
-		};
-		view.idle_disconnect = self.idle_disconnect();
-		view
-	}
-
 	/// For a broker that has lost its retained messages.
 	pub async fn republish_cached_status(&self) -> Result<(), bairelay_mqtt::MqttError> {
 		let Some(ref mqtt) = self.mqtt_client else {
@@ -483,7 +484,7 @@ impl CameraHandle {
 			publisher.publish_ptz_preset(&name).await?;
 		}
 		let _ai_serial = self.status_cache.lock_ai_publish().await;
-		let caps = self.capabilities().unwrap_or_default().into();
+		let caps = self.capabilities_or_unknown();
 		if let Some(objects) = self.status_cache.ai_objects() {
 			let replay = camera_tasks::ai_object_publishes(caps, None, objects, Default::default());
 			for (object, detected) in replay {
@@ -1027,7 +1028,7 @@ impl CameraHandle {
 		}
 
 		if let Some(ref mqtt) = self.mqtt_client {
-			let caps = self.capabilities().unwrap_or_default();
+			let caps = self.capabilities_or_unknown();
 			if self.config.mqtt.enable_motion {
 				let motion = camera_tasks::motion_listener(
 					self.config.name.clone(),
@@ -1139,7 +1140,7 @@ impl CameraHandle {
 		let Some(ref mqtt) = self.mqtt_client else {
 			return;
 		};
-		let caps = self.capabilities().unwrap_or_default();
+		let caps = self.capabilities_or_unknown();
 		// Confirmed hardware only: otherwise the reply can hold placeholder values.
 		if caps.status_led.is_present() || caps.ir_leds.is_present() {
 			camera_tasks::publish_led_state(
@@ -1215,7 +1216,7 @@ impl CameraHandle {
 		{
 			let publisher =
 				bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
-			let caps = self.capabilities().unwrap_or_default().into();
+			let caps = self.capabilities_or_unknown();
 			camera_tasks::clear_alarm_state(&publisher, &self.status_cache, caps).await;
 		}
 
@@ -2389,9 +2390,7 @@ mod tests {
 		));
 		handle.battery_unsupported.store(true, Ordering::Release);
 		assert!(
-			handle
-				.discovery_view(CameraCapabilities::default())
-				.idle_disconnect,
+			handle.capabilities_or_unknown().idle_disconnect,
 			"a sleeping battery camera stays available in HA"
 		);
 
@@ -2750,8 +2749,8 @@ mod tests {
 		assert_eq!(handle.power(), Power::Mains);
 		assert!(!handle.idle_disconnect());
 		assert_eq!(
-			handle.discovery_view(CameraCapabilities::default()).battery,
-			crate::capabilities::Presence::Absent,
+			handle.capabilities_or_unknown().battery,
+			Presence::Absent,
 			"mains retracts the battery entity"
 		);
 		let text = logs.text();

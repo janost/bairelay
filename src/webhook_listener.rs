@@ -559,7 +559,7 @@ async fn dispatch(
 				spawn_wake_hold(Arc::clone(&handle), hold, cancel);
 			}
 			if let Some(publisher) = &publisher {
-				let caps = handle.capabilities().unwrap_or_default().into();
+				let caps = handle.capabilities_or_unknown();
 				report_alarm_update(
 					handle.name(),
 					publisher,

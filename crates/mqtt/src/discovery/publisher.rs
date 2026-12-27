@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::client::SharedMqttClient;
 use crate::error::MqttError;
 
-use super::{CameraCapabilitiesView, DiscoveryContext, Feature, Presence, entities};
+use super::{CameraCapabilities, DiscoveryContext, Feature, Presence, entities};
 
 #[derive(Debug, Clone, Copy)]
 pub struct CameraEnableFlags {
@@ -63,7 +63,7 @@ impl DiscoveryPublisher {
 	pub async fn publish(
 		&self,
 		camera_name: &str,
-		capabilities: CameraCapabilitiesView,
+		capabilities: CameraCapabilities,
 		enable_flags: &CameraEnableFlags,
 		presets: Option<&[(u8, String)]>,
 	) -> Result<(), MqttError> {
@@ -112,10 +112,10 @@ mod tests {
 		pir: true,
 		preview: true,
 	};
-	const PRESENT: CameraCapabilitiesView = hardware(Present);
+	const PRESENT: CameraCapabilities = hardware(Present);
 
-	const fn hardware(presence: Presence) -> CameraCapabilitiesView {
-		CameraCapabilitiesView {
+	const fn hardware(presence: Presence) -> CameraCapabilities {
+		CameraCapabilities {
 			ptz: presence,
 			status_led: presence,
 			ir_leds: presence,
@@ -130,7 +130,7 @@ mod tests {
 	/// switch, `status/led` its state. `None` deletes. Panics at a topic of anybody else.
 	async fn publish(
 		features: &[Feature],
-		caps: CameraCapabilitiesView,
+		caps: CameraCapabilities,
 		flags: CameraEnableFlags,
 		presets: Option<&[(u8, String)]>,
 	) -> Vec<(String, Option<Value>)> {
@@ -256,7 +256,7 @@ mod tests {
 	struct Row {
 		name: &'static str,
 		unlisted: Option<Feature>,
-		caps: CameraCapabilitiesView,
+		caps: CameraCapabilities,
 		flags: CameraEnableFlags,
 		presets: Option<&'static [(u8, String)]>,
 		deleted: &'static str,
@@ -312,7 +312,7 @@ mod tests {
 			},
 			Row {
 				name: "no doorbell",
-				caps: CameraCapabilitiesView {
+				caps: CameraCapabilities {
 					doorbell: Absent,
 					..PRESENT
 				},
@@ -337,7 +337,7 @@ mod tests {
 			Row {
 				name: "not listed and absent",
 				unlisted: Some(Feature::Ir),
-				caps: CameraCapabilitiesView {
+				caps: CameraCapabilities {
 					ir_leds: Absent,
 					..PRESENT
 				},

@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
-use crate::cli::{Command, FloodlightState, OnOff, PtzCommand};
+use crate::cli::{Command, OnOff, PtzCommand};
 use crate::cli_convert::{
 	clone_service_action, clone_user_action, ptz_cmd_or_list, ptz_direction_to_core,
 	service_name_to_core,
@@ -101,7 +101,7 @@ pub async fn dispatch_oneshot(cam: &dyn CameraDriver, cmd: &Command) -> Result<O
 			snapshot::via_snap(cam, output.as_deref()).await
 		}
 		Command::Floodlight { state, .. } => {
-			let set = state.as_ref().map(|s| matches!(s, FloodlightState::On));
+			let set = state.as_ref().map(|s| matches!(s, OnOff::On));
 			floodlight::run(cam, set).await
 		}
 		Command::Pir { state, .. } => {

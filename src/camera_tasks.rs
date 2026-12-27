@@ -15,7 +15,6 @@ use bairelay_neolink_core::bc_protocol::{
 };
 
 use bairelay_mqtt::control::IrMode;
-use bairelay_mqtt::discovery::CameraCapabilitiesView;
 use bairelay_mqtt::{AiObject, SharedMqttClient, StatusPublisher};
 
 use crate::camera::ReconnectBackoff;
@@ -40,7 +39,7 @@ fn mqtt_ai_object(object: CoreAiObject) -> AiObject {
 /// An `off` publishes only while `caps` keeps the topic or after an `on` (`seen_on`): it must not
 /// create a topic again that discovery retracted.
 pub(crate) fn ai_object_publishes(
-	caps: CameraCapabilitiesView,
+	caps: CameraCapabilities,
 	prev: Option<AiObjects>,
 	next: AiObjects,
 	seen_on: AiObjects,
@@ -74,7 +73,7 @@ impl Default for AiBaseline {
 async fn publish_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
-	caps: CameraCapabilitiesView,
+	caps: CameraCapabilities,
 	baseline: AiBaseline,
 	seen_on: &mut AiObjects,
 	next: AiObjects,
@@ -99,7 +98,7 @@ async fn publish_ai_objects(
 pub(crate) async fn clear_alarm_state(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
-	caps: CameraCapabilitiesView,
+	caps: CameraCapabilities,
 ) {
 	if cache.motion() == Some(true) {
 		let _ = publisher.publish_motion(false).await;
@@ -123,7 +122,7 @@ pub(crate) async fn clear_alarm_state(
 async fn reset_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
-	caps: CameraCapabilitiesView,
+	caps: CameraCapabilities,
 ) -> (AiObjects, AiObjects) {
 	let reset = AiObjects::default();
 	let mut seen_on = AiObjects::default();
@@ -269,7 +268,7 @@ pub(crate) async fn report_alarm_update(
 	camera_name: &str,
 	publisher: &StatusPublisher<'_>,
 	status_cache: &StatusCache,
-	ai_caps: CameraCapabilitiesView,
+	caps: CameraCapabilities,
 	report: &mut AlarmReport,
 	update: &AlarmUpdate,
 ) {
@@ -301,7 +300,7 @@ pub(crate) async fn report_alarm_update(
 		publish_ai_objects(
 			publisher,
 			status_cache,
-			ai_caps,
+			caps,
 			report.ai_baseline,
 			&mut report.seen_on,
 			objects,
@@ -332,10 +331,9 @@ pub async fn motion_listener(
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	// Reset only after `MOTION_STREAM_STABLE`: a stream that dies at once would retry every second.
 	let mut backoff = ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-	let ai_caps = CameraCapabilitiesView::from(caps);
 	let mut report = tokio::select! {
 		_ = cancel.cancelled() => return,
-		(last, seen_on) = reset_ai_objects(&publisher, &status_cache, ai_caps) => AlarmReport {
+		(last, seen_on) = reset_ai_objects(&publisher, &status_cache, caps) => AlarmReport {
 			motion_on: None,
 			ai_baseline: AiBaseline::Known(Some(last)),
 			seen_on,
@@ -405,7 +403,7 @@ pub async fn motion_listener(
 						&camera_name,
 						&publisher,
 						&status_cache,
-						ai_caps,
+						caps,
 						&mut report,
 						&update,
 					)
@@ -2117,7 +2115,7 @@ mod tests {
 		let cache = empty_cache();
 		cache.set_motion(true);
 		cache.set_ai_objects([AiObject::Person].into_iter().collect());
-		let caps = CameraCapabilitiesView::from(CameraCapabilities::default());
+		let caps = CameraCapabilities::default();
 
 		clear_alarm_state(&publisher, &cache, caps).await;
 		clear_alarm_state(&publisher, &cache, caps).await;

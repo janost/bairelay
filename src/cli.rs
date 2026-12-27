@@ -72,12 +72,6 @@ pub struct Cli {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum FloodlightState {
-	On,
-	Off,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PtzDirection {
 	Up,
 	Down,
@@ -258,7 +252,7 @@ pub enum Command {
 		common: OneShotArgs,
 		/// Omit to read current state; pass on/off to change it.
 		#[arg(value_enum)]
-		state: Option<FloodlightState>,
+		state: Option<OnOff>,
 	},
 
 	/// List PTZ presets.
@@ -569,12 +563,9 @@ mod tests {
 			] {
 				let args = [&["bairelay", command, "driveway"], state].concat();
 				let (common, on) = match Cli::try_parse_from(args).unwrap().command {
-					Command::Floodlight { common, state } => {
-						(common, state.map(|s| s == FloodlightState::On))
-					}
-					Command::Pir { common, state } | Command::StatusLight { common, state } => {
-						(common, state.map(|s| s == OnOff::On))
-					}
+					Command::Floodlight { common, state }
+					| Command::Pir { common, state }
+					| Command::StatusLight { common, state } => (common, state.map(|s| s == OnOff::On)),
 					other => panic!("{command}: {other:?}"),
 				};
 				assert_eq!(common.camera, "driveway", "{command}");
