@@ -603,6 +603,10 @@ const BACKLOG_WINDOW: Duration = Duration::from_secs(5);
 
 const BACKLOG_TOLERANCE: Duration = Duration::from_millis(250);
 
+/// For a frame that arrives after its due time. The full latency would freeze the picture for that
+/// long after a stall that is only a little longer.
+const LATE_FRAME_WAIT: Duration = Duration::from_millis(250);
+
 /// The part of a step that a pacer with a backlog leaves out: one half and one tenth.
 const VIDEO_CATCH_UP: u32 = 2;
 const AUDIO_CATCH_UP: u32 = 10;
@@ -675,6 +679,10 @@ impl PaceSchedule {
 				let regular = step <= PACER_MAX_STEP && jump <= PACER_MAX_JUMP;
 				if regular && last_due + step >= item.arrived_at {
 					(last_due + step, step)
+				} else if regular {
+					// The frames that the camera held back bring the rest of the latency.
+					let wait = self.latency.min(LATE_FRAME_WAIT);
+					(item.arrived_at + wait, Duration::ZERO)
 				} else {
 					// Only a new cushion hides the next pause.
 					(last_due.max(cushion), Duration::ZERO)
@@ -1469,18 +1477,28 @@ mod tests {
 			0..6_000 => (at, 0),
 			_ => (at + 7_000, 7_000),
 		};
-		for (name, frames, silence, backlog) in [
-			("steady", steady.clone().collect(), 40, false),
-			("bursts", argus(|at| (at, 0)), 40, false),
-			("stall", argus(stall), 4_790, true),
-			("stall and hole", argus(stall_and_hole), 4_540, true),
-			("pause", argus(pause), 7_040, false),
+		// The longest silence behind the video pacer at 1500 ms, the audio pacer at 1500 ms and the
+		// audio pacer at 200 ms.
+		for (name, frames, silences, backlog) in [
+			("steady", steady.clone().collect(), [40, 40, 40], false),
+			("bursts", argus(|at| (at, 0)), [40, 40, 40], false),
+			("stall", argus(stall), [3_540, 4_540, 4_790], true),
+			(
+				"stall, hole",
+				argus(stall_and_hole),
+				[3_530, 4_290, 4_540],
+				true,
+			),
+			("pause", argus(pause), [7_040, 7_040, 7_040], false),
 		] {
-			for (stream_latency, audio, latency, shortest) in [
+			let pacers = [
 				(1_500, false, 1_500, 20),
 				(1_500, true, 500, 36),
 				(200, true, 200, 36),
-			] {
+			];
+			for ((stream_latency, audio, latency, shortest), silence) in
+				std::iter::zip(pacers, silences)
+			{
 				let row = format!("{name}, audio: {audio}, {latency} ms");
 				let sent = paced(stream_latency, audio, frames.clone()).await;
 				assert_eq!(sent.len(), frames.len(), "{row}");
