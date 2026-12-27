@@ -370,7 +370,7 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 - Password: required (`None` rejected).
 - `bind_port = 0` rejected.
 - Update intervals (`battery_update`, `preview_update`, `floodlight_update`): ≥ 500 ms.
-- `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps`: unset follows the effective power source (architecture.md, "Power source"). `stream_latency_ms` at most 5000.
+- `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps`, `[cameras.mqtt] preview_update`: unset follows the effective power source (architecture.md, "Power source"). `stream_latency_ms` at most 5000.
 - `power`: `auto` (default), `battery` or `mains`.
 - `gap_threshold_secs`: must be finite + positive.
 - `idle_disconnect_timeout_secs`: must be finite + positive.

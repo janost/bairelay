@@ -178,7 +178,7 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
    You can also rename it to anything else later — `[A-Za-z0-9_-]+`. Each bairelay on the same broker needs a `topic_prefix` of its own.
 
-2. **Power source decides the defaults.** Bairelay detects battery vs mains per camera (or takes `power = "battery" | "mains"`) and sets `idle_disconnect`, `stream_latency_ms` and `[cameras.pause] bridge_gaps` from it when they are unset. Wired cameras can stay in the config; an explicit value always wins.
+2. **Power source decides the defaults.** Bairelay detects battery vs mains per camera (or takes `power = "battery" | "mains"`) and sets `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps` and `[cameras.mqtt] preview_update` from it when they are unset. Wired cameras can stay in the config; an explicit value always wins.
 
 3. **`[cameras.pause]` semantics simplified.** Neolink had `on_motion`, `on_client`, `on_disconnect`, `motion_timeout`, and `mode` knobs. Bairelay treats the battery lifecycle as a single concern: the camera is woken on demand (RTSP client connect, MQTT command, motion push) and sleeps after a grace period when nothing holds a wake lock. The old fields are still **accepted with a startup warning** so you don't have to edit configs urgently — they simply have no effect. The replacement knobs are:
 
@@ -258,6 +258,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 | `idle_disconnect` | `true` | `false` | `false` |
 | `stream_latency_ms` | `1500` | `200` | `1500` |
 | `[cameras.pause] bridge_gaps` | `true` | `false` | `true` |
+| `[cameras.mqtt] preview_update` | `30000` | `2000` | `30000` |
 | `start_video` / SETUP wait for connect / first SDP | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
 | battery poller + HA battery entity | yes | no (entity retracted) | yes |
 | UID discovery when `address` is set | fallback | fallback, on the local network only (none with `discovery = "cloud"`) | fallback |
@@ -505,7 +506,7 @@ Local-time timestamps, ANSI colours when stderr is a TTY (disabled when piped or
 
 ### MQTT preview JPEGs
 
-By default each camera's `status/preview` topic publishes a base64-encoded JPEG every 2 s when the camera is awake. Otherwise the last JPEG stays on the topic with a `SLEEPING` / `CONNECTING` overlay. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
+By default each camera's `status/preview` topic publishes a base64-encoded JPEG while the camera is awake: one as soon as it is connected, then one every 30 s, or every 2 s on mains power. `preview_update` in `[cameras.mqtt]` sets another interval, and `query/preview` asks for a new picture at once. A 4K picture has 1 to 2 MB, so a short interval costs a battery camera as much radio time as a video stream. Between sessions the last JPEG stays on the topic with a `SLEEPING` / `CONNECTING` overlay. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
 
 ### Build version
 

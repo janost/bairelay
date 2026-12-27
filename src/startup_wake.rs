@@ -1,5 +1,5 @@
-//! At boot, connects every camera once to fetch a keyframe of its main stream and the first preview
-//! JPEG. A camera that cannot be reached starts without them.
+//! At boot, connects every camera once to fetch a keyframe of its main stream. A camera that cannot be
+//! reached starts without it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +10,6 @@ use tracing::Instrument;
 
 use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
 use crate::camera::CameraHandle;
-use crate::camera_tasks::SNAPSHOT_TIMEOUT;
 
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -114,12 +113,6 @@ async fn warm_one(
 		"audio presence observed at startup"
 	);
 
-	if let Some(camera) = handle.bc_camera() {
-		capture_snapshot_into_buffer(&camera, name, handle, &cancel).await;
-	} else {
-		tracing::warn!(camera = %name, "bc_camera unavailable for snapshot");
-	}
-
 	// The source stays registered: an RTSP client that connects now uses it. Stopping it here
 	// would race with that client's SETUP and leave it without RTP.
 	drop(source);
@@ -127,90 +120,11 @@ async fn warm_one(
 	Ok(())
 }
 
-pub(crate) async fn capture_snapshot_into_buffer(
-	camera: &std::sync::Arc<dyn bairelay_neolink_core::bc_protocol::CameraDriver>,
-	name: &str,
-	handle: &CameraHandle,
-	cancel: &CancellationToken,
-) {
-	let Some(result) =
-		crate::camera_tasks::snapshot_with_retry(camera.as_ref(), name, cancel).await
-	else {
-		return;
-	};
-	match result {
-		Ok(Ok(bytes)) => {
-			handle.set_preview_jpeg(bytes::Bytes::from(bytes));
-			tracing::info!(camera = %name, "Captured startup JPEG snapshot");
-		}
-		Ok(Err(e)) => {
-			tracing::warn!(camera = %name, error = %e, "snapshot request failed");
-		}
-		Err(_) => {
-			tracing::warn!(
-				camera = %name,
-				timeout_s = SNAPSHOT_TIMEOUT.as_secs(),
-				"snapshot request timed out"
-			);
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use std::sync::Arc;
 	use std::time::Duration;
-
-	fn handle_for_test() -> CameraHandle {
-		CameraHandle::new(
-			crate::config::test_helpers::minimal_camera_config("cam1"),
-			CancellationToken::new(),
-			None,
-		)
-	}
-
-	#[tokio::test]
-	async fn capture_snapshot_into_buffer_warms_last_frame() {
-		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};
-
-		let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xAA, 0xBB];
-		let expected = jpeg_bytes.clone();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || Ok(jpeg_bytes.clone()))
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let handle = handle_for_test();
-		capture_snapshot_into_buffer(&driver, "cam1", &handle, &CancellationToken::new()).await;
-
-		let got = handle
-			.preview_jpeg()
-			.expect("buffer should be populated after snapshot");
-		assert_eq!(got.as_ref(), expected.as_slice());
-	}
-
-	#[tokio::test]
-	async fn capture_snapshot_into_buffer_leaves_buffer_empty_on_error() {
-		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};
-
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"camera declined snapshot",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let handle = handle_for_test();
-		capture_snapshot_into_buffer(&driver, "cam1", &handle, &CancellationToken::new()).await;
-
-		assert!(
-			handle.preview_jpeg().is_none(),
-			"snapshot error must not populate the preview JPEG"
-		);
-	}
 
 	#[tokio::test]
 	async fn warm_last_frame_buffers_empty_map_returns_instantly() {
@@ -242,9 +156,7 @@ mod tests {
 	}
 
 	fn driver() -> Arc<bairelay_neolink_core::bc_protocol::FakeCamera> {
-		bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(vec![0xFF, 0xD8, 0xFF, 0xE0]))
-			.build()
+		bairelay_neolink_core::bc_protocol::FakeCameraBuilder::new().build()
 	}
 
 	async fn seconds_to_warm(handle: &Arc<CameraHandle>, cancel: CancellationToken) -> u64 {
@@ -295,12 +207,11 @@ mod tests {
 			}
 			let took = seconds_to_warm(&handle, CancellationToken::new()).await;
 			assert_eq!(took, gives_up_after_secs);
-			assert!(handle.preview_jpeg().is_none());
 		}
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn warm_stores_the_snapshot_and_whether_audio_came() {
+	async fn warm_stores_whether_audio_came() {
 		for (before, stream_ends, after) in [
 			(AudioPresence::Unknown, false, AudioPresence::Absent),
 			(AudioPresence::Unknown, true, AudioPresence::Unknown),
@@ -326,38 +237,7 @@ mod tests {
 
 			seconds_to_warm(&handle, CancellationToken::new()).await;
 
-			let got = handle.preview_jpeg().expect("snapshot stored");
-			assert_eq!(got.as_ref(), [0xFF, 0xD8, 0xFF, 0xE0]);
 			assert_eq!(*handle.audio_presence().read().unwrap(), after);
 		}
-	}
-
-	#[tokio::test]
-	async fn capture_snapshot_error_does_not_clobber_prior_frame() {
-		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};
-		use bytes::Bytes;
-
-		let good: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xCA, 0xFE];
-		let handle = handle_for_test();
-		handle.set_preview_jpeg(Bytes::from(good.clone()));
-
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"snapshot declined",
-				))
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		capture_snapshot_into_buffer(&driver, "cam1", &handle, &CancellationToken::new()).await;
-
-		let after = handle
-			.preview_jpeg()
-			.expect("prior frame must still be present");
-		assert_eq!(
-			after.as_ref(),
-			good.as_slice(),
-			"snapshot error must not replace cached frame bytes"
-		);
 	}
 }

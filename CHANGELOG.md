@@ -25,6 +25,7 @@ Per-camera `stream_latency_ms`: the pacer startup buffer, previously fixed at 1.
 Per-camera power source. Bairelay was built for battery cameras and ran battery behaviour on every camera; it now reads the power source from the Support XML at connect (`battery > 0` battery, `0` mains, else a "battery" login ability) or takes `power = "battery" | "mains"`. Unset knobs follow it:
 - `idle_disconnect` (now unset by default): on for battery, off for mains and unknown. A battery camera is detected in its startup-wake session and parks from the next one.
 - `stream_latency_ms`: 200 for mains, else 1500. `[cameras.pause] bridge_gaps`: off for mains, else on.
+- `[cameras.mqtt] preview_update`: 2000 for mains, else 30000 after a first picture early in each session. One motion event made a battery camera send about 37 pictures of 1 to 2 MB for one still in Home Assistant, now it sends 3
 - mains: `start_video` timeout 10 s (was 30), SETUP wait for `Connected` 10 s (was 30), first SDP 5 s (was 15).
 - mains: no battery poller; the HA battery entity is not published, and one published earlier is retracted.
 - mains with an `address`: after TCP, the `uid` is searched on the local network only, and a camera found there is asked over TCP again. So a camera with a new IP address is found, and a down PoE camera never lands on the Reolink relay; a `cloud` camera uses TCP only. Before the first detection only an explicit `power = "mains"` counts.

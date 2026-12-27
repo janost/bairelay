@@ -651,6 +651,14 @@ impl CameraConfig {
 	pub fn effective_bridge_gaps(&self, power: Power) -> bool {
 		self.pause.bridge_gaps.unwrap_or(power != Power::Mains)
 	}
+
+	/// A 4K picture has 1 to 2 MB: every 2 s, that is the radio time of a video stream.
+	pub fn effective_preview_update(&self, power: Power) -> std::time::Duration {
+		std::time::Duration::from_millis(self.mqtt.preview_update.unwrap_or(match power {
+			Power::Mains => 2_000,
+			Power::Battery | Power::Unknown => 30_000,
+		}))
+	}
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -671,8 +679,9 @@ pub struct MqttConfig {
 	#[serde(default = "default_true")]
 	pub enable_preview: bool,
 
-	#[serde(default = "default_2000")]
-	pub preview_update: u64,
+	/// Milliseconds. Unset, the power source decides, see [`CameraConfig::effective_preview_update`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub preview_update: Option<u64>,
 
 	#[serde(default)]
 	pub enable_floodlight: bool,
@@ -696,7 +705,7 @@ impl Default for MqttConfig {
 			enable_battery: true,
 			battery_update: 2000,
 			enable_preview: true,
-			preview_update: 2000,
+			preview_update: None,
 			enable_floodlight: false,
 			floodlight_update: 2000,
 			discovery: None,
@@ -1307,10 +1316,10 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 				cam.name, cam.mqtt.battery_update
 			));
 		}
-		if cam.mqtt.preview_update < 500 {
+		if let Some(ms) = cam.mqtt.preview_update.filter(|ms| *ms < 500) {
 			return Err(format!(
-				"Camera '{}': preview_update must be >= 500ms, got {}",
-				cam.name, cam.mqtt.preview_update
+				"Camera '{}': preview_update must be >= 500ms, got {ms}",
+				cam.name
 			));
 		}
 		if cam.mqtt.floodlight_update < 500 {
@@ -2217,10 +2226,10 @@ preview_overlay = false
 		let unset = CameraConfig::default();
 		assert_eq!(unset.effective_power(Power::Mains), Power::Mains);
 		assert_eq!(unset.effective_power(Power::Unknown), Power::Unknown);
-		for (power, idle, latency, bridge) in [
-			(Power::Battery, true, 1500, true),
-			(Power::Mains, false, 200, false),
-			(Power::Unknown, false, 1500, true),
+		for (power, idle, latency, bridge, preview) in [
+			(Power::Battery, true, 1500, true, 30),
+			(Power::Mains, false, 200, false, 2),
+			(Power::Unknown, false, 1500, true, 30),
 		] {
 			assert_eq!(unset.effective_idle_disconnect(power), idle, "{power:?}");
 			assert_eq!(
@@ -2229,6 +2238,8 @@ preview_overlay = false
 				"{power:?}"
 			);
 			assert_eq!(unset.effective_bridge_gaps(power), bridge, "{power:?}");
+			let secs = unset.effective_preview_update(power).as_secs();
+			assert_eq!(secs, preview, "{power:?}");
 		}
 
 		let explicit = CameraConfig {

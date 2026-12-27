@@ -214,6 +214,7 @@ Defaults for unset fields follow it, resolved through `CameraConfig::effective_*
 | `idle_disconnect` | true | false | false |
 | `stream_latency_ms` | 1500 | 200 | 1500 |
 | `[cameras.pause] bridge_gaps` | true | false | true |
+| `[cameras.mqtt] preview_update` | 30000 | 2000 | 30000 |
 | `start_video` / wait for `Connected` / SDP ready | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
 | battery poller and HA battery entity | yes | no (entity retracted) | yes |
 | UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
@@ -248,7 +249,7 @@ struct LastFrameBuffer {
 
 Owned by the `StreamSource`, one per stream: main and sub differ in codec and clock. Replaced on every I-frame. Read by the RTSP server, which sends the keyframe at PLAY so that a new client has a picture at once, and by the replay below. A new source starts empty; a subscribe waits for the SDP, which the first I-frame fills together with the buffer.
 
-The preview JPEG is separate, one per camera (`CameraHandle::preview_jpeg`). The startup wake, the preview poller and `query/preview` store each `BcCamera::get_snapshot` in it, and the MQTT preview publisher (`status/preview` topic) reads it, also while the camera sleeps.
+The preview JPEG is separate, one per camera (`CameraHandle::preview_jpeg`). The preview poller and `query/preview` store each `BcCamera::get_snapshot` in it, and the MQTT preview publisher (`status/preview` topic) reads it, also while the camera sleeps.
 
 Neither is persisted to disk.
 
@@ -258,7 +259,7 @@ Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last
 
 With `bridge_gaps` off (mains by default) there are no replay frames, so the same ticker ends a reader that has had no video frame for 30 s (`MEDIA_STALL_TIMEOUT`). The source turns dead, subscribers see the channel close and reconnect, and the next SETUP starts a fresh `start_video`. A per-camera `StallBudget` allows 3 such restarts in any 60 s; a stall past the cap holds the reader until the oldest restart leaves the window.
 
-A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }`), so that HA dashboards distinguish it from a live one. The caption follows the picture, not the streams: a picture that the preview poller took in this tick has none, an older one gets `SLEEPING` or `CONNECTING`. The poller publishes only when the picture or its caption changes; `StatusCache::lock_preview` holds what is on the topic and is sent again after each ConnAck.
+A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }`), so that HA dashboards distinguish it from a live one. The caption follows the picture, not the streams: a picture that the preview poller has just taken has none, one from before gets `SLEEPING` or `CONNECTING`. The poller asks for one at the start of each session and then every `preview_update`; a refused first one is repeated like the other polls (`PollTimer`). It publishes only when the picture or its caption changes; `StatusCache::lock_preview` holds what is on the topic and is sent again after each ConnAck.
 
 ### Trait abstractions for testing
 

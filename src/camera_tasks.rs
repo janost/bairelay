@@ -459,12 +459,13 @@ impl PollTimer {
 		self.ticker.tick().await;
 	}
 
+	/// The interval counts from the first answer, which a waking camera gives after up to 12 s.
 	fn polled(&mut self, answered: bool) {
-		self.early_polls = match answered {
-			true => 0,
-			false => self.early_polls.saturating_sub(1),
-		};
-		if self.early_polls == 0 && self.ticker.period() != self.interval {
+		if self.early_polls == 0 {
+			return;
+		}
+		self.early_polls = if answered { 0 } else { self.early_polls - 1 };
+		if self.early_polls == 0 {
 			self.ticker = Self::ticker(self.interval);
 		}
 	}
@@ -582,92 +583,109 @@ pub async fn battery_poller(
 	}
 }
 
-/// Takes no wake lock: asks for a new snapshot only while something else keeps the camera connected.
-/// Publishes the last picture when it or its caption changes.
+/// Takes no wake lock: asks for snapshots only while something else keeps the camera connected.
+/// Publishes when the picture or its caption changes.
 pub async fn preview_poller(
 	camera_name: String,
 	camera: Arc<crate::camera::CameraHandle>,
 	mqtt: SharedMqttClient,
 	topic_prefix: String,
-	interval_ms: u64,
 	preview_overlay_enabled: bool,
 	cancel: CancellationToken,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let status_cache = camera.status_cache();
-	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+	// For the start of a session and for the caption between sessions.
+	let mut ticker = tokio::time::interval(Duration::from_secs(2));
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	ticker.tick().await;
+	let mut session_timer: Option<PollTimer> = None;
 	let mut failing = false;
 
 	loop {
-		tokio::select! {
+		let mut due = tokio::select! {
 			_ = cancel.cancelled() => break,
-			_ = ticker.tick() => {
-				let mut fresh = false;
-				if camera.state().is_connected()
-					&& let Some(bc) = camera.bc_camera() {
-						let Some(snapshot) =
-							snapshot_with_retry(bc.as_ref(), &camera_name, &cancel).await
-						else {
-							break;
-						};
-						match snapshot {
-							Ok(Ok(bytes)) => {
-								failing = false;
-								fresh = true;
-								camera.set_preview_jpeg(bytes::Bytes::from(bytes));
-							}
-							Ok(Err(e)) => {
-								log_preview_failure(&mut failing, &camera_name, &e);
-							}
-							Err(_) => {
-								log_preview_failure(&mut failing, &camera_name, &"timed out");
-							}
-						}
-					}
-
-				let mut sent = status_cache.lock_preview().await;
-				let Some(jpeg) = camera.preview_jpeg() else {
-					continue;
-				};
-				let state = if fresh || !preview_overlay_enabled {
-					PreviewState::Live
-				} else {
-					camera.cached_preview_state()
-				};
-				// By address: `sent` keeps its picture alive, so a new one is somewhere else.
-				if sent.as_ref().is_some_and(|sent| {
-					sent.state == state && std::ptr::eq(&sent.jpeg[..], &jpeg[..])
-				}) {
-					continue;
+			_ = ticker.tick() => false,
+			_ = async {
+				match &mut session_timer {
+					Some(timer) => timer.tick().await,
+					None => std::future::pending().await,
 				}
-
-				// Decodes and re-encodes the JPEG: too slow for a runtime worker.
-				let render = {
-					let jpeg = jpeg.clone();
-					move || crate::preview_overlay::render(&jpeg, state)
-				};
-				let payload = match tokio::task::spawn_blocking(render).await {
-					Ok(rendered) => rendered,
-					Err(e) => {
-						tracing::warn!(camera = %camera_name, error = %e, "preview overlay render failed");
-						continue;
-					}
-				};
-
-				if let Err(e) = publisher.publish_preview(&payload).await {
-					tracing::warn!(
-						camera = %camera_name,
-						bytes = payload.len(),
-						error = %e,
-						"preview publish failed"
-					);
-					continue;
-				}
-				*sent = Some(SentPreview { jpeg, state, payload });
+			} => true,
+		};
+		let mut fresh = false;
+		if camera.state().is_connected()
+			&& let Some(bc) = camera.bc_camera()
+		{
+			// The power source can become known in the middle of a session.
+			let interval = camera.config().effective_preview_update(camera.power());
+			let timer = session_timer.take().filter(|t| t.interval == interval);
+			due |= timer.is_none();
+			let timer = session_timer.insert(timer.unwrap_or_else(|| PollTimer::new(interval)));
+			if !due {
+				continue;
 			}
+			let Some(snapshot) = snapshot_with_retry(bc.as_ref(), &camera_name, &cancel).await
+			else {
+				break;
+			};
+			match snapshot {
+				Ok(Ok(bytes)) => {
+					failing = false;
+					fresh = true;
+					camera.set_preview_jpeg(bytes::Bytes::from(bytes));
+				}
+				Ok(Err(e)) => log_preview_failure(&mut failing, &camera_name, &e),
+				Err(_) => log_preview_failure(&mut failing, &camera_name, &"timed out"),
+			}
+			timer.polled(fresh);
+		} else {
+			session_timer = None;
 		}
+
+		let mut sent = status_cache.lock_preview().await;
+		let Some(jpeg) = camera.preview_jpeg() else {
+			continue;
+		};
+		let state = if fresh || !preview_overlay_enabled {
+			PreviewState::Live
+		} else {
+			camera.cached_preview_state()
+		};
+		// By address: `sent` keeps its picture alive, so a new one is somewhere else.
+		if sent
+			.as_ref()
+			.is_some_and(|sent| sent.state == state && std::ptr::eq(&sent.jpeg[..], &jpeg[..]))
+		{
+			continue;
+		}
+
+		// Decodes and re-encodes the JPEG: too slow for a runtime worker.
+		let render = {
+			let jpeg = jpeg.clone();
+			move || crate::preview_overlay::render(&jpeg, state)
+		};
+		let payload = match tokio::task::spawn_blocking(render).await {
+			Ok(rendered) => rendered,
+			Err(e) => {
+				tracing::warn!(camera = %camera_name, error = %e, "preview overlay render failed");
+				continue;
+			}
+		};
+
+		if let Err(e) = publisher.publish_preview(&payload).await {
+			tracing::warn!(
+				camera = %camera_name,
+				bytes = payload.len(),
+				error = %e,
+				"preview publish failed"
+			);
+			continue;
+		}
+		*sent = Some(SentPreview {
+			jpeg,
+			state,
+			payload,
+		});
 	}
 }
 
@@ -1590,6 +1608,7 @@ mod tests {
 			let cancel = CancellationToken::new();
 			let mut config = minimal_camera_config("cam");
 			config.power = Some(crate::config::PowerSource::Battery);
+			config.mqtt.preview_update = Some(2_000);
 			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
 			let (old, new) = (fake_jpeg(32, 32), fake_jpeg(48, 32));
 			let refuses = Arc::new(AtomicBool::new(true));
@@ -1608,7 +1627,6 @@ mod tests {
 				Arc::clone(&handle),
 				mqtt,
 				"bairelay".to_string(),
-				2_000,
 				overlay,
 				cancel.clone(),
 			));
@@ -1654,6 +1672,148 @@ mod tests {
 			let asleep = captioned(&new, Sleeping);
 			published_in_a_minute("asleep again", &Vec::from_iter(&asleep)).await;
 
+			cancel.cancel();
+			task.await.unwrap();
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn previews_come_early_in_a_session_and_then_as_the_power_source_allows() {
+		use crate::camera::CameraHandle;
+		use crate::camera::CameraState::{self, Connected, Connecting, Disconnected};
+		use crate::config::PowerSource::{self, Battery, Mains};
+		use crate::config::test_helpers::minimal_camera_config;
+		use crate::power::Evidence;
+		use std::sync::Mutex;
+
+		struct Row {
+			name: &'static str,
+			power: Option<PowerSource>,
+			preview_update: Option<u64>,
+			/// Seconds in which the camera answers 400.
+			waking: std::ops::Range<u64>,
+			states: [(CameraState, u64); 3],
+			/// The `battery` field of a Support reply that comes after the first state.
+			late_support: Option<u32>,
+			/// Seconds at which the camera sent a picture.
+			pictures: Vec<u64>,
+		}
+		let every = |step, from, to| (from..=to).step_by(step);
+		// 75 s is one motion event.
+		let base = || Row {
+			name: "battery, connected",
+			power: Some(Battery),
+			preview_update: None,
+			waking: 0..0,
+			states: [(Connected, 25), (Connected, 25), (Connected, 25)],
+			late_support: None,
+			pictures: vec![0, 30, 60],
+		};
+		let rows = [
+			Row {
+				name: "battery, asleep",
+				states: [(Disconnected, 25), (Disconnected, 25), (Disconnected, 25)],
+				pictures: vec![],
+				..base()
+			},
+			Row {
+				name: "battery, waking",
+				waking: 5..11,
+				states: [(Connecting, 5), (Connected, 75), (Disconnected, 60)],
+				pictures: vec![12, 42, 72],
+				..base()
+			},
+			Row {
+				name: "battery, waking, set to 2 s",
+				preview_update: Some(2_000),
+				waking: 5..11,
+				states: [(Connecting, 5), (Connected, 20), (Disconnected, 60)],
+				pictures: every(2, 12, 24).collect(),
+				..base()
+			},
+			Row {
+				name: "battery, two sessions",
+				states: [(Connected, 35), (Disconnected, 10), (Connected, 30)],
+				pictures: vec![0, 30, 46],
+				..base()
+			},
+			Row {
+				name: "battery, set to 5 s",
+				preview_update: Some(5_000),
+				pictures: every(5, 0, 74).collect(),
+				..base()
+			},
+			Row {
+				name: "mains",
+				power: Some(Mains),
+				pictures: every(2, 0, 74).collect(),
+				..base()
+			},
+			Row {
+				name: "mains, link dropped",
+				power: Some(Mains),
+				states: [(Connected, 31), (Disconnected, 14), (Connected, 30)],
+				pictures: every(2, 0, 30).chain(every(2, 46, 74)).collect(),
+				..base()
+			},
+			Row {
+				name: "power unknown",
+				power: None,
+				..base()
+			},
+			Row {
+				name: "power unknown, then mains",
+				power: None,
+				late_support: Some(0),
+				pictures: [0].into_iter().chain(every(2, 26, 74)).collect(),
+				..base()
+			},
+			base(),
+		];
+		for row in rows {
+			let cancel = CancellationToken::new();
+			let mut config = minimal_camera_config("cam");
+			config.power = row.power;
+			config.mqtt.preview_update = row.preview_update;
+			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			let start = tokio::time::Instant::now();
+			let pictures = Arc::new(Mutex::new(Vec::new()));
+			let fake = FakeCameraBuilder::new()
+				.with_snapshot({
+					let pictures = Arc::clone(&pictures);
+					move || {
+						let at = start.elapsed().as_secs();
+						if row.waking.contains(&at) {
+							return Err(CoreError::CameraServiceUnavailable {
+								id: SNAPSHOT_MSG_ID,
+								code: NOT_READY_CODE,
+							});
+						}
+						pictures.lock().unwrap().push(at);
+						Ok(vec![0xFF, 0xD8])
+					}
+				})
+				.build();
+			handle.set_driver_for_test(fake);
+			handle.set_state_for_test(row.states[0].0);
+			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+			let task = tokio::spawn(preview_poller(
+				"cam".to_string(),
+				Arc::clone(&handle),
+				mqtt,
+				"bairelay".to_string(),
+				true,
+				cancel.clone(),
+			));
+			for (state, secs) in row.states {
+				handle.set_state_for_test(state);
+				tokio::time::sleep(Duration::from_secs(secs)).await;
+				if let Some(battery) = row.late_support {
+					handle.record_power(Evidence::SupportBattery(battery));
+				}
+			}
+			assert_eq!(*pictures.lock().unwrap(), row.pictures, "{}", row.name);
+			assert_eq!(handle.wake_lock().count(), 0, "{}", row.name);
 			cancel.cancel();
 			task.await.unwrap();
 		}
@@ -2498,7 +2658,6 @@ mod tests {
 					Arc::clone(&handle),
 					mqtt.clone(),
 					prefix(),
-					10,
 					true,
 					cancel.clone(),
 				)),

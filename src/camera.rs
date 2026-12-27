@@ -391,7 +391,7 @@ impl CameraHandle {
 
 	/// On mains it drops the cached battery level, so that a broker reconnect cannot publish it again
 	/// after discovery has dropped the entity.
-	fn record_power(&self, evidence: crate::power::Evidence) {
+	pub(crate) fn record_power(&self, evidence: crate::power::Evidence) {
 		{
 			let mut detected = self.detected_power.lock_recover();
 			*detected = evidence.fold(*detected);
@@ -1219,7 +1219,6 @@ impl CameraHandle {
 					Arc::clone(self),
 					mqtt.clone(),
 					self.topic_prefix.clone(),
-					self.config.mqtt.preview_update,
 					self.config.pause.preview_overlay,
 					self.cancel.clone(),
 				);
