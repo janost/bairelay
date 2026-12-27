@@ -1,11 +1,3 @@
-// Tests for crates/mqtt/src/control.rs. These tests exercise the full
-// parser + control_topic round-trip.
-//
-// Uses the legacy `"neolink"` prefix throughout to keep the topic
-// literals aligned with the neolink reference wire format. The
-// bairelay-default prefix is covered explicitly in one top-of-file
-// test so coverage is not neolink-only.
-
 use bairelay_mqtt::control::{ControlCommand, parse_control_message};
 
 const P: &str = "neolink";
@@ -119,10 +111,6 @@ fn reject_malformed_payload() {
 	assert!(cmd.is_none());
 }
 
-/// Camera-name validator must be ASCII-only. Pre-fix
-/// `c.is_alphanumeric()` was Unicode-permissive — "café" / "中文"
-/// passed and silently broke downstream HA discovery (`title_case`
-/// is ASCII-only) plus any broker that rejects non-ASCII topics.
 #[test]
 fn reject_non_ascii_camera_name_in_topic() {
 	for cam in ["café", "中文", "frontдвер", "üp"] {
@@ -134,8 +122,6 @@ fn reject_non_ascii_camera_name_in_topic() {
 		);
 	}
 }
-
-// ── C1: PTZ topics use slashes (5-part topics) ────────────────────────
 
 #[test]
 fn parse_ptz_preset_5part() {
@@ -159,8 +145,6 @@ fn parse_query_ptz_preset_5part() {
 	assert!(matches!(cmd, Some(ControlCommand::QueryPtzPreset { ref camera }) if camera == "cam1"));
 }
 
-// ── I1: ptz_preset validates 0-255 ────────────────────────────────────
-
 #[test]
 fn ptz_preset_valid_u8() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset", b"0");
@@ -178,10 +162,7 @@ fn ptz_preset_valid_u8() {
 
 #[test]
 fn ptz_preset_out_of_range_falls_through_to_name_variant() {
-	// "256" doesn't fit u8, so the parser treats it as a preset NAME
-	// (HA's discovery select publishes option labels as the payload —
-	// see `ControlCommand::PtzPresetByName`). The dispatcher will
-	// reject unknown names later via the camera's preset cache.
+	// Too big for an id, so it is a preset name; the dispatcher refuses names it does not know.
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset", b"256")
 		.expect("valid name-variant");
 	match cmd {
@@ -192,8 +173,6 @@ fn ptz_preset_out_of_range_falls_through_to_name_variant() {
 
 #[test]
 fn ptz_preset_non_numeric_payload_is_a_name() {
-	// HA's preset select fires control/ptz/preset with the option
-	// label. Non-numeric payloads are valid preset names.
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset", b"Sky")
 		.expect("valid name-variant");
 	match cmd {
@@ -204,11 +183,7 @@ fn ptz_preset_non_numeric_payload_is_a_name() {
 
 #[test]
 fn ptz_preset_filters_reply_tokens() {
-	// The dispatcher publishes "OK"/"FAIL" replies onto the same
-	// control topic. Without this filter, every reply would re-parse
-	// as a `PtzPresetByName{name=OK}` and feed back into the
-	// dispatcher, producing an infinite log spam loop. No real
-	// preset is named OK or FAIL — drop them at parse time.
+	// The dispatcher's own reply on this topic: read as a preset name, it would loop.
 	for tok in ["OK", "ok", "Ok", "FAIL", "fail", "Fail"] {
 		let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset", tok.as_bytes());
 		assert!(cmd.is_none(), "reply token {tok} must not parse");
@@ -217,13 +192,7 @@ fn ptz_preset_filters_reply_tokens() {
 
 #[test]
 fn control_topics_filter_reply_tokens() {
-	// Every `control/...` topic is also the dispatcher's reply topic
-	// (`OK`/`FAIL`). Closed-payload actions (floodlight, led, ir, pir,
-	// siren, zoom, wakeup, ptz) reject the reply tokens at the per-arm
-	// parser, but `reboot` accepts ANY payload — without the
-	// `is_reserved_reply_token` guard at the top of
-	// `parse_control_action`, the dispatcher's `OK` reply re-parses as
-	// a fresh `Reboot` and an unbounded loop hammers the camera.
+	// `reboot` takes any payload: its own `OK` reply would reboot the camera without end.
 	let topics = [
 		"neolink/cam1/control/reboot",
 		"neolink/cam1/control/floodlight",
@@ -243,12 +212,7 @@ fn control_topics_filter_reply_tokens() {
 
 #[test]
 fn query_topics_filter_reply_tokens() {
-	// Every `query/...` topic is also the dispatcher's reply topic
-	// (`OK`/`FAIL`). Without this filter, every reply re-parses as a
-	// fresh query, dispatches against the camera, publishes another
-	// `OK`, and so on — an unbounded self-loop. Drop the reserved
-	// reply tokens at the parse step. Verified live against an Argus
-	// after the refresh handler made the loop visible.
+	// Seen on a real Argus: each reply was read as the next query.
 	let topics = [
 		"neolink/cam1/query/battery",
 		"neolink/cam1/query/preview",
@@ -268,8 +232,6 @@ fn ptz_preset_rejects_empty() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset", b"");
 	assert!(cmd.is_none());
 }
-
-// ── I2: ptz_assign parses {id} {name} ─────────────────────────────────
 
 #[test]
 fn ptz_assign_rejects_id_only() {
@@ -295,8 +257,6 @@ fn ptz_assign_rejects_empty_name() {
 	assert!(cmd.is_none());
 }
 
-// ── I3: Zoom accepts f32 (neolink-compatible scaling) ─────────────────
-
 #[test]
 fn zoom_valid_range() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/zoom", b"0");
@@ -312,7 +272,6 @@ fn zoom_valid_range() {
 		matches!(cmd, Some(ControlCommand::Zoom { level, .. }) if (level - 0.5).abs() < f32::EPSILON)
 	);
 
-	// Integer values are still accepted (parsed as f32)
 	let cmd = parse_control_message(P, "neolink/cam1/control/zoom", b"2");
 	assert!(
 		matches!(cmd, Some(ControlCommand::Zoom { level, .. }) if (level - 2.0).abs() < f32::EPSILON)
@@ -330,8 +289,6 @@ fn zoom_rejects_non_numeric() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/zoom", b"abc");
 	assert!(cmd.is_none());
 }
-
-// ── S7: Security tests for MQTT control parsing ──────────────────────
 
 #[test]
 fn reject_topic_traversal_attack() {
@@ -353,7 +310,6 @@ fn reject_empty_camera_name() {
 
 #[test]
 fn reject_oversized_payload() {
-	// Wakeup with a number larger than u32::MAX
 	let cmd = parse_control_message(P, "neolink/cam1/control/wakeup", b"99999999999");
 	assert!(cmd.is_none());
 }
@@ -363,8 +319,6 @@ fn reject_unicode_direction() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz", "üp".as_bytes());
 	assert!(cmd.is_none());
 }
-
-// ── camera_name() accessor ───────────────────────────────────────────
 
 #[test]
 fn camera_name_from_floodlight() {
@@ -462,8 +416,6 @@ fn camera_name_from_query_ptz_preset() {
 	assert_eq!(cmd.camera_name(), "cam5");
 }
 
-// ── control_topic() for all command types ────────────────────────────
-
 #[test]
 fn control_topic_floodlight() {
 	let cmd = parse_control_message(P, "neolink/c/control/floodlight", b"on").unwrap();
@@ -560,8 +512,6 @@ fn control_topic_query_ptz_preset() {
 	assert_eq!(cmd.control_topic(P), "neolink/c/query/ptz/preset");
 }
 
-// ── Edge cases: empty and whitespace payloads ────────────────────────
-
 #[test]
 fn empty_payload_rejected_for_floodlight() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/floodlight", b"");
@@ -630,7 +580,6 @@ fn whitespace_payload_rejected_for_ptz() {
 
 #[test]
 fn empty_payload_accepted_for_reboot() {
-	// Reboot accepts empty or any payload
 	let cmd = parse_control_message(P, "neolink/cam1/control/reboot", b"");
 	assert!(cmd.is_some());
 }
@@ -646,8 +595,6 @@ fn wakeup_rejects_zero_minutes() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/wakeup", b"0");
 	assert!(cmd.is_none());
 }
-
-// ── On/off parsing aliases ──────────────────────────────────────────
 
 #[test]
 fn floodlight_accepts_true_1_on() {
@@ -672,8 +619,6 @@ fn floodlight_accepts_false_0_off() {
 		);
 	}
 }
-
-// ── IR mode parsing ─────────────────────────────────────────────────
 
 #[test]
 fn ir_on_off_auto() {
@@ -711,8 +656,6 @@ fn ir_rejects_invalid_mode() {
 	assert!(cmd.is_none());
 }
 
-// ── PTZ direction parsing ───────────────────────────────────────────
-
 #[test]
 fn ptz_all_directions() {
 	for dir in &["up", "down", "left", "right"] {
@@ -726,8 +669,6 @@ fn ptz_rejects_negative_amount() {
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz", b"up -5");
 	assert!(cmd.is_none());
 }
-
-// ── Topic structure edge cases ──────────────────────────────────────
 
 #[test]
 fn reject_too_short_topic() {
@@ -743,9 +684,7 @@ fn reject_wrong_prefix() {
 
 #[test]
 fn reject_mismatched_prefix() {
-	// Caller runs with prefix "bairelay" but the topic carries the legacy
-	// prefix. Must be rejected so a pre-migration retained message cannot
-	// trigger a command under the new prefix.
+	// A message retained under the old prefix must not trigger a command after a migration.
 	let cmd = parse_control_message("bairelay", "neolink/cam1/control/reboot", b"");
 	assert!(cmd.is_none());
 }
@@ -768,68 +707,48 @@ fn reject_unknown_query_action() {
 	assert!(cmd.is_none());
 }
 
-// ── Topic edge cases — defensive against MQTT topic injection ─────────
-//
-// `parse_control_message` validates the camera-name segment to
-// [A-Za-z0-9_-] only. The tests below pin that filter against
-// pathological topic shapes a hostile or buggy publisher could send.
-
 #[test]
 fn reject_null_byte_in_camera_segment() {
-	// Embedded NUL inside the camera name must fail validation.
 	let cmd = parse_control_message(P, "neolink/cam\x001/control/reboot", b"1");
 	assert!(cmd.is_none(), "NUL in camera name must reject");
 }
 
 #[test]
 fn reject_mqtt_wildcards_as_camera_name() {
-	// `+` and `#` are MQTT wildcards. A subscriber that received them
-	// as the camera segment is a misconfiguration; a publisher that
-	// uses them is hostile. Reject either way.
+	// MQTT wildcards.
 	assert!(parse_control_message(P, "neolink/+/control/reboot", b"1").is_none());
 	assert!(parse_control_message(P, "neolink/#/control/reboot", b"1").is_none());
 }
 
 #[test]
 fn reject_dotdot_camera_name() {
-	// `..` would be a path-traversal attempt if the camera name ever
-	// flowed into a filesystem context. The alphanumeric filter blocks
-	// it at parse — pin that.
 	let cmd = parse_control_message(P, "neolink/../control/reboot", b"1");
 	assert!(cmd.is_none(), "../ must reject as camera name");
 }
 
 #[test]
 fn reject_very_long_camera_name() {
-	// 16 KiB camera name — the parser must short-circuit on length /
-	// validation, never panic or allocate unbounded.
 	let huge_cam = "a".repeat(16 * 1024);
 	let topic = format!("neolink/{huge_cam}/control/reboot");
-	// 16 KiB of `a` is alphanumeric, so this actually parses — the
-	// safety property is "doesn't panic on a giant topic". The
-	// downstream dispatcher does its own ACL via the cameras map.
+	// The name is valid, so this parses; it only checks that a giant topic does not panic.
 	let _cmd = parse_control_message(P, &topic, b"1");
 }
 
 #[test]
 fn reject_prefix_mismatch_even_when_topic_starts_with_prefix_chars() {
-	// A topic whose first segment merely starts with the prefix string
-	// (but isn't equal) must not match — defends against a future
-	// switch from `==` to `starts_with`.
+	// Fails if `==` ever becomes `starts_with`.
 	let cmd = parse_control_message(P, "neolinkx/cam1/control/reboot", b"1");
 	assert!(cmd.is_none(), "prefix mismatch must reject");
 }
 
 #[test]
 fn reject_empty_camera_segment() {
-	// Double slash collapses the camera segment to "".
 	let cmd = parse_control_message(P, "neolink//control/reboot", b"1");
 	assert!(cmd.is_none(), "empty camera segment must reject");
 }
 
 #[test]
 fn reject_extra_path_segments() {
-	// Six-segment topic — should fall through to the catch-all None.
 	let cmd = parse_control_message(P, "neolink/cam1/control/ptz/preset/extra", b"1");
 	assert!(cmd.is_none(), "extra segments must reject");
 }

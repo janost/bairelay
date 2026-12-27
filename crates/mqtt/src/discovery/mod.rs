@@ -1,28 +1,5 @@
-//! Home Assistant MQTT discovery payload types and pure builders.
-//!
-//! Mirrors Neolink's HA discovery payloads, with the following
-//! deliberate deviations:
-//!
-//! - `device.model` is the literal `"Bairelay"` (neolink's is
-//!   `"Neolink"`). Model is our software identity, not a
-//!   compat-switch knob.
-//! - `unique_id` / `identifiers` embed the configurable
-//!   `topic_prefix` (default `"bairelay"`, `"neolink"` for drop-in
-//!   migration).
-//! - The typo `DiscoveryAvaliablity` is fixed to
-//!   `DiscoveryAvailability`.
-//! - Entity `name`s carry only the feature (`MD`, `Person`). HA
-//!   prefixes the device name, so neolink's `{Camera} {Feature}`
-//!   showed the camera twice and doubled it in new entity IDs.
-//! - Floodlight state topic keeps neolink's JSON-template shape —
-//!   `StatusPublisher::publish_floodlight` emits
-//!   `{"state":"on"}` and HA's `state_value_template` templates it
-//!   out.
-//!
-//! Each `build_*` function returns `(topic, payload_bytes)` ready to
-//! hand straight to `SharedMqttClient::publish_retained`. All
-//! builders are pure — no I/O, no async — so the discovery publisher
-//! (Task 11) can test its topic set without a broker.
+//! Home Assistant discovery payloads. With `topic_prefix = "neolink"` the `unique_id`s are the same
+//! as neolink's, so HA keeps its entities. HA puts the device name in front of `name` itself.
 
 use crate::ai::AiObject;
 use crate::topics;
@@ -32,19 +9,6 @@ pub mod publisher;
 
 pub use publisher::{CameraEnableFlags, DiscoveryPublisher};
 
-// ── Feature enum ──────────────────────────────────────────────────────
-
-/// Every HA discovery feature bairelay knows how to emit.
-///
-/// Drives three things at runtime:
-///
-/// 1. The `[mqtt.discovery] features = [...]` config: operators can
-///    narrow the default full-set down to the ones they care about.
-/// 2. The publisher loop in [`publisher`] — each variant maps to one
-///    or more `build_*` calls.
-/// 3. Per-camera capability / enable gating: PT is suppressed when
-///    `has_ptz = false`, motion is suppressed when the per-cam
-///    `enable_motion = false`, etc.
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
@@ -64,8 +28,6 @@ pub enum Feature {
 }
 
 impl Feature {
-	/// Full set of features emitted when `[mqtt.discovery]` is
-	/// present and no explicit `features = [...]` list is supplied.
 	pub const ALL: [Feature; 13] = [
 		Feature::Floodlight,
 		Feature::Camera,
@@ -83,26 +45,15 @@ impl Feature {
 	];
 }
 
-// ── Capability view ──────────────────────────────────────────────────
-
-/// Crate-local copy of the binary's `CameraCapabilities`. Duplicated
-/// to avoid a dep from `bairelay_mqtt` on the binary crate. The
-/// binary constructs this at publish time from its own cache.
+/// The binary's `CameraCapabilities`; this crate cannot depend on the binary.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CameraCapabilitiesView {
 	pub has_ptz: bool,
-	/// Status LED — gates the LED switch.
 	pub status_led: Presence,
-	/// IR night-vision LEDs — gates the IR select.
 	pub ir_leds: Presence,
-	/// Per-object AI detection — gates the person/vehicle/animal
-	/// binary sensors (and, with `doorbell`, face/package).
 	pub ai: Presence,
-	/// Doorbell button — gates the press event entity and the
-	/// doorbell-only AI sensors (face, package).
 	pub doorbell: Presence,
-	/// Battery — absent once the camera is known to run on mains.
-	/// Gates the battery sensor.
+	/// Absent once the camera is known to run on mains.
 	pub battery: Presence,
 	/// The camera disconnects when idle, so being disconnected does not
 	/// make its entities unavailable.
@@ -110,16 +61,13 @@ pub struct CameraCapabilitiesView {
 }
 
 impl CameraCapabilitiesView {
-	/// Whether discovery emits `object`'s entity: `ai` is not absent
-	/// and, for the doorbell-only objects, `doorbell` is present. Not
-	/// the inverse of [`Self::retracts_ai_object`]: an unknown
-	/// `doorbell` neither emits nor retracts face/package.
+	/// Not the inverse of [`Self::retracts_ai_object`]: an unknown `doorbell` neither emits nor
+	/// retracts face/package.
 	pub fn emits_ai_object(&self, object: AiObject) -> bool {
 		!self.ai.is_absent() && (!object.is_doorbell_only() || self.doorbell.is_present())
 	}
 
-	/// Copy with every `Unknown` presence read as `Present`: the
-	/// entity set that could exist once the unknowns resolve.
+	/// The entity set that could exist once the unknowns resolve.
 	pub fn unknown_as_present(&self) -> Self {
 		Self {
 			has_ptz: self.has_ptz,
@@ -132,18 +80,13 @@ impl CameraCapabilitiesView {
 		}
 	}
 
-	/// Whether discovery retracts `object`'s entity and status topic:
-	/// every object when `ai` is absent, and the doorbell-only objects
-	/// when `doorbell` is absent.
 	pub fn retracts_ai_object(&self, object: AiObject) -> bool {
 		self.ai.is_absent() || (object.is_doorbell_only() && self.doorbell.is_absent())
 	}
 }
 
-/// Whether a camera has a piece of optional hardware. `Unknown` when
-/// the signal wasn't available (probe failed, field absent) — never
-/// treated as absent, so a failed probe can't hide or retract an
-/// entity.
+/// `Unknown` (probe failed, field missing) is never treated as absent: a failed probe must not
+/// retract an entity.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
 	#[default]
@@ -153,7 +96,6 @@ pub enum Presence {
 }
 
 impl Presence {
-	/// `Some(true)` → Present, `Some(false)` → Absent, `None` → Unknown.
 	pub fn from_signal(signal: Option<bool>) -> Self {
 		match signal {
 			Some(true) => Presence::Present,
@@ -161,7 +103,6 @@ impl Presence {
 			None => Presence::Unknown,
 		}
 	}
-	/// `Unknown` read as `Present`; `Present` and `Absent` unchanged.
 	pub fn unknown_as_present(self) -> Self {
 		if self == Presence::Unknown {
 			Presence::Present
@@ -177,11 +118,7 @@ impl Presence {
 	}
 }
 
-// ── Payload type definitions ─────────────────────────────────────────
-
-/// Connection tuple (`[type, id]`) in the HA discovery device block.
-/// Neolink emits e.g. `["camera_addr", "192.168.1.10:9000"]`. Matches
-/// HA's expected 2-tuple wire shape via a custom `Serialize`.
+/// HA expects a `[type, id]` array, hence the `Serialize` below.
 #[derive(Debug, Clone)]
 pub struct DiscoveryConnection {
 	pub connection_type: String,
@@ -197,7 +134,6 @@ impl Serialize for DiscoveryConnection {
 	}
 }
 
-/// HA device block attached to every entity this camera emits.
 #[derive(Serialize, Debug, Clone)]
 pub struct DiscoveryDevice {
 	pub name: String,
@@ -211,15 +147,12 @@ pub struct DiscoveryDevice {
 	pub sw_version: Option<String>,
 }
 
-/// HA availability keys, flattened into each entity payload as
-/// `availability` (a topic list) plus `availability_mode`.
 #[derive(Serialize, Debug, Clone)]
 pub struct DiscoveryAvailability {
 	pub availability: Vec<AvailabilityTopic>,
 	pub availability_mode: &'static str,
 }
 
-/// One entry of HA's `availability` list.
 #[derive(Serialize, Debug, Clone)]
 pub struct AvailabilityTopic {
 	pub topic: String,
@@ -227,12 +160,6 @@ pub struct AvailabilityTopic {
 	pub payload_not_available: &'static str,
 }
 
-/// Encoding hint for the HA `camera` entity's preview topic. Only
-/// `Base64` is emitted today (preview JPEGs are base64-encoded by
-/// `StatusPublisher::publish_preview`). Neolink's enum also has a
-/// `None` variant serialised as-omitted; we drop it because no
-/// consumer in this crate picks it and the plan bars new
-/// `#[allow(dead_code)]` markers.
 #[derive(Serialize, Debug, Clone, Copy)]
 pub enum Encoding {
 	#[serde(rename = "b64")]
@@ -322,7 +249,6 @@ pub struct DiscoveryBinarySensor {
 	pub state_topic: String,
 }
 
-/// HA MQTT `event` entity (doorbell press).
 #[derive(Serialize, Debug)]
 pub struct DiscoveryEvent {
 	pub name: String,
@@ -367,11 +293,6 @@ pub struct DiscoverySensor {
 	pub device_class: Option<String>,
 }
 
-// ── Context ──────────────────────────────────────────────────────────
-
-/// Bundle of everything a `build_*` function needs. Constructed once
-/// per camera at publish time, consumed by every builder on the same
-/// pass so they all see a consistent view.
 pub struct DiscoveryContext<'a> {
 	pub topic_prefix: &'a str,
 	pub ha_topic: &'a str,
@@ -380,23 +301,11 @@ pub struct DiscoveryContext<'a> {
 	pub camera_uid: Option<&'a str>,
 	pub sw_version: &'a str,
 	pub capabilities: &'a CameraCapabilitiesView,
-	/// Cached PTZ preset list `(id, name)`. Populated when the binary
-	/// has called `get_ptz_preset()` for this camera; empty otherwise.
-	/// Drives `build_ptz_presets`'s select options.
+	/// `(id, name)`, empty until the camera's presets have been read.
 	pub presets: &'a [(u8, String)],
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────
-
-/// ASCII-only title-case helper: `front_door` -> `Front Door`.
-/// Splits on `_` AND `-` so an operator naming their camera
-/// `front-door` or `cam_back-yard` gets the same per-word display
-/// treatment in HA. Embedded caps after the first char of each
-/// segment are preserved (`MyCamera` -> `MyCamera`, `4K_Terrace`
-/// -> `4K Terrace`, `IPCam-front` -> `IPCam Front`); only a
-/// lowercase first char is upgraded to uppercase. Camera names
-/// are validated in `src/config.rs` to contain only alphanumeric +
-/// `_` + `-`, so this stays a closed-world ASCII transform.
+/// `front_door` and `front-door` become `Front Door`; other capitals stay as they are.
 fn title_case(name: &str) -> String {
 	name.split(['_', '-'])
 		.map(|word| {
@@ -422,14 +331,8 @@ fn unique(prefix: &str, cam: &str, suffix: &str) -> String {
 	format!("{prefix}_{cam}_{suffix}")
 }
 
-/// An entity is available only while both the bridge (`online`, LWT
-/// `offline`) and its camera (`connected`/`disconnected`, see
-/// `StatusPublisher::publish_connection`) are up. The camera topic alone
-/// stays `connected` forever when bairelay dies without a clean
-/// shutdown; the LWT on the bridge topic covers that.
-///
-/// A camera that disconnects to sleep follows the bridge only: HA skips
-/// commands to unavailable entities, so nothing in HA could wake it.
+/// The camera topic stays `connected` when bairelay dies; the bridge's LWT covers that. A camera
+/// that sleeps follows the bridge only: HA sends no command to an unavailable entity.
 fn availability_block(ctx: &DiscoveryContext) -> DiscoveryAvailability {
 	let mut availability = vec![AvailabilityTopic {
 		topic: topics::bridge_status(ctx.topic_prefix),
@@ -485,16 +388,9 @@ fn config_topic(ctx: &DiscoveryContext, component: &str, unique_id: &str) -> Str
 }
 
 fn to_json(value: &impl Serialize) -> Vec<u8> {
-	// Infallible for the types defined here (all `Serialize` derives
-	// over plain strings / enums). `expect` panics loudly if that
-	// ever regresses — better than returning an ambiguous `Result` up
-	// the call stack.
 	serde_json::to_vec(value).expect("discovery payload serialises to JSON")
 }
 
-// ── Builders (one per feature/entity) ────────────────────────────────
-
-/// `light` entity driving the floodlight on/off + JSON state topic.
 pub fn build_floodlight_light(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "floodlight");
@@ -513,7 +409,6 @@ pub fn build_floodlight_light(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>
 	Some((config_topic(ctx, "light", &unique_id), to_json(&payload)))
 }
 
-/// `switch` entity driving the floodlight task schedule.
 pub fn build_floodlight_tasks_switch(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "floodlight_tasks");
@@ -533,7 +428,6 @@ pub fn build_floodlight_tasks_switch(ctx: &DiscoveryContext) -> Option<(String, 
 	Some((config_topic(ctx, "switch", &unique_id), to_json(&payload)))
 }
 
-/// `camera` entity displaying the base64 preview JPEG.
 pub fn build_camera(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "camera");
@@ -549,9 +443,7 @@ pub fn build_camera(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((config_topic(ctx, "camera", &unique_id), to_json(&payload)))
 }
 
-/// `binary_sensor` entity reporting motion events. Neolink uses
-/// `_md` (not `_motion`) in the unique_id; we preserve that for
-/// drop-in HA-registry compatibility when operators migrate.
+/// neolink's `unique_id` ends in `_md`, not `_motion`; a migrated HA registry depends on it.
 pub fn build_motion(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "md");
@@ -572,26 +464,20 @@ pub fn build_motion(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	))
 }
 
-/// `(unique_id, config topic)` of the status-LED switch.
 fn led_ids(ctx: &DiscoveryContext) -> (String, String) {
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "led");
 	let topic = config_topic(ctx, "switch", &unique_id);
 	(unique_id, topic)
 }
 
-/// `(unique_id, config topic)` of the IR-mode select.
 fn ir_ids(ctx: &DiscoveryContext) -> (String, String) {
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "ir");
 	let topic = config_topic(ctx, "select", &unique_id);
 	(unique_id, topic)
 }
 
-/// Retained topics to clear for hardware the camera is confirmed to lack
-/// (`Presence::Absent`; `Unknown` never retracts):
-/// each entity's discovery config plus its `status/...` topic. Clears
-/// leftovers from earlier versions (which published both entities
-/// unconditionally) or from an unclean shutdown. Status LED and IR
-/// LEDs are judged independently.
+/// Retained topics to clear for hardware the camera is confirmed to lack. An earlier version, or
+/// a run in which the presence was `Unknown`, may have published them.
 pub fn absent_hardware_retractions(ctx: &DiscoveryContext) -> Vec<String> {
 	let mut out = Vec::new();
 	if ctx.capabilities.status_led.is_absent() {
@@ -619,21 +505,18 @@ pub fn absent_hardware_retractions(ctx: &DiscoveryContext) -> Vec<String> {
 	out
 }
 
-/// `(unique_id, config topic)` of the battery sensor.
 fn battery_ids(ctx: &DiscoveryContext) -> (String, String) {
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "battery");
 	let topic = config_topic(ctx, "sensor", &unique_id);
 	(unique_id, topic)
 }
 
-/// `(unique_id, config topic)` of the doorbell press event.
 fn doorbell_ids(ctx: &DiscoveryContext) -> (String, String) {
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "doorbell");
 	let topic = config_topic(ctx, "event", &unique_id);
 	(unique_id, topic)
 }
 
-/// `(unique_id, config topic)` of one AI object binary sensor.
 fn ai_ids(ctx: &DiscoveryContext, object: AiObject) -> (String, String) {
 	let suffix = format!("ai_{}", object.topic_name());
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, &suffix);
@@ -641,9 +524,6 @@ fn ai_ids(ctx: &DiscoveryContext, object: AiObject) -> (String, String) {
 	(unique_id, topic)
 }
 
-/// `binary_sensor` entities for the per-object AI detections. Person,
-/// vehicle and animal are emitted unless `ai` is absent; face and
-/// package additionally need `doorbell` present.
 pub fn build_ai_binary_sensors(ctx: &DiscoveryContext) -> Vec<(String, Vec<u8>)> {
 	let caps = ctx.capabilities;
 	let friendly = title_case(ctx.camera_name);
@@ -668,8 +548,7 @@ pub fn build_ai_binary_sensors(ctx: &DiscoveryContext) -> Vec<(String, Vec<u8>)>
 		.collect()
 }
 
-/// `event` entity firing on each doorbell button press. The plain
-/// `press` payload is wrapped into the JSON HA's event platform expects.
+/// HA's event platform expects JSON, so `value_template` wraps the plain `press` payload.
 pub fn build_doorbell(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	if ctx.capabilities.doorbell.is_absent() {
 		return None;
@@ -690,9 +569,6 @@ pub fn build_doorbell(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((topic, to_json(&payload)))
 }
 
-/// `switch` entity driving the status LED. State mirrors the
-/// `lightState` bairelay reads via `get_ledstate()` on connect and
-/// republishes after every `control/led`.
 pub fn build_led(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let presence = ctx.capabilities.status_led;
 	if presence.is_absent() {
@@ -720,9 +596,7 @@ pub fn build_led(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((topic, to_json(&payload)))
 }
 
-/// `select` entity driving the IR night-vision mode. State mirrors the
-/// LED-status `state` field (configured mode, not the live day/night
-/// switch), read on connect and republished after every `control/ir`.
+/// The state is the configured mode, not the live day/night switch.
 pub fn build_ir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let presence = ctx.capabilities.ir_leds;
 	if presence.is_absent() {
@@ -745,13 +619,7 @@ pub fn build_ir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((topic, to_json(&payload)))
 }
 
-/// `switch` entity driving the PIR (passive infrared) motion
-/// detector. State topic mirrors the `enable` flag bairelay reads via
-/// `get_pirstate()` and republishes after every `pir_set`. Distinct
-/// from IR (the night-vision LED): PIR detects motion by body heat;
-/// IR illuminates the scene at night. Per-camera `enable_pir` (in
-/// `[cameras.mqtt]`) gates whether bairelay polls / publishes state
-/// at all — without it the entity would render `unknown`.
+/// PIR detects motion by body heat; IR ([`build_ir`]) lights the scene at night.
 pub fn build_pir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "pir");
@@ -771,13 +639,8 @@ pub fn build_pir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((config_topic(ctx, "switch", &unique_id), to_json(&payload)))
 }
 
-/// `select` entity exposing the camera's PTZ preset list. Options
-/// come from `ctx.presets` (populated by the binary at connect via
-/// `get_ptz_preset()`); when the cache is empty (camera hasn't been
-/// queried yet, or get_ptz_preset failed) we suppress the entity to
-/// avoid emitting an empty select. Gated on `has_ptz`. Selection
-/// publishes the preset NAME on `control/ptz/preset`; the dispatcher
-/// resolves name → id via the same cached list.
+/// HA rejects a `select` without options, so there is no entity until the presets are read.
+/// HA sends back the preset's name, not its id.
 pub fn build_ptz_presets(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	if !ctx.capabilities.has_ptz {
 		return None;
@@ -788,8 +651,7 @@ pub fn build_ptz_presets(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "preset");
 	let mut options: Vec<String> = ctx.presets.iter().map(|(_, name)| name.clone()).collect();
-	// HA select requires at least one option. Deduplicate while
-	// preserving order — Reolink occasionally returns repeat entries.
+	// Cameras sometimes return the same preset twice.
 	let mut seen = std::collections::HashSet::new();
 	options.retain(|n| seen.insert(n.clone()));
 	let payload = DiscoverySelect {
@@ -800,13 +662,6 @@ pub fn build_ptz_presets(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		availability: availability_block(ctx),
 		command_topic: cam_topic(ctx, "control", "ptz/preset"),
 		options,
-		// Production publishes the active preset on the canonical
-		// slashed topic via `topics::status_ptz_preset` (5 segments).
-		// Pre-fix this used `cam_topic(ctx, "status", "ptz_preset")`
-		// (4 segments, underscore not slash) — HA subscribed to a
-		// topic that was never published to and the select silently
-		// stayed in "unknown". Use the canonical builder so the
-		// publisher and discovery payload can't drift again.
 		state_topic: Some(crate::topics::status_ptz_preset(
 			ctx.topic_prefix,
 			ctx.camera_name,
@@ -815,7 +670,6 @@ pub fn build_ptz_presets(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((config_topic(ctx, "select", &unique_id), to_json(&payload)))
 }
 
-/// `button` entity that reboots the camera.
 pub fn build_reboot(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "reboot");
@@ -831,9 +685,6 @@ pub fn build_reboot(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((config_topic(ctx, "button", &unique_id), to_json(&payload)))
 }
 
-/// Four `button` entities (left / right / up / down) driving the
-/// `control/ptz` topic with a directional payload. Returns an empty
-/// `Vec` when the camera doesn't report PTZ hardware.
 pub fn build_pt_buttons(ctx: &DiscoveryContext) -> Vec<(String, Vec<u8>)> {
 	if !ctx.capabilities.has_ptz {
 		return Vec::new();
@@ -856,9 +707,7 @@ pub fn build_pt_buttons(ctx: &DiscoveryContext) -> Vec<(String, Vec<u8>)> {
 	out
 }
 
-/// `sensor` entity reporting battery percentage. HA long-term
-/// statistics require all three: `state_class = measurement`,
-/// `unit_of_measurement = %`, `device_class = battery`.
+/// HA long-term statistics need `state_class`, `unit_of_measurement` and `device_class`.
 pub fn build_battery(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	if ctx.capabilities.battery.is_absent() {
 		return None;
@@ -879,7 +728,6 @@ pub fn build_battery(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	Some((topic, to_json(&payload)))
 }
 
-/// `button` entity triggering the camera's alarm siren.
 pub fn build_siren(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	let friendly = title_case(ctx.camera_name);
 	let unique_id = unique(ctx.topic_prefix, ctx.camera_name, "siren");
@@ -894,8 +742,6 @@ pub fn build_siren(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 	};
 	Some((config_topic(ctx, "button", &unique_id), to_json(&payload)))
 }
-
-// ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -940,12 +786,7 @@ mod tests {
 
 	#[test]
 	fn feature_all_is_exhaustive() {
-		// Adding a `Feature` variant without extending `Feature::ALL`
-		// breaks discovery emission silently. The match below is
-		// exhaustive, so a new variant makes this a compile error
-		// rather than a runtime-undercount; the length assertion
-		// catches someone deleting an entry from `ALL` without
-		// removing the variant.
+		// Exhaustive, so a new variant fails to compile here. Add it to `ALL` too.
 		fn touch(f: Feature) {
 			match f {
 				Feature::Floodlight
@@ -1043,7 +884,6 @@ mod tests {
 				"missing topic for direction {dir}: {topics:?}"
 			);
 		}
-		// Spot-check one payload's shape.
 		let (_, json) = &emitted[0];
 		let v = parse(json);
 		assert_eq!(v["command_topic"], "bairelay/frontdoor/control/ptz");
@@ -1105,13 +945,7 @@ mod tests {
 
 	#[test]
 	fn ptz_presets_state_topic_matches_canonical_status_ptz_preset_builder() {
-		// Pre-fix the discovery payload's state_topic was
-		// `bairelay/frontdoor/status/ptz_preset` (no slash) while
-		// production publishes on
-		// `bairelay/frontdoor/status/ptz/preset` (slashed) via
-		// `topics::status_ptz_preset`. HA subscribed to a topic that
-		// was never published to and the preset select silently never
-		// updated. Pin cross-module agreement.
+		// Must be the topic that `topics::status_ptz_preset` publishes on.
 		let f = Fixture::new("bairelay");
 		let caps = CameraCapabilitiesView {
 			has_ptz: true,
@@ -1176,9 +1010,7 @@ mod tests {
 		assert!(build_ir(&f.ctx(&ir_only)).is_some());
 	}
 
-	/// Unknown presence keeps the entity (as before capability
-	/// detection) but without a state topic — the camera's value may be
-	/// a placeholder.
+	/// No state topic: the camera's value may be a placeholder.
 	#[test]
 	fn unknown_presence_emits_entity_without_state() {
 		let f = Fixture::new("bairelay");
@@ -1189,8 +1021,6 @@ mod tests {
 		assert!(parse(&ir).get("state_topic").is_none());
 	}
 
-	/// Mains power hides the battery sensor and retracts one published
-	/// earlier, config and state; unknown power keeps it.
 	#[test]
 	fn battery_absent_retracts_sensor_and_level() {
 		let f = Fixture::new("bairelay");
@@ -1438,7 +1268,6 @@ mod tests {
 			.flat_map(|o| [cfg(o), st(o)])
 			.collect();
 		assert_eq!(r(Absent, Present), all_ai);
-		// Both absent: no duplicates.
 		let both = r(Absent, Absent);
 		assert_eq!(both.len(), all_ai.len() + 1);
 		assert!(both.contains(&door_cfg));
@@ -1482,9 +1311,6 @@ mod tests {
 
 	#[test]
 	fn title_case_preserves_embedded_caps_after_first_char() {
-		// Operators naming a camera in CamelCase / acronym style keep
-		// their casing — only a lowercase first char of each segment
-		// is upgraded to uppercase.
 		assert_eq!(title_case("MyCamera"), "MyCamera");
 		assert_eq!(title_case("4K_Terrace"), "4K Terrace");
 		assert_eq!(title_case("IPCam"), "IPCam");

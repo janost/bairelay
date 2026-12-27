@@ -1,7 +1,3 @@
-//! AI detection object classes reported by cameras and doorbells.
-
-/// One class of object a camera's AI detector reports. Drives the
-/// per-object status topic and the Home Assistant binary sensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiObject {
 	Person,
@@ -12,7 +8,6 @@ pub enum AiObject {
 }
 
 impl AiObject {
-	/// Every object class, in discovery emission order.
 	pub const ALL: [AiObject; 5] = [
 		AiObject::Person,
 		AiObject::Vehicle,
@@ -21,7 +16,7 @@ impl AiObject {
 		AiObject::Package,
 	];
 
-	/// Lower-case name used in topics and unique-id suffixes.
+	/// Part of topics and Home Assistant unique ids, so a change breaks existing entities.
 	pub fn topic_name(self) -> &'static str {
 		match self {
 			AiObject::Person => "person",
@@ -32,7 +27,6 @@ impl AiObject {
 		}
 	}
 
-	/// Entity display name in Home Assistant.
 	pub fn display_name(self) -> &'static str {
 		match self {
 			AiObject::Person => "Person",
@@ -43,7 +37,6 @@ impl AiObject {
 		}
 	}
 
-	/// Material Design icon of the entity.
 	pub fn icon(self) -> &'static str {
 		match self {
 			AiObject::Person => "mdi:account",
@@ -54,7 +47,6 @@ impl AiObject {
 		}
 	}
 
-	/// Home Assistant `binary_sensor` device class.
 	pub fn device_class(self) -> &'static str {
 		match self {
 			AiObject::Package => "presence",
@@ -62,7 +54,6 @@ impl AiObject {
 		}
 	}
 
-	/// Classes only doorbell-type hardware reports.
 	pub fn is_doorbell_only(self) -> bool {
 		matches!(self, AiObject::Face | AiObject::Package)
 	}

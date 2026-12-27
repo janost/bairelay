@@ -7,7 +7,6 @@ fn mqtt_config_builds_client_options() {
 		ca: None,
 		client_auth: None,
 	};
-	// Construction shouldn't panic
 	let _opts = config.to_mqtt_options("bairelay-test");
 }
 

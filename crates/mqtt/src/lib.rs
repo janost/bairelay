@@ -16,7 +16,6 @@ pub use error::MqttError;
 pub use status::StatusPublisher;
 pub use system_ca::system_ca_bundle;
 
-// Re-export rumqttc types needed by the event loop consumer + tests.
 pub use rumqttc::{
 	ConnAck, ConnectReturnCode, ConnectionError, Event, Outgoing, Packet, Publish, QoS,
 };

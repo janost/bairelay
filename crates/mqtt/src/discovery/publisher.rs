@@ -1,13 +1,4 @@
-//! HA discovery publisher — turns per-camera metadata into the
-//! retained `config` payloads HA expects, and removes them when a
-//! camera is really gone. Shutdown leaves them in place: availability
-//! (the bridge LWT) marks the entities unavailable.
-//!
-//! Tests exercise `compute_payloads` directly (no broker), then a
-//! separate pair of async tests drive `publish` / `unpublish` to
-//! confirm the same topic set lands on an MQTT client. The
-//! `compute_payloads` seam is deliberately public to keep the test
-//! path allocation-free — see Task 11.
+//! Shutdown leaves the retained configs in place: the bridge LWT marks the entities unavailable.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +14,6 @@ use super::{
 	build_ptz_presets, build_reboot, build_siren,
 };
 
-/// Per-camera enable toggles. Mirrors the binary's per-camera
-/// `MqttConfig` flags so this crate does not depend on the binary.
-/// `features` without a per-cam gate (`Camera`, `Ir`, `Reboot`,
-/// `Pt`, `Siren`) flow through unconditionally; `Ai` and `Doorbell`
-/// follow `motion`. See [`Self::allows`].
 #[derive(Debug, Clone, Copy)]
 pub struct CameraEnableFlags {
 	pub motion: bool,
@@ -38,21 +24,14 @@ pub struct CameraEnableFlags {
 }
 
 impl CameraEnableFlags {
-	/// Is this feature permitted for the camera by the per-cam
-	/// enable toggles? Features with no per-cam flag default to
-	/// `true` — they remain subject to global discovery-feature
-	/// gating and capability detection.
 	pub fn allows(&self, feature: Feature) -> bool {
 		match feature {
-			// AI objects and doorbell presses share the motion
-			// listener, so they follow its flag.
+			// AI objects and doorbell presses arrive on the motion listener.
 			Feature::Motion | Feature::Ai | Feature::Doorbell => self.motion,
 			Feature::Battery => self.battery,
 			Feature::Floodlight => self.floodlight,
 			Feature::Led => self.light,
 			Feature::Pir => self.pir,
-			// No per-camera enable flag today: gate only via
-			// capability detection + global features.
 			Feature::Camera
 			| Feature::Ir
 			| Feature::Reboot
@@ -63,11 +42,6 @@ impl CameraEnableFlags {
 	}
 }
 
-/// Publishes and unpublishes HA discovery config topics for one or
-/// more cameras. Clonable — hand clones to per-camera tasks so
-/// each task can publish/unpublish its own entry set without
-/// shared mutable state. The `last_published` map is `Arc<Mutex<_>>`
-/// so all clones see the same shrink-on-republish history.
 #[derive(Clone)]
 pub struct DiscoveryPublisher {
 	client: SharedMqttClient,
@@ -75,26 +49,18 @@ pub struct DiscoveryPublisher {
 	ha_topic: String,
 	features: HashSet<Feature>,
 	sw_version: String,
-	/// Last-published topic set keyed by camera_name. Diffed on
-	/// `publish` so an entity that suppresses on republish (e.g.
-	/// `PtPreset` after `replace_preset_cache(vec![])`, or PT buttons
-	/// after a capability flip) gets an explicit retained-empty —
-	/// otherwise HA keeps a ghost entity backed by stale retained
-	/// config on the broker.
+	/// By camera name. `publish` clears topics that left the set, or HA keeps a ghost entity.
 	last_published: Arc<Mutex<HashMap<String, Recorded>>>,
-	/// Set by [`Self::seal`], before it waits on `in_flight`. `publish`
-	/// does nothing once it is set, so no publish re-creates a config
-	/// after a later `unpublish`, even if the seal's wait was dropped.
+	/// Set by [`Self::seal`] before it waits, so that no `publish` re-creates a config after an
+	/// `unpublish`, even if that wait is dropped.
 	sealed: Arc<AtomicBool>,
 	/// Read-held by `publish` across its sends; `seal` takes it for
 	/// writing to wait for those publishes to finish.
 	in_flight: Arc<tokio::sync::RwLock<()>>,
 }
 
-/// A camera's recorded topic set: every topic that may hold a retained
-/// config on the broker. `generation` advances on each `publish`, so a
-/// publish only forgets the topics it deleted while it is still the
-/// latest one.
+/// `topics` may each hold a retained config on the broker. A publish forgets the topics it
+/// deleted only while `generation` is still its own.
 #[derive(Default)]
 struct Recorded {
 	topics: HashSet<String>,
@@ -121,31 +87,14 @@ impl DiscoveryPublisher {
 		}
 	}
 
-	/// Topic prefix the publisher was constructed with (read-only
-	/// accessor for tests).
 	pub fn topic_prefix(&self) -> &str {
 		&self.topic_prefix
 	}
 
-	/// HA discovery root topic the publisher was constructed with
-	/// (read-only accessor for tests).
 	pub fn ha_topic(&self) -> &str {
 		&self.ha_topic
 	}
 
-	/// Compute the full set of `(topic, payload)` pairs that
-	/// `publish` would emit for the supplied camera. Pure — no I/O
-	/// — exposed so tests can assert on the exact topic set
-	/// without a broker, and so callers can reuse the set for
-	/// `unpublish` (same topics, empty payloads).
-	///
-	/// Gating layers applied in order:
-	///
-	/// 1. Global `features` set (from config).
-	/// 2. Per-camera [`CameraEnableFlags`] (from per-camera MQTT
-	///    config).
-	/// 3. Live [`CameraCapabilitiesView`] (PT suppressed when
-	///    hardware absent).
 	pub fn compute_payloads(
 		&self,
 		camera_name: &str,
@@ -166,11 +115,7 @@ impl DiscoveryPublisher {
 			presets,
 		};
 
-		// Iterate `Feature::ALL` rather than `self.features` so the
-		// emitted topic order is stable regardless of the `HashSet`'s
-		// hash randomisation. HA doesn't care, but deterministic order
-		// keeps log-diffing sane and makes future snapshot tests
-		// non-flaky.
+		// `Feature::ALL`, not the `HashSet`: the publish order must not change between runs.
 		let mut out: Vec<(String, Vec<u8>)> = Vec::new();
 		for feature in Feature::ALL {
 			if !self.features.contains(&feature) {
@@ -249,8 +194,6 @@ impl DiscoveryPublisher {
 		out
 	}
 
-	/// Retained topics [`Self::publish`] clears for hardware the camera
-	/// is confirmed to lack (see [`absent_hardware_retractions`]). Pure.
 	pub fn compute_retractions(
 		&self,
 		camera_name: &str,
@@ -269,37 +212,8 @@ impl DiscoveryPublisher {
 		absent_hardware_retractions(&ctx)
 	}
 
-	/// Publish retained HA discovery config payloads for the
-	/// camera. Safe to call repeatedly: retained publishes are
-	/// idempotent and HA deduplicates by `unique_id`.
-	///
-	/// Diffs the new topic set against the last-published set for
-	/// this camera and writes empty-retained on any topic that
-	/// disappeared (PtPreset suppressed after the preset cache
-	/// emptied, PT buttons gone after a capability flip, etc.).
-	/// Without this, HA keeps a ghost entity backed by stale
-	/// retained config on the broker.
-	///
-	/// Also clears the retained `status/ptz/preset` topic so HA's
-	/// preset `select` doesn't show a stale pre-selection from a
-	/// previous run. The Reolink protocol doesn't surface the
-	/// camera's actual current preset, so the only thing bairelay
-	/// can ever publish on that topic is "the preset I just
-	/// commanded during this session". Across restarts (and on broker
-	/// reconnects / `query/ptz/preset` refreshes that change the
-	/// list) bairelay genuinely doesn't know — better to show
-	/// "Unknown" than to lie with a retained name that may not even
-	/// be in the current preset list.
-	///
-	/// Finally clears the config and `status/...` topics of hardware the
-	/// camera is confirmed to lack ([`Self::compute_retractions`]).
-	///
-	/// Topics hidden only by an `Unknown` presence stay published
-	/// (Unknown never deletes); see `swap_last_published`. A deleted
-	/// topic stays recorded until its clear is sent, so a publish
-	/// dropped mid-way leaves it for the next publish to delete.
-	///
-	/// A no-op once [`Self::seal`] has run.
+	/// A deleted topic stays recorded until its clear is sent, so a dropped publish leaves it to
+	/// the next. Clears `status/ptz/preset`: the camera never tells its preset, an old one may lie.
 	pub async fn publish(
 		&self,
 		camera_name: &str,
@@ -326,8 +240,7 @@ impl DiscoveryPublisher {
 		);
 		let new_topics: HashSet<String> = payloads.iter().map(|(t, _)| t.clone()).collect();
 		let retractions = self.compute_retractions(camera_name, capabilities);
-		// Entities hidden only by an `Unknown` presence are candidates
-		// to stay on the broker: Unknown never deletes.
+		// `Unknown` never deletes: what only it hides stays on the broker.
 		let held_candidates: HashSet<String> = self
 			.compute_payloads(
 				camera_name,
@@ -359,26 +272,15 @@ impl DiscoveryPublisher {
 		Ok(())
 	}
 
-	/// Seal the publisher and every clone: later `publish` calls are
-	/// no-ops from the moment this is first polled, even if it is then
-	/// dropped. Returns once publishes already in flight have finished.
-	/// `unpublish` ignores the seal, so a removal can seal first and
-	/// then clear without a racing publish re-creating the entities.
+	/// From the first poll on, even if then dropped, no clone's `publish` does anything; returns
+	/// once running publishes end. `unpublish` ignores the seal: a removal seals first, then clears.
 	pub async fn seal(&self) {
 		self.sealed.store(true, Ordering::SeqCst);
 		drop(self.in_flight.write().await);
 	}
 
-	/// Unpublish the same topic set by writing an empty retained
-	/// payload to each. HA treats an empty retained discovery config
-	/// as a delete and drops the entity together with its registry
-	/// customisations (name, area, icon, disabled state), so call this
-	/// only when the camera is really gone, never on shutdown or
-	/// restart. Also clears any topics that
-	/// were published in a prior call but are no longer in the
-	/// current compute_payloads output (mirrors `publish`'s diff so
-	/// the broker is left clean even if capabilities or preset
-	/// state shifted between calls).
+	/// HA then deletes the entity with its customisations (name, area, icon): only for a camera
+	/// that is gone, never on shutdown.
 	pub async fn unpublish(
 		&self,
 		camera_name: &str,
@@ -405,14 +307,8 @@ impl DiscoveryPublisher {
 		Ok(())
 	}
 
-	/// Atomically record a camera's new topic set and return the
-	/// previously published topics to delete, with the new generation.
-	/// The recorded set is `new`, the `held_candidates` that were
-	/// previously published, and the deleted topics themselves until
-	/// [`Self::forget_deleted`] drops them once their clears are sent.
-	/// Read and write share one lock. Lock poisoning is recovered by
-	/// reading the inner `HashMap` — the cache is safe to recover (every
-	/// entry is a pure value-copy of an already-published topic name).
+	/// Returns the topics to delete and the new generation. Deleted topics stay recorded until
+	/// [`Self::forget_deleted`].
 	fn swap_last_published(
 		&self,
 		camera: &str,
@@ -429,9 +325,7 @@ impl DiscoveryPublisher {
 		(removed, entry.generation)
 	}
 
-	/// Drop `deleted` from a camera's recorded set once their clears
-	/// are sent, unless a later publish (or `unpublish`) has replaced the
-	/// record since `generation`: that one owns the set now.
+	/// Does nothing if a later publish or `unpublish` has replaced the record since `generation`.
 	fn forget_deleted(&self, camera: &str, generation: u64, deleted: &[String]) {
 		let mut guard = self.lock_last_published();
 		if let Some(entry) = guard.get_mut(camera)
@@ -443,9 +337,6 @@ impl DiscoveryPublisher {
 		}
 	}
 
-	/// Take the recorded last-published topic set for a camera, leaving
-	/// it empty under a new generation. Used by `unpublish` so the broker
-	/// is fully cleared.
 	fn take_last_published(&self, camera: &str) -> HashSet<String> {
 		let mut guard = self.lock_last_published();
 		let entry = guard.entry(camera.to_string()).or_default();
@@ -479,11 +370,7 @@ mod tests {
 	}
 
 	fn publisher_with_features(features: &[Feature]) -> DiscoveryPublisher {
-		// `compute_payloads` never touches `client` so a dummy
-		// non-functional clone from the broker-less test harness
-		// would be wasteful. Instead, wrap a throwaway rumqttc
-		// AsyncClient that we never drive: `compute_payloads` is
-		// pure so this never gets hit. See Task 11 design notes.
+		// Never driven: `compute_payloads` does not use the client.
 		let (client, _event_loop) = rumqttc::AsyncClient::new(
 			rumqttc::MqttOptions::new("discovery-unit-test", "127.0.0.1", 1883),
 			16,
@@ -510,14 +397,9 @@ mod tests {
 		let flags = all_flags_on();
 		let out =
 			publisher.compute_payloads("frontdoor", Some("10.0.0.1:9000"), None, caps, &flags, &[]);
-		// Floodlight → 2 (light + tasks switch), Pt → 4, Ai → 3
-		// (presence unknown: no face/package), and one each for
-		// Camera/Motion/Led/Ir/Reboot/Battery/Siren/Pir/Doorbell.
-		// PtPreset is suppressed because we pass `&[]` for presets.
-		// 2 + 4 + 3 + 9 = 18.
+		// Floodlight 2, Pt 4, Ai 3 (no face/package while unknown), nine others 1 each, no presets.
 		assert_eq!(out.len(), 18);
 
-		// Every topic starts with the configured HA root.
 		for (topic, _) in &out {
 			assert!(
 				topic.starts_with("homeassistant/"),
@@ -525,15 +407,13 @@ mod tests {
 			);
 		}
 
-		// Every unique_id in the payload starts with the prefix.
 		for (_, payload) in &out {
 			let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
 			let uid = v["unique_id"].as_str().expect("unique_id string");
 			assert!(uid.starts_with("bairelay_"), "uid bad prefix: {uid}");
 		}
 
-		// HA prefixes the device name, so repeating it in an entity
-		// name shows the camera twice.
+		// HA puts the device name in front itself.
 		for (_, payload) in &out {
 			let v: serde_json::Value = serde_json::from_slice(payload).unwrap();
 			let device = v["device"]["name"].as_str().expect("device name");
@@ -541,7 +421,6 @@ mod tests {
 			assert!(!name.contains(device), "name repeats device: {name}");
 		}
 
-		// No duplicate topics.
 		let mut topics: Vec<String> = out.iter().map(|(t, _)| t.clone()).collect();
 		topics.sort();
 		topics.dedup();
@@ -587,13 +466,11 @@ mod tests {
 				"battery config was emitted despite enable_flags.battery = false: {topic}"
 			);
 		}
-		// Battery removed: 18 − 1.
 		assert_eq!(out.len(), 17);
 	}
 
 	#[test]
 	fn compute_honours_narrowed_feature_set() {
-		// Subset: only Camera + Battery. Expect 2 topics.
 		let publisher = publisher_with_features(&[Feature::Camera, Feature::Battery]);
 		let caps = CameraCapabilitiesView {
 			has_ptz: true,
@@ -615,9 +492,6 @@ mod tests {
 
 	#[test]
 	fn unpublish_topics_match_publish_topics() {
-		// compute_payloads is the shared source of truth for
-		// publish/unpublish; verify by constructing both forms
-		// directly and comparing the topic sets.
 		let publisher = publisher_with_features(&Feature::ALL);
 		let caps = CameraCapabilitiesView {
 			has_ptz: true,
@@ -628,10 +502,6 @@ mod tests {
 		let flags = all_flags_on();
 		let published =
 			publisher.compute_payloads("frontdoor", Some("10.0.0.1:9000"), None, caps, &flags, &[]);
-		// The unpublish path reuses the same topic set with
-		// empty payload — exercised by the async publish tests
-		// below. Here we sanity-check invariants that survive
-		// that mapping.
 		let mut publish_topics: Vec<_> = published.iter().map(|(t, _)| t.clone()).collect();
 		publish_topics.sort();
 		let mut unpublish_topics = publish_topics.clone();
@@ -648,13 +518,11 @@ mod tests {
 			light: false,
 			pir: false,
 		};
-		// Features without a per-cam gate must pass through.
 		assert!(flags.allows(Feature::Camera));
 		assert!(flags.allows(Feature::Ir));
 		assert!(flags.allows(Feature::Reboot));
 		assert!(flags.allows(Feature::Pt));
 		assert!(flags.allows(Feature::Siren));
-		// Gated features block when the flag is false.
 		assert!(!flags.allows(Feature::Motion));
 		assert!(!flags.allows(Feature::Battery));
 		assert!(!flags.allows(Feature::Floodlight));
@@ -663,8 +531,6 @@ mod tests {
 
 	#[test]
 	fn motion_flag_gates_ai_and_doorbell() {
-		// AI objects and doorbell presses arrive on the motion
-		// listener, so `enable_motion = false` hides their entities.
 		let off = CameraEnableFlags {
 			motion: false,
 			..all_flags_on()
@@ -700,9 +566,6 @@ mod tests {
 		assert_eq!(publisher.ha_topic(), "homeassistant");
 	}
 
-	/// Status LED present, no IR LEDs: publish emits the LED switch,
-	/// and clears (empty retained) any leftover IR select config and
-	/// `status/ir` — while never clearing the LED ones.
 	#[tokio::test]
 	async fn publish_retracts_absent_ir_but_not_present_status_led() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -733,12 +596,6 @@ mod tests {
 		assert!(!cleared("bairelay/cam1/status/led"));
 	}
 
-	/// `publish` must clear the retained `status/ptz/preset` state
-	/// topic. Bairelay never knows the camera's actual current
-	/// preset (the Reolink protocol doesn't expose it), so a stale
-	/// retained name from a previous run would have HA pre-select
-	/// a preset that may not even still exist. The clear is an
-	/// empty-retained publish.
 	#[tokio::test]
 	async fn publish_clears_retained_ptz_preset_state_topic() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -786,10 +643,6 @@ mod tests {
 		);
 	}
 
-	/// Republishing with a smaller payload set must empty-retain the
-	/// topics that disappeared. Without this, suppressing PtPreset
-	/// (e.g. `replace_preset_cache(vec![])`) leaves stale retained
-	/// discovery config on the broker and HA keeps a ghost entity.
 	#[tokio::test]
 	async fn publish_diffs_against_previous_set_clears_disappearing_topics() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -810,8 +663,6 @@ mod tests {
 		let flags = all_flags_on();
 		let presets = vec![(1u8, "Home".to_string())];
 
-		// First publish: PtPreset entity is emitted because presets
-		// is non-empty.
 		publisher
 			.publish(
 				"cam-shrink",
@@ -833,9 +684,6 @@ mod tests {
 			"first publish must emit non-empty retained config on {preset_config_topic}"
 		);
 
-		// Second publish with empty preset list: PtPreset entity is
-		// suppressed, so the previously-published config topic must
-		// get an explicit empty-retained clear.
 		publisher
 			.publish("cam-shrink", Some("10.0.0.1:9000"), None, caps, &flags, &[])
 			.await
@@ -855,9 +703,6 @@ mod tests {
 		);
 	}
 
-	/// A presence moving Present -> Unknown (failed probe on reconnect)
-	/// hides face/package but must not delete their configs: Unknown
-	/// never retracts. A later Absent still clears them.
 	#[tokio::test]
 	async fn publish_unknown_presence_does_not_delete_earlier_configs() {
 		use crate::discovery::Presence::*;
@@ -905,9 +750,6 @@ mod tests {
 		assert_eq!(cleared(package), 1, "Absent clears package config once");
 	}
 
-	/// A `publish` dropped after it recorded the new set but before its
-	/// deletions ran keeps those topics recorded, so the next publish
-	/// still deletes them.
 	#[tokio::test]
 	async fn publish_dropped_before_deletions_keeps_them_pending() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -936,9 +778,8 @@ mod tests {
 			.expect("first publish");
 		assert_eq!(count(false), 1, "precondition: preset config published");
 
-		// A clone whose request channel never drains (rendezvous channel,
-		// receiver never polled): its publish records the new set, then
-		// stalls on the first send. Poll it once, then drop it.
+		// A rendezvous channel nobody reads: the publish records its set, then stalls on the first
+		// send.
 		let (stalled_client, event_loop) =
 			rumqttc::AsyncClient::new(rumqttc::MqttOptions::new("stalled", "127.0.0.1", 1883), 0);
 		Box::leak(Box::new(event_loop));
@@ -964,7 +805,6 @@ mod tests {
 		assert_eq!(count(true), 1, "next publish clears the preset config");
 	}
 
-	/// After `seal`, `publish` sends nothing; `unpublish` still clears.
 	#[tokio::test]
 	async fn sealed_publish_is_a_noop_and_unpublish_still_clears() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -1056,7 +896,6 @@ mod tests {
 	}
 
 	impl DiscoveryPublisher {
-		/// `publish` with default caps, all flags on, no presets.
 		async fn publish_default(&self, camera: &str) -> Result<(), MqttError> {
 			let caps = CameraCapabilitiesView::default();
 			self.publish(camera, None, None, caps, &all_flags_on(), &[])
@@ -1073,9 +912,7 @@ mod tests {
 		}
 	}
 
-	/// A `seal` dropped before it drained in-flight publishes (the
-	/// shutdown fan-out timed out) still seals: later publishes are
-	/// no-ops.
+	/// The shutdown fan-out drops a seal that takes too long.
 	#[tokio::test]
 	async fn dropped_seal_still_seals() {
 		let stalled = StalledPublish::start().await;
@@ -1091,8 +928,6 @@ mod tests {
 		assert_eq!(stalled.recorded(), before, "later publish sends nothing");
 	}
 
-	/// `seal` waits for a publish already in flight: it returns only
-	/// after that publish has sent everything.
 	#[tokio::test]
 	async fn seal_waits_for_in_flight_publish() {
 		let StalledPublish {
@@ -1132,8 +967,6 @@ mod tests {
 		assert_eq!(drained, recorded(), "every recorded publish was sent");
 	}
 
-	/// A publish forgets its deleted topics only while it is the latest:
-	/// a topic a later publish re-recorded stays recorded.
 	#[test]
 	fn forget_deleted_skips_superseded_generation() {
 		let publisher = publisher_with_features(&[]);
@@ -1154,9 +987,6 @@ mod tests {
 		assert_eq!(publisher.take_last_published("cam1"), set(&["b"]));
 	}
 
-	/// Topics excluded by the per-camera flags or the global `features`
-	/// are still deleted when a presence goes Unknown; only the ones
-	/// hidden by Unknown alone are kept.
 	#[tokio::test]
 	async fn publish_unknown_still_deletes_excluded_topics() {
 		use crate::discovery::Presence::*;
@@ -1202,9 +1032,7 @@ mod tests {
 			assert_eq!(cleared(t), 1, "{t} excluded by flags: cleared once");
 		}
 
-		// Feature exclusion: `doorbell` omitted drops the doorbell config
-		// even though its presence is Unknown; face/package, hidden only
-		// by the Unknown doorbell presence, stay.
+		// Feature exclusion drops the doorbell; face/package are hidden only by Unknown and stay.
 		let (client, mock) = crate::test_support::mock_client();
 		let first = DiscoveryPublisher::new(
 			client.clone(),
@@ -1245,8 +1073,6 @@ mod tests {
 		assert_eq!(cleared(ai), 0, "person still emitted: kept");
 	}
 
-	/// An explicit `features` list without `ai` / `doorbell` emits no
-	/// AI or doorbell entities, while retractions still follow presence.
 	#[tokio::test]
 	async fn explicit_features_without_ai_or_doorbell_emit_none() {
 		use crate::discovery::Presence::*;
@@ -1274,9 +1100,6 @@ mod tests {
 		assert!(retracted.iter().any(|t| t.contains("_doorbell")));
 	}
 
-	/// Republishing with the SAME payload set must not emit any
-	/// empty-retain on the discovery config topics — those are only
-	/// for topics that actually disappeared.
 	#[tokio::test]
 	async fn publish_same_set_emits_no_diff_clears() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -1323,9 +1146,7 @@ mod tests {
 			.expect("second publish ok");
 		let second_publishes: Vec<_> = mock.published().into_iter().skip(after_first).collect();
 
-		// Every discovery config topic on the second publish must
-		// have a non-empty payload — only the status/ptz/preset
-		// state topic gets the empty-retained clear.
+		// Only `status/ptz/preset` is cleared on every publish.
 		let preset_state_topic = "bairelay/cam-stable/status/ptz/preset";
 		for (topic, payload, _retained) in &second_publishes {
 			if topic == preset_state_topic {
@@ -1338,11 +1159,6 @@ mod tests {
 		}
 	}
 
-	/// `unpublish` must also empty-retain any topics that were in a
-	/// prior `publish` set but are no longer in the current
-	/// compute_payloads output. Without the diff, an operator who
-	/// flipped capabilities mid-session would shut down with stale
-	/// retained config left on the broker.
 	#[tokio::test]
 	async fn unpublish_clears_topics_recorded_from_prior_publish() {
 		let (client, mock) = crate::test_support::mock_client();
@@ -1395,16 +1211,13 @@ mod tests {
 			.expect("unpublish ok");
 		let unpub_rows: Vec<_> = mock.published().into_iter().skip(after_publish).collect();
 
-		// Every unpublish row must be empty-retained.
 		for (topic, payload, retained) in &unpub_rows {
 			assert!(
 				payload.is_empty() && *retained,
 				"unpublish row not empty-retained: topic={topic} retained={retained}"
 			);
 		}
-		// And the PtPreset config topic from the prior publish must
-		// appear in the unpublish set even though caps_without would
-		// not emit it on its own compute_payloads.
+		// `caps_without` alone does not name this topic.
 		let preset_config_topic = "homeassistant/select/bairelay_cam-flip_preset/config";
 		assert!(
 			unpub_rows.iter().any(|(t, _, _)| t == preset_config_topic),

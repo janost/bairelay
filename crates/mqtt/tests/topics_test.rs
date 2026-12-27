@@ -1,8 +1,3 @@
-// Tests for crates/mqtt/src/topics.rs.
-//
-// Baseline uses the default prefix "bairelay"; the legacy "neolink"
-// prefix is exercised explicitly where neolink-compat matters.
-
 const PREFIX: &str = "bairelay";
 const LEGACY: &str = "neolink";
 
@@ -97,8 +92,6 @@ fn subscribe_topics_include_ptz_slash_format() {
 	assert!(subs.contains(&"bairelay/cam1/query/ptz/preset".to_string()));
 }
 
-// ── floodlight_tasks topic ────────────────────────────────
-
 #[test]
 fn floodlight_tasks_topic_format() {
 	assert_eq!(
@@ -120,8 +113,6 @@ fn subscribe_topics_include_floodlight_tasks() {
 	let subs = bairelay_mqtt::topics::subscribe_topics(PREFIX, "cam1");
 	assert!(subs.contains(&"bairelay/cam1/control/floodlight_tasks".to_string()));
 }
-
-// ── PIR and wakeup topics ────────────────────────────────
 
 #[test]
 fn pir_status_topic_format() {
@@ -162,8 +153,6 @@ fn subscribe_topics_include_wakeup_and_pir() {
 	assert!(subs.contains(&"bairelay/cam1/control/pir".to_string()));
 	assert!(subs.contains(&"bairelay/cam1/query/pir".to_string()));
 }
-
-// ── Remaining topic functions ───────────────────────────────────────
 
 #[test]
 fn status_battery_topic_format() {
@@ -248,7 +237,6 @@ fn query_pir_topic_format() {
 #[test]
 fn subscribe_topics_count() {
 	let subs = bairelay_mqtt::topics::subscribe_topics(PREFIX, "cam1");
-	// 13 control + 4 query = 17 topics
 	assert_eq!(subs.len(), 17);
 }
 
@@ -279,13 +267,9 @@ fn subscribe_topics_include_all_query() {
 	assert!(subs.contains(&"bairelay/cam1/query/ptz/preset".to_string()));
 }
 
-// ── legacy neolink-prefix subscribe list ──────────────────
-
 #[test]
 fn legacy_neolink_prefix_subscribe_list_matches_pre_2g_paths() {
-	// Migration-path proof: the entire subscribe list under the legacy
-	// prefix exactly reproduces the hardcoded strings bairelay emitted
-	// before .
+	// An installation migrated from neolink uses exactly these topics.
 	let subs = bairelay_mqtt::topics::subscribe_topics(LEGACY, "cam1");
 	assert!(subs.contains(&"neolink/cam1/control/floodlight".to_string()));
 	assert!(subs.contains(&"neolink/cam1/control/wakeup".to_string()));

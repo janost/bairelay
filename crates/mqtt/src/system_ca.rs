@@ -1,15 +1,10 @@
-//! The operating system's trust store as a PEM bundle, for MQTT over
-//! TLS without a configured CA (`[mqtt] tls = true`, no `ca`). PEM keeps
-//! the bundle on the same path as a `ca` file, so client certificates
-//! and validation work identically.
+//! The OS trust store for MQTT over TLS without a `ca`, as PEM so that it is used like a `ca` file.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::error::MqttError;
 
-/// Load the OS trust store and return it PEM-encoded. Unreadable
-/// sources are logged and skipped; an empty store is an error.
 pub fn system_ca_bundle() -> Result<String, MqttError> {
 	let loaded = rustls_native_certs::load_native_certs();
 	for e in &loaded.errors {

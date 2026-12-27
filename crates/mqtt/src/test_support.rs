@@ -1,17 +1,4 @@
-//! Test helpers for exercising publish plumbing without a real broker.
-//!
-//! `mock_client()` returns a [`SharedMqttClient`] paired with a
-//! [`MockHandle`]. Every `publish` / `publish_retained` call on the
-//! client is mirrored into the handle's capture buffer, so downstream
-//! tests can assert on topic + payload + retained flag without spinning
-//! up an MQTT broker.
-//!
-//! The wrapped `AsyncClient` is the same stub shape as
-//! [`SharedMqttClient::for_test_stub`]: its event loop is leaked, so
-//! `publish()` returns `Ok(())` after queuing on the rumqttc request
-//! channel. Tests that do not await broker I/O stay synchronous.
-//!
-//! Only compiled under the `test-util` feature.
+//! An MQTT client that records its publishes. Its event loop is leaked, so it never connects.
 
 use std::sync::{Arc, Mutex};
 
@@ -19,34 +6,21 @@ use rumqttc::{AsyncClient, MqttOptions};
 
 use crate::client::{CaptureSink, SharedMqttClient};
 
-/// Observable side of a [`mock_client`] pair.
-///
-/// Clone-cheap (`Arc`-backed); cloning shares the same capture buffer
-/// so tests can hand one side to the unit under test and keep another
-/// for assertions.
 #[derive(Clone)]
 pub struct MockHandle {
 	buf: CaptureSink,
 }
 
-/// Acquire the capture buffer's `MutexGuard`, recovering from poison
-/// rather than re-panicking — a panic in one test holding this lock
-/// would otherwise cascade to every subsequent test. Mirrors
-/// `lock_recover` in stream_source.rs (commit b394b95).
 fn capture_lock(buf: &CaptureSink) -> std::sync::MutexGuard<'_, Vec<crate::client::CaptureRow>> {
 	buf.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl MockHandle {
-	/// All (topic, payload, retained) publish tuples observed so far,
-	/// in arrival order. Each call returns a fresh `Vec` so callers
-	/// can inspect without holding the lock.
+	/// `(topic, payload, retained)`, in arrival order.
 	pub fn published(&self) -> Vec<(String, Vec<u8>, bool)> {
 		capture_lock(&self.buf).clone()
 	}
 
-	/// Topics of all observed publishes, in arrival order. Handy when
-	/// a test only cares *which* topics were hit, not the payloads.
 	pub fn published_topics(&self) -> Vec<String> {
 		capture_lock(&self.buf)
 			.iter()
@@ -54,9 +28,6 @@ impl MockHandle {
 			.collect()
 	}
 
-	/// `(topic, payload)` pairs for observed publishes, in arrival
-	/// order. Retained flag is dropped; use [`Self::published`] if you
-	/// need it.
 	pub fn published_payloads(&self) -> Vec<(String, Vec<u8>)> {
 		capture_lock(&self.buf)
 			.iter()
@@ -64,18 +35,11 @@ impl MockHandle {
 			.collect()
 	}
 
-	/// Count of observed publishes. Cheap shortcut for "nothing was
-	/// published yet" / "publishes are flowing" assertions.
 	pub fn count(&self) -> usize {
 		capture_lock(&self.buf).len()
 	}
 }
 
-/// Build a [`SharedMqttClient`] whose publishes are recorded into the
-/// returned [`MockHandle`]. The client's wrapped `AsyncClient` never
-/// connects to a broker — its event loop is leaked the same way
-/// [`SharedMqttClient::for_test_stub`] handles it — so `publish*`
-/// calls return `Ok(())` without broker I/O.
 pub fn mock_client() -> (SharedMqttClient, MockHandle) {
 	let buf = Arc::new(Mutex::new(Vec::new()));
 	let (client, event_loop) =
