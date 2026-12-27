@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod codec;
+pub mod log_limit;
 pub mod provider;
 pub mod rtp;
 pub mod rtsp;

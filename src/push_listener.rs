@@ -10,6 +10,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use bairelay_mqtt::SharedMqttClient;
+use bairelay_rtsp::log_limit::LogLimit;
+use bairelay_rtsp::log_limited;
 use bairelay_wake_server::registry::CameraRegistry;
 
 use crate::camera::CameraHandle;
@@ -37,6 +39,7 @@ pub async fn run_with_listener(
 	topic_prefix: String,
 	cancel: CancellationToken,
 ) {
+	let log_limit = LogLimit::default();
 	loop {
 		tokio::select! {
 			_ = cancel.cancelled() => {
@@ -47,7 +50,7 @@ pub async fn run_with_listener(
 				match accept {
 					Ok((sock, peer)) => {
 						drop(sock);
-						handle_push(peer.ip(), &registry, &cameras, mqtt.as_ref(), &topic_prefix, &cfg, &cancel);
+						handle_push(peer.ip(), &registry, &cameras, mqtt.as_ref(), &topic_prefix, &cfg, &log_limit, &cancel);
 					}
 					Err(e) => {
 						tracing::warn!(error = %e, "push listener accept failed");
@@ -61,6 +64,7 @@ pub async fn run_with_listener(
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_push(
 	peer: IpAddr,
 	registry: &Arc<CameraRegistry>,
@@ -68,6 +72,7 @@ fn handle_push(
 	mqtt: Option<&SharedMqttClient>,
 	topic_prefix: &str,
 	cfg: &RuntimeConfig,
+	log_limit: &LogLimit,
 	cancel: &CancellationToken,
 ) {
 	// A `::` bind reports an IPv4 camera as `::ffff:a.b.c.d`.
@@ -96,9 +101,10 @@ fn handle_push(
 		cfg.motion_wake_hold,
 		cancel,
 	) {
-		tracing::info!(
-			camera = %handle.name(),
-			peer_ip = %peer_ip,
+		log_limited!(
+			log_limit.due(peer_ip, handle.name()),
+			info,
+			camera = %handle.name(), peer_ip = %peer_ip,
 			"Motion push from camera (treating TCP-accept as motion edge)"
 		);
 	}
@@ -247,6 +253,7 @@ mod tests {
 				Some(&mqtt),
 				"bairelay",
 				&config(Duration::from_secs(5)),
+				&LogLimit::default(),
 				&CancellationToken::new(),
 			);
 			tokio::time::sleep(Duration::from_secs(1)).await;
@@ -271,6 +278,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn end_to_end_tcp_connect_drives_wake_lock_and_motion_publish() {
+		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let handle = handle_with_address("front", Some("127.0.0.1"));
 		let cameras = HashMap::from([("front".to_string(), Arc::clone(&handle))]);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -294,6 +302,17 @@ mod tests {
 		.await;
 		assert!(saw_on, "{:?}", mock.published_topics());
 		assert_eq!(handle.wake_lock().count(), 1);
+
+		for holds in [2, 3] {
+			let _conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+			while handle.wake_lock().count() < holds {
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+		}
+		let logs = logs.text();
+		let pushes = logs.lines().filter(|l| l.contains("Motion push from"));
+		let (debug, info): (Vec<_>, Vec<_>) = pushes.partition(|l| l.contains("DEBUG"));
+		assert_eq!((info.len(), debug.len()), (1, 2), "{logs}");
 
 		cancel.cancel();
 		tokio::time::timeout(Duration::from_secs(2), server)

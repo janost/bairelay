@@ -4,10 +4,11 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use crate::log_limit::LogLimit;
+use crate::log_limited;
 use crate::provider::StreamProvider;
 use crate::rtsp::auth::UserCred;
 use crate::server::connection::{ServerState, handle_connection};
@@ -21,17 +22,6 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Keeps one client from taking every slot. go2rtc and Frigate open one or two for each stream.
 const MAX_CONNECTIONS_PER_PEER: usize = 64;
-
-/// A client can reach a limit many times per second.
-const LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
-
-fn warning_due(last: &mut Option<Instant>) -> bool {
-	let due = last.is_none_or(|t| t.elapsed() >= LIMIT_WARNING_INTERVAL);
-	if due {
-		*last = Some(Instant::now());
-	}
-	due
-}
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -77,15 +67,17 @@ impl RtspServer {
 			udp_pool: Arc::new(UdpPortPool::new()),
 			bind_ip: bind.ip().to_canonical(),
 			is_tls: acceptor.is_some(),
+			log_limit: LogLimit::default(),
 		});
 		let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_connections));
 		// Each connection of an address holds a clone, so its strong count is their number.
 		let mut peers: HashMap<IpAddr, Weak<()>> = HashMap::new();
-		let (mut full_warned_at, mut peer_warned_at) = (None, None);
 
 		loop {
-			if conn_sem.available_permits() == 0 && warning_due(&mut full_warned_at) {
-				tracing::warn!(
+			if conn_sem.available_permits() == 0 {
+				log_limited!(
+					server.log_limit.due(bind.ip(), "all taken"),
+					warn,
 					scheme,
 					"all {max_connections} connections are taken; new players wait until one closes"
 				);
@@ -122,13 +114,12 @@ impl RtspServer {
 					peers.retain(|_, held| held.strong_count() > 0);
 					let held = peers.get(&peer_ip).and_then(Weak::upgrade).unwrap_or_default();
 					if Arc::strong_count(&held) > MAX_CONNECTIONS_PER_PEER {
-						if warning_due(&mut peer_warned_at) {
-							tracing::warn!(
-								peer = %peer_ip,
-								scheme,
-								"refused: this address already holds {MAX_CONNECTIONS_PER_PEER} connections"
-							);
-						}
+						log_limited!(
+							server.log_limit.due(peer_ip, "too many connections"),
+							warn,
+							peer = %peer_ip, scheme,
+							"refused: this address already holds {MAX_CONNECTIONS_PER_PEER} connections"
+						);
 						continue;
 					}
 					peers.insert(peer_ip, Arc::downgrade(&held));
@@ -136,7 +127,12 @@ impl RtspServer {
 					let local = stream
 						.local_addr()
 						.unwrap_or_else(|e| {
-							tracing::warn!(error = %e, "local_addr() failed; falling back to loopback");
+							log_limited!(
+								server.log_limit.due(peer_ip, "local address"),
+								warn,
+								error = %e,
+								"local_addr() failed; falling back to loopback"
+							);
 							(std::net::Ipv4Addr::LOCALHOST, 0).into()
 						});
 					let (server, cancel) = (Arc::clone(&server), cancel.clone());
@@ -157,10 +153,20 @@ impl RtspServer {
 										handle_connection(tls, server, peer, local, cancel).await;
 									}
 									Ok(Err(e)) => {
-										tracing::warn!(peer = %peer, error = %e, "TLS handshake failed");
+										log_limited!(
+											server.log_limit.due(peer_ip, "TLS handshake"),
+											warn,
+											peer = %peer, error = %e,
+											"TLS handshake failed"
+										);
 									}
 									Err(_) => {
-										tracing::warn!(peer = %peer, "TLS handshake timed out");
+										log_limited!(
+											server.log_limit.due(peer_ip, "TLS timeout"),
+											warn,
+											peer = %peer,
+											"TLS handshake timed out"
+										);
 									}
 								}
 								drop((permit, held));
@@ -246,15 +252,6 @@ mod tests {
 		let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut reply));
 		let n = read.await.expect("neither a reply nor a closed connection");
 		n.is_ok_and(|n| reply[..n].starts_with(b"RTSP/1.0 200"))
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_limit_is_logged_once_a_minute() {
-		let mut last = None;
-		for (secs_later, due) in [(0, true), (59, false), (1, true), (1, false)] {
-			tokio::time::advance(Duration::from_secs(secs_later)).await;
-			assert_eq!(warning_due(&mut last), due, "{secs_later} s later");
-		}
 	}
 
 	#[tokio::test]

@@ -474,7 +474,7 @@ A push that matches no camera does nothing. It is logged only at debug, as "push
 
 ### II.5.1 Live-verify recipe
 
-Enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + grace-period disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
+Enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. A second push within a minute is logged at debug only, and `left_out` in the next line counts it. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + grace-period disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
 
 ## II.6 Implementation pointers
 

@@ -9,6 +9,8 @@ use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::log_limit::LogLimit;
+use crate::log_limited;
 use crate::provider::{StreamProvider, SubscriptionHandle};
 use crate::rtsp::auth::{Nonce, UserCred};
 use crate::server::registry::SessionRegistry;
@@ -22,6 +24,7 @@ pub(crate) struct ServerState {
 	pub udp_pool: Arc<UdpPortPool>,
 	pub bind_ip: IpAddr,
 	pub is_tls: bool,
+	pub log_limit: LogLimit,
 }
 
 pub(crate) struct ConnectionState {
@@ -37,6 +40,13 @@ pub(crate) struct ConnectionState {
 	/// Closes the connection. A send loop that ends by itself cancels it, so that the player
 	/// reconnects.
 	pub closing: CancellationToken,
+}
+
+impl ConnectionState {
+	/// See [`LogLimit::due`].
+	fn due(&self, kind: &str) -> Option<u64> {
+		self.server.log_limit.due(self.peer.ip(), kind)
+	}
 }
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -167,7 +177,12 @@ async fn process_buffered(
 			}
 			Ok(Some(Inbound::Request(req_bytes))) => {
 				if let Err(e) = dispatch_request(state, &req_bytes).await {
-					tracing::warn!(error = %e, "request handler error");
+					log_limited!(
+						state.due(&e.kind().to_string()),
+						warn,
+						error = %e,
+						"request handler error"
+					);
 					return false;
 				}
 				*last_activity = tokio::time::Instant::now();
@@ -176,13 +191,22 @@ async fn process_buffered(
 				// A partial `$` frame is bounded by its u16 length; only a
 				// partial request can grow without limit.
 				if buf.first() != Some(&b'$') && buf.len() > MAX_REQUEST_BYTES {
-					tracing::warn!("request buffer exceeded limit, closing");
+					log_limited!(
+						state.due("request buffer"),
+						warn,
+						"request buffer exceeded limit, closing"
+					);
 					return false;
 				}
 				return true;
 			}
 			Err(e) => {
-				tracing::warn!(error = %e, "malformed RTSP request, closing");
+				log_limited!(
+					state.due("malformed"),
+					warn,
+					error = %e,
+					"malformed RTSP request, closing"
+				);
 				let _ = respond(state, 0, StatusCode::BadRequest, &[], None).await;
 				return false;
 			}
@@ -385,7 +409,12 @@ async fn handle_describe(
 
 	let path = crate::url::uri_path(&parsed.uri);
 	let Some(resolved) = crate::url::resolve(path) else {
-		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
+		log_limited!(
+			state.due("path"),
+			info,
+			path = ?clip(path),
+			"no stream at this path (use main, sub or extern)"
+		);
 		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
@@ -400,7 +429,7 @@ async fn handle_describe(
 	{
 		Ok(s) => s,
 		Err(e) => {
-			let status = stream_error_status(&e, &resolved.camera, user.as_deref());
+			let status = stream_error_status(state, &e, &resolved.camera, user.as_deref());
 			return respond(state, cseq, status, &[], None).await;
 		}
 	};
@@ -458,6 +487,7 @@ fn clip(text: &str) -> String {
 
 /// Logs the reason, which the player does not show.
 fn stream_error_status(
+	state: &ConnectionState,
 	error: &crate::provider::StreamError,
 	camera: &str,
 	user: Option<&str>,
@@ -465,22 +495,38 @@ fn stream_error_status(
 	use crate::provider::StreamError;
 	match error {
 		StreamError::UnknownCamera => {
-			tracing::info!(camera = ?clip(camera), "no camera with this name (names are case-sensitive)");
+			log_limited!(
+				state.due("camera name"),
+				info,
+				camera = ?clip(camera),
+				"no camera with this name (names are case-sensitive)"
+			);
 			StatusCode::NotFound
 		}
 		StreamError::AccessDenied => {
-			tracing::info!(user, camera, "user may not view this camera");
+			log_limited!(
+				state.due(&format!("permission {camera}")),
+				info,
+				user,
+				camera,
+				"user may not view this camera"
+			);
 			StatusCode::Forbidden
 		}
 		StreamError::Unavailable(_) => {
-			tracing::warn!(camera, error = %error, "provider error");
+			log_limited!(
+				state.due(&format!("unavailable {camera}")),
+				warn,
+				camera, error = %error,
+				"provider error"
+			);
 			StatusCode::ServiceUnavailable
 		}
 	}
 }
 
-/// `None` when no users are configured. The error is the headers of the 401. Comes before each reply
-/// that logs its reason: without a login, a client could fill the log with thousands of lines a second.
+/// `None` when no users are configured. The error is the headers of the 401. Comes before the checks
+/// of path and track, so that a client without a login learns nothing from them.
 async fn require_user(
 	state: &ConnectionState,
 	parsed: &crate::rtsp::message::ParsedRequest,
@@ -530,7 +576,7 @@ async fn require_user(
 			Err(challenge(&fresh, true))
 		}
 		Err(AuthError::BadCredentials(user)) => {
-			tracing::warn!(user = ?clip(&user), "RTSP login refused");
+			log_limited!(state.due("login"), warn, user = ?clip(&user), "RTSP login refused");
 			tokio::time::sleep(LOGIN_REFUSED_PAUSE).await;
 			Err(challenge(&nonce, false))
 		}
@@ -555,7 +601,12 @@ async fn handle_setup(
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
-		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
+		log_limited!(
+			state.due("path"),
+			info,
+			path = ?clip(path),
+			"no stream at this path (use main, sub or extern)"
+		);
 		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
@@ -563,7 +614,12 @@ async fn handle_setup(
 		0 => TrackKind::Video,
 		1 => TrackKind::Audio,
 		track => {
-			tracing::info!(track, "no such track (video is 0, audio is 1)");
+			log_limited!(
+				state.due("track"),
+				info,
+				track,
+				"no such track (video is 0, audio is 1)"
+			);
 			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 		}
 	};
@@ -575,14 +631,24 @@ async fn handle_setup(
 	{
 		Ok(t) => t,
 		Err(e) => {
-			tracing::info!(reason = ?clip(&e.to_string()), "transport not supported");
+			log_limited!(
+				state.due("transport"),
+				info,
+				reason = ?clip(&e.to_string()),
+				"transport not supported"
+			);
 			return respond(state, cseq, StatusCode::UnsupportedTransport, &[], None).await;
 		}
 	};
 
 	// Every refusal comes before `build_transport`, so that it binds no UDP port.
 	let no_sound = || {
-		tracing::info!(camera = ?clip(&resolved.camera), "the camera sends no sound");
+		log_limited!(
+			state.due(&format!("no sound {}", resolved.camera)),
+			info,
+			camera = ?clip(&resolved.camera),
+			"the camera sends no sound"
+		);
 		StatusCode::NotFound
 	};
 	let subscription = if let Some(sid) = &parsed.session {
@@ -606,7 +672,11 @@ async fn handle_setup(
 		None
 	} else {
 		if state.sessions.len() >= MAX_SESSIONS {
-			tracing::info!("the connection already has {MAX_SESSIONS} sessions");
+			log_limited!(
+				state.due("sessions"),
+				info,
+				"the connection already has {MAX_SESSIONS} sessions"
+			);
 			return respond(state, cseq, StatusCode::ServiceUnavailable, &[], None).await;
 		}
 		let subscription = match subscribe_with_extern_fallback(
@@ -619,7 +689,7 @@ async fn handle_setup(
 		{
 			Ok(s) => s,
 			Err(e) => {
-				let status = stream_error_status(&e, &resolved.camera, user.as_deref());
+				let status = stream_error_status(state, &e, &resolved.camera, user.as_deref());
 				return respond(state, cseq, status, &[], None).await;
 			}
 		};
@@ -726,7 +796,12 @@ async fn build_transport(
 			)
 			.await
 			.map_err(|e| {
-				tracing::info!(error = %e, "no UDP port pair could be bound");
+				log_limited!(
+					state.due("UDP ports"),
+					info,
+					error = %e,
+					"no UDP port pair could be bound"
+				);
 				// Players try TCP after a 461.
 				StatusCode::UnsupportedTransport
 			})?;
@@ -1031,6 +1106,7 @@ mod tests {
 			udp_pool: Arc::new(UdpPortPool::new()),
 			bind_ip,
 			is_tls: false,
+			log_limit: LogLimit::default(),
 		}
 	}
 

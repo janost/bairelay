@@ -183,6 +183,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - log: a lost connection is logged with its cause, and the keepalive warnings carry the last error
 - log: a sleep and wake cycle of a battery camera has three lines, `Waking the camera`, `Connected` and `Disconnected` with the reason, no longer ten; a camera that is away has one warning per try. The steps of the search and the login are at debug (`-v`)
 - log: `too much waits to be sent; dropping frames` counts the frames that found no room for each stream, and picture and sound apart; the losses of one camera could keep those of another out of the log for a minute
+- log: a refused player and `Motion push from camera` get at most one line a minute for each address, reason and camera. The others are at debug (`-v`), and `left_out` in the next line counts them; one device on the network could write thousands of lines a second without a password. A tool that counts `RTSP login refused`, such as fail2ban, sees one a minute
 - log: `Startup wake cycle complete` no longer comes when Ctrl+C or a port that is in use ended the start before that
 - battery: the level is polled, and its Home Assistant entity shown, only for a camera that reports a battery or has `power = "battery"`, and then also after refusals; a camera that refused three times while it woke up used to lose its level until a restart. A camera that does not name its power source needs the setting and gets a warning
 - a watchdog disconnect request can no longer kill the next session

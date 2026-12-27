@@ -474,6 +474,8 @@ Logs go to stderr with local time, in colour on a terminal unless `NO_COLOR` is 
 
 `-v` adds the debug lines of bairelay, `-vv` its trace lines except those of the camera protocol, `-vvv` all trace lines, also of the libraries. `RUST_LOG` wins over them: `RUST_LOG=bairelay=debug` covers all crates of bairelay.
 
+A line about a refused player, and `Motion push from camera`, comes at most once a minute for each address, reason and camera. `left_out=12` in the next one counts those in between; `-v` shows them all.
+
 Info lines contain camera names, camera IPs and the last six characters of each UID. Debug adds full UIDs. Check a log before you post it.
 
 ### MQTT preview JPEGs

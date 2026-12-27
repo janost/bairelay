@@ -86,8 +86,12 @@ mod tests {
 	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 	use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, VideoType};
 	use bairelay_rtsp::codec::{AudioCodec, VideoCodec};
+	use bairelay_rtsp::rtsp::auth::UserCred;
 	use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
+	use bairelay_rtsp::server::{ClientAuthMode, RtspServer, ServerConfig, TlsConfig};
 	use std::time::Duration;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::{TcpListener, TcpStream};
 	use tokio::sync::broadcast::error::TryRecvError;
 	use tokio_util::sync::CancellationToken;
 
@@ -252,6 +256,80 @@ mod tests {
 					"{stream:?} {kind}: {err}"
 				);
 			}
+		}
+	}
+
+	#[tokio::test]
+	async fn each_refusal_of_an_address_is_in_the_log_once() {
+		let mut cfg = minimal_camera_config("cam");
+		cfg.stream = StreamConfig::Sub;
+		let (provider, _handle) = provider_for(cfg);
+		let provider = Arc::new(provider);
+		let cancel = CancellationToken::new();
+		let _guard = cancel.clone().drop_guard();
+		let certificate = rcgen::generate_simple_self_signed(["bairelay".into()]).unwrap();
+		let key = certificate.signing_key.serialize_der().try_into().unwrap();
+		let chain = vec![certificate.cert.der().clone()];
+		let tls = TlsConfig::build(chain, key, ClientAuthMode::None).unwrap();
+		let alice = UserCred {
+			name: "alice".into(),
+			password: "secret".into(),
+		};
+		let mut addresses = vec![];
+		for (users, tls) in [(vec![], None), (vec![], Some(tls)), (vec![alice], None)] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			addresses.push(listener.local_addr().unwrap());
+			let config = ServerConfig {
+				realm: "test".into(),
+				users,
+				tls,
+				max_connections: 256,
+			};
+			let provider = Arc::clone(&provider);
+			let server =
+				RtspServer::serve_with_listener(listener, config, provider, cancel.clone());
+			tokio::spawn(server);
+		}
+		let [open, rtsps, with_users] = addresses[..] else {
+			unreachable!()
+		};
+
+		let describe = |path: &str| format!("DESCRIBE rtsp://x/{path} RTSP/1.0\r\nCSeq: 1\r\n");
+		let setup = |track: u8, transport: &str| {
+			format!(
+				"SETUP rtsp://x/cam/trackID={track} RTSP/1.0\r\nCSeq: 1\r\nTransport: {transport}\r\n"
+			)
+		};
+		// `alice:wrong`
+		let login = "Authorization: Basic YWxpY2U6d3Jvbmc=\r\n";
+		for (server, request, reason) in [
+			(open, "junk\r\n".into(), "malformed RTSP message"),
+			(
+				open,
+				"\x16\x03\x01".into(),
+				"a TLS client on the plain port?",
+			),
+			(open, "x".repeat(70_000), "request buffer exceeded limit"),
+			(open, describe("cam/nosuch"), "no stream at this path"),
+			(open, describe("nosuch"), "no camera with this name"),
+			(open, describe("cam"), "does not serve main"),
+			(open, setup(9, ""), "no such track"),
+			(open, setup(0, "x"), "transport not supported"),
+			(rtsps, "junk\r\n".into(), "TLS handshake failed"),
+			(with_users, describe("cam") + login, "RTSP login refused"),
+		] {
+			let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
+			for _ in 0..3 {
+				let mut client = TcpStream::connect(server).await.unwrap();
+				// The server may close the connection before it has read everything.
+				let _ = client.write_all(format!("{request}\r\n").as_bytes()).await;
+				let _ = client.shutdown().await;
+				let _ = client.read_to_end(&mut vec![]).await;
+			}
+			let logs = logs.text();
+			let lines = logs.lines().filter(|l| l.contains(reason));
+			let (debug, above): (Vec<_>, Vec<_>) = lines.partition(|l| l.contains("DEBUG"));
+			assert_eq!((above.len(), debug.len()), (1, 2), "{reason}: {logs}");
 		}
 	}
 }
