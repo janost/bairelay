@@ -527,7 +527,7 @@ async fn digest_auth_flow() {
 
 	let uri = format!("rtsp://{addr}/cam1");
 
-	// The nonce belongs to the connection, so all three requests use one.
+	// The nonce belongs to the connection, so all requests use one.
 	let mut stream = TcpStream::connect(addr).await.unwrap();
 
 	let req = format!("DESCRIBE {uri} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n",);
@@ -562,13 +562,26 @@ async fn digest_auth_flow() {
 	let resp = read_rtsp_response(&mut stream).await;
 	assert_eq!(resp.status, 200, "DESCRIBE with valid digest should be 200");
 
+	// live555 signs every later request with the Content-Base URL and without `qop`.
+	let base = resp.headers.get("content-base").expect("Content-Base");
+	let setup_ha2 = md5_hex(&format!("SETUP:{base}"));
+	let setup_response = md5_hex(&format!("{ha1}:{nonce}:{setup_ha2}"));
+	let req = format!(
+		"SETUP {uri}/trackID=0 RTSP/1.0\r\nCSeq: 3\r\n\
+		 Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\
+		 Authorization: Digest username=\"alice\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{base}\", response=\"{setup_response}\"\r\n\r\n",
+	);
+	write_request(&mut stream, req.as_bytes()).await;
+	let resp = read_rtsp_response(&mut stream).await;
+	assert_eq!(resp.status, 200, "SETUP signed for {base}");
+
 	let bad_ha1 = md5_hex(&format!("alice:{realm}:not-the-password"));
 	let bad_response = md5_hex(&format!("{bad_ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"));
 	let bad_authz = format!(
 		r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{bad_response}", qop={qop}, nc={nc}, cnonce="{cnonce}""#
 	);
 	let req = format!(
-		"DESCRIBE {uri} RTSP/1.0\r\nCSeq: 3\r\nAuthorization: {bad_authz}\r\nAccept: application/sdp\r\n\r\n",
+		"DESCRIBE {uri} RTSP/1.0\r\nCSeq: 4\r\nAuthorization: {bad_authz}\r\nAccept: application/sdp\r\n\r\n",
 	);
 	write_request(&mut stream, req.as_bytes()).await;
 	let resp = read_rtsp_response(&mut stream).await;

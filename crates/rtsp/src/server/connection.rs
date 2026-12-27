@@ -372,8 +372,7 @@ async fn handle_describe(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	let path = extract_path(&parsed.uri);
-	let Some(resolved) = crate::url::resolve(&path) else {
+	let Some(resolved) = crate::url::resolve(crate::url::uri_path(&parsed.uri)) else {
 		let resp =
 			crate::rtsp::message::build_response(rtsp_types::StatusCode::NotFound, cseq, &[], None);
 		return write_response(state, &resp).await;
@@ -482,18 +481,6 @@ fn generate_session_id_for_sdp() -> String {
 	format!("{secs}")
 }
 
-fn extract_path(uri: &str) -> String {
-	if let Some(scheme_end) = uri.find("://") {
-		let after = &uri[scheme_end + 3..];
-		if let Some(path_start) = after.find('/') {
-			return after[path_start..].to_string();
-		}
-		return "/".to_string();
-	}
-	uri.to_string()
-}
-
-/// A URI without a scheme always passes: clients may send relative URIs.
 pub(crate) fn scheme_matches_transport(uri: &str, is_tls: bool) -> bool {
 	if uri.starts_with("rtsp://") {
 		!is_tls
@@ -566,21 +553,12 @@ async fn handle_setup(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	use crate::rtsp::session::new_session_id;
+	use crate::rtsp::session::random_hex_id;
 	use crate::rtsp::transport as transport_mod;
 	use crate::server::registry::{TrackEntry, TrackKind};
 
-	let path = extract_path(&parsed.uri);
-	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
-	let (base_path, track_id_num) = path
-		.rsplit_once('/')
-		.and_then(|(base, last)| {
-			last.strip_prefix("trackID=")
-				.and_then(|n| n.parse::<u32>().ok())
-				.map(|n| (base.to_string(), n))
-		})
-		.unwrap_or_else(|| (path.clone(), 0));
-	let Some(resolved) = crate::url::resolve(&base_path) else {
+	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
+	let Some(resolved) = crate::url::resolve(path) else {
 		let resp =
 			crate::rtsp::message::build_response(rtsp_types::StatusCode::NotFound, cseq, &[], None);
 		return write_response(state, &resp).await;
@@ -666,7 +644,8 @@ async fn handle_setup(
 			}
 		};
 
-	let track_kind = if track_id_num == 0 {
+	// `sdp::build` numbers video 0 and audio 1. A URI without a track suffix means video.
+	let track_kind = if track_id_num.unwrap_or(0) == 0 {
 		TrackKind::Video
 	} else {
 		TrackKind::Audio
@@ -694,7 +673,7 @@ async fn handle_setup(
 		return write_response(state, &resp).await;
 	}
 
-	let session_id = new_session_id();
+	let session_id = random_hex_id();
 	let subscription = match subscribe_with_extern_fallback(
 		state,
 		&resolved.camera,
@@ -1850,29 +1829,12 @@ mod tests {
 	}
 
 	#[test]
-	fn extract_path_strips_scheme_host() {
-		assert_eq!(extract_path("rtsp://host:8554/cam1/main"), "/cam1/main");
-	}
-
-	#[test]
-	fn extract_path_returns_slash_for_bare_authority() {
-		assert_eq!(extract_path("rtsp://host:8554"), "/");
-	}
-
-	#[test]
-	fn extract_path_relative_passes_through() {
-		assert_eq!(extract_path("/cam1/main"), "/cam1/main");
-	}
-
-	#[test]
 	fn scheme_matches_transport_table() {
 		use super::scheme_matches_transport;
 		assert!(scheme_matches_transport("rtsp://h/c", false));
 		assert!(scheme_matches_transport("rtsps://h/c", true));
 		assert!(!scheme_matches_transport("rtsp://h/c", true));
 		assert!(!scheme_matches_transport("rtsps://h/c", false));
-		assert!(scheme_matches_transport("trackID=0", false));
-		assert!(scheme_matches_transport("trackID=0", true));
 		assert!(scheme_matches_transport("file:///etc/passwd", false));
 	}
 

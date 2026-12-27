@@ -26,6 +26,27 @@ pub struct ResolvedPath {
 	pub stream: StreamKind,
 }
 
+/// Path and query. The query stays in, so that a digest for one query is not valid for another.
+pub(crate) fn uri_path(uri: &str) -> &str {
+	if let Some(scheme_end) = uri.find("://") {
+		let after = &uri[scheme_end + 3..];
+		match after.find('/') {
+			Some(path_start) => &after[path_start..],
+			None => "/",
+		}
+	} else {
+		uri
+	}
+}
+
+/// Cuts one trailing `/` and one `trackID=N` segment off, and returns N.
+pub(crate) fn split_track(path: &str) -> (&str, Option<u32>) {
+	let path = path.strip_suffix('/').unwrap_or(path);
+	path.rsplit_once('/')
+		.and_then(|(base, last)| Some((base, last.strip_prefix("trackID=")?.parse().ok()?)))
+		.map_or((path, None), |(base, track)| (base, Some(track)))
+}
+
 pub fn resolve(path: &str) -> Option<ResolvedPath> {
 	let trimmed = path.trim_start_matches('/').trim_end_matches('/');
 	if trimmed.is_empty() {
@@ -60,6 +81,19 @@ fn parse_stream_suffix(s: &str) -> Option<StreamKind> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn uri_path_extracts_from_absolute_form() {
+		assert_eq!(uri_path("rtsp://host:8554/cam1"), "/cam1");
+		assert_eq!(uri_path("rtsps://host/cam1/sub"), "/cam1/sub");
+		assert_eq!(uri_path("rtsp://host"), "/");
+	}
+
+	#[test]
+	fn uri_path_passthrough_for_path_only_form() {
+		assert_eq!(uri_path("/cam1"), "/cam1");
+		assert_eq!(uri_path("/cam1/sub?x=1"), "/cam1/sub?x=1");
+	}
 
 	#[test]
 	fn resolves_bare_camera_to_main() {

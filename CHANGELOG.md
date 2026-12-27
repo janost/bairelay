@@ -68,6 +68,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - PLAY response is written before media; RTP-Info carries the track URL and the SETUP-chosen seq
 - TCP writes time out after 5 s; one write per interleaved packet
 - Digest accepts the RFC 2069 no-qop form (VLC, openRTSP); constant-time credential compares; Basic is only offered over TLS
+- VLC and other live555 players can log in: a SETUP signed with the URL of the stream was refused with 403
 - 501 for unsupported methods, 454 for SETUP on an unknown session, SET_PARAMETER keepalive
 - SDP uses `IN IP6` for IPv6; AAC track omitted without a config; H.264 FU-A keeps the F bit; no marker on every PCMU packet; CRC-protected ADTS headers stripped correctly
 - remove the unused P-frame buffer, RTCP sender reports and session state machine

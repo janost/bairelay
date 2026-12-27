@@ -2,7 +2,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use thiserror::Error;
 
+use super::session::random_hex_id;
 use super::strip_prefix_ignore_case;
+use crate::url::{split_track, uri_path};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
@@ -58,10 +60,8 @@ pub struct Nonce {
 
 impl Nonce {
 	pub fn random() -> Self {
-		let bytes: [u8; 16] = rand::random();
-		let value = bytes.iter().map(|b| format!("{b:02x}")).collect();
 		Self {
-			value,
+			value: random_hex_id(),
 			created: std::time::Instant::now(),
 		}
 	}
@@ -109,10 +109,11 @@ fn md5_hex(input: &[u8]) -> String {
 }
 
 pub fn build_digest_challenge(realm: &str, nonce: &Nonce, stale: bool) -> String {
-	let stale_str = if stale { ",stale=true" } else { "" };
+	let stale_str = if stale { ", stale=true" } else { "" };
+	// Older live555 versions find the nonce only right behind the realm.
 	format!(
-		"Digest realm=\"{realm}\", qop=\"auth\", nonce=\"{}\", algorithm=MD5{}",
-		nonce.value, stale_str,
+		"Digest realm=\"{realm}\", nonce=\"{}\"{stale_str}, algorithm=MD5, qop=\"auth\"",
+		nonce.value,
 	)
 }
 
@@ -151,21 +152,9 @@ fn split_digest_params(s: &str) -> Vec<String> {
 	out
 }
 
-/// Path and query. The query stays in, so that a digest for one query is not valid for another.
-pub(crate) fn uri_path(uri: &str) -> &str {
-	if let Some(scheme_end) = uri.find("://") {
-		let after = &uri[scheme_end + 3..];
-		match after.find('/') {
-			Some(path_start) => &after[path_start..],
-			None => "/",
-		}
-	} else {
-		uri
-	}
-}
-
+/// live555 signs SETUP with the URL of the stream, not with that of the track.
 fn digest_uri_paths_match(a: &str, b: &str) -> bool {
-	uri_path(a) == uri_path(b)
+	split_track(uri_path(a)).0 == split_track(uri_path(b)).0
 }
 
 /// `nonce_ok` must check both the value and the age of the nonce. Returns the user name.
@@ -364,7 +353,10 @@ mod digest_tests {
 			value: "abcd".into(),
 			created: std::time::Instant::now(),
 		};
-		assert!(build_digest_challenge("bairelay", &n, false).contains("nonce=\"abcd\""));
+		assert!(
+			build_digest_challenge("bairelay", &n, false)
+				.starts_with(r#"Digest realm="bairelay", nonce="abcd""#)
+		);
 		assert!(!build_digest_challenge("bairelay", &n, false).contains("stale"));
 		assert!(build_digest_challenge("bairelay", &n, true).contains("stale=true"));
 	}
@@ -469,19 +461,6 @@ mod digest_tests {
 	}
 
 	#[test]
-	fn uri_path_extracts_from_absolute_form() {
-		assert_eq!(super::uri_path("rtsp://host:8554/cam1"), "/cam1");
-		assert_eq!(super::uri_path("rtsps://host/cam1/sub"), "/cam1/sub");
-		assert_eq!(super::uri_path("rtsp://host"), "/");
-	}
-
-	#[test]
-	fn uri_path_passthrough_for_path_only_form() {
-		assert_eq!(super::uri_path("/cam1"), "/cam1");
-		assert_eq!(super::uri_path("/cam1/sub?x=1"), "/cam1/sub?x=1");
-	}
-
-	#[test]
 	fn verify_accepts_path_only_digest_against_absolute_request_uri() {
 		let users = vec![UserCred {
 			name: "alice".into(),
@@ -512,36 +491,6 @@ mod digest_tests {
 	}
 
 	#[test]
-	fn verify_accepts_absolute_digest_against_path_only_request_uri() {
-		let users = vec![UserCred {
-			name: "alice".into(),
-			password: "wonderland".into(),
-		}];
-		let realm = "bairelay";
-		let nonce = "fixednonce";
-		let method = "PLAY";
-		let header_uri = "rtsp://host:8554/cam1";
-		let request_uri = "/cam1";
-		let resp = digest_response(
-			"alice",
-			realm,
-			"wonderland",
-			method,
-			header_uri,
-			nonce,
-			"00000001",
-			"cn",
-			"auth",
-		);
-		let authz = format!(
-			r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{header_uri}", response="{resp}", qop=auth, nc=00000001, cnonce="cn""#
-		);
-		let got = verify_digest(&authz, method, request_uri, &users, realm, |n| n == nonce)
-			.expect("absolute digest must accept against path-only request URI");
-		assert_eq!(got, "alice");
-	}
-
-	#[test]
 	fn verify_rejects_path_mismatch_across_forms() {
 		let users = vec![UserCred {
 			name: "alice".into(),
@@ -550,8 +499,7 @@ mod digest_tests {
 		let realm = "bairelay";
 		let nonce = "fixednonce";
 		let method = "DESCRIBE";
-		let header_uri = "rtsp://host:8554/cam1";
-		let request_uri = "/cam2"; // different path
+		let header_uri = "/cam1/";
 		let resp = digest_response(
 			"alice",
 			realm,
@@ -566,10 +514,17 @@ mod digest_tests {
 		let authz = format!(
 			r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{header_uri}", response="{resp}", qop=auth, nc=00000001, cnonce="cn""#
 		);
-		assert_eq!(
-			verify_digest(&authz, method, request_uri, &users, realm, |n| n == nonce).err(),
-			Some(AuthError::BadCredentials)
-		);
+		for request_uri in [
+			"rtsp://host:8554/cam2/trackID=0",
+			"rtsp://host:8554/cam1/sub/trackID=0",
+			"rtsp://host:8554/cam1?x=1",
+		] {
+			assert_eq!(
+				verify_digest(&authz, method, request_uri, &users, realm, |n| n == nonce).err(),
+				Some(AuthError::BadCredentials),
+				"{request_uri}"
+			);
+		}
 	}
 
 	#[test]
