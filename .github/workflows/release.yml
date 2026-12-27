@@ -49,9 +49,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      # rust-toolchain.toml pins the version; reproducible release artefacts
-      # are defined by (commit, target triple, rustc version), so the channel
-      # must not float.
+      # rust-toolchain.toml pins the version: the Rust code of a release
+      # depends only on the commit, the target and rustc.
       - run: rustup show
       - run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
@@ -64,8 +63,7 @@ jobs:
 
       # cross provides a docker image with aarch64-musl-cross + cmake +
       # clang, which keeps aws-lc-rs's C build happy without the apt
-      # toolchain dance. docs/architecture.md, "Reproducible builds",
-      # names what a switch to the `ring` provider has to change.
+      # toolchain dance.
       - name: Install cross (Linux aarch64)
         if: matrix.use_cross
         uses: taiki-e/install-action@v2
@@ -84,7 +82,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
           Add-Content -Path $env:GITHUB_ENV -Value 'LIBCLANG_PATH=C:\Program Files\LLVM\bin'
 
-      # Path-scrub for reproducibility: rewrite the cargo registry and
+      # Path-scrub: rewrite the cargo registry and
       # workspace paths that otherwise leak into panic strings + any
       # residual debug info. `strip = "symbols"` already removes the
       # bulk; this closes the panic-message gap. The Cargo `trim-paths`

@@ -1,6 +1,6 @@
 # Bairelay — Architecture
 
-Static reference for the project's structure, dependencies, and runtime patterns. Day-to-day implementation knowledge lives in `docs/implementation.md`.
+The structure of the project and its runtime patterns. Day-to-day implementation knowledge is in `docs/implementation.md`.
 
 ---
 
@@ -9,7 +9,7 @@ Static reference for the project's structure, dependencies, and runtime patterns
 ```
 bairelay/
 ├── Cargo.toml              # workspace root + binary crate
-├── tarpaulin.toml          # coverage tool defaults
+├── tarpaulin.toml          # coverage tool and its limit
 ├── src/                    # binary: CLI, config, orchestration, lifecycle
 ├── crates/
 │   ├── core/               # bairelay_neolink_core: Baichuan protocol (vendored)
@@ -17,7 +17,7 @@ bairelay/
 │   ├── mqtt/               # bairelay_mqtt: MQTT bridge + HA discovery
 │   └── wake-server/        # bairelay_wake_server: local BcUdp wake server
 ├── fuzz/                   # cargo-fuzz harness (excluded from workspace)
-├── docs/                   # specification, architecture, build, etc.
+├── docs/                   # architecture, implementation notes, testing, cloud protocols
 └── tests/                  # integration tests, fixtures, scripts
 ```
 
@@ -37,17 +37,16 @@ Owns the application lifecycle:
 - `run_event_loop` (`src/mqtt_loop.rs`) — polls the MQTT event loop, reconnects to the broker after 1, 2, 4, 8, 16, then every 30 s, and logs one connection error a minute. Only a connection that lasted 60 s restarts at 1 s.
 - `sleep_or_cancel` (`src/run_support.rs`) — shared sleep+cancel primitive used by every retry / backoff path.
 - All listener sockets bind synchronously in `main.rs` before any "started" log line; bind failures halt startup.
-- RTSP `max_connections` semaphore (256 per port in the binary) caps concurrent client handlers; one address holds at most 64 of them.
 - Graceful shutdown on Ctrl+C or SIGTERM (`src/shutdown_signal/`; SIGTERM is Unix-only) via `CancellationToken` + supervisor-orchestrated task joins sharing one 2 s budget. With cameras connected a clean exit takes well under 1 s; a second signal force-exits.
 
 ### `crates/core/` — `bairelay_neolink_core`
 
-Vendored Baichuan protocol implementation. Modernised to edition 2024 with updated dependencies. Public surface:
+Vendored Baichuan protocol implementation. Public surface:
 
 - `BcCamera` — async API for every camera operation: login, streaming, PTZ, motion detection, battery, LED, reboot, etc.
 - `CameraDriver` — `dyn`-compatible trait mirroring the subset of `BcCamera` the binary's non-stream code paths call. Lets test code substitute a `FakeCamera` without a live camera session.
 - `BcConnection` — TCP/UDP connection management.
-- Discovery: `Discovery` struct with `CameraDiscoverer` trait (local broadcast, remote, map, relay, cellular).
+- Discovery: `Discovery` struct with `CameraDiscoverer` trait (TCP check, local broadcast, registration, remote, map, relay).
 - Protocol decoding via `nom` parsers, encoding via `bytes::BufMut`.
 - AES-CFB encryption, MD5 challenge-response authentication.
 - `VideoStream` trait over `StreamData` so video pull loops can be tested against `MockVideoStream`.
@@ -67,7 +66,7 @@ Pure-Rust RTSP server:
 - Unsupported methods get 501 and keep the connection; empty-body SET_PARAMETER is a keepalive.
 - Per-session keepalive watchdog; digest auth (qop=auth and RFC 2069 no-qop for live555 clients) with 5 min nonce TTL, valid only for the camera and stream it was signed for; Basic challenge offered only over TLS (preemptive Basic on plain TCP is still verified).
 - 30 s slow-loris timer on every connection without a session. Each request renews it, also OPTIONS without a login, so the cap per address is what keeps one client from holding every slot.
-- `max_connections` semaphore (256 in the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
+- `max_connections` semaphore (256 per port in the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
 - `Content-Length` capped at the request buffer maximum (64 KiB) with `checked_add` arithmetic.
 - `RtspServer::serve_with_listener` takes a bound `TcpListener`, so a port in use stops the daemon at startup.
 - `StreamProvider` trait — the binary implements via `CameraProvider`.
@@ -96,56 +95,10 @@ Local replacement for Reolink's P2P cloud. Full wire-level reference: `docs/clou
 
 ## Dependencies
 
-### Core stack
+The `Cargo.toml` of each crate lists them. Two choices need a reason:
 
-| Purpose                | Crate                  | Version | Notes                            |
-|------------------------|------------------------|---------|----------------------------------|
-| Async runtime          | `tokio`                | 1.x     | `rt-multi-thread` + `macros`     |
-| Async traits           | `async-trait`          | 0.1.x   | Workspace dep                    |
-| Logging                | `tracing`              | 0.1.x   | Structured, span-based           |
-| Log output             | `tracing-subscriber`   | 0.3.x   | `fmt` layer with `EnvFilter`     |
-| Errors (binary)        | `anyhow`               | 1.x     | Top-level error chains           |
-| Errors (libraries)     | `thiserror`            | 2.x     | Typed errors in crate APIs       |
-| CLI                    | `clap`                 | 4.x     | Derive macro                     |
-| Serde                  | `serde`                | 1.x     | Derive macro                     |
-| Config format          | `toml`                 | 0.8.x   | TOML parsing                     |
-| XML serialisation      | `quick-xml`            | 0.42.x  | Serialiser + deserialiser        |
-| Byte buffers           | `bytes`                | 1.x     | XML serialisation buffer         |
-
-### RTSP / RTP (`crates/rtsp/`)
-
-| Purpose                | Crate                  | Version | Notes                            |
-|------------------------|------------------------|---------|----------------------------------|
-| RTSP messages          | `rtsp-types`           | 0.1.x   | RFC 7826 parse/serialise         |
-| RTP packets            | `rtp-types`            | 0.1.x   | RFC 3550 packet framing          |
-| SDP                    | `sdp-types`            | 0.1.x   | SDP body generation              |
-| TLS                    | `tokio-rustls`         | 0.26    | rustls 0.23 + aws-lc-rs; serves `rtsps://` |
-
-H.264 NAL → RTP (RFC 6184) and H.265 NAL → RTP (RFC 7798) packetisation are implemented in-crate — no existing Rust crate covers this.
-
-### MQTT (`crates/mqtt/`)
-
-| Purpose                | Crate                  | Version |
-|------------------------|------------------------|---------|
-| MQTT client            | `rumqttc`              | 0.25.x  |
-| JSON (HA discovery)    | `serde_json`           | 1.x     |
-| Base64 (preview)       | `base64`               | 0.22.x  |
-| OS trust store (`tls = true`) | `rustls-native-certs` | 0.8.x |
-
-### Protocol core (`crates/core/`)
-
-| Purpose                | Crate                  | Version | Notes                            |
-|------------------------|------------------------|---------|----------------------------------|
-| Encryption             | `aes` + `cfb-mode`     | latest  | AES-CFB for Baichuan             |
-| Hashing                | `md5`                  | 0.7.x   | Challenge-response auth          |
-| Parsing                | `nom`                  | 7.x     | Binary protocol parsing          |
-| Serialisation          | `bytes`                | 1.x     | Binary protocol writing          |
-| XML                    | `quick-xml`            | 0.42.x  | Camera XML messages              |
-| CRC                    | `crc32fast`            | 1.x     | Packet checksums                 |
-
-### Wake server (`crates/wake-server/`)
-
-Minimal additional dependencies — uses `tokio` UDP, `crc32fast`, `quick-xml`, `serde` / `toml` from the workspace.
+- The RTP packetisation of H.264 (RFC 6184) and H.265 (RFC 7798) is our own code, because no Rust crate covers it.
+- TLS is `rustls` with the `aws-lc-rs` provider, everywhere: RTSPS, the broker and Reolink's cloud. That needs a C compiler, but no OpenSSL.
 
 ## Architecture patterns
 
@@ -271,20 +224,9 @@ A source whose reader exits (no subscriber, `start_video` failed or timed out, t
 
 Each camera has an effective power source: the per-camera `power` setting (`battery` / `mains`), else what the camera reported, else `Unknown`. `run_connected_session` fetches `<Support>` before it sets `Connected` and reads the channel item's `battery` field: `> 0` is battery, `0` is mains, and a missing field falls back to any login ability name containing "battery" (`src/power.rs`). A failed request detects nothing; the session repeats it after 5, 10, 15 and 20 s and then every 30 s until the camera answers, then publishes the HA entities and, on battery, starts the grace period. The result lives on `CameraHandle` for the process lifetime; a later session that detects nothing keeps it. The `Connected` log line carries `power`, `power_from` (`configured` / `detected`), the Support `battery` value or why detection found nothing, the login device type and the session path (TCP or the UDP discovery method). A repeated request that succeeds logs its result in a line of its own, and a detection that contradicts the `power` setting logs one warning.
 
-Defaults for unset fields follow it, resolved through `CameraConfig::effective_*`, `Power::timeouts` and `CameraHandle::power`:
+Defaults for unset fields follow it, resolved through `CameraConfig::effective_*`, `Power::timeouts` and `CameraHandle::power`; the [README](../README.md#from-scratch-config) has the table.
 
-| | battery | mains | unknown |
-|---|---|---|---|
-| `idle_disconnect` | true | false | false |
-| `stream_latency_ms` | 1500 | 200 | 1500 |
-| `[cameras.pause] bridge_gaps` | true | false | true |
-| `[cameras.mqtt] preview_update` | 30000 | 2000 | 30000 |
-| `stream_prune_grace_secs` | 10 | 30 | 10 |
-| `start_video` / wait for `Connected` / SDP ready | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
-| battery poller and HA battery entity | yes | no (entity retracted) | no (an entity from before is left alone) |
-| UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
-
-Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: a camera that was not found during the startup wake is looked for on the connect ladder. A camera that was found, and so woken, but refuses the login or gives no session in five tries, is parked without one (`ReconnectPolicy::gave_up`), since each further try would wake it again. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
+Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks after it. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: a camera that was not found during the startup wake is looked for on the connect ladder. A camera that was found, and so woken, but refuses the login or gives no session in five tries, is parked without one (`ReconnectPolicy::gave_up`), since each further try would wake it again. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
 
 ### RTSP session lifecycle (battery camera)
 
@@ -305,13 +247,7 @@ The RTSP crate exposes connect/disconnect callbacks; the binary hooks these to t
 
 ### Last-frame buffer
 
-```rust
-struct LastFrameBuffer {
-    video: RwLock<Option<VideoBurst>>,  // most recent keyframe
-}
-```
-
-Owned by the `StreamSource`, one per stream: main and sub differ in codec and clock. Replaced on every I-frame. Read by the RTSP server, which sends the keyframe at PLAY so that a new client has a picture at once, and by the replay below. A new source starts empty; a subscribe waits for the SDP, which the first I-frame fills together with the buffer.
+`LastFrameBuffer` holds the latest keyframe of one stream. The `StreamSource` owns it, because main and sub differ in codec and clock. The RTSP server sends the keyframe at PLAY, so that a new client has a picture at once, and the replay below repeats it. A new source starts empty; a subscribe waits for the SDP, which the first I-frame fills together with the buffer.
 
 The preview JPEG is separate, one per camera (`CameraHandle::preview_jpeg`). The preview poller and `query/preview` store each `BcCamera::get_snapshot` in it, and the MQTT preview publisher (`status/preview` topic) reads it, also while the camera sleeps.
 
@@ -334,7 +270,7 @@ A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }
 | Trait              | Location                                            | Purpose                                              |
 |--------------------|-----------------------------------------------------|------------------------------------------------------|
 | `CameraDriver`     | `bairelay_neolink_core::bc_protocol::camera_driver`          | Subset of `BcCamera` the binary calls                |
-| `CameraDiscoverer` | `bairelay_neolink_core::bc_protocol::connection::discovery`  | Discovery fallback chain (local/remote/map/relay)    |
+| `CameraDiscoverer` | `bairelay_neolink_core::bc_protocol::connection::discovery`  | The ways to find a camera                            |
 | `VideoStream`      | `bairelay_neolink_core::bc_protocol::stream`                 | `BcMedia` pull loop over `StreamData`                |
 | `PacketSource`     | `bairelay::stream_source` (binary)                  | `BcMedia` injection for translator-loop tests        |
 | `EventSource`      | `bairelay::mqtt_loop` (binary)                      | scripted MQTT events for `run_event_loop` tests      |
@@ -346,37 +282,19 @@ Production impls forward to the concrete types (`BcCamera`, `Discovery`, `Stream
 
 - **Library crates** (`core`, `rtsp`, `mqtt`, `wake-server`): use `thiserror` with typed error enums. Each crate defines its own error type.
 - **Binary crate** (`bairelay`): uses `anyhow` for top-level error propagation with context.
-- **Connection failures**: logged and retried with exponential backoff. Never crash the process.
-- **Authentication failures**: retried on a long backoff (5, 10, 20, then every 30 min), logged at error with the retry delay. Don't hammer the camera or Reolink's account server with bad credentials, but recover without a restart once they're fixed. The login token of a cloud camera is fetched before the discovery, which wakes the camera.
-- **Reconnect backoff**: 2 s doubling to 60 s. It restarts from 2 s only after a session that stayed up 60 s or ended on request (grace period, watchdog), so a camera that drops right after login can't drive a reconnect storm.
+- **Failed connections and refused logins** are logged and retried with growing pauses, see `docs/implementation.md` § Authentication. The login token of a cloud camera is fetched before the discovery, which wakes the camera.
 - **Daemon lifetime**: the orchestrator returns only once shutdown is requested, so the process never exits 0 on its own.
-- **Protocol errors**: logged at warn / error. Malformed packets from cameras are discarded, not propagated.
+- **Damaged data from a camera**: XML that does not parse fails one request, damaged media is skipped up to the next frame, a damaged message header ends the connection.
 - **Configuration errors**: fail fast at startup with clear messages.
 
-The CLI's coarse exit-code table for one-shot commands (see `src/oneshot/classify.rs`):
-
-| Code | Meaning                                                   |
-|------|-----------------------------------------------------------|
-| 0    | success                                                   |
-| 1    | generic failure                                           |
-| 2    | usage (bad args, unknown camera, missing config)          |
-| 3    | config (malformed TOML, validation failure)               |
-| 4    | connection / auth (login refused, transport dead, DNS)    |
-| 5    | protocol (malformed reply, XML parse, time-sync issue)    |
-| 6    | unsupported (`MissingAbility` — camera lacks the feature) |
-| 130  | interrupted (Ctrl+C; SIGTERM on Unix)                     |
-
-Scripts can branch on the exit code without parsing stdout.
+`src/oneshot/classify.rs` turns the error of a one-shot command into its [exit code](../README.md#command-line-usage).
 
 ## Reproducible builds
 
-Bairelay release artefacts are bit-for-bit reproducible from `(commit, target triple, rustc version)`. The properties this rests on:
+The Rust code of a release depends only on the commit, the target triple and the rustc version. The C code in `aws-lc-rs` also depends on the C compiler of the runner, and an archive holds the time of the build. So a rebuild does not give the same `SHA256SUMS`. What the Rust part rests on:
 
-- `Cargo.lock` is committed; every CI and release `cargo`/`cross` invocation passes `--locked`.
+- `Cargo.lock` is committed, and every release and nightly build passes `--locked`.
 - No `git = "..."` dependencies — everything resolves through `crates.io` or workspace `path =`.
 - `build.rs` is absent. The version comes from `env!("CARGO_PKG_VERSION")`, sourced from `[workspace.package].version`, unless the build sets `BAIRELAY_VERSION`; the nightly workflow sets it to `<version>+nightly-<commit>`.
-- No build-time wall-clock timestamps, hostnames, usernames, or absolute build paths are embedded. Every `SystemTime::now()` / `OffsetDateTime::now_utc()` in the tree is runtime.
+- No build time, hostname or username is embedded. Every `SystemTime::now()` / `OffsetDateTime::now_utc()` in the tree is runtime.
 - `[profile.release]` sets `strip = "symbols"`. The release workflow additionally exports `RUSTFLAGS=--remap-path-prefix=...` to rewrite the cargo registry + workspace paths that otherwise leak into panic strings. Cargo's `trim-paths` profile key, stable since 1.101, could replace it.
-- `SOURCE_DATE_EPOCH` is not consulted because no build date is embedded; the contract is the env-var-free baseline. Any future build-time date must go through `SOURCE_DATE_EPOCH` rather than `SystemTime::now()`.
-
-Out-of-tree caveat: `aws-lc-rs` (pulled via `rustls = "0.23"`) compiles C code whose `__DATE__`/`__TIME__` may leak into the static archive. If Debian packaging surfaces it, the fallback is the `ring` provider: the features of `rustls`, `tokio-rustls`, `reqwest` and `rumqttc`, and the three places that name `aws_lc_rs` (`src/main.rs`, `src/tls_load.rs`, `crates/rtsp/src/server/tls.rs`).
