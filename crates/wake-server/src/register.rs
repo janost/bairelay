@@ -110,7 +110,7 @@ async fn handle(
 			debug!(%src, sid = cr.sid, rsp = cr.rsp, "D2R_C_R (camera awake)");
 		}
 		UdpXml::C2rCfm(cfm) => {
-			debug!(%src, sid = cfm.sid, conn = %cfm.conn, "C2R_CFM");
+			debug!(%src, sid = cfm.sid, conn = ?cfm.conn, "C2R_CFM");
 		}
 		other => debug!(%src, ?other, "register: unhandled payload"),
 	}
@@ -135,7 +135,7 @@ async fn handle_register(
 		Some(a) => {
 			// A replay or a guess. No reply: it would give away the stored `ac`.
 			debug!(
-				%src, uid = %r.uid,
+				%src, uid = ?r.uid,
 				expected_token = a.token, got_token = r.token,
 				"D2R_R token mismatch; dropping packet"
 			);
@@ -143,11 +143,11 @@ async fn handle_register(
 		}
 		None => {
 			// Only a peer that went through `M2D_Q_R` gets an `ac`.
-			debug!(%src, uid = %r.uid, "D2R_R for unseen UID; dropping packet");
+			debug!(%src, uid = ?r.uid, "D2R_R for unseen UID; dropping packet");
 			return;
 		}
 	};
-	debug!(%src, uid = %r.uid, ac, "D2R_R");
+	debug!(%src, uid = ?r.uid, ac, "D2R_R");
 	let reply = UdpXml::R2dRr(R2dRr { rsp: -4, ac });
 	send_reply(sock, src, tid, reply, "register: encode R2D_R_R").await;
 }
@@ -163,7 +163,7 @@ async fn handle_connect(
 	c: bairelay_neolink_core::bcudp::xml::C2rC,
 	cancel: &CancellationToken,
 ) {
-	debug!(%src, uid = %c.uid, cid = c.cid, "C2R_C");
+	debug!(%src, uid = ?c.uid, cid = c.cid, "C2R_C");
 	// Tokio's clock, so that tests can pause and advance it.
 	let now = tokio::time::Instant::now().into_std();
 	let cam = cfg
@@ -171,7 +171,7 @@ async fn handle_connect(
 		.and_then(|uid| registry.lookup_fresh(uid, now, cfg.stale_after()));
 	match cam {
 		None => {
-			debug!(%src, uid = %c.uid, "C2R_C for unknown or stale UID");
+			debug!(%src, uid = ?c.uid, "C2R_C for unknown or stale UID");
 			let reply = UdpXml::R2cCr(R2cCr {
 				dev: None,
 				dmap: None,
@@ -198,8 +198,8 @@ async fn handle_connect(
 			// The port stays: a client may listen on another one.
 			let cli_src_ip = src.ip().to_string();
 			if c.cli.ip != cli_src_ip {
-				warn!(
-					%src, claimed_cli_ip = %c.cli.ip, actual_src_ip = %cli_src_ip,
+				debug!(
+					%src, claimed_cli_ip = ?c.cli.ip, actual_src_ip = %cli_src_ip,
 					"C2R_C cli.ip mismatch with UDP source; substituting actual source IP",
 				);
 			}
@@ -334,9 +334,9 @@ async fn handle_heartbeat(
 	tid: u32,
 	hb: D2rHb,
 ) {
-	debug!(%src, uid = %hb.uid, token = hb.token, "D2R_HB");
+	debug!(%src, uid = ?hb.uid, token = hb.token, "D2R_HB");
 	let Some(uid) = cfg.configured_uid(&hb.uid) else {
-		debug!(%src, uid = %hb.uid, "D2R_HB for unconfigured UID; dropping packet");
+		debug!(%src, uid = ?hb.uid, "D2R_HB for unconfigured UID; dropping packet");
 		return;
 	};
 	// Reply to the UDP source, not to `hb.dev`: that is the camera's address behind its NAT.

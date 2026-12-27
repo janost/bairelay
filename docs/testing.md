@@ -635,7 +635,7 @@ After flipping the resolver, sleeping cameras may take up to one heartbeat cycle
 2. config.toml gains:
      [wake_server]
      enable = true
-3. Start bairelay; tail logs for `D2R_HB src=<camera-ip>:<port> uid=<UID>`
+3. Start bairelay; tail logs for `D2R_HB src=<camera-ip>:<port> uid="<UID>"`
    within ~25 s (sleeping cameras) or after the first sleep cycle (awake
    cameras). If still nothing after a few minutes, the camera is likely
    serving a stale DNS cache — `bairelay reboot <camera>` clears it.

@@ -103,7 +103,7 @@ Where every peer goes first. Two query types arrive:
 - `C2M_Q` from clients (neolink, bairelay's own relay/map discovery, the official mobile app). Reply: `M2C_Q_R`.
 - `D2M_Q` from cameras on first boot, before the camera has a register address to talk to. Reply: `M2D_Q_R`.
 
-A query for a UID that is not in `[[cameras]]` gets no reply.
+A query for a UID that is not in `[[cameras]]` gets no reply. The first `D2M_Q` with such a UID is logged at info, for at most 32 UIDs, because anyone can send made-up ones.
 
 Both replies tell the peer where the register server is. **The schemas differ.** `M2C_Q_R` carries four `IpPort` fields (`reg`, `relay`, `log`, `t`) and no anchors; `M2D_Q_R` carries two `IpPort` fields (`reg`, `log`) plus `<timer/>`, `<retry/>`, `rsp`, `token`, `ac`. Cameras silently reject an `M2D_Q_R` shaped like `M2C_Q_R`.
 

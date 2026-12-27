@@ -1,10 +1,12 @@
 //! UDP loop on port 9999 (default): sends clients (`C2M_Q`) and cameras (`D2M_Q`) on to the
 //! register loop.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bairelay_neolink_core::bcudp::xml::{EmptyTag, IpPort, M2cQr, M2dQr, UdpXml};
+use bairelay_neolink_core::redact::UidTail;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -15,6 +17,9 @@ use crate::packet::{decode_discovery, encode_discovery};
 use crate::registry::SessionAnchors;
 use crate::route::advertise_ip;
 
+/// Anyone can send made-up UIDs, so the info lines about them end here.
+const MAX_UNKNOWN_UIDS: usize = 32;
+
 pub(crate) async fn run(
 	sock: Arc<UdpSocket>,
 	register_addr: SocketAddr,
@@ -24,6 +29,7 @@ pub(crate) async fn run(
 ) -> Result<(), WakeServerError> {
 	let local = sock.local_addr().ok();
 	tracing::info!(?local, register = %register_addr, bind = %cfg.bind, "wake-server middleman listening");
+	let mut unknown = HashSet::new();
 	let mut buf = vec![0u8; 4096];
 	loop {
 		tokio::select! {
@@ -36,7 +42,7 @@ pub(crate) async fn run(
 					Ok(p) => p,
 					Err(e) => { warn!(error = %e, "middleman recv_from"); continue; }
 				};
-				handle(&sock, register_addr, &cfg, &anchors, src, &buf[..n]).await;
+				handle(&sock, register_addr, &cfg, &anchors, &mut unknown, src, &buf[..n]).await;
 			}
 		}
 	}
@@ -47,6 +53,7 @@ async fn handle(
 	register_addr: SocketAddr,
 	cfg: &RuntimeConfig,
 	anchors: &SessionAnchors,
+	unknown: &mut HashSet<String>,
 	src: SocketAddr,
 	raw: &[u8],
 ) {
@@ -61,11 +68,11 @@ async fn handle(
 	match payload {
 		UdpXml::C2mQ(q) => {
 			if cfg.configured_uid(&q.uid).is_none() {
-				debug!(%src, uid = %q.uid, "C2M_Q for unconfigured UID; dropping packet");
+				debug!(%src, uid = ?q.uid, "C2M_Q for unconfigured UID; dropping packet");
 				return;
 			}
 			let advertise = advertise_ip(cfg.bind, src).to_string();
-			debug!(%src, uid = %q.uid, advertise = %advertise, "C2M_Q");
+			debug!(%src, uid = ?q.uid, advertise = %advertise, "C2M_Q");
 			let reply = UdpXml::M2cQr(M2cQr {
 				reg: Some(IpPort {
 					ip: advertise.clone(),
@@ -97,11 +104,18 @@ async fn handle(
 		}
 		UdpXml::D2mQ(q) => {
 			let Some(uid) = cfg.configured_uid(&q.uid) else {
-				debug!(%src, uid = %q.uid, "D2M_Q for unconfigured UID; dropping packet");
+				if unknown.len() < MAX_UNKNOWN_UIDS && unknown.insert(q.uid.clone()) {
+					tracing::info!(
+						%src, uid = ?UidTail(&q.uid).to_string(),
+						"wake-server: a camera that is not in the config asks for its place; \
+						 if it is yours, check `uid` in [[cameras]]",
+					);
+				}
+				debug!(%src, uid = ?q.uid, "D2M_Q for unconfigured UID; dropping packet");
 				return;
 			};
 			let advertise = advertise_ip(cfg.bind, src).to_string();
-			debug!(%src, uid = %q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
+			debug!(%src, uid = ?q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
 			// The fields match a capture of Reolink's cloud, which also makes a new token and
 			// `ac` for each query. The register loop echoes the `ac`.
 			let token = rand::random::<u64>();

@@ -27,6 +27,7 @@ Two-way audio (talk), ported from the neolink talk client:
 
 - wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
 - wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
+- wake server: a camera whose `uid` is not in the config, for example after a typing error, is named once in the log; text from a packet is quoted there, so a sender can no longer write lines of its own
 - webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
 
