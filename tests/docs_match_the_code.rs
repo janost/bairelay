@@ -1,4 +1,6 @@
-use bairelay::{cli::Cli, hassio::merge::parse_overlay};
+use bairelay::cli::Cli;
+use bairelay::hassio::merge::merge;
+use bairelay::hassio::options::{MqttServiceFlags, build_base_config};
 use clap::Parser;
 use std::{fs, path::Path};
 
@@ -28,6 +30,16 @@ fn blocks(lang: &str) -> Vec<(String, String)> {
 		}
 	}
 	out
+}
+
+/// The text as the add-on's config.toml, so that a fragment may leave out what the form gives.
+fn parse_overlay(text: &str) -> Result<(), String> {
+	let form = serde_json::from_str("{}").unwrap();
+	let service = MqttServiceFlags {
+		host: Some("core-mosquitto".into()),
+		..Default::default()
+	};
+	merge(build_base_config(&form, &service), text).map(drop)
 }
 
 #[test]

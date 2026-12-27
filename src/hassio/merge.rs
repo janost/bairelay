@@ -1,425 +1,211 @@
-use crate::config::{
-	CameraConfig, Config, MqttServerConfig, parse_toml, toml_error,
-	validate_top_level_key_placement,
-};
+use serde::Deserialize as _;
+use toml::{Table, Value};
 
-pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
-	// An overlay may leave out a camera's `username`, which `Config` requires: inject an empty one.
-	// The edited table has no spans, so field errors name only the key.
-	let mut table: toml::Table = parse_toml(toml_src)?;
-	validate_top_level_key_placement(&table)?;
-	if let Some(toml::Value::Array(cams)) = table.get_mut("cameras") {
-		for cam in cams {
-			if let Some(t) = cam.as_table_mut() {
-				t.entry("username")
-					.or_insert_with(|| toml::Value::String(String::new()));
+use crate::config::{Config, parse_toml, toml_error, validate_top_level_key_placement};
+
+/// Puts the operator's file over `base`, the settings of the form and Supervisor: a key of the file
+/// wins, tables merge, and cameras match by `name`.
+pub fn merge(mut base: Table, overlay: &str) -> Result<(Table, Config), String> {
+	let mut overlay: Table = parse_toml(overlay)?;
+	validate_top_level_key_placement(&overlay)?;
+
+	let broker = base.get("mqtt").and_then(|m| m.get("broker_addr"));
+	if broker.is_none() && !overlay.contains_key("mqtt") {
+		base.remove("mqtt");
+	}
+	if let Some(mqtt) = overlay.get_mut("mqtt").and_then(Value::as_table_mut) {
+		rename(mqtt, "server", "broker_addr");
+		drop_empty(mqtt, "broker_addr");
+	}
+	for camera in cameras_mut(&mut overlay) {
+		rename(camera, "pass", "password");
+		rename(camera, "idle", "idle_disconnect");
+		rename(camera, "idle_disc", "idle_disconnect");
+		drop_empty(camera, "username");
+	}
+
+	merge_tables(&mut base, overlay);
+	for camera in cameras_mut(&mut base) {
+		camera.entry("username").or_insert_with(|| "admin".into());
+	}
+	// A table has no line numbers, so an error names the key.
+	let config = Config::deserialize(base.clone()).map_err(|e| toml_error(&e, ""))?;
+	Ok((base, config))
+}
+
+fn cameras_mut(config: &mut Table) -> impl Iterator<Item = &mut Table> {
+	let cameras = config.get_mut("cameras").and_then(Value::as_array_mut);
+	cameras
+		.into_iter()
+		.flatten()
+		.filter_map(Value::as_table_mut)
+}
+
+/// With both spellings in the file the alias stays, and the parser refuses the second value.
+fn rename(table: &mut Table, alias: &str, key: &str) {
+	if !table.contains_key(key)
+		&& let Some(value) = table.remove(alias)
+	{
+		table.insert(key.into(), value);
+	}
+}
+
+/// An empty value is a field that was left blank, as in the form.
+fn drop_empty(table: &mut Table, key: &str) {
+	if table.get(key).and_then(Value::as_str) == Some("") {
+		table.remove(key);
+	}
+}
+
+fn merge_tables(base: &mut Table, overlay: Table) {
+	for (key, value) in overlay {
+		match (base.get_mut(&key), value) {
+			(Some(Value::Table(base)), Value::Table(overlay)) => merge_tables(base, overlay),
+			(Some(Value::Array(base)), Value::Array(overlay)) if key == "cameras" => {
+				merge_cameras(base, overlay);
+			}
+			(_, value) => {
+				base.insert(key, value);
 			}
 		}
 	}
-	<Config as serde::Deserialize>::deserialize(table).map_err(|e| toml_error(&e, toml_src))
 }
 
-macro_rules! overlay_field {
-	($base:expr, $over:expr, $defs:expr, $field:ident) => {
-		if $over.$field != $defs.$field {
-			$base.$field = $over.$field.clone();
-		}
-	};
-	($base:expr, $over:expr, $field:ident @opt) => {
-		if $over.$field.is_some() {
-			$base.$field = $over.$field.clone();
-		}
-	};
-	($base:expr, $over:expr, $field:ident @str_nonempty) => {
-		if !$over.$field.is_empty() {
-			$base.$field = $over.$field.clone();
-		}
-	};
-	($base:expr, $over:expr, $field:ident @vec_nonempty) => {
-		if !$over.$field.is_empty() {
-			$base.$field = $over.$field.clone();
-		}
-	};
-}
-
-/// Matches by `name`. An overlay value equal to the default counts as not set.
-pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec<CameraConfig> {
-	let defs = CameraConfig::default();
-	let mut out: Vec<CameraConfig> = base;
-
-	for over in overlay {
-		if let Some(idx) = out.iter().position(|b| b.name == over.name) {
-			let entry = &mut out[idx];
-			overlay_field!(entry, over, address @opt);
-			overlay_field!(entry, over, uid @opt);
-			overlay_field!(entry, over, username @str_nonempty);
-			overlay_field!(entry, over, password @opt);
-			overlay_field!(entry, over, defs, channel_id);
-			overlay_field!(entry, over, defs, stream);
-			overlay_field!(entry, over, defs, discovery);
-			overlay_field!(entry, over, defs, max_encryption);
-			overlay_field!(entry, over, power @opt);
-			overlay_field!(entry, over, idle_disconnect @opt);
-			overlay_field!(entry, over, idle_disconnect_timeout_secs @opt);
-			overlay_field!(entry, over, defs, motion_wake_hold_secs);
-			overlay_field!(entry, over, stream_latency_ms @opt);
-			overlay_field!(entry, over, talk_config @opt);
-			overlay_field!(entry, over, defs, enabled);
-			overlay_field!(entry, over, defs, webhook);
-			// Replaced as a whole, so `build_base_config` must leave them at their defaults.
-			overlay_field!(entry, over, defs, mqtt);
-			overlay_field!(entry, over, defs, pause);
-			overlay_field!(entry, over, permitted_users @vec_nonempty);
-			// Neolink keys: kept, so that the startup warning still fires.
-			overlay_field!(entry, over, debug @opt);
-			overlay_field!(entry, over, print_format @opt);
-			overlay_field!(entry, over, update_time @opt);
-			overlay_field!(entry, over, buffer_duration @opt);
-			overlay_field!(entry, over, use_splash @opt);
-			overlay_field!(entry, over, splash_pattern @opt);
-			overlay_field!(entry, over, max_discovery_retries @opt);
-			overlay_field!(entry, over, push_notifications @opt);
-			overlay_field!(entry, over, strict @opt);
-		} else {
-			out.push(over);
+fn merge_cameras(base: &mut Vec<Value>, overlay: Vec<Value>) {
+	for camera in overlay {
+		let same = base
+			.iter_mut()
+			.find(|b| b.get("name") == camera.get("name"));
+		match (same, camera) {
+			(Some(Value::Table(base)), Value::Table(camera)) => merge_tables(base, camera),
+			(_, camera) => base.push(camera),
 		}
 	}
-	out
-}
-
-pub fn merge(base: Config, overlay: Config) -> Config {
-	let cameras = merge_cameras(base.cameras.clone(), overlay.cameras.clone());
-	let mut merged = merge_top_level(base, overlay);
-	merged.cameras = cameras;
-	merged
-}
-
-/// Field by field: replacing the table would reset the form's `topic_prefix` to the default.
-fn merge_mqtt(
-	base: Option<MqttServerConfig>,
-	overlay: Option<MqttServerConfig>,
-) -> Option<MqttServerConfig> {
-	match (base, overlay) {
-		(None, None) => None,
-		(Some(b), None) => Some(b),
-		(None, Some(o)) => Some(o),
-		(Some(mut b), Some(o)) => {
-			let defs = MqttServerConfig::default();
-			overlay_field!(b, o, defs, broker_addr);
-			overlay_field!(b, o, defs, port);
-			overlay_field!(b, o, tls @opt);
-			overlay_field!(b, o, defs, topic_prefix);
-			overlay_field!(b, o, credentials @opt);
-			overlay_field!(b, o, ca @opt);
-			overlay_field!(b, o, client_auth @opt);
-			overlay_field!(b, o, discovery @opt);
-			Some(b)
-		}
-	}
-}
-
-/// An overlay value equal to the default counts as not set.
-pub fn merge_top_level(mut base: Config, overlay: Config) -> Config {
-	let defaults = Config::default();
-
-	if overlay.bind_addr != defaults.bind_addr {
-		base.bind_addr = overlay.bind_addr;
-	}
-	if overlay.bind_port != defaults.bind_port {
-		base.bind_port = overlay.bind_port;
-	}
-	if overlay.certificate.is_some() {
-		base.certificate = overlay.certificate;
-	}
-	if overlay.tls_bind_port.is_some() {
-		base.tls_bind_port = overlay.tls_bind_port;
-	}
-	if overlay.tls_client_ca.is_some() {
-		base.tls_client_ca = overlay.tls_client_ca;
-	}
-	if overlay.tls_client_auth != defaults.tls_client_auth {
-		base.tls_client_auth = overlay.tls_client_auth;
-	}
-	if !overlay.users.is_empty() {
-		base.users = overlay.users;
-	}
-	base.mqtt = merge_mqtt(base.mqtt, overlay.mqtt);
-	if overlay.wake_server.is_some() {
-		base.wake_server = overlay.wake_server;
-	}
-	if overlay.push_listener.is_some() {
-		base.push_listener = overlay.push_listener;
-	}
-	if overlay.webhook.is_some() {
-		base.webhook = overlay.webhook;
-	}
-	if overlay.stream_prune_grace_secs != defaults.stream_prune_grace_secs {
-		base.stream_prune_grace_secs = overlay.stream_prune_grace_secs;
-	}
-	if overlay.cloud_account.is_some() {
-		base.cloud_account = overlay.cloud_account;
-	}
-	if overlay.cloud_password.is_some() {
-		base.cloud_password = overlay.cloud_password;
-	}
-	if overlay.talk_dir.is_some() {
-		base.talk_dir = overlay.talk_dir;
-	}
-
-	base
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::hassio::options::{MqttServiceFlags, build_base_config};
+
+	fn merged(broker: bool, cameras: &str, overlay: &str) -> Result<Table, String> {
+		let form = format!(r#"{{"topic_prefix":"neolink","cameras":{cameras}}}"#);
+		let service = MqttServiceFlags {
+			host: broker.then(|| "core-mosquitto".into()),
+			port: Some(8883),
+			..Default::default()
+		};
+		let base = build_base_config(&serde_json::from_str(&form).unwrap(), &service);
+		merge(base, overlay).map(|(table, _)| table)
+	}
 
 	#[test]
-	fn overlay_errors_name_the_place_and_never_the_value() {
-		for (src, says) in [
+	fn the_file_wins_key_by_key() {
+		let hallway = r#"[{"name":"Hallway","address":"192.0.2.10","uid":"","username":"operator","password":"pw","idle_disconnect":true}]"#;
+		let no_user = r#"[{"name":"Hallway","uid":"U","username":"","password":"pw"}]"#;
+		for (broker, cameras, overlay, want) in [
+			// Supervisor's broker.
 			(
-				"[[cameras]]\nname = \"front\"\npassword = \"48151623\n",
-				"line 3, column 21: invalid basic string",
+				true,
+				"[]",
+				"",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
 			),
 			(
-				"[[cameras]]\nname = \"front\"\npassword = 48151623\n",
-				"in `cameras.password`: expected a string",
+				true,
+				"[]",
+				"[mqtt]\nport = 1883\ntopic_prefix = 'bairelay'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ntopic_prefix = 'bairelay'\ndiscovery.topic = 'homeassistant'",
 			),
 			(
-				"[wake_server]\ncloud_password = \"48151623\"\n",
-				"misplaced top-level keys",
+				true,
+				"[]",
+				"[mqtt.discovery]\ntopic = 'ha'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'ha'",
+			),
+			(
+				true,
+				"[]",
+				"[mqtt]\nserver = 'b'\ndiscovery.features = []",
+				"cameras = []\n[mqtt]\nbroker_addr = 'b'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery = { topic = 'homeassistant', features = [] }",
+			),
+			(
+				true,
+				"[]",
+				"[mqtt]\nbroker_addr = ''\nport = 1883",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
+			),
+			// No broker from Supervisor.
+			(false, "[]", "", "cameras = []"),
+			(
+				false,
+				"[]",
+				"[mqtt]\nbroker_addr = 'b'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'b'\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
+			),
+			(
+				false,
+				"[]",
+				"bind_port = 8554\ntalk_dir = '/media'\n[wake_server]\nenable = false",
+				"cameras = []\nbind_port = 8554\ntalk_dir = '/media'\n[wake_server]\nenable = false",
+			),
+			// Cameras.
+			(
+				false,
+				hallway,
+				"",
+				"[[cameras]]\nname = 'Hallway'\naddress = '192.0.2.10'\nusername = 'operator'\npassword = 'pw'\nidle_disconnect = true",
+			),
+			(
+				false,
+				hallway,
+				"[[cameras]]\nname = 'Hallway'\nusername = ''\nidle = false\npass = 'new'\npause.bridge_gaps = false\n[[cameras]]\nname = 'Garage'\npassword = 'g'",
+				"[[cameras]]\nname = 'Hallway'\naddress = '192.0.2.10'\nusername = 'operator'\npassword = 'new'\nidle_disconnect = false\npause.bridge_gaps = false\n[[cameras]]\nname = 'Garage'\nusername = 'admin'\npassword = 'g'",
+			),
+			(
+				false,
+				no_user,
+				"[[cameras]]\nname = 'Hallway'\nidle_disc = true",
+				"[[cameras]]\nname = 'Hallway'\nuid = 'U'\nusername = 'admin'\npassword = 'pw'\nidle_disconnect = true",
 			),
 		] {
-			let err = parse_overlay(src).unwrap_err();
-			assert!(err.starts_with(says), "{src}: {err}");
-			assert!(!err.contains("48151623"), "{src}: {err}");
+			let want: Table = toml::from_str(want).unwrap();
+			let got = merged(broker, cameras, overlay);
+			assert_eq!(got, Ok(want), "{cameras}\n{overlay}");
 		}
 	}
 
 	#[test]
-	fn overlay_without_cameras_defaults_to_empty() {
-		let src = r#"
-			bind = "0.0.0.0"
-			[wake_server]
-			enable = true
-		"#;
-		let cfg = parse_overlay(src).expect("parse ok");
-		assert!(cfg.cameras.is_empty());
-		assert!(cfg.wake_server.is_some());
-	}
-
-	#[test]
-	fn overlay_overrides_top_level_fields() {
-		let base = Config {
-			bind_addr: std::net::Ipv4Addr::UNSPECIFIED.into(),
-			bind_port: 8554,
-			..Config::default()
-		};
-		let overlay_src = r#"
-			bind = "127.0.0.1"
-			stream_prune_grace_secs = 60
-			cloud_account = "me@example.com"
-			cloud_password = "secret"
-			talk_dir = "/media/talk"
-			cameras = []
-		"#;
-		let overlay = parse_overlay(overlay_src).unwrap();
-		let merged = merge_top_level(base, overlay);
-		assert_eq!(merged.bind_addr, std::net::Ipv4Addr::LOCALHOST);
-		assert_eq!(merged.bind_port, 8554, "base bind_port preserved");
-		assert_eq!(merged.stream_prune_grace_secs, 60);
-		assert_eq!(merged.cloud_account.as_deref(), Some("me@example.com"));
-		assert_eq!(merged.cloud_password.as_deref(), Some("secret"));
-		assert_eq!(merged.talk_dir, Some("/media/talk".into()));
-	}
-
-	#[test]
-	fn camera_overlay_merges_by_name_and_adds_new_entries() {
-		let hallway = CameraConfig {
-			name: "Hallway".into(),
-			address: Some("ABC123".into()),
-			username: "operator".into(),
-			password: Some("secret".into()),
-			..CameraConfig::default()
-		};
-		let overlay = parse_overlay(
-			r#"
-			[[cameras]]
-			name = "Hallway"
-			channel_id = 1
-			talk_config = {}
-			pause.gap_threshold_secs = 5.0
-
-			[[cameras]]
-			name = "Driveway"
-			address = "192.168.1.50"
-			username = "viewer"
-			password = "dr"
-		"#,
-		)
-		.unwrap();
-		let merged = merge_cameras(vec![hallway.clone()], overlay.cameras);
-		let want = [
-			CameraConfig {
-				channel_id: 1,
-				talk_config: Some(Default::default()),
-				pause: crate::config::PauseConfig {
-					gap_threshold_secs: 5.0,
-					..Default::default()
-				},
-				..hallway
-			},
-			CameraConfig {
-				name: "Driveway".into(),
-				address: Some("192.168.1.50".into()),
-				username: "viewer".into(),
-				password: Some("dr".into()),
-				..CameraConfig::default()
-			},
-		];
-		assert_eq!(merged, want);
-	}
-
-	#[test]
-	fn webhook_overlay_applies_block_and_camera_opt_in() {
-		let base = parse_overlay(
-			r#"
-			[[cameras]]
-			name = "cam1"
-			username = "admin"
-			password = "x"
-			address = "192.0.2.10"
-		"#,
-		)
-		.unwrap();
-		let overlay = parse_overlay(
-			r#"
-			[webhook]
-			enable = true
-			webhook_port = 9090
-
-			[[cameras]]
-			name = "cam1"
-			webhook = true
-		"#,
-		)
-		.unwrap();
-		let merged = merge(base, overlay);
-		assert_eq!(merged.webhook.as_ref().unwrap().webhook_port, 9090);
-		assert!(merged.cameras[0].webhook, "per-camera opt-in merges");
-		crate::config::validate_config(&merged).expect("merged config validates");
-	}
-
-	#[test]
-	fn overlay_false_overrides_form_idle_disconnect_true() {
-		let base = vec![CameraConfig {
-			name: "Hallway".into(),
-			idle_disconnect: Some(true),
-			..CameraConfig::default()
-		}];
-		let overlay = parse_overlay(
-			r#"
-			[[cameras]]
-			name = "Hallway"
-			idle_disconnect = false
-			stream_latency_ms = 1500
-			power = "mains"
-		"#,
-		)
-		.unwrap();
-		let merged = merge_cameras(base.clone(), overlay.cameras);
-		assert_eq!(merged[0].idle_disconnect, Some(false));
-		assert_eq!(merged[0].stream_latency_ms, Some(1500));
-		assert_eq!(merged[0].power, Some(crate::config::PowerSource::Mains));
-
-		let silent = parse_overlay("[[cameras]]\nname = \"Hallway\"\n").unwrap();
-		let merged = merge_cameras(base, silent.cameras);
-		assert_eq!(merged[0].idle_disconnect, Some(true));
-	}
-
-	#[test]
-	fn overlay_mqtt_block_preserves_base_topic_prefix() {
-		use crate::config::MqttServerConfig;
-		let base = Config {
-			mqtt: Some(MqttServerConfig {
-				broker_addr: "broker.example".into(),
-				port: 1883,
-				credentials: None,
-				tls: None,
-				ca: None,
-				client_auth: None,
-				topic_prefix: "neolink".into(),
-				discovery: None,
-			}),
-			..Config::default()
-		};
-		// `broker_addr` is required in every `[mqtt]` table.
-		let overlay_src = r#"
-			cameras = []
-
-			[mqtt]
-			broker_addr = "broker.example"
-			ca = "/ssl/myca.pem"
-		"#;
-		let overlay = parse_overlay(overlay_src).unwrap();
-		let merged = merge_top_level(base, overlay);
-		let m = merged.mqtt.as_ref().expect("mqtt merged");
-		assert_eq!(
-			m.topic_prefix, "neolink",
-			"overlay should not clobber base topic_prefix"
-		);
-		assert_eq!(
-			m.ca.as_deref(),
-			Some("/ssl/myca.pem"),
-			"overlay ca overrides"
-		);
-		assert_eq!(
-			m.broker_addr, "broker.example",
-			"base broker_addr preserved"
-		);
-	}
-
-	#[test]
-	fn overlay_mqtt_overlay_only_path_still_works() {
-		let base = Config {
-			mqtt: None,
-			..Config::default()
-		};
-		let overlay_src = r#"
-			cameras = []
-
-			[mqtt]
-			broker_addr = "broker.example"
-			port = 8883
-			topic_prefix = "custom"
-		"#;
-		let overlay = parse_overlay(overlay_src).unwrap();
-		let merged = merge_top_level(base, overlay);
-		let m = merged.mqtt.as_ref().expect("overlay-only mqtt");
-		assert_eq!(m.broker_addr, "broker.example");
-		assert_eq!(m.port, 8883);
-		assert_eq!(m.topic_prefix, "custom");
-	}
-
-	#[test]
-	fn empty_overlay_preserves_base() {
-		let base = crate::config::parse_config(
-			r#"
-			bind = "127.0.0.1"
-			bind_port = 9000
-			stream_prune_grace_secs = 45
-			[mqtt]
-			broker_addr = "core-mosquitto"
-			topic_prefix = "neolink"
-			discovery.topic = "homeassistant"
-			[[cameras]]
-			name = "Hallway"
-			username = "operator"
-			password = "pw"
-			uid = "UID1"
-			idle_disconnect = true
-		"#,
-		)
-		.unwrap();
-		assert_eq!(merge(base.clone(), parse_overlay("").unwrap()), base);
+	fn errors_name_the_place_and_never_the_value() {
+		for (overlay, says) in [
+			(
+				"[[cameras]]\nname = 'front'\npassword = \"48151623\n",
+				"line 3, column 21: invalid basic string",
+			),
+			(
+				"[[cameras]]\nname = 'front'\npassword = 48151623",
+				"in `cameras.password`: expected a string",
+			),
+			(
+				"[[cameras]]\nname = 'front'\nusername = 48151623",
+				"in `cameras.username`: expected a string",
+			),
+			(
+				"[[cameras]]\nname = 'front'\npass = '48151623'\npassword = '48151623'",
+				"in `cameras`: duplicate field `password`",
+			),
+			(
+				"[wake_server]\ncloud_password = '48151623'",
+				"misplaced top-level keys",
+			),
+			(
+				"[mqtt]\ncredentials = ['u', '48151623']",
+				"in `mqtt`: missing field `broker_addr`",
+			),
+		] {
+			let err = merged(false, "[]", overlay).unwrap_err();
+			assert!(err.starts_with(says), "{overlay}: {err}");
+			assert!(!err.contains("48151623"), "{overlay}: {err}");
+		}
 	}
 }

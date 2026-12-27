@@ -32,8 +32,7 @@ bind = "0.0.0.0"
 
 # MQTT bridge. The bairelay app auto-injects the broker, port, username,
 # and password from HA's Mosquitto integration on every start. Override
-# any field by uncommenting it below. Remove the [mqtt] block entirely
-# to run RTSP-only.
+# any field by uncommenting it below.
 # [mqtt]
 # broker_addr = "192.168.1.50"
 # port = 1883
@@ -45,7 +44,7 @@ bind = "0.0.0.0"
 # unique_id/identifier. Set to "neolink" for legacy migration.
 # topic_prefix = "bairelay"
 
-# HA MQTT discovery. Presence of [mqtt.discovery] enables it.
+# HA MQTT discovery. The app enables it; features = [] turns the entities off.
 # [mqtt.discovery]
 # topic = "homeassistant"
 # features = [

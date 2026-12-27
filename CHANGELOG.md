@@ -55,6 +55,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: a camera that disconnects to sleep stays available in HA, so its entities can wake it; an always-connected camera still turns unavailable when it drops
 - hassio: an app that cannot start, for example because of a mistake in `config.toml`, stops and leaves the reason at the end of the log; it tried again every second while Home Assistant showed it as running. An error that passes by itself now needs a new start or the watchdog of the app
 - hassio: the app starts with a `discovery = "cloud"` camera in `config.toml`, and without any camera; both were refused
+- hassio: each key in `config.toml` overrides the options form, also when it equals the default, such as `topic_prefix = "bairelay"` or `port = 1883`; single keys under `[mqtt]` and `[mqtt.discovery]` no longer stop the app with a missing `broker_addr`
+- hassio: with a broker from `config.toml` and none in Home Assistant, the topic prefix of the form counts and Home Assistant discovery is on, as documented; `features = []` under `[mqtt.discovery]` turns the entities off
+- hassio: a camera without a user name gets `admin`; the app wrote a config that bairelay refused
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts

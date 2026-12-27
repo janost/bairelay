@@ -1,8 +1,7 @@
 //! Typed view of Supervisor's `/data/options.json`.
 
 use serde::Deserialize;
-
-use crate::config::{CameraConfig, Config, MqttServerConfig};
+use toml::{Table, Value};
 
 /// From `bashio::services 'mqtt'`; all `None` without Supervisor's MQTT integration.
 #[derive(Debug, Clone, Default)]
@@ -31,16 +30,12 @@ pub struct HassioCamera {
 	pub address: Option<String>,
 	#[serde(default)]
 	pub uid: Option<String>,
-	#[serde(default = "default_username")]
-	pub username: String,
+	#[serde(default)]
+	pub username: Option<String>,
 	pub password: String,
 	/// Unset (the form's default) lets the camera's power source decide.
 	#[serde(default)]
 	pub idle_disconnect: Option<bool>,
-}
-
-fn default_username() -> String {
-	"admin".into()
 }
 
 fn default_topic_prefix() -> String {
@@ -51,50 +46,49 @@ fn default_log_level() -> String {
 	"info".into()
 }
 
+/// Only what the form and Supervisor set, so that the operator's file can override it key by key.
+///
 /// `mqtt.ssl` is ignored: the certificate of `core-mosquitto` does not verify and Supervisor gives out
 /// no CA. TLS to the broker is set in the overlay.
-pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Config {
-	let mut cfg = Config::default();
-
+pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Table {
+	// Discovery is the reason to run the add-on, so it is on without an overlay.
+	let mut broker = toml::toml! { discovery = { topic = "homeassistant" } };
+	broker.insert("topic_prefix".into(), opts.topic_prefix.clone().into());
 	if let Some(host) = &mqtt.host {
-		let credentials = match (&mqtt.username, &mqtt.password) {
-			(Some(u), Some(p)) => Some((u.clone(), p.clone())),
-			_ => None,
-		};
-		cfg.mqtt = Some(MqttServerConfig {
-			broker_addr: host.clone(),
-			port: mqtt.port.unwrap_or(1883),
-			credentials,
-			tls: None,
-			ca: None,
-			client_auth: None,
-			topic_prefix: opts.topic_prefix.clone(),
-			// Discovery is the reason to run the add-on, so it is on without an overlay.
-			discovery: Some(crate::config::MqttDiscoveryConfig {
-				topic: "homeassistant".into(),
-				features: bairelay_mqtt::discovery::Feature::ALL
-					.iter()
-					.copied()
-					.collect(),
-			}),
-		});
+		broker.insert("broker_addr".into(), host.clone().into());
+		if let Some(port) = mqtt.port {
+			broker.insert("port".into(), i64::from(port).into());
+		}
+		if let (Some(user), Some(pass)) = (&mqtt.username, &mqtt.password) {
+			let credentials = vec![user.clone(), pass.clone()];
+			broker.insert("credentials".into(), credentials.into());
+		}
 	}
+	let cameras: Vec<Value> = opts.cameras.iter().map(camera_table).collect();
+	Table::from_iter([
+		("mqtt".to_string(), broker.into()),
+		("cameras".to_string(), cameras.into()),
+	])
+}
 
-	cfg.cameras = opts
-		.cameras
-		.iter()
-		.map(|c| CameraConfig {
-			name: c.name.clone(),
-			address: c.address.clone().filter(|s| !s.is_empty()),
-			uid: c.uid.clone().filter(|s| !s.is_empty()),
-			username: c.username.clone(),
-			password: Some(c.password.clone()),
-			idle_disconnect: c.idle_disconnect,
-			..CameraConfig::default()
-		})
-		.collect();
-
-	cfg
+fn camera_table(form: &HassioCamera) -> Value {
+	let mut camera = Table::new();
+	camera.insert("name".into(), form.name.clone().into());
+	camera.insert("password".into(), form.password.clone().into());
+	for (key, value) in [
+		("address", &form.address),
+		("uid", &form.uid),
+		("username", &form.username),
+	] {
+		// The form sends a field that was cleared as "".
+		if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+			camera.insert(key.into(), value.into());
+		}
+	}
+	if let Some(idle) = form.idle_disconnect {
+		camera.insert("idle_disconnect".into(), idle.into());
+	}
+	camera.into()
 }
 
 #[cfg(test)]
@@ -102,135 +96,31 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn parses_minimal_options_json() {
-		let json = r#"{
-			"topic_prefix": "bairelay",
-			"log_level": "info",
-			"cameras": [
-				{"name": "Hallway", "address": "192.168.1.50", "password": "secret"}
-			]
-		}"#;
-		let opts: HassioOptions = serde_json::from_str(json).unwrap();
-		assert_eq!(opts.topic_prefix, "bairelay");
-		assert_eq!(opts.log_level, "info");
-		assert_eq!(opts.cameras.len(), 1);
-		assert_eq!(opts.cameras[0].name, "Hallway");
-		assert_eq!(opts.cameras[0].address.as_deref(), Some("192.168.1.50"));
-		assert!(opts.cameras[0].uid.is_none());
-		assert_eq!(opts.cameras[0].username, "admin");
-		assert_eq!(opts.cameras[0].password, "secret");
-		assert_eq!(
-			opts.cameras[0].idle_disconnect, None,
-			"unset: the power source decides"
-		);
-	}
-
-	#[test]
-	fn builds_base_config_with_cameras_and_mqtt() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![HassioCamera {
-				name: "Hallway".into(),
-				address: Some("192.168.1.50".into()),
-				uid: None,
-				username: "admin".into(),
-				password: "secret".into(),
-				idle_disconnect: Some(true),
-			}],
-		};
-		let mqtt = MqttServiceFlags {
-			host: Some("core-mosquitto".into()),
-			port: Some(1883),
-			username: Some("addons".into()),
-			password: Some("pw".into()),
-			ssl: false,
-		};
-		let cfg = build_base_config(&opts, &mqtt);
-		assert_eq!(cfg.cameras.len(), 1);
-		assert_eq!(cfg.cameras[0].name, "Hallway");
-		let m = cfg.mqtt.as_ref().expect("mqtt set");
-		assert_eq!(m.broker_addr, "core-mosquitto");
-		assert_eq!(m.port, 1883);
-		assert_eq!(m.topic_prefix, "bairelay");
-		assert_eq!(cfg.cameras[0].address.as_deref(), Some("192.168.1.50"));
-		assert!(cfg.cameras[0].uid.is_none());
-		assert_eq!(cfg.cameras[0].username, "admin");
-		assert_eq!(cfg.cameras[0].password.as_deref(), Some("secret"));
-		let creds = m.credentials.as_ref().expect("creds set");
-		assert_eq!(creds.0, "addons");
-		assert_eq!(creds.1, "pw");
-
-		crate::config::validate_config(&cfg).expect("base config validates");
-	}
-
-	#[test]
-	fn an_empty_address_or_uid_counts_as_unset() {
-		for (address, uid, want) in [
-			(None, Some("ABC"), (None, Some("ABC"))),
-			(Some(""), Some("ABC"), (None, Some("ABC"))),
-			(Some("192.168.1.50"), Some(""), (Some("192.168.1.50"), None)),
-		] {
-			let opts = HassioOptions {
-				cameras: vec![HassioCamera {
-					name: "Cam".into(),
-					address: address.map(Into::into),
-					uid: uid.map(Into::into),
-					username: "admin".into(),
-					password: "p".into(),
-					idle_disconnect: None,
-				}],
-				..no_cameras()
-			};
-			let cfg = build_base_config(&opts, &MqttServiceFlags::default());
-			let cam = &cfg.cameras[0];
-			let got = (cam.address.as_deref(), cam.uid.as_deref());
-			assert_eq!(got, want, "{address:?} {uid:?}");
-		}
-	}
-
-	#[test]
-	fn ssl_flag_does_not_break_mqtt_propagation() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		};
-		let mqtt = MqttServiceFlags {
-			host: Some("broker.example".into()),
-			port: Some(8883),
-			username: None,
-			password: None,
-			ssl: true,
-		};
-		let cfg = build_base_config(&opts, &mqtt);
-		let m = cfg.mqtt.as_ref().expect("mqtt set");
-		assert_eq!(m.broker_addr, "broker.example");
-		assert_eq!(m.port, 8883);
-		assert!(m.ca.is_none(), "TLS deferred to overlay");
-	}
-
-	fn no_cameras() -> HassioOptions {
-		HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		}
-	}
-
-	#[test]
 	fn mqtt_service_gives_port_and_credentials() {
+		let opts: HassioOptions = serde_json::from_str("{}").unwrap();
 		for (host, port, username, password, want) in [
-			(None, Some(1883), Some("u"), Some("p"), None),
-			(Some("b"), None, None, None, Some((1883, None))),
-			(Some("b"), Some(8883), Some("u"), None, Some((8883, None))),
-			(Some("b"), Some(8883), None, Some("p"), Some((8883, None))),
+			(None, Some(1883), Some("u"), Some("p"), ""),
+			(Some("b"), None, None, None, "broker_addr = 'b'"),
+			(
+				Some("b"),
+				Some(8883),
+				Some("u"),
+				None,
+				"broker_addr = 'b'\nport = 8883",
+			),
+			(
+				Some("b"),
+				Some(8883),
+				None,
+				Some("p"),
+				"broker_addr = 'b'\nport = 8883",
+			),
 			(
 				Some("b"),
 				Some(8883),
 				Some("u"),
 				Some("p"),
-				Some((8883, Some(("u".to_string(), "p".to_string())))),
+				"broker_addr = 'b'\nport = 8883\ncredentials = ['u', 'p']",
 			),
 		] {
 			let flags = MqttServiceFlags {
@@ -238,10 +128,15 @@ mod tests {
 				port,
 				username: username.map(Into::into),
 				password: password.map(Into::into),
-				ssl: false,
+				ssl: true,
 			};
-			let mqtt = build_base_config(&no_cameras(), &flags).mqtt;
-			assert_eq!(mqtt.map(|m| (m.port, m.credentials)), want, "{flags:?}");
+			let mut want: Table = toml::from_str(want).unwrap();
+			want.extend(toml::toml! {
+				topic_prefix = "bairelay"
+				discovery = { topic = "homeassistant" }
+			});
+			let base = build_base_config(&opts, &flags);
+			assert_eq!(base["mqtt"], want.into(), "{flags:?}");
 		}
 	}
 }

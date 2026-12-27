@@ -33,7 +33,7 @@ fn bairelay_accepts_what_it_rendered() {
 	const MOSQUITTO: [&str; 4] = ["core-mosquitto", "1883", "addons", "pw"];
 	// The run script passes port 0 when Home Assistant offers no MQTT service.
 	const NO_BROKER: [&str; 4] = ["", "0", "", ""];
-	const CLOUD: &str = "cloud_account = 'me@example.com'\ncloud_password = 'secret'\n[[cameras]]\nname = 'Door'\nusername = 'admin'\nuid = '9527000ABCDEF123'\ndiscovery = 'cloud'";
+	const CLOUD: &str = "cloud_account = 'me@example.com'\ncloud_password = 'secret'\n[[cameras]]\nname = 'Door'\nuid = '9527000ABCDEF123'\ndiscovery = 'cloud'";
 	for (cameras, overlay, mqtt, says) in [
 		(
 			HALLWAY,

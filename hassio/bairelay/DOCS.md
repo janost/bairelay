@@ -41,11 +41,11 @@ Fill in `address`, `uid`, or both. With both, bairelay connects to `address` fir
 The full, editable configuration lives at `/config/bairelay/config.toml`. On the app's first start, bairelay writes an annotated template there with every available option documented inline. After that, the file is yours — bairelay never rewrites it.
 
 - Use the **File editor** app, the **Terminal** app, or SSH to edit it.
-- On every start, bairelay merges the options form (base) with this file (overlay). The file overrides the form field-by-field; cameras are matched by `name`.
-- MQTT broker credentials from HA's Mosquitto integration are auto-injected at startup. To use an external broker instead, add a full `[mqtt]` block to the file. For TLS to it, set `tls = true` (system CAs) or `ca` (a private CA), plus `client_auth` for mutual TLS; keep certificate files under `/ssl` so the app can read them.
+- On every start, bairelay merges the options form (base) with this file (overlay). Each key in the file overrides the form, also when it has the default value; cameras are matched by `name`. An empty `username` or `broker_addr` counts as not set.
+- MQTT broker credentials from HA's Mosquitto integration are auto-injected at startup. To use an external broker instead, add a full `[mqtt]` block to the file; `topic_prefix` and discovery stay as they are unless you set them there. For TLS to it, set `tls = true` (system CAs) or `ca` (a private CA), plus `client_auth` for mutual TLS; keep certificate files under `/ssl` so the app can read them.
 - Bairelay reads certificate files at startup. After a renewal, write the combined PEM for `certificate` again and restart the app.
-- HA MQTT discovery is enabled by default with topic prefix `homeassistant`. To opt out or change the prefix, add `[mqtt.discovery] topic = "your-prefix"` or remove the `[mqtt]` block entirely (RTSP-only mode).
-- The exact merged configuration bairelay loaded is written to `/config/bairelay/effective.toml` on every start (read-only diagnostic; defaults stripped so you see only what's actually set). Don't edit that file — your changes will be overwritten next restart.
+- HA MQTT discovery is enabled with topic prefix `homeassistant`. To change the prefix, set `topic` under `[mqtt.discovery]`. With `features = []` there, bairelay publishes no entities; those from before stay until you delete them in Home Assistant.
+- The exact merged configuration bairelay loaded is written to `/config/bairelay/effective.toml` on every start (read-only diagnostic; only what the form, the file and the Mosquitto integration set). Don't edit that file — your changes will be overwritten next restart.
 - For the canonical reference, see `sample_config.toml` in the bairelay repo: <https://github.com/mgc8/bairelay/blob/main/sample_config.toml>.
 
 ## Worked example

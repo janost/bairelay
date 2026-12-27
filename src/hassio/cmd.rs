@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::config::{CameraConfig, Config, validate_config};
+use crate::config::validate_config;
 use crate::hassio::{merge, options};
 
 #[allow(clippy::too_many_arguments)]
@@ -28,118 +28,23 @@ pub fn run(
 		ssl: mqtt_ssl,
 	};
 
-	let mut cfg = options::build_base_config(&opts, &mqtt_flags);
+	let base = options::build_base_config(&opts, &mqtt_flags);
+	let overlay = overlay.filter(|p| p.exists());
+	let overlay_src = match overlay {
+		Some(p) => std::fs::read_to_string(p)
+			.map_err(|e| anyhow::anyhow!("read overlay at {}: {e}", p.display()))?,
+		None => String::new(),
+	};
+	let (table, config) = merge::merge(base, &overlay_src)
+		.map_err(|e| anyhow::anyhow!("parse {}: {e}", overlay.unwrap_or(options_json).display()))?;
+	validate_config(&config).map_err(|e| anyhow::anyhow!("merged config invalid: {e}"))?;
 
-	if let Some(p) = overlay
-		&& p.exists()
-	{
-		let src = std::fs::read_to_string(p)
-			.map_err(|e| anyhow::anyhow!("read overlay at {}: {e}", p.display()))?;
-		let overlay_cfg = merge::parse_overlay(&src)
-			.map_err(|e| anyhow::anyhow!("parse overlay at {}: {e}", p.display()))?;
-		cfg = merge::merge(cfg, overlay_cfg);
-	}
-
-	validate_config(&cfg).map_err(|e| anyhow::anyhow!("merged config invalid: {e}"))?;
-
-	let rendered = minimize_render(&cfg)?;
+	let rendered = toml::to_string_pretty(&table)
+		.map_err(|e| anyhow::anyhow!("serialise merged config: {e}"))?;
 	match output {
 		Some(p) => std::fs::write(p, rendered)
 			.map_err(|e| anyhow::anyhow!("write {}: {e}", p.display()))?,
 		None => print!("{rendered}"),
 	}
 	Ok(())
-}
-
-/// Writes only what differs from the defaults.
-fn minimize_render(cfg: &Config) -> anyhow::Result<String> {
-	let mut value =
-		toml::Value::try_from(cfg).map_err(|e| anyhow::anyhow!("serialise config: {e}"))?;
-	let cfg_default = toml::Value::try_from(Config::default())
-		.map_err(|e| anyhow::anyhow!("serialise default config: {e}"))?;
-	let cam_default = toml::Value::try_from(CameraConfig::default())
-		.map_err(|e| anyhow::anyhow!("serialise default camera: {e}"))?;
-
-	strip_defaults(&mut value, &cfg_default);
-	if let Some(toml::Value::Array(cameras)) =
-		value.as_table_mut().and_then(|t| t.get_mut("cameras"))
-	{
-		for cam in cameras {
-			strip_defaults(cam, &cam_default);
-		}
-	}
-
-	toml::to_string_pretty(&value).map_err(|e| anyhow::anyhow!("serialise stripped config: {e}"))
-}
-
-fn strip_defaults(value: &mut toml::Value, default: &toml::Value) {
-	let (toml::Value::Table(t), toml::Value::Table(d)) = (value, default) else {
-		return;
-	};
-	let keys: Vec<String> = t.keys().cloned().collect();
-	for k in keys {
-		let Some(dv) = d.get(&k).cloned() else {
-			continue;
-		};
-		let v = t.get(&k).cloned().expect("key just enumerated");
-		if v == dv {
-			t.remove(&k);
-			continue;
-		}
-		if v.is_table() {
-			let mut nested = v;
-			strip_defaults(&mut nested, &dv);
-			match &nested {
-				toml::Value::Table(nt) if nt.is_empty() => {
-					t.remove(&k);
-				}
-				_ => {
-					t.insert(k, nested);
-				}
-			}
-		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::config::PauseConfig;
-
-	#[test]
-	fn minimize_drops_defaults_and_loses_nothing() {
-		let camera = CameraConfig {
-			name: "cam1".into(),
-			username: "admin".into(),
-			password: Some("pw".into()),
-			uid: Some("UID1".into()),
-			..CameraConfig::default()
-		};
-		let overrides = CameraConfig {
-			idle_disconnect: Some(true),
-			pause: PauseConfig {
-				gap_threshold_secs: 5.0,
-				..Default::default()
-			},
-			..camera.clone()
-		};
-		for (camera, text) in [
-			(
-				camera,
-				"[[cameras]]\nname = \"cam1\"\npassword = \"pw\"\nuid = \"UID1\"\nusername = \"admin\"\n",
-			),
-			(
-				overrides,
-				"[[cameras]]\nidle_disconnect = true\nname = \"cam1\"\npassword = \"pw\"\nuid = \"UID1\"\nusername = \"admin\"\n\n[cameras.pause]\ngap_threshold_secs = 5.0\n",
-			),
-		] {
-			let cfg = Config {
-				cameras: vec![camera],
-				..Config::default()
-			};
-			let rendered = minimize_render(&cfg).unwrap();
-			assert_eq!(rendered, text);
-			assert_eq!(crate::config::parse_config(&rendered).unwrap(), cfg);
-		}
-	}
 }

@@ -1,9 +1,9 @@
 use bairelay_mqtt::discovery::Feature;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsClientAuth {
 	#[default]
@@ -14,7 +14,7 @@ pub enum TlsClientAuth {
 	Require,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamConfig {
 	None,
@@ -26,7 +26,7 @@ pub enum StreamConfig {
 	Extern,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DiscoveryMethod {
 	Local,
@@ -40,7 +40,7 @@ pub enum DiscoveryMethod {
 	Cloud,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MaxEncryption {
 	None,
@@ -49,7 +49,7 @@ pub enum MaxEncryption {
 	BcEncrypt,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
 	#[serde(
@@ -96,7 +96,7 @@ pub struct Config {
 	pub webhook: Option<WebhookConfig>,
 
 	/// Neolink key, ignored with a warning.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub tokio_console: Option<bool>,
 
 	/// Seconds an idle `StreamSource` is kept for a quick reconnect; the watchdog checks every 30 s.
@@ -111,7 +111,7 @@ pub struct Config {
 	pub cloud_password: Option<String>,
 
 	/// MQTT `control/talk` paths must lie under this; unset refuses MQTT talk. The CLI ignores it.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub talk_dir: Option<std::path::PathBuf>,
 
 	#[serde(default)]
@@ -144,7 +144,7 @@ impl Default for Config {
 
 /// The connection itself is the motion signal: it is closed without TLS. The `push_listener_` prefix
 /// keeps a misplaced key from being taken for the top-level `bind_addr`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PushListenerConfig {
 	#[serde(default)]
@@ -163,17 +163,6 @@ pub struct PushListenerConfig {
 	pub motion_wake_hold_secs: f64,
 }
 
-impl Default for PushListenerConfig {
-	fn default() -> Self {
-		Self {
-			enable: false,
-			push_listener_addr: None,
-			push_listener_port: default_push_listener_port(),
-			motion_wake_hold_secs: default_motion_wake_hold_secs(),
-		}
-	}
-}
-
 fn default_push_listener_port() -> u16 {
 	443
 }
@@ -181,7 +170,7 @@ fn default_push_listener_port() -> u16 {
 pub const DEFAULT_WEBHOOK_PORT: u16 = 8780;
 
 /// Prefixed keys for the same reason as in [`PushListenerConfig`].
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
 	#[serde(default)]
@@ -281,7 +270,7 @@ pub fn parse_webhook_advertise(raw: &str) -> Result<WebhookAdvertise, String> {
 	Ok(WebhookAdvertise { host, port })
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
 	#[serde(alias = "username")]
@@ -290,7 +279,7 @@ pub struct UserConfig {
 	pub pass: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MqttServerConfig {
 	#[serde(alias = "server")]
@@ -323,22 +312,7 @@ pub struct MqttServerConfig {
 	pub discovery: Option<MqttDiscoveryConfig>,
 }
 
-impl Default for MqttServerConfig {
-	fn default() -> Self {
-		Self {
-			broker_addr: String::new(),
-			port: default_mqtt_port(),
-			credentials: None,
-			tls: None,
-			ca: None,
-			client_auth: None,
-			topic_prefix: default_topic_prefix(),
-			discovery: None,
-		}
-	}
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MqttDiscoveryConfig {
 	/// One segment, no slashes.
@@ -353,7 +327,7 @@ fn default_features() -> HashSet<Feature> {
 	Feature::ALL.iter().copied().collect()
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CameraConfig {
 	pub name: String,
@@ -397,16 +371,11 @@ pub struct CameraConfig {
 	pub max_encryption: MaxEncryption,
 
 	/// Several defaults below follow it, see [`CameraConfig::effective_power`].
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub power: Option<PowerSource>,
 
 	/// Unset: on for battery, off for mains or unknown.
-	#[serde(
-		default,
-		alias = "idle",
-		alias = "idle_disc",
-		skip_serializing_if = "Option::is_none"
-	)]
+	#[serde(default, alias = "idle", alias = "idle_disc")]
 	pub idle_disconnect: Option<bool>,
 
 	/// Falls back to `[cameras.pause] timeout` (neolink's key), then to 45 s.
@@ -419,7 +388,7 @@ pub struct CameraConfig {
 
 	/// The pacer holds this much before the first frame: an Argus sends each GOP as a ~900 ms burst,
 	/// then nothing for ~1.1 s. `0` disables pacing.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub stream_latency_ms: Option<u32>,
 
 	#[serde(default = "default_true", alias = "enable")]
@@ -437,7 +406,7 @@ pub struct CameraConfig {
 
 	/// Dumps every decrypted control payload, with credential hashes and UIDs, at trace level. Needs
 	/// `RUST_LOG=info,bairelay_neolink_core::bc::de=trace`; without `info,` all other lines are lost.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "verbose")]
+	#[serde(default, alias = "verbose")]
 	pub debug: Option<bool>,
 
 	/// Requires `[webhook] enable`.
@@ -445,46 +414,31 @@ pub struct CameraConfig {
 	pub webhook: bool,
 
 	// Neolink keys, accepted because of `deny_unknown_fields` and ignored with a warning.
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "print")]
+	#[serde(default, alias = "print")]
 	pub print_format: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "time")]
+	#[serde(default, alias = "time")]
 	pub update_time: Option<bool>,
-	#[serde(
-		default,
-		skip_serializing_if = "Option::is_none",
-		alias = "duration",
-		alias = "buffer"
-	)]
+	#[serde(default, alias = "duration", alias = "buffer")]
 	pub buffer_duration: Option<u64>,
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "splash")]
+	#[serde(default, alias = "splash")]
 	pub use_splash: Option<bool>,
-	#[serde(default, skip_serializing_if = "Option::is_none", alias = "pattern")]
+	#[serde(default, alias = "pattern")]
 	pub splash_pattern: Option<String>,
-	#[serde(
-		default,
-		skip_serializing_if = "Option::is_none",
-		alias = "retries",
-		alias = "max_retries"
-	)]
+	#[serde(default, alias = "retries", alias = "max_retries")]
 	pub max_discovery_retries: Option<u64>,
-	#[serde(
-		default,
-		skip_serializing_if = "Option::is_none",
-		alias = "push",
-		alias = "push_noti"
-	)]
+	#[serde(default, alias = "push", alias = "push_noti")]
 	pub push_notifications: Option<bool>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub strict: Option<bool>,
 
 	/// A battery doorbell needs this table, even an empty one: it neither answers `TalkAbility` nor
 	/// advertises `two_way_audio`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub talk_config: Option<TalkConfigOverride>,
 }
 
 /// Every field defaults to the standard Reolink ADPCM value.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TalkConfigOverride {
 	#[serde(default = "default_talk_duplex")]
@@ -580,7 +534,7 @@ impl Default for CameraConfig {
 	}
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerSource {
 	/// Use what the camera reports (`<Support>` `battery`).
@@ -667,7 +621,7 @@ impl CameraConfig {
 	}
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MqttConfig {
 	#[serde(default = "default_true")]
@@ -699,7 +653,7 @@ pub struct MqttConfig {
 	pub enable_pir: bool,
 
 	/// Neolink key, ignored with a warning: only the global `[mqtt.discovery]` counts.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub discovery: Option<MqttDiscoveryConfig>,
 }
 
@@ -733,11 +687,11 @@ impl From<&MqttConfig> for bairelay_mqtt::discovery::CameraEnableFlags {
 	}
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PauseConfig {
 	/// Fills silences of the camera with the last frame. Unset follows the power source.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub bridge_gaps: Option<bool>,
 
 	#[serde(default = "default_gap_threshold")]
@@ -747,23 +701,23 @@ pub struct PauseConfig {
 	pub preview_overlay: bool,
 
 	// Neolink keys, ignored with a warning.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub on_motion: Option<bool>,
 
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub on_client: Option<bool>,
 
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub on_disconnect: Option<bool>,
 
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub motion_timeout: Option<f64>,
 
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub mode: Option<String>,
 
 	/// Neolink's key, used when `idle_disconnect_timeout_secs` is unset.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(default)]
 	pub timeout: Option<f64>,
 }
 
@@ -1905,28 +1859,6 @@ mod tests {
 		for (root, camera) in with_cam1.into_iter().chain(whole_camera) {
 			check(root, &camera).unwrap_or_else(|e| panic!("{root}\n{camera}\n-> {e}"));
 		}
-	}
-
-	/// The add-on leaves out what equals `Default`, and the daemon fills it in with the serde defaults.
-	#[test]
-	fn an_omitted_key_equals_the_default() {
-		let cfg = parse(
-			"[push_listener]\n[webhook]\n[wake_server]\n[mqtt]\nbroker_addr = ''",
-			"name = ''\nusername = ''\nmqtt = {}\npause = {}\ntalk_config = {}",
-		)
-		.unwrap();
-		let want = Config {
-			push_listener: Some(Default::default()),
-			webhook: Some(Default::default()),
-			wake_server: Some(Default::default()),
-			mqtt: Some(Default::default()),
-			cameras: vec![CameraConfig {
-				talk_config: Some(Default::default()),
-				..Default::default()
-			}],
-			..Default::default()
-		};
-		assert_eq!(cfg, want);
 	}
 
 	#[test]

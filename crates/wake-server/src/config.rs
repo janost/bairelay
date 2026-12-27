@@ -1,5 +1,5 @@
 use bairelay_neolink_core::redact::UidTail;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ const MIN_UID_LEN: usize = 16;
 /// Argus firmware appends this many characters to its UID in `D2M_Q`, `D2R_HB` and `D2R_R`.
 const UID_SUFFIX_LEN: usize = 4;
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WakeServerConfig {
 	#[serde(default)]

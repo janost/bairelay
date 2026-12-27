@@ -9,7 +9,7 @@ pub mod publisher;
 
 pub use publisher::{CameraEnableFlags, DiscoveryPublisher};
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
 	Floodlight,
