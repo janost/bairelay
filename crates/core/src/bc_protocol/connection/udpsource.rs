@@ -682,11 +682,12 @@ mod tests {
 		});
 		assert_eq!(ids.await, (77, 88));
 
-		let mut out = BytesMut::new();
-		BcUdpCodex::new()
-			.encode(data_packet(77, 0, vec![0xaa, 0xbb]), &mut out)
-			.unwrap();
-		camera.send_to(&out, client_addr).unwrap();
+		let camera_sends = |packet: BcUdp| {
+			let mut out = BytesMut::new();
+			BcUdpCodex::new().encode(packet, &mut out).unwrap();
+			camera.send_to(&out, client_addr).unwrap();
+		};
+		camera_sends(data_packet(77, 0, vec![0xaa, 0xbb]));
 		psource.send(b"to the camera".to_vec()).await.unwrap();
 		let sent_data = |packet| match packet {
 			BcUdp::Data(data) => Some((data.connection_id, data.packet_id, data.payload)),
@@ -710,6 +711,22 @@ mod tests {
 
 		tokio::time::sleep(2 * T).await;
 		assert_eq!(camera_gets(&camera, sent_data).await, want, "resend");
+
+		// The camera acks packet 0, and the packets that are not acked are sent again in their order.
+		for (acked_by, new, first_again) in [("another session", 1, 0), ("ours", 2, 1)] {
+			camera_sends(BcUdp::Ack(UdpAck {
+				packet_id: 0,
+				..UdpAck::empty(if acked_by == "ours" { 77 } else { 99 })
+			}));
+			// It comes behind the ack: when it is here, the session has the ack too.
+			camera_sends(data_packet(77, new, vec![0xcc]));
+			assert_eq!(psource.next().await.unwrap().unwrap(), [0xcc]);
+			psource.send(vec![0; 4]).await.unwrap();
+			tokio::time::sleep(2 * T).await;
+			while camera_gets(&camera, sent_data).await.1 != new {}
+			let (_, again, _) = camera_gets(&camera, sent_data).await;
+			assert_eq!(again, first_again, "acked by {acked_by}");
+		}
 
 		drop(psource);
 		hears_nothing_more(&camera).await;
@@ -762,16 +779,42 @@ mod tests {
 
 			server.send_to(b"junk", client_addr).await.unwrap();
 			send(&server, xml(disc(1, 99))).await;
+			send(&server, xml(disc(99, 2))).await;
 			send(&stranger, xml(last.clone())).await;
 			if path != SessionPath::Relay {
 				send(&server, xml(relay_disc.clone())).await;
 			}
-			send(&server, data_packet(1, 0, vec![7])).await;
-			let got = tokio::time::timeout(T, psource.next()).await.unwrap();
-			assert_eq!(got.unwrap().unwrap(), [7], "{path:?}");
 
-			send(&server, xml(last)).await;
-			let got = tokio::time::timeout(T, psource.next()).await.unwrap();
+			// More than the queues hold while nobody reads. The camera sends again what was dropped.
+			let camera_sends_from = async |first: u32| {
+				for id in first..1000 {
+					send(&server, data_packet(1, id, vec![id as u8])).await;
+					if id % 50 == 0 {
+						sleep(Duration::from_millis(1)).await;
+					}
+				}
+			};
+			camera_sends_from(0).await;
+			let mut dropped = false;
+			for id in 0..1000 {
+				let got = loop {
+					if let Ok(got) = timeout(T, psource.next()).await {
+						break got;
+					}
+					dropped = true;
+					camera_sends_from(id).await;
+				};
+				assert_eq!(got.unwrap().unwrap(), [id as u8], "{path:?}");
+			}
+			assert!(dropped, "the queue was never full");
+
+			// Again and again, because the queue can still be full.
+			let got = loop {
+				send(&server, xml(last.clone())).await;
+				if let Ok(got) = timeout(T, psource.next()).await {
+					break got;
+				}
+			};
 			let err = got.unwrap().unwrap_err();
 			let inner = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
 			assert!(
