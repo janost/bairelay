@@ -125,7 +125,7 @@ uid = "ABCDEF1234567890"
 # [cameras.mqtt]
 # enable_motion     = true    # also carries AI objects + doorbell presses
 # enable_light      = true    # status LED
-# enable_battery    = true    # no battery poller or entity on mains power
+# enable_battery    = true    # only for a camera known to run on a battery
 # battery_update    = 2000    # ms, min 500
 # enable_preview    = true
 # preview_update    = 30000   # ms, min 500; power-based: 2000 for mains, else 30000,

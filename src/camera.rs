@@ -132,9 +132,8 @@ pub struct CameraHandle {
 	status_cache: Arc<StatusCache>,
 	/// A warning says already that the camera offers no motion.
 	missing_motion_logged: Arc<AtomicBool>,
-	/// The camera has refused `battery_info` too often. Kept until restart, so that a wake does not
-	/// probe again.
-	battery_unsupported: Arc<AtomicBool>,
+	/// A warning says already that the camera does not name its power source.
+	unknown_power_logged: AtomicBool,
 	/// One session of this process has reached `Connected`. Before that the loop never parks.
 	was_connected: AtomicBool,
 	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
@@ -211,7 +210,7 @@ impl CameraHandle {
 			discovery_publisher: None,
 			status_cache: Arc::new(StatusCache::default()),
 			missing_motion_logged: Arc::default(),
-			battery_unsupported: Arc::new(AtomicBool::new(false)),
+			unknown_power_logged: AtomicBool::new(false),
 			was_connected: AtomicBool::new(false),
 			detected_power: Mutex::new(Power::Unknown),
 			stall_budget: Arc::new(StallBudget::default()),
@@ -414,10 +413,6 @@ impl CameraHandle {
 		&self.push_seq
 	}
 
-	pub fn battery_unsupported(&self) -> bool {
-		self.battery_unsupported.load(Ordering::Acquire)
-	}
-
 	/// The `power` setting, else what detection has found.
 	pub fn power(&self) -> Power {
 		self.config
@@ -440,6 +435,15 @@ impl CameraHandle {
 		let power = self.power();
 		if power == Power::Mains {
 			self.status_cache.clear_battery_level();
+		}
+		if power == Power::Unknown
+			&& evidence != crate::power::Evidence::SupportFailed
+			&& !self.unknown_power_logged.swap(true, Ordering::Relaxed)
+		{
+			tracing::warn!(
+				camera = %self.config.name,
+				"The camera does not name its power source; set power = \"battery\", so that it sleeps and shows its battery level, or power = \"mains\""
+			);
 		}
 		if detected == earlier {
 			return;
@@ -955,6 +959,7 @@ impl CameraHandle {
 			}
 		};
 		let watched = self.idle_disconnect();
+		let polled = self.power() == Power::Battery;
 		let evidence = crate::power::detect(&*driver, Some(&support), self.config.channel_id).await;
 		self.record_power(evidence);
 		let support_battery = evidence.support_battery();
@@ -974,12 +979,21 @@ impl CameraHandle {
 				// Else `spawn_session_tasks` has asked already.
 				if self.capabilities() != known {
 					Arc::clone(&self)
-						.ask_known_hardware(driver, session.clone())
+						.ask_known_hardware(Arc::clone(&driver), session.clone())
+						.await;
+				}
+			},
+			async {
+				if !polled {
+					Arc::clone(&self)
+						.poll_battery(Arc::clone(&driver), session.clone())
 						.await;
 				}
 			},
 			async {
 				if !watched && self.idle_disconnect() {
+					// Its setup ends only here: the requests above need as long as in any session.
+					drop(self.wake_lock.acquire(Linger::Command));
 					Arc::clone(&self).watch_grace_period(session.clone()).await;
 				}
 			}
@@ -1060,24 +1074,8 @@ impl CameraHandle {
 				);
 				tasks.spawn(motion.in_current_span());
 			}
-			// The verdict holds until restart, unless the camera is known to run on battery.
-			let known_battery = self.power() == Power::Battery;
-			if self.config.mqtt.enable_battery
-				&& (known_battery || !self.battery_unsupported())
-				&& self.power() != Power::Mains
-			{
-				let battery = camera_tasks::battery_poller(
-					self.config.name.clone(),
-					Arc::clone(driver),
-					mqtt.clone(),
-					self.topic_prefix.clone(),
-					self.config.mqtt.battery_update,
-					session_cancel.clone(),
-					self.status_cache(),
-					(!known_battery).then(|| Arc::clone(&self.battery_unsupported)),
-				);
-				tasks.spawn(battery.in_current_span());
-			}
+			let battery = Arc::clone(self).poll_battery(Arc::clone(driver), session_cancel.clone());
+			tasks.spawn(battery.in_current_span());
 			if self.config.mqtt.enable_floodlight {
 				let floodlight_tasks = camera_tasks::floodlight_poller(
 					self.config.name.clone(),
@@ -1121,6 +1119,29 @@ impl CameraHandle {
 		}
 
 		tasks
+	}
+
+	/// Returns at once unless the camera is known to run on a battery: others refuse every poll.
+	async fn poll_battery(
+		self: Arc<Self>,
+		driver: Arc<dyn CameraDriver>,
+		session: CancellationToken,
+	) {
+		let Some(ref mqtt) = self.mqtt_client else {
+			return;
+		};
+		if self.config.mqtt.enable_battery && self.power() == Power::Battery {
+			camera_tasks::battery_poller(
+				self.config.name.clone(),
+				driver,
+				mqtt.clone(),
+				self.topic_prefix.clone(),
+				self.config.mqtt.battery_update,
+				session,
+				self.status_cache(),
+			)
+			.await;
+		}
 	}
 
 	/// Asks for what only a camera with the hardware answers: LED states and presets.
@@ -2358,6 +2379,7 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let mut config = minimal_camera_config("cam");
+		config.power = Some(crate::config::PowerSource::Battery);
 		config.mqtt.enable_motion = false;
 		config.mqtt.enable_floodlight = true;
 		config.mqtt.enable_pir = true;
@@ -2411,41 +2433,8 @@ mod tests {
 		assert_eq!(cache.led(), Some(true));
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn a_camera_known_to_have_no_battery_is_not_polled_again() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
-		let mut config = minimal_camera_config("cam-nobat");
-		config.mqtt.enable_battery = true;
-		config.mqtt.battery_update = 10;
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info({
-				let polls = Arc::clone(&polls);
-				move || {
-					polls.fetch_add(1, Ordering::Relaxed);
-					Err(camera_tasks::battery_refused())
-				}
-			})
-			.with_support(|| Ok(bairelay_neolink_core::bc::xml::Support::default()))
-			.with_ledstate(|| Ok(bairelay_neolink_core::bc::xml::LedState::default()))
-			.with_linktype(|| Err(Error::Other("scripted link fail")))
-			.build();
-		let handle = Arc::new(CameraHandle::new(
-			config,
-			CancellationToken::new(),
-			Some(mqtt),
-		));
-		handle.battery_unsupported.store(true, Ordering::Release);
-
-		handle.run_connected_session_for_test(fake, None).await;
-		assert_eq!(polls.load(Ordering::Relaxed), 0);
-	}
-
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn battery_latch_does_not_apply_to_a_known_battery_camera() {
+	async fn a_battery_camera_is_polled_until_it_answers() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
@@ -2478,7 +2467,6 @@ mod tests {
 			"bairelay".to_string(),
 			None,
 		));
-		handle.battery_unsupported.store(true, Ordering::Release);
 		assert!(
 			handle.capabilities_or_unknown().idle_disconnect,
 			"a sleeping battery camera stays available in HA"
@@ -2554,7 +2542,7 @@ mod tests {
 				name: "power unknown, never an answer",
 				battery: None,
 				ready_after: Duration::MAX,
-				asked: [camera_tasks::BATTERY_MAX_UNSUPPORTED, 4, 13, 13, 13],
+				asked: [0, 4, 13, 13, 13],
 				session: None,
 				..base
 			},
@@ -2713,7 +2701,14 @@ mod tests {
 				..base
 			},
 			Row {
-				name: "battery camera that never tells its LED state",
+				name: "battery camera of unknown power that refuses for 15 s",
+				failures: 4,
+				asked: 5,
+				..base
+			},
+			Row {
+				name: "battery camera that slept before and never tells its LED state",
+				known: Power::Battery,
 				led_refused: true,
 				..base
 			},
@@ -2746,7 +2741,7 @@ mod tests {
 			let name = row.name;
 			let mut config = minimal_camera_config("cam");
 			config.mqtt.enable_motion = false;
-			config.mqtt.enable_battery = false;
+			config.mqtt.battery_update = 3_600_000;
 			config.mqtt.enable_floodlight = false;
 			config.mqtt.enable_pir = false;
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -2788,12 +2783,15 @@ mod tests {
 					}
 					Ok(LinkType::default())
 				})
+				.with_battery_info(|| Ok(Default::default()))
 				.build();
 			let session = tokio::spawn({
 				let handle = Arc::clone(&handle);
 				async move { handle.run_connected_session_for_test(driver, None).await }
 			});
 			tokio::time::sleep(Duration::from_secs(595)).await;
+			let levels = mock.on("bairelay/cam/status/battery_level").len();
+			assert_eq!(levels, usize::from(row.power == Power::Battery), "{name}");
 
 			assert_eq!(session.is_finished(), row.ended, "{name}: session ended");
 			assert_eq!(handle.power(), row.power, "{name}");
@@ -2806,6 +2804,11 @@ mod tests {
 				row.battery
 			);
 			assert_eq!(logs.text().contains(&shown), answered, "{name}");
+			let advice = "does not name its power source";
+			assert!(
+				!logs.text().contains(advice),
+				"{name}: only an answer says so"
+			);
 			assert_eq!(
 				mock.published_topics()
 					.iter()
@@ -2830,6 +2833,11 @@ mod tests {
 			None,
 		));
 		assert_eq!(handle.power(), Power::Unknown);
+		assert_eq!(
+			handle.capabilities_or_unknown().battery,
+			crate::capabilities::Presence::Unknown,
+			"a battery entity of an earlier run stays, a new one does not come"
+		);
 
 		let mains = FakeCameraBuilder::new()
 			.with_support(|| {
@@ -2872,42 +2880,54 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn a_power_setting_that_contradicts_the_camera_is_logged_once() {
+	async fn a_doubtful_power_source_is_logged_once() {
 		use crate::config::PowerSource::{Battery, Mains};
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
 		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
-		for (power, battery, connected, warnings) in [
+		for (power, battery, connected, warning) in [
 			(
-				Mains,
-				3,
+				Some(Mains),
+				Some(3),
 				"power=mains power_from=configured support_battery=3",
-				1,
+				Some("the camera reports a battery"),
 			),
 			(
-				Battery,
-				0,
+				Some(Battery),
+				Some(0),
 				"power=battery power_from=configured support_battery=0",
-				1,
+				Some("the camera reports mains power"),
 			),
 			(
-				Battery,
-				3,
+				Some(Battery),
+				Some(3),
 				"power=battery power_from=configured support_battery=3",
-				0,
+				None,
+			),
+			(
+				Some(Battery),
+				None,
+				"power=battery power_from=configured power_reason=",
+				None,
+			),
+			(
+				None,
+				None,
+				"power=unknown power_from=detected power_reason=",
+				Some("does not name its power source"),
 			),
 		] {
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let mut config = minimal_camera_config("cam");
-			config.power = Some(power);
+			config.power = power;
 			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
 			for _session in 0..2 {
 				let camera = FakeCameraBuilder::new()
 					.with_support(move || {
 						Ok(Support {
 							items: vec![SupportItem {
-								battery: Some(battery),
+								battery,
 								..Default::default()
 							}],
 							..Default::default()
@@ -2919,8 +2939,12 @@ mod tests {
 			}
 			let text = logs.text();
 			assert_eq!(text.matches(connected).count(), 2, "{text}");
-			let shown = text.matches("is set, but the camera reports").count();
-			assert_eq!(shown, warnings, "{text}");
+			let warnings = text.lines().filter(|line| line.contains("WARN"));
+			let warnings: Vec<_> = warnings
+				.filter(|line| !line.contains("Keepalive"))
+				.collect();
+			assert_eq!(warnings.len(), usize::from(warning.is_some()), "{text}");
+			assert!(warning.is_none_or(|w| warnings[0].contains(w)), "{text}");
 		}
 	}
 

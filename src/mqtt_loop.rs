@@ -542,6 +542,7 @@ mod tests {
 		let mut cameras = HashMap::new();
 		for name in ["asleep", "not_seen_yet"] {
 			let mut config = minimal_camera_config(name);
+			config.power = Some(crate::config::PowerSource::Battery);
 			config.mqtt.enable_floodlight = true;
 			config.mqtt.enable_pir = true;
 			let cam = CameraHandle::new(config, CancellationToken::new(), Some(mqtt.clone()));

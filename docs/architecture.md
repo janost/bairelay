@@ -279,7 +279,7 @@ Defaults for unset fields follow it, resolved through `CameraConfig::effective_*
 | `[cameras.pause] bridge_gaps` | true | false | true |
 | `[cameras.mqtt] preview_update` | 30000 | 2000 | 30000 |
 | `start_video` / wait for `Connected` / SDP ready | 30 / 30 / 15 s | 10 / 10 / 5 s | 30 / 30 / 15 s |
-| battery poller and HA battery entity | yes | no (entity retracted) | yes |
+| battery poller and HA battery entity | yes | no (entity retracted) | no (an entity from before is left alone) |
 | UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
 
 Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: when the camera was not reachable during the startup wake, it goes on trying on the connect ladder, or on the login ladder after a refused login. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.

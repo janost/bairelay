@@ -56,7 +56,7 @@ pub struct CameraCapabilities {
 	pub ir_leds: Presence,
 	pub ai: Presence,
 	pub doorbell: Presence,
-	/// Absent once the camera is known to run on mains.
+	/// Present on a battery, absent on mains, else unknown.
 	pub battery: Presence,
 	/// The camera disconnects when idle, so being disconnected does not
 	/// make its entities unavailable.
@@ -371,7 +371,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 				"entity_category": "diagnostic",
 			});
 			let battery = ctx.entity("sensor", "battery", "Battery", "mdi:battery", kind);
-			vec![battery.with_presence(caps.battery.unknown_as_present(), Some(status_topic))]
+			vec![battery.with_presence(caps.battery, Some(status_topic))]
 		}
 		Feature::Siren => {
 			let kind = json!({

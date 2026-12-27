@@ -249,13 +249,11 @@ enable_pir = false
 
 Battery and motion default to enabled. Floodlight and PIR default to disabled so cameras without those features don't generate unsupported-feature errors at connect.
 
-`enable_battery` defaults to `true`, so mains-powered cameras get polled and refuse every probe. `battery_poller` gives up after `BATTERY_MAX_UNSUPPORTED` (3) consecutive refusals *and only if the camera never once answered*, latching the sticky `battery_unsupported` flag that `spawn_session_tasks` checks before respawning it.
-
-Why the guards: `battery_info` raises `CameraServiceUnavailable` for a refusal and `UnintelligibleReply` for a 200 without a level, and `classify_battery_tick` counts both. A garbled 200 or the 400 of a waking Argus can therefore look like missing hardware, so one success grants permanent immunity. Transient errors and `MissingAbility` reset the streak (a missing ability key doesn't prove missing hardware). The ticker is `Delay`; the default `Burst` would fire the streak's probes back-to-back after any stalled poll.
+The battery is polled only when the camera is known to run on one: its Support reply says so or `power = "battery"` is set. A mains camera refuses every poll, and three refusals prove nothing, since a waking Argus answers 400 too. A camera that is found to have a battery later in its session gets the poller then. One that answers the Support request without naming a power source gets one warning per process that asks for the `power` setting.
 
 The battery and the floodlight-schedule poller ask after 5 s, or after their interval if that is shorter, and up to three more times 5 s apart until the camera answers; after that they follow the interval (`camera_tasks::PollTimer`). A battery session often ends before one long interval has passed, and an Argus refuses everything in its first seconds.
 
-`[mqtt.discovery].features` gates only the HA entity, never the poller. `[cameras.mqtt] enable_battery = false` stops the poller and also removes the battery entity left at "Unknown" after a give-up.
+`[mqtt.discovery].features` gates only the HA entity, never the poller. `[cameras.mqtt] enable_battery = false` stops the poller and also removes the battery entity.
 
 PIR state (`get_pirstate()`) is a configuration query, **not** a live sensor — it changes only when explicitly set via `control/pir`. Publish once on connect, re-publish after control commands. Do NOT poll periodically.
 

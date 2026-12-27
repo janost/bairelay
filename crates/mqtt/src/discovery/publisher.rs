@@ -281,7 +281,7 @@ mod tests {
 				caps: hardware(Unknown),
 				presets: None,
 				left_alone: "button/pan_left button/pan_right button/pan_up button/pan_down \
-				             select/preset binary_sensor/ai_face binary_sensor/ai_package",
+				             select/preset sensor/battery binary_sensor/ai_face binary_sensor/ai_package",
 				..BASE
 			},
 			Row {
@@ -331,7 +331,7 @@ mod tests {
 				unlisted: Some(Feature::Pt),
 				caps: hardware(Unknown),
 				deleted: "button/pan_left button/pan_right button/pan_up button/pan_down",
-				left_alone: "select/preset binary_sensor/ai_face binary_sensor/ai_package",
+				left_alone: "select/preset sensor/battery binary_sensor/ai_face binary_sensor/ai_package",
 				..BASE
 			},
 			Row {

@@ -412,8 +412,7 @@ impl PollTimer {
 
 	fn ticker(period: Duration) -> tokio::time::Interval {
 		let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-		// Burst would fire the ticks missed during a 10 s timeout back to back and complete the
-		// refusal streak within milliseconds.
+		// Burst would fire the ticks missed during a 10 s timeout back to back.
 		ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 		ticker
 	}
@@ -434,48 +433,9 @@ impl PollTimer {
 	}
 }
 
-/// A garbled 200 reply raises `UnintelligibleReply` too, so a single refusal proves nothing.
-pub(crate) const BATTERY_MAX_UNSUPPORTED: u32 = 3;
-
 pub(crate) type TickResult<T> =
 	std::result::Result<std::result::Result<T, CoreError>, tokio::time::error::Elapsed>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BatteryTickOutcome {
-	Ok,
-	Unsupported,
-	Transient,
-}
-
-/// Only a camera that answers and refuses says something about its hardware. `MissingAbility` does
-/// not: a missing ability key does not prove that the feature is absent.
-pub(crate) fn classify_battery_tick<T>(outcome: &TickResult<T>) -> BatteryTickOutcome {
-	match outcome {
-		Ok(Ok(_)) => BatteryTickOutcome::Ok,
-		Ok(Err(
-			CoreError::CameraServiceUnavailable { .. } | CoreError::UnintelligibleReply { .. },
-		)) => BatteryTickOutcome::Unsupported,
-		Ok(Err(_)) | Err(_) => BatteryTickOutcome::Transient,
-	}
-}
-
-pub(crate) fn advance_battery_counter(
-	consecutive_unsupported: u32,
-	outcome: BatteryTickOutcome,
-	max_unsupported: u32,
-) -> (u32, bool) {
-	match outcome {
-		BatteryTickOutcome::Ok | BatteryTickOutcome::Transient => (0, false),
-		BatteryTickOutcome::Unsupported => {
-			let next = consecutive_unsupported.saturating_add(1);
-			(next, next >= max_unsupported)
-		}
-	}
-}
-
-/// Gives up (sets `battery_unsupported`) after a streak of refusals, never once a level was read.
-/// `None`: known battery camera, whose refusals don't count; an Argus answers 400 while it wakes.
-#[allow(clippy::too_many_arguments)]
 #[expect(clippy::disallowed_methods, reason = "the next poll is the retry")]
 pub async fn battery_poller(
 	camera_name: String,
@@ -485,12 +445,9 @@ pub async fn battery_poller(
 	interval_ms: u64,
 	cancel: CancellationToken,
 	status_cache: Arc<StatusCache>,
-	battery_unsupported: Option<Arc<AtomicBool>>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let mut timer = PollTimer::new(Duration::from_millis(interval_ms));
-	let mut consecutive_unsupported: u32 = 0;
-	let mut ever_succeeded = false;
 
 	loop {
 		tokio::select! {
@@ -502,18 +459,8 @@ pub async fn battery_poller(
 					break;
 				};
 				timer.polled(matches!(tick, Ok(Ok(_))));
-
-				let outcome = classify_battery_tick(&tick);
-				let (next, streak_tripped) = advance_battery_counter(
-					consecutive_unsupported,
-					outcome,
-					BATTERY_MAX_UNSUPPORTED,
-				);
-				consecutive_unsupported = next;
-
-				match &tick {
+				match tick {
 					Ok(Ok(info)) => {
-						ever_succeeded = true;
 						let level = info.battery_percent.min(100) as u8;
 						tracing::debug!(camera = %camera_name, battery = level, "Battery level");
 						status_cache.set_battery_level(level);
@@ -525,21 +472,6 @@ pub async fn battery_poller(
 					Err(_) => {
 						tracing::debug!(camera = %camera_name, "Battery poll timed out");
 					}
-				}
-
-				if streak_tripped
-					&& !ever_succeeded
-					&& let Some(flag) = &battery_unsupported
-				{
-					flag.store(true, Ordering::Release);
-					tracing::warn!(
-						camera = %camera_name,
-						"Camera refused every battery query — it appears to have no \
-						 battery. Disabling battery polling for this camera. Set \
-						 `enable_battery = false` under [cameras.mqtt] to make this \
-						 permanent and silence this warning at startup."
-					);
-					break;
 				}
 			}
 		}
@@ -1248,7 +1180,6 @@ mod tests {
 			20,
 			cancel.clone(),
 			Arc::clone(&cache),
-			Some(Arc::new(AtomicBool::new(false))),
 		));
 
 		tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1294,7 +1225,6 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			Some(Arc::new(AtomicBool::new(false))),
 		));
 
 		tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1304,182 +1234,6 @@ mod tests {
 
 		let levels = mock.on("bairelay/cam1/status/battery_level");
 		assert_eq!(levels.first(), Some(&(b"33".to_vec(), true)));
-	}
-
-	#[test]
-	fn classify_battery_tick_maps_each_arm() {
-		use bairelay_neolink_core::bc::model::{Bc, BcMeta};
-		use bairelay_neolink_core::bc::xml::BatteryInfo;
-
-		let ok: TickResult<BatteryInfo> = Ok(Ok(BatteryInfo::default()));
-		assert_eq!(classify_battery_tick(&ok), BatteryTickOutcome::Ok);
-
-		let refused: TickResult<BatteryInfo> = Ok(Err(battery_refused()));
-		assert_eq!(
-			classify_battery_tick(&refused),
-			BatteryTickOutcome::Unsupported
-		);
-
-		let garbled: TickResult<BatteryInfo> = Ok(Err(
-			bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
-				reply: Arc::new(Bc::new(
-					BcMeta {
-						msg_id: MSG_ID_BATTERY_INFO,
-						channel_id: 0,
-						stream_type: 0,
-						response_code: 200,
-						msg_num: 0,
-						class: 0x6414,
-					},
-					None,
-					None,
-				)),
-				why: "no level",
-			},
-		));
-		assert_eq!(
-			classify_battery_tick(&garbled),
-			BatteryTickOutcome::Unsupported
-		);
-
-		let missing: TickResult<BatteryInfo> = Ok(Err(
-			bairelay_neolink_core::bc_protocol::Error::MissingAbility {
-				name: "battery".into(),
-				requested: "read",
-				actual: "none",
-			},
-		));
-		assert_eq!(
-			classify_battery_tick(&missing),
-			BatteryTickOutcome::Transient
-		);
-
-		let other: TickResult<BatteryInfo> = Ok(Err(
-			bairelay_neolink_core::bc_protocol::Error::Other("transient"),
-		));
-		assert_eq!(classify_battery_tick(&other), BatteryTickOutcome::Transient);
-	}
-
-	#[test]
-	fn advance_battery_counter_only_trips_on_consecutive_unsupported() {
-		assert_eq!(
-			advance_battery_counter(0, BatteryTickOutcome::Unsupported, 3),
-			(1, false)
-		);
-		assert_eq!(
-			advance_battery_counter(1, BatteryTickOutcome::Unsupported, 3),
-			(2, false)
-		);
-		assert_eq!(
-			advance_battery_counter(2, BatteryTickOutcome::Unsupported, 3),
-			(3, true)
-		);
-
-		assert_eq!(
-			advance_battery_counter(2, BatteryTickOutcome::Ok, 3),
-			(0, false)
-		);
-
-		assert_eq!(
-			advance_battery_counter(2, BatteryTickOutcome::Transient, 3),
-			(0, false)
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn battery_poller_gives_up_after_repeated_refusals() {
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(|| Err(battery_refused()))
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
-
-		let task = tokio::spawn(battery_poller(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-			Some(Arc::clone(&unsupported)),
-		));
-
-		let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
-
-		assert!(
-			ended.is_ok(),
-			"battery_poller should exit on its own after {BATTERY_MAX_UNSUPPORTED} refusals"
-		);
-		assert!(
-			unsupported.load(Ordering::Acquire),
-			"give-up path must set the battery_unsupported flag so reconnects don't re-probe"
-		);
-		assert!(
-			!mock
-				.published_topics()
-				.iter()
-				.any(|t| t.contains("battery_level")),
-			"a camera with no battery must never publish a battery level"
-		);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn battery_poller_never_disables_a_camera_that_once_answered() {
-		use bairelay_neolink_core::bc::xml::BatteryInfo;
-		use std::sync::atomic::AtomicU32;
-
-		let call = Arc::new(AtomicU32::new(0));
-		let call_c = Arc::clone(&call);
-
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(move || {
-				if call_c.fetch_add(1, Ordering::AcqRel) == 0 {
-					Ok(BatteryInfo {
-						battery_percent: 55,
-						..Default::default()
-					})
-				} else {
-					Err(battery_refused())
-				}
-			})
-			.build();
-		let driver: Arc<dyn CameraDriver> = fake;
-
-		let cancel = CancellationToken::new();
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let unsupported = Arc::new(AtomicBool::new(false));
-
-		let task = tokio::spawn(battery_poller(
-			"cam1".to_string(),
-			driver,
-			mqtt,
-			"bairelay".to_string(),
-			20,
-			cancel.clone(),
-			empty_cache(),
-			Some(Arc::clone(&unsupported)),
-		));
-
-		tokio::time::sleep(Duration::from_millis(300)).await;
-		cancel.cancel();
-		task.await.unwrap();
-
-		assert_eq!(
-			mock.on("bairelay/cam1/status/battery_level"),
-			[(b"55".to_vec(), true)]
-		);
-		assert!(
-			call.load(Ordering::Acquire) > BATTERY_MAX_UNSUPPORTED + 1,
-			"test must actually drive more refusals than the streak limit"
-		);
-		assert!(
-			!unsupported.load(Ordering::Acquire),
-			"a camera that has answered once must never be latched as batteryless"
-		);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -2593,7 +2347,6 @@ mod tests {
 			20,
 			cancel.clone(),
 			empty_cache(),
-			None,
 		));
 		// Two polls that wait 10 s each. The third is in flight.
 		tokio::time::sleep(Duration::from_secs(25)).await;
@@ -2693,7 +2446,6 @@ mod tests {
 					10,
 					cancel.clone(),
 					empty_cache(),
-					None,
 				)),
 			),
 			(
