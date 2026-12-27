@@ -360,12 +360,14 @@ async fn handle_pause(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	// A live stream cannot pause.
-	let mut extra = vec![];
-	if let Some(sid) = &parsed.session {
-		extra.push(("Session", sid.clone()));
-	}
-	respond(state, cseq, StatusCode::Ok, &extra, None).await
+	let Some(sid) = &parsed.session else {
+		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
+	};
+	let (status, extra) = match state.sessions.with_entry(sid, |e| e.play.pause()) {
+		Some(()) => (StatusCode::Ok, vec![("Session", sid.clone())]),
+		None => (StatusCode::SessionNotFound, vec![]),
+	};
+	respond(state, cseq, status, &extra, None).await
 }
 
 async fn handle_describe(
@@ -774,37 +776,43 @@ async fn handle_play(
 
 	let mut headers: Vec<(&'static str, String)> =
 		vec![("Session", sid.clone()), ("Range", "npt=now-".to_string())];
-	// A repeated PLAY: media already flows, so there is no first packet to describe.
-	let replay = if play.is_open() {
-		None
-	} else {
-		// `RTP-Info` must describe the same burst that the send loop replays.
-		let replay = last_frame
+	let first = !play.is_open();
+	// `RTP-Info` must describe the same burst that the send loop replays. After a PAUSE nothing is
+	// replayed, but ffmpeg starts its clocks again.
+	let burst = if first || play.is_paused() {
+		last_frame
 			.video_snapshot()
-			.filter(|b| !b.iframe_nals.is_empty());
-		headers.push(("RTP-Info", rtp_info(&tracks, replay.as_ref())));
-		replay
+			.filter(|b| !b.iframe_nals.is_empty())
+	} else {
+		None
 	};
+	if first || burst.is_some() {
+		headers.push(("RTP-Info", rtp_info(&tracks, burst.as_ref(), first)));
+	}
 	respond(state, cseq, StatusCode::Ok, &headers, None).await?;
 	// Only after the reply (RFC 2326 §10.5): ffmpeg drops `$` packets while it waits for it, and
 	// the replayed IDR would be lost.
-	play.open(replay);
+	play.open(burst);
 	Ok(())
 }
 
-/// RFC 2326 §12.33. The first sound is live and the first picture a stored one, so players need the
-/// `rtptime` of both tracks for the same moment. Without a replay no first timestamp is known.
+/// RFC 2326 §12.33. Sound and picture start at different moments, so players need the `rtptime` of
+/// both tracks for the same one. After a pause only the send loop knows the next `seq`.
 fn rtp_info(
 	tracks: &std::sync::Mutex<Vec<crate::server::registry::TrackEntry>>,
-	replay: Option<&crate::buffer::VideoBurst>,
+	burst: Option<&crate::buffer::VideoBurst>,
+	first: bool,
 ) -> String {
 	use crate::server::registry::TrackKind;
 	let tracks = tracks.lock().expect("session tracks lock poisoned");
 	tracks
 		.iter()
 		.map(|t| {
-			let mut s = format!("url={};seq={}", t.control_uri, t.initial_seq);
-			if let Some(burst) = replay {
+			let mut s = format!("url={}", t.control_uri);
+			if first {
+				s.push_str(&format!(";seq={}", t.initial_seq));
+			}
+			if let Some(burst) = burst {
 				let rtptime = match t.kind {
 					TrackKind::Video => burst.captured_pts_90khz,
 					TrackKind::Audio => burst.audio_pts,
@@ -912,6 +920,8 @@ mod tests {
 		known: Vec<String>,
 		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
 		requested: std::sync::Mutex<Vec<crate::url::StreamKind>>,
+		/// The streams end when a test clears this.
+		streams: std::sync::Mutex<Vec<tokio::sync::broadcast::Sender<Frame>>>,
 	}
 
 	impl MockProv {
@@ -941,7 +951,8 @@ mod tests {
 			if kind == crate::url::StreamKind::Extern && self.extern_unavailable {
 				return Err(StreamError::Unavailable("extern-na".into()));
 			}
-			let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(16);
+			let (tx, rx) = tokio::sync::broadcast::channel::<Frame>(16);
+			self.streams.lock().unwrap().push(tx);
 			let last_frame = Arc::new(LastFrameBuffer::new());
 			if let Some(burst) = self.burst.lock().unwrap().clone() {
 				last_frame.replace_video(burst);
@@ -1305,9 +1316,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn connection_closes_when_the_stream_ends() {
-		// MockProv drops its sender in `subscribe`, so the stream ends as soon as PLAY starts it.
 		use tokio::io::AsyncWriteExt;
-		let (mut client, _cancel, _task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+		let provider = MockProv::with_cameras(&["cam1"]);
+		let (mut client, _cancel, _task) = spawn_connection(provider.clone());
 		let mut rr = ResponseReader::default();
 		client
 			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
@@ -1322,6 +1333,7 @@ mod tests {
 			.await
 			.unwrap();
 		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		provider.streams.lock().unwrap().clear();
 		let eof = client.read_to_end(&mut rr.buf);
 		tokio::time::timeout(std::time::Duration::from_secs(2), eof)
 			.await
@@ -1422,13 +1434,22 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn pause_returns_200_ok() {
+	async fn pause_lasts_until_play() {
 		let provider = MockProv::with_cameras(&["cam1"]);
 		let (state, mut client) = make_state(provider);
-		let req = b"PAUSE rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nSession: sid\r\n\r\n";
+		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
+		let sid = session_of(&read_response(&mut client).await.0);
+		let gate = state.sessions.with_entry(&sid, |e| Arc::clone(&e.play));
+		let gate = gate.unwrap();
+		for (method, paused) in [("PAUSE", true), ("PLAY", false)] {
+			let req =
+				format!("{method} rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\n\r\n");
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200, "{method}");
+			assert_eq!(gate.is_paused(), paused, "{method}");
+		}
 	}
 
 	#[tokio::test]
@@ -1454,6 +1475,8 @@ mod tests {
 			("SETUP", "cam1/main/trackID=0", bogus, None, 461),
 			("PLAY", "cam1", "", None, 400),
 			("PLAY", "cam1", unknown_session, None, 454),
+			("PAUSE", "cam1", "", None, 400),
+			("PAUSE", "cam1", unknown_session, None, 454),
 			("TEARDOWN", "cam1", "", None, 400),
 			("TEARDOWN", "cam1", unknown_session, None, 454),
 		] {
@@ -1693,13 +1716,9 @@ mod tests {
 			.unwrap();
 		assert_eq!(status_of(&rr.next(&mut client).await), 200);
 
-		client
-			.write_all(
-				format!("PLAY rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n")
-					.as_bytes(),
-			)
-			.await
-			.unwrap();
+		let play =
+			format!("PLAY rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n");
+		client.write_all(play.as_bytes()).await.unwrap();
 		let head = rr.next(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(rr.frames.is_empty(), "media arrived before the PLAY reply");
@@ -1723,6 +1742,16 @@ mod tests {
 		assert_eq!(channel, 0);
 		assert_eq!(u16::from_be_bytes([rtp[2], rtp[3]]), seq);
 		assert_eq!(u32::from_be_bytes([rtp[4], rtp[5], rtp[6], rtp[7]]), 12_345);
+
+		let resume = format!(
+			"PAUSE rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 4\r\nSession: {sid}\r\n\r\n{play}"
+		);
+		client.write_all(resume.as_bytes()).await.unwrap();
+		assert_eq!(status_of(&rr.next(&mut client).await), 200);
+		let head = rr.next(&mut client).await;
+		let same_moment =
+			format!("RTP-Info: url={video_uri};rtptime=12345,url={audio_uri};rtptime=6789\r\n");
+		assert!(head.contains(&same_moment), "{head}");
 		cancel.cancel();
 		task.await.unwrap();
 	}

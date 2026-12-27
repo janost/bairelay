@@ -15,6 +15,7 @@ use crate::server::transport::Transport;
 /// describes. RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
 pub struct PlayGate {
 	open: AtomicBool,
+	paused: AtomicBool,
 	notify: Notify,
 	replay: Mutex<Option<VideoBurst>>,
 }
@@ -23,6 +24,7 @@ impl PlayGate {
 	pub fn new() -> Self {
 		Self {
 			open: AtomicBool::new(false),
+			paused: AtomicBool::new(false),
 			notify: Notify::new(),
 			replay: Mutex::new(None),
 		}
@@ -32,8 +34,17 @@ impl PlayGate {
 		self.open.load(Ordering::SeqCst)
 	}
 
-	/// Only the first call has an effect: a repeated PLAY must not replay again.
+	pub fn is_paused(&self) -> bool {
+		self.paused.load(Ordering::SeqCst)
+	}
+
+	pub fn pause(&self) {
+		self.paused.store(true, Ordering::SeqCst);
+	}
+
+	/// A later call only ends a pause: a repeated PLAY must not replay again.
 	pub fn open(&self, replay: Option<VideoBurst>) {
+		self.paused.store(false, Ordering::SeqCst);
 		{
 			let mut slot = self.replay.lock().expect("replay lock poisoned");
 			if self.is_open() {

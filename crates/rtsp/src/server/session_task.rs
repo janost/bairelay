@@ -82,16 +82,17 @@ pub async fn run(
 
 	{
 		let session_tracks = Arc::clone(&session_tracks);
+		let play = Arc::clone(&play);
 		let cancel = cancel.clone();
 		joinset.spawn(async move {
-			video_dispatch_loop(frames, replay, session_tracks, cancel).await;
+			video_dispatch_loop(frames, replay, session_tracks, play, cancel).await;
 		});
 	}
 	{
 		let session_tracks = Arc::clone(&session_tracks);
 		let cancel = cancel.clone();
 		joinset.spawn(async move {
-			audio_dispatch_loop(audio_frames, session_tracks, cancel).await;
+			audio_dispatch_loop(audio_frames, session_tracks, play, cancel).await;
 		});
 	}
 
@@ -137,6 +138,7 @@ async fn video_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
 	replay: Option<VideoBurst>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
+	play: Arc<PlayGate>,
 	cancel: CancellationToken,
 ) {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Video);
@@ -170,6 +172,15 @@ async fn video_dispatch_loop(
 			continue;
 		};
 
+		let step = |before: u32| pts_90khz.wrapping_sub(before).cast_signed();
+		if play.is_paused() {
+			// Only forward: the pacer can still hold frames that are older than the replay.
+			if awaiting_live_keyframe.is_none_or(|before| step(before) > 0) {
+				awaiting_live_keyframe = Some(pts_90khz);
+			}
+			continue;
+		}
+
 		if track.is_none() {
 			track = build_runtime_for_kind(&session_tracks, TrackKind::Video);
 		}
@@ -178,13 +189,12 @@ async fn video_dispatch_loop(
 		};
 
 		if let Some(before) = awaiting_live_keyframe {
-			let step = pts_90khz.wrapping_sub(before).cast_signed();
-			if !keyframe || step < 0 {
+			if !keyframe || step(before) < 0 {
 				continue;
 			}
 			awaiting_live_keyframe = None;
 			// The pacer sends a keyframe after it was stored: this is the one just replayed.
-			if step == 0 {
+			if step(before) == 0 {
 				continue;
 			}
 		}
@@ -198,12 +208,13 @@ async fn video_dispatch_loop(
 async fn audio_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
+	play: Arc<PlayGate>,
 	cancel: CancellationToken,
 ) {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
 
 	while let Some(frame) = next_frame(&mut frames, &cancel, "audio", false).await {
-		if !matches!(frame, Frame::Audio { .. }) {
+		if !matches!(frame, Frame::Audio { .. }) || play.is_paused() {
 			continue;
 		}
 
@@ -469,6 +480,46 @@ mod tests {
 			cancel.cancel();
 			join(handle, "cancel after PLAY").await;
 		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_pause_drops_media_and_play_goes_on_with_a_keyframe() {
+		let (video, audio) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));
+		let tracks = vec![video.track(TrackKind::Video), audio.track(TrackKind::Audio)];
+		let fx = Fixture::new(tracks, 32);
+		let play = Arc::clone(&fx.play);
+		let cancel = fx.cancel.clone();
+		play.open(Some(burst(90_000)));
+		let (tx, handle) = fx.spawn();
+		yield_many(8).await;
+		let send = async |first_pts: u32, keyframe| {
+			tx.send(video_frame(keyframe, first_pts)).unwrap();
+			tx.send(video_frame(false, first_pts + 1)).unwrap();
+			tx.send(audio_frame(first_pts)).unwrap();
+			yield_many(8).await;
+		};
+
+		// The pacer can still hold frames that are older than the replay.
+		play.pause();
+		send(70_000, true).await;
+		play.open(None);
+		send(80_000, true).await;
+		assert_eq!(video.timestamps(), [90_000]);
+		assert_eq!(audio.timestamps(), [80_000]);
+
+		send(100_000, true).await;
+		play.pause();
+		send(110_000, true).await;
+		assert_eq!(video.timestamps()[1..], [100_000, 100_001]);
+		assert_eq!(audio.timestamps()[1..], [100_000]);
+
+		play.open(None);
+		send(120_000, false).await;
+		send(130_000, true).await;
+		assert_eq!(video.timestamps()[3..], [130_000, 130_001]);
+		assert_eq!(audio.timestamps()[2..], [120_000, 130_000]);
+		cancel.cancel();
+		join(handle, "cancel").await;
 	}
 
 	#[tokio::test(start_paused = true)]
