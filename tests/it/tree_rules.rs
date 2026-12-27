@@ -38,7 +38,7 @@ fn code(line: &str) -> &str {
 /// The lines above the test module; none for files that only tests use.
 fn production<'a>(path: &str, lines: &'a [String]) -> &'a [String] {
 	let file = path.rsplit('/').next().unwrap();
-	let test_only = path == format!("tests/{file}")
+	let test_only = path.starts_with("tests/")
 		|| path.starts_with("crates/") && path.contains("/tests/")
 		|| ["test_support.rs", "mock.rs", "fake_camera.rs"].contains(&file)
 		|| file.ends_with("_tests.rs");

@@ -22,7 +22,7 @@ scene: !include scenes.yaml
 # title + entity_id via HA's WebSocket API on every run so the
 # integrations page shows real names like "Cam1 (main) [bairelay]"
 # instead of the auto-assigned "host_docker_internal".
-# See docs/ha-testing.md for the full workflow.
+# See docs/testing.md for the full workflow.
 #
 # The cameras point at rtsp://host.docker.internal:8554/<name>,
 # which is how HA running inside the colima VM reaches bairelay's

@@ -135,7 +135,7 @@ trap cleanup EXIT INT TERM
 # -- Preflight -----------------------------------------------------------
 
 if [ ! -s "$TOKEN_FILE" ]; then
-	fail "token file '$TOKEN_FILE' missing or empty — see docs/ha-testing.md"
+	fail "token file '$TOKEN_FILE' missing or empty — see docs/testing.md"
 	exit 2
 fi
 TOKEN=$(tr -d '\r\n[:space:]' < "$TOKEN_FILE")
@@ -657,7 +657,7 @@ cat "$OUT_DIR/resolved.json" | tee -a "$LOG"
 
 # -- Fetch snapshots ----------------------------------------------------
 #
-# Two paths per stream (see docs/ha-testing.md §7 for rationale):
+# Two paths per stream (see docs/testing.md, "End-to-end verification"):
 #   1. "ha"   -- HA /api/camera_proxy/<entity>. Generic Camera wraps the
 #                URL with ffmpeg: when registering in go2rtc. Must pass
 #                for every stream including HEVC main.

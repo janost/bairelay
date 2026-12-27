@@ -49,7 +49,7 @@ fn config_examples_parse() {
 		.into_iter()
 		.filter_map(|(at, text)| Some(format!("{at}: {}", parse_overlay(&text).err()?)))
 		.collect();
-	let template = include_str!("../hassio/bairelay/rootfs/usr/share/bairelay/template.toml");
+	let template = include_str!("../../hassio/bairelay/rootfs/usr/share/bairelay/template.toml");
 	let example = |l: &str| {
 		let l = l.strip_prefix('#')?.trim_start();
 		let key = l
@@ -99,7 +99,7 @@ fn command_examples_parse() {
 
 #[test]
 fn mqtt_topics_are_all_listed_and_take_the_listed_payloads() {
-	let source = include_str!("../crates/mqtt/src/topics.rs");
+	let source = include_str!("../../crates/mqtt/src/topics.rs");
 	let in_code = source.split('"').skip(1).step_by(2);
 	let in_code = in_code.filter(|text| text.starts_with("{prefix}/"));
 	let in_code: BTreeSet<_> = in_code
@@ -110,7 +110,7 @@ fn mqtt_topics_are_all_listed_and_take_the_listed_payloads() {
 		})
 		.collect();
 
-	let doc = include_str!("../docs/architecture.md");
+	let doc = include_str!("../../docs/architecture.md");
 	let (_, section) = doc.split_once("\n### MQTT topics\n").unwrap();
 	let (section, _) = section.split_once("\n### ").unwrap();
 	let mut listed = BTreeSet::new();

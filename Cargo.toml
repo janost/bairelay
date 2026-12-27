@@ -10,6 +10,11 @@ categories.workspace = true
 description = "RTSP Relay for Reolink Baichuan cameras"
 readme = "README.md"
 
+# `src/main.rs` has no tests, so there is no test program of it to link after each change.
+[[bin]]
+name = "bairelay"
+test = false
+
 [workspace]
 members = [
 	"crates/*",

@@ -41,24 +41,13 @@ The wrapper buries libfuzzer's per-iteration chatter in `fuzz/logs/<target>.log`
 
 ## Test layout
 
-```
-tests/
-├── scripts/
-│   ├── manual-verify.sh   # live-camera RTSP/MQTT compat harness
-│   ├── ha-verify.sh       # end-to-end Home Assistant ingestion check
-│   ├── ha-up.sh           # start HA container (+ colima on macOS); idempotent
-│   ├── ha-down.sh         # stop HA; stop colima iff we started it (macOS)
-│   ├── ha-config/         # in-repo HA configuration.yaml + state
-│   └── go2rtc/            # vendored binary (gitignored)
-├── logs/                  # transient output (gitignored except README)
-├── ha-token               # long-lived HA access token (ships with rig)
-├── fixtures/              # captured BcMedia (gitignored)
-├── cli_oneshot_test.rs    # CLI subprocess integration tests
-├── docs_match_the_code.rs # config and command examples of the docs parse
-├── fixture_replay.rs      # BcMedia fixture replay against real RtspServer
-├── sample_config_parses.rs
-└── tree_rules.rs          # rules about the source text
-```
+What the names in `tests/` do not tell:
+
+- `tests/it/` is one program with a module per file, so that a change in `src/` is linked once and not once per file. A new file needs its `mod` line in `main.rs`. `cargo test --test it cli_oneshot` runs the tests of one file.
+- `tests/fixtures/` and `tests/logs/` hold camera recordings and the output of the scripts. Only their READMEs are committed.
+- `tests/ha-token` and `tests/scripts/ha-config/` are the committed state of the Home Assistant rig, see below. `tests/scripts/mosquitto/` is the broker that belongs to it, and `tests/scripts/colima-vm-setup/` its network on macOS.
+- `tests/scripts/cloud-login-verify.py` logs in to Reolink's cloud and to a cloud camera without bairelay. When it succeeds and bairelay does not, the mistake is in bairelay and not in the protocol.
+- `tests/scripts/pushx-sink/` shows whether a camera checks the certificate of the push server, see `docs/cloud-interception.md`.
 
 ---
 

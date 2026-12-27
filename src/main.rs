@@ -1,5 +1,3 @@
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

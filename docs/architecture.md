@@ -194,7 +194,7 @@ TalkConfig ◀── [cameras.talk_config] │ TalkAbility (5 s) │ Reolink def
 
 ### MQTT topics
 
-Topics without a `<...>` in front start with `<topic_prefix>/<camera>/`; the default prefix is `bairelay`. `tests/docs_match_the_code.rs` compares both tables with the code.
+Topics without a `<...>` in front start with `<topic_prefix>/<camera>/`; the default prefix is `bairelay`. `tests/it/docs_match_the_code.rs` compares both tables with the code.
 
 bairelay publishes:
 
