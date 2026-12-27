@@ -1207,21 +1207,31 @@ impl CameraHandle {
 		else {
 			return;
 		};
-		let url = match target.url(self.camera_ip().or(self.configured_ip()), token) {
-			Ok(url) => url,
-			Err(reason) => {
-				self.webhook_memo.report_no_host(&self.config.name, reason);
+		let started = tokio::time::Instant::now();
+		loop {
+			let url = match target.url(self.camera_ip().or(self.configured_ip()), token) {
+				Ok(url) => url,
+				Err(reason) => {
+					self.webhook_memo.report_no_host(&self.config.name, reason);
+					return;
+				}
+			};
+			let outcome = camera_tasks::arm_webhook(
+				&*driver,
+				&self.config.name,
+				&url,
+				&self.webhook_memo,
+				&cancel,
+			)
+			.await;
+			// The token in the address is new in each process: a doorbell that keeps the old one
+			// cannot report a press while it sleeps.
+			if outcome != camera_tasks::ArmOutcome::Failed
+				|| !camera_tasks::pause_since(started, &cancel).await
+			{
 				return;
 			}
-		};
-		camera_tasks::arm_webhook(
-			&*driver,
-			&self.config.name,
-			&url,
-			&self.webhook_memo,
-			&cancel,
-		)
-		.await;
+		}
 	}
 
 	/// Expects a cancelled session token and a state other than `Connected`.
@@ -3385,6 +3395,160 @@ mod tests {
 		}));
 		run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
 		assert_eq!(*fake.calls().set_ha_cfg.lock().unwrap(), vec![want]);
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn a_webhook_is_armed_later_when_the_camera_does_not_answer_at_once() {
+		use bairelay_neolink_core::bc::xml::{HaCfg, LinkType, Support, SupportItem};
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+		use std::sync::atomic::AtomicUsize;
+
+		const HOUR: Duration = Duration::from_secs(3600);
+		type Answer = fn(usize, u64) -> Result<Option<HaCfg>, Error>;
+		let lost: Answer = |_, _| Err(Error::Other("no answer"));
+		struct Row {
+			name: &'static str,
+			battery: Option<u32>,
+			/// By the number of the read and the second; `None` is the address that was written.
+			answer: Answer,
+			link_drops: bool,
+			reads: usize,
+			writes: usize,
+			session_secs: Option<u64>,
+			warnings: usize,
+		}
+		let rows = [
+			Row {
+				name: "battery camera, asleep after its session",
+				battery: Some(3),
+				answer: lost,
+				link_drops: false,
+				reads: 3,
+				writes: 0,
+				session_secs: Some(15),
+				warnings: 1,
+			},
+			Row {
+				name: "waking battery camera",
+				battery: Some(3),
+				answer: |read, secs| match (read, secs) {
+					(_, ..8) => Err(Error::CameraServiceUnavailable { id: 806, code: 400 }),
+					(4, _) => Ok(Some(HaCfg::default())),
+					_ => Ok(None),
+				},
+				link_drops: false,
+				reads: 6,
+				writes: 1,
+				session_secs: Some(15),
+				warnings: 0,
+			},
+			Row {
+				name: "mains camera that loses one request",
+				battery: Some(0),
+				answer: |read, _| match read {
+					0 => Err(Error::Other("no answer")),
+					1 => Ok(Some(HaCfg::default())),
+					_ => Ok(None),
+				},
+				link_drops: false,
+				reads: 3,
+				writes: 1,
+				session_secs: None,
+				warnings: 1,
+			},
+			Row {
+				name: "mains camera that never answers",
+				battery: Some(0),
+				answer: lost,
+				link_drops: false,
+				reads: 13,
+				writes: 0,
+				session_secs: None,
+				warnings: 1,
+			},
+			Row {
+				name: "mains camera with a dropped link",
+				battery: Some(0),
+				answer: lost,
+				link_drops: true,
+				reads: 3,
+				writes: 0,
+				session_secs: Some(15),
+				warnings: 1,
+			},
+			Row {
+				name: "power unknown, the answer to the write is lost",
+				battery: None,
+				answer: |read, _| match read {
+					0 => Ok(Some(HaCfg::default())),
+					1 => Err(Error::Other("no answer")),
+					_ => Ok(None),
+				},
+				link_drops: false,
+				reads: 3,
+				writes: 1,
+				session_secs: None,
+				warnings: 1,
+			},
+		];
+		for row in rows {
+			let name = row.name;
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			let handle = webhook_handle(true, "192.0.2.5");
+			let written = HaCfg {
+				enable: 1,
+				url: format!(
+					"http://192.0.2.5:{}/hook/{}",
+					crate::config::DEFAULT_WEBHOOK_PORT,
+					handle.webhook_token().unwrap()
+				),
+				verify_cert: 0,
+			};
+			let started = tokio::time::Instant::now();
+			let reads = Arc::new(AtomicUsize::new(0));
+			let count = Arc::clone(&reads);
+			let fake = FakeCameraBuilder::new()
+				.with_support(move || {
+					Ok(Support {
+						items: vec![SupportItem {
+							battery: row.battery,
+							..Default::default()
+						}],
+						..Default::default()
+					})
+				})
+				.with_linktype(move || {
+					if row.link_drops && started.elapsed().as_secs() > 12 {
+						return Err(Error::DroppedConnection);
+					}
+					Ok(LinkType::default())
+				})
+				.with_ha_cfg(move || {
+					let read = count.fetch_add(1, Ordering::SeqCst);
+					let answer = (row.answer)(read, started.elapsed().as_secs())?;
+					Ok(answer.or_else(|| Some(written.clone())))
+				})
+				.build();
+			let session = tokio::spawn({
+				let (handle, driver) = (Arc::clone(&handle), Arc::clone(&fake));
+				async move {
+					handle.run_connected_session_for_test(driver, None).await;
+					started.elapsed().as_secs()
+				}
+			});
+			tokio::time::sleep(HOUR).await;
+
+			assert_eq!(reads.load(Ordering::SeqCst), row.reads, "{name}: reads");
+			let writes = fake.calls().set_ha_cfg.lock().unwrap().len();
+			assert_eq!(writes, row.writes, "{name}: writes");
+			assert_eq!(session.is_finished(), row.session_secs.is_some(), "{name}");
+			if let Some(secs) = row.session_secs {
+				assert_eq!(session.await.unwrap(), secs, "{name}: session");
+			}
+			let warnings = logs.text().matches("Webhook not armed").count();
+			assert_eq!(warnings, row.warnings, "{name}: {}", logs.text());
+			handle.cancel_token().cancel();
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]

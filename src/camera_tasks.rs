@@ -707,13 +707,19 @@ where
 				}
 			}
 		}
-		let pause = started
-			.elapsed()
-			.clamp(EARLY_POLL, Duration::from_secs(600));
-		if !crate::run_support::sleep_or_cancel(pause, cancel).await {
+		if !pause_since(started, cancel).await {
 			return None;
 		}
 	}
+}
+
+/// Until the next try 5, 10, 20, 40 s ... after `started`, at last every 10 min. `false` when
+/// `cancel` fired first.
+pub(crate) async fn pause_since(started: tokio::time::Instant, cancel: &CancellationToken) -> bool {
+	let pause = started
+		.elapsed()
+		.clamp(EARLY_POLL, Duration::from_secs(600));
+	crate::run_support::sleep_or_cancel(pause, cancel).await
 }
 
 /// `None` when `cancel` fires: teardown must not wait out the timeout of a request in flight.
@@ -884,6 +890,8 @@ pub(crate) struct ArmMemo {
 	unsupported_logged: AtomicBool,
 	unknown_camera_warned: AtomicBool,
 	loopback_only_warned: AtomicBool,
+	/// Since the camera last answered.
+	failure_warned: AtomicBool,
 	/// `(desired, stored)` of the last write that the camera did not keep as written. The same pair is
 	/// not written again in the next session.
 	unconfirmed: std::sync::Mutex<Option<(String, String)>>,
@@ -900,6 +908,10 @@ impl ArmMemo {
 			NoWebhookHost::UnknownCamera => &self.unknown_camera_warned,
 			NoWebhookHost::LoopbackOnly => &self.loopback_only_warned,
 		};
+		Self::report(warned, name, &reason);
+	}
+
+	fn report(warned: &AtomicBool, name: &str, reason: &dyn std::fmt::Display) {
 		if warned.swap(true, Ordering::Relaxed) {
 			tracing::debug!(camera = %name, "Webhook not armed: {reason}");
 		} else {
@@ -931,12 +943,13 @@ pub(crate) async fn arm_webhook(
 		}
 		Err(_) if cancel.is_cancelled() => return ArmOutcome::Cancelled,
 		Err(e) => {
-			tracing::warn!(camera = %name, error = %format!("{e:#}"), "Webhook not armed: HaCfg read failed");
+			ArmMemo::report(&memo.failure_warned, name, &format!("{e:#}"));
 			return ArmOutcome::Failed;
 		}
 	};
 	if stored.enable == 1 && stored.url == url {
 		*memo.unconfirmed.lock_recover() = None;
+		memo.failure_warned.store(false, Ordering::Relaxed);
 		tracing::debug!(camera = %name, "Webhook already armed");
 		return ArmOutcome::AlreadyArmed;
 	}
@@ -966,19 +979,22 @@ pub(crate) async fn arm_webhook(
 	let back = match cancellable(cancel, HA_CFG_SET_TIMEOUT, camera.set_ha_cfg(&want)).await {
 		None => return ArmOutcome::Cancelled,
 		Some(Err(_)) => {
-			tracing::warn!(
-				camera = %name,
-				"Webhook not armed: HaCfg write timed out after {}s",
-				HA_CFG_SET_TIMEOUT.as_secs()
-			);
+			let secs = HA_CFG_SET_TIMEOUT.as_secs();
+			let reason = format!("HaCfg write timed out after {secs}s");
+			ArmMemo::report(&memo.failure_warned, name, &reason);
 			return ArmOutcome::Failed;
 		}
 		Some(Ok(Err(e))) => {
-			tracing::warn!(camera = %name, error = %e, "Webhook not armed: HaCfg write failed");
+			ArmMemo::report(
+				&memo.failure_warned,
+				name,
+				&format!("HaCfg write failed: {e}"),
+			);
 			return ArmOutcome::Failed;
 		}
 		Some(Ok(Ok(back))) => back,
 	};
+	memo.failure_warned.store(false, Ordering::Relaxed);
 	let confirmed = back.as_ref().is_some_and(|b| {
 		(b.enable, b.url.as_str(), b.verify_cert) == (want.enable, url, want.verify_cert)
 	});
@@ -2938,11 +2954,23 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn arm_read_failure_writes_nothing() {
+	async fn arm_read_failure_writes_nothing_and_warns_once_per_streak() {
+		use ArmOutcome::{AlreadyArmed, Failed};
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let answers = Arc::new(std::sync::Mutex::new(vec![false, true, false, false]));
 		let fake = FakeCameraBuilder::new()
-			.with_ha_cfg(|| Err(bairelay_neolink_core::Error::Other("boom")))
+			.with_ha_cfg(move || match answers.lock().unwrap().pop() {
+				Some(true) => Ok(Some(armed_cfg())),
+				_ => Err(bairelay_neolink_core::Error::Other("boom")),
+			})
 			.build();
-		assert_eq!(arm(&fake).await, ArmOutcome::Failed);
+		let (memo, cancel) = (ArmMemo::default(), CancellationToken::new());
+		for (outcome, warnings) in [(Failed, 1), (Failed, 1), (AlreadyArmed, 1), (Failed, 2)] {
+			let got = arm_webhook(&*fake, "cam1", ARM_URL, &memo, &cancel).await;
+			assert_eq!(got, outcome);
+			let text = logs.text();
+			assert_eq!(text.matches("boom").count(), warnings, "{text}");
+		}
 		assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
 	}
 
