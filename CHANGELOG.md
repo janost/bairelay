@@ -230,6 +230,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - users: Ctrl+C at the password prompt exits with 130 instead of 1. SIGTERM and SIGINT from outside end the prompt too, also when the password comes from a pipe, and the terminal shows again what you type; the command waited for Enter, and a second signal left the terminal without echo
 - cloud-authorise: exits with 3 instead of 2 when `cloud_account` or `cloud_password` is missing, and with 1 instead of 4 when it cannot write the credential
 - services: `bairelay services <camera>` asks the camera once, not six times, and fails when the camera refuses or does not answer; it printed six rows with port 0 and ended with 0
+- services: the list shows `-` in place of port 0 for a service that the camera does not report; `--json` still has `0`
+- one-shots: control characters in names, versions and errors that come from the camera or from Reolink are printed as text, such as `\u{1b}`; a hostile device could rewrite the terminal or add lines of its own
 - pir, services, mqtt: `bairelay pir`, `bairelay services`, `control/pir` and `query/pir` wait up to 12 s for a battery camera that has just woken up, as a snapshot does; they gave up after 2.5 s. A camera without PIR now takes 12 s to fail
 - snapshot: a large picture over a slow link is no longer cut off after 10 s. A snapshot fails when the camera sends nothing for 10 s
 - snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`

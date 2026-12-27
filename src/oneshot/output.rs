@@ -142,47 +142,43 @@ pub struct ServiceEntry {
 
 pub fn format_success(mode: Mode, outcome: &Outcome) -> (String, String) {
 	match mode {
-		Mode::Human => format_human(outcome),
+		Mode::Human => {
+			let (stdout, stderr) = format_human(outcome);
+			(printable(stdout), printable(stderr))
+		}
 		Mode::Json => (format_json_success(outcome), String::new()),
 	}
 }
 
-fn format_human(outcome: &Outcome) -> (String, String) {
+/// The lines for stdout and for stderr, with the text of the camera as it is.
+fn format_human(outcome: &Outcome) -> (Vec<String>, Vec<String>) {
+	let answer = |line: String| (vec![line], vec![]);
+	let done = |line: String| (vec![], vec![line]);
 	match outcome {
-		Outcome::Reboot => (String::new(), "ok (reboot sent)\n".into()),
-		Outcome::Siren => (String::new(), "ok (siren triggered)\n".into()),
+		Outcome::Reboot => done("ok (reboot sent)".into()),
+		Outcome::Siren => done("ok (siren triggered)".into()),
 		Outcome::Talk {
 			config_source,
 			sample_rate,
 			blocks,
 			duration_ms,
-		} => (
-			String::new(),
-			format!(
-				"ok (talk: played {:.1} s, {blocks} ADPCM blocks at {sample_rate} Hz, TalkConfig from {config_source})\n",
-				*duration_ms as f64 / 1000.0
-			),
-		),
+		} => done(format!(
+			"ok (talk: played {:.1} s, {blocks} ADPCM blocks at {sample_rate} Hz, TalkConfig from {config_source})",
+			*duration_ms as f64 / 1000.0
+		)),
 		Outcome::Snapshot {
 			bytes,
 			path,
 			format,
-		} => (
-			String::new(),
-			match path {
-				Some(p) => format!("ok (wrote {} bytes of {} to {})\n", bytes, format, p),
-				None => format!("ok ({} bytes of {})\n", bytes, format),
-			},
-		),
-		Outcome::Floodlight { state } => (
-			// On stdout after a set too: the state is the confirmation.
-			format!("Floodlight: {}\n", if *state { "on" } else { "off" }),
-			String::new(),
-		),
-		Outcome::SetTime { time } => (
-			String::new(),
-			format!("ok (set camera clock to {})\n", time),
-		),
+		} => done(match path {
+			Some(p) => format!("ok (wrote {} bytes of {} to {})", bytes, format, p),
+			None => format!("ok ({} bytes of {})", bytes, format),
+		}),
+		// On stdout after a set too: the state is the confirmation.
+		Outcome::Floodlight { state } => {
+			answer(format!("Floodlight: {}", if *state { "on" } else { "off" }))
+		}
+		Outcome::SetTime { time } => done(format!("ok (set camera clock to {})", time)),
 		Outcome::Battery {
 			percent,
 			voltage_mv,
@@ -190,30 +186,27 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			low_power,
 			temperature_c,
 			adapter_status,
-		} => (
-			format!(
-				"Battery: {}% ({:.2} V, {}charge={}, {}low_power={})\n",
-				percent,
-				*voltage_mv as f32 / 1000.0,
-				temperature_c.map_or(String::new(), |t| format!("{t} °C, ")),
-				charge_status,
-				adapter_status
-					.as_ref()
-					.map_or(String::new(), |a| format!("adapter={a}, ")),
-				low_power
-			),
-			String::new(),
-		),
+		} => answer(format!(
+			"Battery: {}% ({:.2} V, {}charge={}, {}low_power={})",
+			percent,
+			*voltage_mv as f32 / 1000.0,
+			temperature_c.map_or(String::new(), |t| format!("{t} °C, ")),
+			charge_status,
+			adapter_status
+				.as_ref()
+				.map_or(String::new(), |a| format!("adapter={a}, ")),
+			low_power
+		)),
 		Outcome::Presets { presets } => {
-			let mut out = String::from("id  name\n");
+			let mut out = vec!["id  name".to_string()];
 			for p in presets {
-				out.push_str(&format!(
-					"{:<3} {}\n",
+				out.push(format!(
+					"{:<3} {}",
 					p.id,
 					p.name.as_deref().unwrap_or("(unnamed)")
 				));
 			}
-			(out, String::new())
+			(out, vec![])
 		}
 		Outcome::Version {
 			model,
@@ -221,41 +214,36 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			hardware,
 			build_day,
 		} => (
-			format!(
-				"model={}\nfirmware={}\nhardware={}\nbuild={}\n",
-				model, firmware, hardware, build_day
-			),
-			String::new(),
+			vec![
+				format!("model={model}"),
+				format!("firmware={firmware}"),
+				format!("hardware={hardware}"),
+				format!("build={build_day}"),
+			],
+			vec![],
 		),
 		Outcome::Pir {
 			enable,
 			sensitivity,
 		} => {
-			let s = match sensitivity {
-				Some(v) => format!(
-					"PIR: {} (sensitivity {})\n",
-					if *enable { "on" } else { "off" },
-					v
-				),
-				None => format!("PIR: {}\n", if *enable { "on" } else { "off" }),
-			};
-			(s, String::new())
+			let state = if *enable { "on" } else { "off" };
+			answer(match sensitivity {
+				Some(v) => format!("PIR: {state} (sensitivity {v})"),
+				None => format!("PIR: {state}"),
+			})
 		}
-		Outcome::StatusLight { state } => (
-			format!("Status light: {}\n", if *state { "on" } else { "off" }),
-			String::new(),
-		),
+		Outcome::StatusLight { state } => answer(format!(
+			"Status light: {}",
+			if *state { "on" } else { "off" }
+		)),
 		Outcome::Webhook {
 			supported: false,
 			code,
 			..
-		} => (
-			match code {
-				Some(code) => format!("Webhook: unsupported (camera replied {code})\n"),
-				None => "Webhook: unsupported\n".into(),
-			},
-			String::new(),
-		),
+		} => answer(match code {
+			Some(code) => format!("Webhook: unsupported (camera replied {code})"),
+			None => "Webhook: unsupported".into(),
+		}),
 		Outcome::Webhook {
 			enable,
 			url,
@@ -267,39 +255,32 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 				_ => "off",
 			};
 			let url = match url.as_deref() {
-				Some(u) if !u.is_empty() => display_text(u, URL_DISPLAY_MAX),
+				Some(u) if !u.is_empty() => shorten(u, URL_DISPLAY_MAX),
 				_ => "(empty)".to_string(),
 			};
 			(
-				format!(
-					"Webhook: supported\n  enable: {}\n  url: {}\n  verify_cert: {}\n",
-					on_off(enable),
-					url,
-					on_off(verify_cert),
-				),
-				String::new(),
+				vec![
+					"Webhook: supported".into(),
+					format!("  enable: {}", on_off(enable)),
+					format!("  url: {url}"),
+					format!("  verify_cert: {}", on_off(verify_cert)),
+				],
+				vec![],
 			)
 		}
-		Outcome::PtzMoveTo { preset_id } => (
-			String::new(),
-			format!("ok (moved to preset {})\n", preset_id),
-		),
-		Outcome::PtzAssign { preset_id, name } => (
-			String::new(),
-			format!("ok (saved preset {} as '{}')\n", preset_id, name),
-		),
+		Outcome::PtzMoveTo { preset_id } => done(format!("ok (moved to preset {})", preset_id)),
+		Outcome::PtzAssign { preset_id, name } => {
+			done(format!("ok (saved preset {} as '{}')", preset_id, name))
+		}
 		Outcome::PtzControl {
 			direction,
 			amount,
 			speed,
-		} => (
-			String::new(),
-			match speed {
-				Some(s) => format!("ok ({} by {} at speed {})\n", direction, amount, s),
-				None => format!("ok ({} by {})\n", direction, amount),
-			},
-		),
-		Outcome::PtzZoom { amount } => (String::new(), format!("ok (zoomed to {:.2})\n", amount)),
+		} => done(match speed {
+			Some(s) => format!("ok ({} by {} at speed {})", direction, amount, s),
+			None => format!("ok ({} by {})", direction, amount),
+		}),
+		Outcome::PtzZoom { amount } => done(format!("ok (zoomed to {:.2})", amount)),
 		Outcome::Service {
 			service,
 			port,
@@ -310,37 +291,38 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 				Some(false) => "disabled",
 				None => "(unknown)",
 			};
-			(
-				format!("{}: port {} ({})\n", service, port, enabled_str),
-				String::new(),
-			)
+			answer(format!("{}: port {} ({})", service, port, enabled_str))
 		}
 		Outcome::ServiceList { services } => {
-			let mut out = String::from("service    port   state\n");
+			let mut out = vec!["service    port   state".to_string()];
 			for s in services {
 				let enabled_str = match s.enabled {
 					Some(true) => "enabled",
 					Some(false) => "disabled",
 					None => "(unknown)",
 				};
-				out.push_str(&format!("{:<10} {:<6} {}\n", s.name, s.port, enabled_str));
+				let port = match s.port {
+					0 => "-".to_string(),
+					port => port.to_string(),
+				};
+				out.push(format!("{:<10} {:<6} {}", s.name, port, enabled_str));
 			}
-			(out, String::new())
+			(out, vec![])
 		}
 		Outcome::UsersList { users } => {
-			let mut out = String::from("name                 level\n");
+			let mut out = vec!["name                 level".to_string()];
 			for u in users {
 				let level_str = match u.level {
 					0 => "user",
 					1 => "admin",
 					_ => "?",
 				};
-				out.push_str(&format!("{:<20} {}\n", u.name, level_str));
+				out.push(format!("{:<20} {}", u.name, level_str));
 			}
-			(out, String::new())
+			(out, vec![])
 		}
 		Outcome::UserChanged { name, action } => {
-			let done = match action {
+			let change = match action {
 				UserChange::Added => format!("added user '{name}'"),
 				// Some cameras do not answer the change, and none sends a password back.
 				UserChange::PasswordChanged => {
@@ -348,28 +330,37 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 				}
 				UserChange::Deleted => format!("deleted user '{name}'"),
 			};
-			(String::new(), format!("ok ({done})\n"))
+			done(format!("ok ({change})"))
 		}
 		Outcome::Abilities {
 			username,
 			xml,
 			entries,
 		} => {
-			let mut out = format!("user: {}\n", username);
-			out.push_str(&format!("abilities ({}):\n", entries.len()));
-			out.push_str("module       name                      kind\n");
+			let mut out = vec![
+				format!("user: {username}"),
+				format!("abilities ({}):", entries.len()),
+				"module       name                      kind".into(),
+			];
 			for e in entries {
-				out.push_str(&format!("{:<12} {:<25} {}\n", e.module, e.name, e.kind));
+				out.push(format!("{:<12} {:<25} {}", e.module, e.name, e.kind));
 			}
-			out.push_str("\nxml:\n");
-			out.push_str(xml);
-			out.push('\n');
-			(out, String::new())
+			out.extend([String::new(), "xml:".into(), xml.clone()]);
+			(out, vec![])
 		}
 	}
 }
 
 const URL_DISPLAY_MAX: usize = 512;
+
+/// One line for each element: a line break inside it is escaped too, or a camera could add lines of
+/// its own.
+fn printable(lines: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+	lines
+		.into_iter()
+		.map(|line| sanitize_display(line.as_ref()) + "\n")
+		.collect()
+}
 
 /// Camera text must not inject terminal escape sequences.
 pub fn sanitize_display(s: &str) -> String {
@@ -384,8 +375,8 @@ pub fn sanitize_display(s: &str) -> String {
 		.collect()
 }
 
-fn display_text(s: &str, max: usize) -> String {
-	let mut out = sanitize_display(&s.chars().take(max).collect::<String>());
+fn shorten(s: &str, max: usize) -> String {
+	let mut out: String = s.chars().take(max).collect();
 	if s.chars().nth(max).is_some() {
 		out.push('…');
 	}
@@ -404,7 +395,8 @@ fn format_json_success(outcome: &Outcome) -> String {
 
 pub fn format_failure(mode: Mode, err: &anyhow::Error, kind: &str) -> String {
 	match mode {
-		Mode::Human => format!("error: {:#}\n", err),
+		// Split, because some config errors have several lines.
+		Mode::Human => printable(format!("error: {err:#}").lines()),
 		Mode::Json => {
 			let obj = serde_json::json!({
 				"ok": false,
@@ -533,6 +525,15 @@ mod tests {
 				},
 				"model=Argus 3 Pro\nfirmware=v3.1.0.1234_23112233\nhardware=IPC_523SD8MP\nbuild=build 23112233\n",
 			),
+			(
+				Outcome::Version {
+					model: "\u{1b}[2J\u{9b}2J".into(),
+					firmware: "v3\nhardware=x".into(),
+					hardware: "a\rb".into(),
+					build_day: "\u{7}".into(),
+				},
+				"model=\\u{1b}[2J\\u{9b}2J\nfirmware=v3\\nhardware=x\nhardware=a\\rb\nbuild=\\u{7}\n",
+			),
 			(service(Some(true)), "http: port 80 (enabled)\n"),
 			(service(Some(false)), "http: port 80 (disabled)\n"),
 			(service(None), "http: port 80 ((unknown))\n"),
@@ -541,13 +542,13 @@ mod tests {
 					services: vec![
 						entry("http", 80, Some(true)),
 						entry("https", 443, Some(false)),
-						entry("rtsp", 554, None),
+						entry("rtsp", 0, None),
 					],
 				},
 				"service    port   state\n\
 				 http       80     enabled\n\
 				 https      443    disabled\n\
-				 rtsp       554    (unknown)\n",
+				 rtsp       -      (unknown)\n",
 			),
 			(
 				Outcome::UsersList {

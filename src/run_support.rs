@@ -456,13 +456,13 @@ discovery = "cloud"
 
 	#[test]
 	fn emit_failure_to_human_writes_to_stderr_only() {
-		let err_in = anyhow::anyhow!("boom");
+		let err_in = anyhow::anyhow!("boom \u{1b}[2J:\n  - second line\n");
 		let mut out = Vec::new();
 		let mut errbuf = Vec::new();
 		emit_failure_to(Mode::Human, &err_in, "protocol", &mut out, &mut errbuf);
 		assert!(out.is_empty(), "Human mode must not touch stdout");
 		let s = String::from_utf8(errbuf).expect("utf8");
-		assert!(s.contains("boom"));
+		assert_eq!(s, "error: boom \\u{1b}[2J:\n  - second line\n");
 	}
 
 	#[tokio::test(start_paused = true)]
