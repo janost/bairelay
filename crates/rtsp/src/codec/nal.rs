@@ -7,34 +7,19 @@ pub const MAX_NALS_PER_ACCESS_UNIT: usize = 1024;
 /// [`MAX_NALS_PER_ACCESS_UNIT`]: every NAL costs far more memory than its 4 bytes on the wire.
 pub fn split_annex_b(stream: &[u8]) -> Option<Vec<&[u8]>> {
 	let mut nals = Vec::new();
-	let mut i = 0;
-	let mut nal_start: Option<usize> = None;
-
-	while i + 2 < stream.len() {
-		let three_byte = stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1;
-		let four_byte = i + 3 < stream.len()
-			&& stream[i] == 0
-			&& stream[i + 1] == 0
-			&& stream[i + 2] == 0
-			&& stream[i + 3] == 1;
-		let start_code_len = match (four_byte, three_byte) {
-			(true, _) => 4,
-			(_, true) => 3,
-			_ => {
-				i += 1;
-				continue;
-			}
-		};
+	let mut nal_start = None;
+	for code in memchr::memmem::find_iter(stream, &[0, 0, 1]) {
+		// A start code can have 4 bytes: one more zero in front.
+		let end = code - usize::from(code > 0 && stream[code - 1] == 0);
 		if let Some(start) = nal_start
-			&& i > start
+			&& end > start
 		{
 			if nals.len() == MAX_NALS_PER_ACCESS_UNIT {
 				return None;
 			}
-			nals.push(&stream[start..i]);
+			nals.push(&stream[start..end]);
 		}
-		nal_start = Some(i + start_code_len);
-		i += start_code_len;
+		nal_start = Some(code + 3);
 	}
 	if let Some(start) = nal_start
 		&& start < stream.len()
@@ -135,6 +120,10 @@ mod tests {
 	fn split_table() {
 		let sps = &[0x67, 0x42, 0x00, 0x1f][..];
 		let pps = &[0x68, 0xce, 0x38, 0x80][..];
+		let (sps0, sps00) = (
+			&[0x67, 0x42, 0x00, 0x1f, 0][..],
+			&[0x67, 0x42, 0x00, 0x1f, 0, 0][..],
+		);
 		let (short, long) = (&[0, 0, 1][..], &[0, 0, 0, 1][..]);
 		for (case, stream, nals) in [
 			("empty", vec![], vec![]),
@@ -145,6 +134,8 @@ mod tests {
 			("mixed", vec![long, sps, short, pps], vec![sps, pps]),
 			("two of 4 bytes", vec![long, sps, long, pps], vec![sps, pps]),
 			("empty NAL", vec![short, short, sps], vec![sps]),
+			("5 bytes", vec![long, sps, &[0], long, pps], vec![sps0, pps]),
+			("cut off", vec![long, sps, &[0, 0]], vec![sps00]),
 		] {
 			assert_eq!(split_annex_b(&stream.concat()).unwrap(), nals, "{case}");
 		}

@@ -43,7 +43,7 @@ thiserror = "2"
 time = { version = "0.3", features = [ "macros", "local-offset" ]}
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", default-features = false }
-tokio-util = { version = "0.7", features = ["codec", "compat", "net"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "net"] }
 tracing = "0.1"
 
 [features]

@@ -1,12 +1,12 @@
 use super::BcConnection;
 use crate::bcmedia::codex::BcMediaCodex;
 use crate::{Error, Result, bc::model::*, bcmedia::model::*};
-use futures::stream::{Stream, TryStreamExt};
+use bytes::Bytes;
+use futures::stream::Stream;
 use std::io::{Error as IoError, Result as IoResult};
 use tokio::sync::mpsc::Receiver;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
-use tokio_util::codec::FramedRead;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio_util::{codec::FramedRead, io::StreamReader};
 
 pub struct BcSubscription<'a> {
 	rx: ReceiverStream<Result<Bc>>,
@@ -74,12 +74,8 @@ impl<'a> BcSubscription<'a> {
 	}
 
 	pub fn bcmedia_stream(&'_ mut self) -> impl Stream<Item = Result<BcMedia>> + '_ {
-		let async_read = self
-			.payload_stream()
-			.map(|frame| frame)
-			.into_async_read()
-			.compat();
-		FramedRead::new(async_read, BcMediaCodex).map(|frame| frame)
+		let payloads = self.payload_stream().map(|data| data.map(Bytes::from));
+		FramedRead::new(StreamReader::new(payloads), BcMediaCodex)
 	}
 }
 

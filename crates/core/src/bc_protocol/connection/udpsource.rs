@@ -6,9 +6,10 @@ use crate::bc_protocol::request::{NOT_READY_BACKOFF, REQUEST_TIMEOUT};
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::{model::*, xml::*};
 use crate::{Credentials, Error, Result};
+use bytes::Bytes;
 use futures::{
 	sink::{Sink, SinkExt},
-	stream::{IntoAsyncRead, Stream, StreamExt, TryStreamExt},
+	stream::{Stream, StreamExt},
 };
 use std::collections::BTreeMap;
 use std::io::{Error as IoError, Result as IoResult};
@@ -24,7 +25,7 @@ use tokio::{
 	time::{Duration, Instant, Interval, Sleep, interval, sleep, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
+use tokio_util::io::{SinkWriter, StreamReader};
 use tokio_util::sync::PollSender;
 use tokio_util::{codec::Framed, udp::UdpFramed};
 use tracing::Instrument;
@@ -32,7 +33,7 @@ use tracing::Instrument;
 const MTU: usize = 1350;
 const UDPDATA_HEADER_SIZE: usize = 20;
 
-pub(crate) type InnerFramed = Framed<Compat<IntoAsyncRead<UdpPayloadSource>>, BcCodex>;
+pub(crate) type InnerFramed = Framed<SinkWriter<StreamReader<UdpPayloadSource, Bytes>>, BcCodex>;
 
 pub(crate) fn udp_source(
 	found: DiscoveryResult,
@@ -44,7 +45,10 @@ pub(crate) fn udp_source(
 	found.socket.set_broadcast(false)?;
 	let payloads = UdpPayloadSource::new(found, path);
 	let codex = BcCodex::new(credentials, debug);
-	Ok(Framed::new(payloads.into_async_read().compat(), codex))
+	Ok(Framed::new(
+		SinkWriter::new(StreamReader::new(payloads)),
+		codex,
+	))
 }
 
 /// Feeds [`UdpAck::recv_bytes_per_sec`]. The camera takes it as its bandwidth estimate, so an
@@ -77,7 +81,7 @@ impl RecvRate {
 }
 
 pub(crate) struct UdpPayloadSource {
-	inner_stream: ReceiverStream<IoResult<Vec<u8>>>,
+	inner_stream: ReceiverStream<IoResult<Bytes>>,
 	inner_sink: PollSender<Vec<u8>>,
 	_task: JoinSet<Result<()>>,
 }
@@ -257,7 +261,7 @@ struct UdpPayloadInner {
 	ack_tx: WatchSender<UdpAck>,
 	socket_in: PollSender<BcUdp>,
 	socket_out: ReceiverStream<BcUdp>,
-	thread_stream: PollSender<IoResult<Vec<u8>>>,
+	thread_stream: PollSender<IoResult<Bytes>>,
 	thread_sink: ReceiverStream<Vec<u8>>,
 	flow: UdpFlowState,
 	/// The official client resends every 500 ms.
@@ -273,7 +277,7 @@ impl UdpPayloadInner {
 	fn new(
 		found: DiscoveryResult,
 		path: SessionPath,
-		thread_stream: PollSender<IoResult<Vec<u8>>>,
+		thread_stream: PollSender<IoResult<Bytes>>,
 		thread_sink: ReceiverStream<Vec<u8>>,
 	) -> Self {
 		let DiscoveryResult {
@@ -470,7 +474,7 @@ impl UdpPayloadInner {
 		}
 		for payload in delivered {
 			log::trace!("  + {}", self.flow.packets_want());
-			self.thread_stream.feed(Ok(payload)).await?;
+			self.thread_stream.feed(Ok(payload.into())).await?;
 		}
 		log::trace!("received: {}", self.flow.received_len());
 		log::trace!("Flush");
@@ -527,14 +531,14 @@ impl UdpPayloadSource {
 }
 
 impl Stream for UdpPayloadSource {
-	type Item = IoResult<Vec<u8>>;
+	type Item = IoResult<Bytes>;
 
 	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
 		self.inner_stream.poll_next_unpin(cx)
 	}
 }
 
-impl Sink<Vec<u8>> for UdpPayloadSource {
+impl Sink<&[u8]> for UdpPayloadSource {
 	type Error = IoError;
 
 	fn poll_ready(
@@ -546,10 +550,10 @@ impl Sink<Vec<u8>> for UdpPayloadSource {
 			.poll_ready_unpin(cx)
 			.map_err(IoError::other)
 	}
-	fn start_send(self: Pin<&mut Self>, item: Vec<u8>) -> std::result::Result<(), Self::Error> {
+	fn start_send(self: Pin<&mut Self>, item: &[u8]) -> std::result::Result<(), Self::Error> {
 		self.get_mut()
 			.inner_sink
-			.start_send_unpin(item)
+			.start_send_unpin(item.to_vec())
 			.map_err(IoError::other)
 	}
 	fn poll_flush(
@@ -570,26 +574,6 @@ impl Sink<Vec<u8>> for UdpPayloadSource {
 			.inner_sink
 			.poll_close_unpin(cx)
 			.map_err(IoError::other)
-	}
-}
-
-impl futures::AsyncWrite for UdpPayloadSource {
-	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<IoResult<usize>> {
-		let mut this = self.get_mut();
-		match Pin::new(&mut this).poll_ready(cx) {
-			Poll::Ready(Ok(())) => match Pin::new(&mut this).start_send(buf.to_vec()) {
-				Ok(()) => Poll::Ready(Ok(buf.len())),
-				Err(e) => Poll::Ready(Err(e)),
-			},
-			Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-			Poll::Pending => Poll::Pending,
-		}
-	}
-	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
-		Sink::poll_flush(self, cx)
-	}
-	fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
-		Sink::poll_close(self, cx)
 	}
 }
 
@@ -692,7 +676,7 @@ mod tests {
 			camera.send_to(&out, client_addr).unwrap();
 		};
 		camera_sends(data_packet(77, 0, vec![0xaa, 0xbb]));
-		psource.send(b"to the camera".to_vec()).await.unwrap();
+		psource.send(b"to the camera").await.unwrap();
 		let sent_data = |packet| match packet {
 			BcUdp::Data(data) => Some((data.connection_id, data.packet_id, data.payload)),
 			_ => None,
@@ -700,7 +684,7 @@ mod tests {
 		let want = (88, 0, b"to the camera".to_vec());
 		// The clock stands still, so this copy cannot come from the resend timer.
 		assert_eq!(camera_gets(&camera, sent_data).await, want);
-		assert_eq!(psource.next().await.unwrap().unwrap(), [0xaa, 0xbb]);
+		assert_eq!(psource.next().await.unwrap().unwrap(), [0xaa, 0xbb][..]);
 
 		// Not at the next event, which is the resend timer.
 		tokio::time::sleep(Duration::from_millis(20)).await;
@@ -724,8 +708,8 @@ mod tests {
 			}));
 			// It comes behind the ack: when it is here, the session has the ack too.
 			camera_sends(data_packet(77, new, vec![0xcc]));
-			assert_eq!(psource.next().await.unwrap().unwrap(), [0xcc]);
-			psource.send(vec![0; 4]).await.unwrap();
+			assert_eq!(psource.next().await.unwrap().unwrap(), [0xcc][..]);
+			psource.send(&[0; 4]).await.unwrap();
 			tokio::time::sleep(2 * T).await;
 			while camera_gets(&camera, sent_data).await.1 != new {}
 			let (_, again, _) = camera_gets(&camera, sent_data).await;
@@ -749,7 +733,7 @@ mod tests {
 		let found = found(client.clone(), camera.local_addr().unwrap(), 1, 2);
 		let mut psource = UdpPayloadSource::new(found, SessionPath::Local);
 
-		psource.send(b"to the camera".to_vec()).await.unwrap();
+		psource.send(b"to the camera").await.unwrap();
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		client.set_broadcast(true).unwrap();
 		tokio::time::sleep(Duration::from_secs(1)).await;
@@ -808,7 +792,7 @@ mod tests {
 					dropped = true;
 					camera_sends_from(id).await;
 				};
-				assert_eq!(got.unwrap().unwrap(), [id as u8], "{path:?}");
+				assert_eq!(got.unwrap().unwrap(), [id as u8][..], "{path:?}");
 			}
 			assert!(dropped, "the queue was never full");
 
