@@ -30,6 +30,10 @@ pub enum MaxEncryption {
 impl BcCamera {
 	/// Log in with `max_encryption` as the highest encryption. Most other commands need a login
 	/// first.
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "the callers limit the whole login"
+	)]
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
 		// After an lver=3 handshake the camera does not answer a LoginUpgrade: send the sigV3 login
 		// at once, with the nonce of the handshake.
@@ -237,6 +241,10 @@ impl BcCamera {
 		Ok(device_info)
 	}
 
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "the callers limit the whole login"
+	)]
 	async fn run_sigv3_login(
 		&self,
 		nonce: &str,

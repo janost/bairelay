@@ -16,6 +16,10 @@ impl BcCamera {
 		retry_while_waking(|| self.snapshot()).await
 	}
 
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "one reply and many chunks, each with its limit"
+	)]
 	async fn snapshot(&self) -> Result<Vec<u8>> {
 		let _one_at_a_time = self.snapshot_lock.lock().await;
 		let connection = self.get_connection();

@@ -104,6 +104,10 @@ impl VideoStream for StreamData {
 
 impl BcCamera {
 	/// Start a video stream that holds up to `buffer_size` packets (0 means 100).
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "media comes for as long as the stream runs"
+	)]
 	pub async fn start_video(
 		&self,
 		stream: StreamKind,
@@ -283,6 +287,10 @@ impl BcCamera {
 	}
 
 	/// Stop a camera from sending more stream data.
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "its message names the stream; the callers limit it"
+	)]
 	pub async fn stop_video(&self, stream: StreamKind) -> Result<()> {
 		if let Err(e) = self.has_ability_rw("preview").await
 			&& self.has_ability_ro("streamTable").await.is_err()

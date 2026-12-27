@@ -16,6 +16,10 @@ const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
 /// camera lacks the feature.
 pub const NOT_READY_CODE: u16 = 400;
 
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the one place that waits for a reply"
+)]
 impl BcCamera {
 	/// The reply to one request. A code other than 200 is [`Error::CameraServiceUnavailable`], no
 	/// reply within 10 s [`Error::Timeout`].

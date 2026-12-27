@@ -38,6 +38,10 @@ impl MotionData {
 impl BcCamera {
 	/// Subscribes to the camera's alarm pushes. `doorbell_press` stays `false`: the caller derives
 	/// presses from `visitor` with a [`VisitorEdge`](super::VisitorEdge).
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "pushes come for as long as the session lasts"
+	)]
 	pub async fn listen_on_motion(&self) -> Result<MotionData> {
 		self.has_ability_rw("motion").await?;
 		self.request(MSG_ID_MOTION_REQUEST, None, None).await?;
