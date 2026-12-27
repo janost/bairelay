@@ -1,7 +1,7 @@
 //! Home Assistant discovery payloads. With `topic_prefix = "neolink"` the `unique_id`s are the same
 //! as neolink's, so HA keeps its entities. HA puts the device name in front of `name` itself.
-//! Unlike neolink's, no payload holds the UID: every client of the broker can read it, and it
-//! addresses the camera in Reolink's cloud.
+//! Unlike neolink's, no payload holds the UID or the address: with the UID every client of the
+//! broker could find the camera in Reolink's cloud, and HA ties an address to one device for good.
 
 use crate::ai::AiObject;
 use crate::topics;
@@ -122,8 +122,6 @@ struct EntityConfig<'a> {
 #[derive(Serialize)]
 struct Device<'a> {
 	name: String,
-	/// `(type, id)`
-	connections: Vec<(&'static str, &'a str)>,
 	identifiers: [String; 1],
 	manufacturer: &'static str,
 	model: &'static str,
@@ -161,7 +159,6 @@ struct DiscoveryContext<'a> {
 	topic_prefix: &'a str,
 	ha_topic: &'a str,
 	camera_name: &'a str,
-	camera_addr: Option<&'a str>,
 	sw_version: &'a str,
 	capabilities: &'a CameraCapabilitiesView,
 	/// `(id, name)`, `None` until the camera has told them.
@@ -209,14 +206,12 @@ impl DiscoveryContext<'_> {
 	fn entity(&self, component: &str, suffix: &str, name: &str, icon: &str, kind: Value) -> Entity {
 		let identifier = format!("{}_{}", self.topic_prefix, self.camera_name);
 		let unique_id = format!("{identifier}_{suffix}");
-		let addr = self.camera_addr.map(|addr| ("camera_addr", addr));
 		let config = EntityConfig {
 			name,
 			unique_id: &unique_id,
 			icon,
 			device: Device {
 				name: title_case(self.camera_name),
-				connections: addr.into_iter().collect(),
 				identifiers: [identifier],
 				manufacturer: "Reolink",
 				model: "Bairelay",
@@ -431,7 +426,6 @@ mod tests {
 		prefix: String,
 		ha: String,
 		cam: String,
-		addr: String,
 		sw: String,
 	}
 
@@ -441,7 +435,6 @@ mod tests {
 				prefix: prefix.to_string(),
 				ha: "homeassistant".to_string(),
 				cam: "frontdoor".to_string(),
-				addr: "192.168.1.10:9000".to_string(),
 				sw: "1.2.3".to_string(),
 			}
 		}
@@ -451,7 +444,6 @@ mod tests {
 				topic_prefix: &self.prefix,
 				ha_topic: &self.ha,
 				camera_name: &self.cam,
-				camera_addr: Some(&self.addr),
 				sw_version: &self.sw,
 				capabilities: caps,
 				presets: None,
@@ -488,10 +480,16 @@ mod tests {
 		assert_eq!(v["command_topic"], "bairelay/frontdoor/control/floodlight");
 		assert_eq!(v["payload_on"], "on");
 		assert_eq!(v["payload_off"], "off");
-		assert_eq!(v["device"]["manufacturer"], "Reolink");
-		assert_eq!(v["device"]["model"], "Bairelay");
-		assert_eq!(v["device"]["identifiers"][0], "bairelay_frontdoor");
-		assert_eq!(v["device"]["name"], "Frontdoor");
+		assert_eq!(
+			v["device"],
+			serde_json::json!({
+				"name": "Frontdoor",
+				"identifiers": ["bairelay_frontdoor"],
+				"manufacturer": "Reolink",
+				"model": "Bairelay",
+				"sw_version": "1.2.3",
+			})
+		);
 		assert_eq!(
 			v["availability"],
 			serde_json::json!([
