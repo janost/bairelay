@@ -806,20 +806,21 @@ cameras = []
 	fn check_config_runs_neolink_compat_warnings_without_failing() {
 		let f = tempfile::NamedTempFile::new().unwrap();
 		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
 tokio_console = true
+
+[webhook]
+enable = true
+webhook_advertise = "127.0.0.1:8780"
 
 [[cameras]]
 name = "front"
 address = "10.0.0.10:9000"
 username = "admin"
 password = "x"
-idle_disconnect_timeout_secs = 5.0
+debug = true
 
 [cameras.pause]
 timeout = 9.0
-on_motion = true
 "#;
 		std::fs::write(f.path(), toml).unwrap();
 		let cli = cli_from(&[
@@ -828,8 +829,18 @@ on_motion = true
 			"-c",
 			&f.path().display().to_string(),
 		]);
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let (code, _out, _err) = check_config_capture(&cli);
 		assert_eq!(code, classify::EXIT_OK);
+		let logs = logs.text();
+		for says in [
+			"tokio_console",
+			"[cameras.pause] timeout",
+			"[cameras] debug",
+			"webhook_advertise",
+		] {
+			assert!(logs.contains(says), "{says}: {logs}");
+		}
 	}
 
 	#[test]

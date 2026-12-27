@@ -55,7 +55,6 @@ tests/
 ├── fixtures/              # captured BcMedia (gitignored)
 ├── cli_oneshot_test.rs    # CLI subprocess integration tests
 ├── cli_test.rs            # CLI argument parsing
-├── config_test.rs         # config validation
 ├── connection_test.rs     # MQTT connection scenarios
 ├── dispatch_test.rs       # control-command dispatch
 ├── docs_match_the_code.rs # config and command examples of the docs parse

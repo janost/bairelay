@@ -1535,6 +1535,562 @@ mod tests {
 		}
 	}
 
+	const CAM1: &str = "name = 'cam1'\nusername = 'a'\npassword = 'p'\naddress = '192.0.2.10'\n";
+
+	fn parse(root: &str, camera: &str) -> Result<Config, String> {
+		parse_config(&format!("{root}\n[[cameras]]\n{camera}"))
+	}
+
+	fn check(root: &str, camera: &str) -> Result<(), String> {
+		validate_config(&parse(root, camera)?)
+	}
+
+	#[test]
+	fn rejects() {
+		let with_cam1 = [
+			("bind_port = 0", "", "bind_port must"),
+			(
+				"certificate = 'c'\ntls_bind_port = 0",
+				"",
+				"tls_bind_port must",
+			),
+			("certificate = 'c'\nbind_port = 8555", "", "must differ"),
+			(
+				"certificate = 'c'\ntls_client_auth = 'request'",
+				"",
+				"requires tls_client_ca",
+			),
+			(
+				"certificate = 'c'\ntls_client_auth = 'require'",
+				"",
+				"requires tls_client_ca",
+			),
+			(
+				"tls_client_auth = 'require'\ntls_client_ca = 'ca'",
+				"",
+				"requires certificate",
+			),
+			(
+				"[[users]]\nname = 'alice'\npass = ''",
+				"",
+				"User 'alice' has an empty password",
+			),
+			(
+				"[[users]]\nname = 'alice'",
+				"",
+				"User 'alice' has an empty password",
+			),
+			(
+				"[[users]]\nname = '  '\npass = 'p'",
+				"",
+				"User #0: name must not be empty",
+			),
+			(
+				"[[users]]\nname = 'x'\npass = '1'\n[[users]]\nname = 'x'\npass = '2'",
+				"",
+				"Duplicate user name: 'x'",
+			),
+			(
+				"[[users]]\nname = 'alice'\npass = 'p'",
+				"permitted_users = ['alice', 'ghost']",
+				"permitted_users references unknown user 'ghost'",
+			),
+			(
+				"",
+				"[[cameras]]\nname = 'cam1'\nusername = 'a'\npassword = 'p'\nuid = 'U'",
+				"Duplicate camera name: 'cam1'",
+			),
+			(
+				"cloud_account = 'o'\ncloud_password = 's'",
+				"discovery = 'cloud'",
+				"requires a uid",
+			),
+			("", "mqtt.battery_update = 499", "battery_update"),
+			("", "mqtt.preview_update = 499", "preview_update"),
+			("", "mqtt.floodlight_update = 499", "floodlight_update"),
+			// `check_duration_secs` has a table of its own for the other bad values.
+			("", "pause.gap_threshold_secs = 0.0", "gap_threshold_secs"),
+			(
+				"",
+				"pause = { bridge_gaps = true, gap_threshold_secs = 0.0 }",
+				"gap_threshold_secs",
+			),
+			(
+				"",
+				"idle_disconnect_timeout_secs = 0.0",
+				"idle_disconnect_timeout_secs",
+			),
+			("", "pause.timeout = 0.0", "pause.timeout"),
+			(
+				"",
+				"motion_wake_hold_secs = nan",
+				"Camera 'cam1': motion_wake_hold_secs",
+			),
+			(
+				"[push_listener]\nenable = true\nmotion_wake_hold_secs = nan",
+				"",
+				"[push_listener]: motion_wake_hold_secs",
+			),
+			(
+				"[webhook]\nenable = true\nmotion_wake_hold_secs = nan",
+				"",
+				"[webhook]: motion_wake_hold_secs",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ntopic_prefix = ''",
+				"",
+				"topic_prefix",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ntopic_prefix = 'neolink/foo'",
+				"",
+				"topic_prefix 'neolink/foo'",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ntopic_prefix = 'kávé'",
+				"",
+				"topic_prefix 'kávé'",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ndiscovery.topic = ''",
+				"",
+				"discovery.topic",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ndiscovery.topic = 'ha/x'",
+				"",
+				"discovery.topic 'ha/x'",
+			),
+			(
+				"[push_listener]\nenable = true\npush_listener_port = 0",
+				"",
+				"push_listener_port",
+			),
+			(
+				"[webhook]\nenable = true\nwebhook_port = 0",
+				"",
+				"webhook_port",
+			),
+			(
+				"[webhook]\nenable = true\nwebhook_addr = 'not-an-ip'",
+				"",
+				"webhook_addr 'not-an-ip'",
+			),
+			(
+				"",
+				"webhook = true",
+				"Camera 'cam1': webhook = true requires",
+			),
+			(
+				"[webhook]",
+				"webhook = true",
+				"Camera 'cam1': webhook = true requires",
+			),
+			(
+				"bind_port = 8780\n[webhook]\nenable = true",
+				"",
+				"webhook_port (8780) and bind_port must differ",
+			),
+			(
+				"certificate = 'c'\n[webhook]\nenable = true\nwebhook_port = 8555",
+				"",
+				"webhook_port (8555) and tls_bind_port must differ",
+			),
+			(
+				"certificate = 'c'\ntls_bind_port = 9443\n[webhook]\nenable = true\nwebhook_port = 9443",
+				"",
+				"webhook_port (9443) and tls_bind_port must differ",
+			),
+			(
+				"[push_listener]\nenable = true\npush_listener_port = 8780\n[webhook]\nenable = true",
+				"",
+				"webhook_port (8780) and [push_listener] push_listener_port must differ",
+			),
+			("typo = 1", "", "unknown field `typo`"),
+			(
+				"[[users]]\nname = 'x'\npass = 'p'\ntypo = 1",
+				"",
+				"unknown field `typo`",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ntypo = 1",
+				"",
+				"unknown field `typo`",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'b'\ndiscovery = { topic = 'ha', typo = 1 }",
+				"",
+				"unknown field `typo`",
+			),
+			("[wake_server]\ntypo = 1", "", "unknown field `typo`"),
+			("[push_listener]\ntypo = 1", "", "unknown field `typo`"),
+			("[webhook]\ntypo = 1", "", "unknown field `typo`"),
+			("", "typo = 1", "unknown field `typo`"),
+			("", "mqtt.typo = 1", "unknown field `typo`"),
+			("", "pause.typo = 1", "unknown field `typo`"),
+		]
+		.map(|(root, camera, says)| (root, format!("{CAM1}{camera}"), says));
+		let whole_camera = [
+			(
+				"",
+				"name = ''\npassword = 'p'\nuid = 'U'",
+				"Camera #0: name must not be empty",
+			),
+			(
+				"",
+				"name = 'front door'\npassword = 'p'\nuid = 'U'",
+				"Camera 'front door': name must contain only",
+			),
+			(
+				"",
+				"name = 'kávé'\npassword = 'p'\nuid = 'U'",
+				"Camera 'kávé': name must contain only",
+			),
+			(
+				"",
+				"name = 'cam1'\nuid = 'U'\ndiscovery = 'relay'",
+				"Camera 'cam1': password is required",
+			),
+			(
+				"",
+				"name = 'cam1'\npassword = 'p'",
+				"Camera 'cam1': either address or uid",
+			),
+			(
+				"",
+				"name = 'cam1'\npassword = 'p'\naddress = 'cam1:abc'",
+				"Camera 'cam1': invalid address",
+			),
+			(
+				"",
+				"name = 'cam1'\npassword = 'p'\naddress = ':9000'",
+				"Camera 'cam1': invalid address",
+			),
+			(
+				"",
+				"name = 'cam1'\npassword = 'p'\naddress = '[::1'",
+				"Camera 'cam1': invalid address",
+			),
+			(
+				"",
+				"name = 'cam1'\nuid = 'U'\ndiscovery = 'cloud'",
+				"cloud_account and cloud_password",
+			),
+			(
+				"[push_listener]\nenable = true",
+				"name = 'cam1'\npassword = 'p'\nuid = 'U'",
+				"enable [wake_server]",
+			),
+			(
+				"[push_listener]\nenable = true\n[wake_server]\nenable = false",
+				"name = 'cam1'\npassword = 'p'\nuid = 'U'",
+				"enable [wake_server]",
+			),
+		]
+		.map(|(root, camera, says)| (root, format!("username = 'a'\n{camera}"), says));
+		for (root, camera, says) in with_cam1.into_iter().chain(whole_camera) {
+			let err = check(root, &camera).expect_err(&format!("{root}\n{camera}"));
+			assert!(err.contains(says), "{root}\n{camera}\n-> {err}");
+		}
+	}
+
+	#[test]
+	fn accepts() {
+		let with_cam1 = [
+			("", ""),
+			("bind_port = 0\ncertificate = 'c'", ""),
+			("certificate = 'c'\ntls_bind_port = 8556", ""),
+			("stream_prune_grace_secs = 0", "motion_wake_hold_secs = 0"),
+			(
+				"",
+				"mqtt = { battery_update = 500, preview_update = 500, floodlight_update = 500 }",
+			),
+			(
+				"[[users]]\nname = 'alice'\npass = 'p'\n[[users]]\nname = 'bob'\npass = 'p'",
+				"permitted_users = ['alice', 'bob']",
+			),
+			(
+				"[push_listener]\nenable = true\npush_listener_addr = '192.0.2.1'\npush_listener_port = 8443\nmotion_wake_hold_secs = 0",
+				"",
+			),
+			(
+				"[webhook]\nenable = true\nwebhook_addr = '192.0.2.1'\nmotion_wake_hold_secs = 0",
+				"webhook = true",
+			),
+			// The webhook port may equal the port of a listener that is off.
+			("tls_bind_port = 8780\n[webhook]\nenable = true", ""),
+			(
+				"[push_listener]\npush_listener_port = 8780\n[webhook]\nenable = true",
+				"",
+			),
+			(
+				"bind_port = 0\ncertificate = 'c'\n[webhook]\nenable = true\nwebhook_port = 8554",
+				"",
+			),
+			("bind_port = 8780\n[webhook]\nenable = false", ""),
+		]
+		.map(|(root, camera)| (root, format!("{CAM1}{camera}")));
+		let whole_camera = [
+			("", "name = 'front-door_2'\nuid = 'U'"),
+			("", "name = 'cam1'\naddress = 'cam1.example.com'"),
+			("", "name = 'cam1'\naddress = 'cam1.example.com:9000'"),
+			("", "name = 'cam1'\naddress = '127.0.0.1:9000'"),
+			(
+				"[push_listener]\nenable = false",
+				"name = 'cam1'\nuid = 'U'",
+			),
+			(
+				"[push_listener]\nenable = true\n[wake_server]\nenable = true",
+				"name = 'cam1'\nuid = 'U'",
+			),
+		]
+		.map(|(root, camera)| (root, format!("username = 'a'\npassword = 'p'\n{camera}")));
+		for (root, camera) in with_cam1.into_iter().chain(whole_camera) {
+			check(root, &camera).unwrap_or_else(|e| panic!("{root}\n{camera}\n-> {e}"));
+		}
+	}
+
+	/// The add-on leaves out what equals `Default`, and the daemon fills it in with the serde defaults.
+	#[test]
+	fn an_omitted_key_equals_the_default() {
+		let cfg = parse(
+			"[push_listener]\n[webhook]\n[wake_server]\n[mqtt]\nbroker_addr = ''",
+			"name = ''\nusername = ''\nmqtt = {}\npause = {}\ntalk_config = {}",
+		)
+		.unwrap();
+		let want = Config {
+			push_listener: Some(Default::default()),
+			webhook: Some(Default::default()),
+			wake_server: Some(Default::default()),
+			mqtt: Some(Default::default()),
+			cameras: vec![CameraConfig {
+				talk_config: Some(Default::default()),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		assert_eq!(cfg, want);
+	}
+
+	#[test]
+	fn parse_full_config_with_mqtt() {
+		let toml_str = r#"
+bind = "192.168.1.10"
+bind_port = 9000
+
+[mqtt]
+broker_addr = "192.168.1.50"
+port = 1884
+
+[[cameras]]
+name = "backyard"
+uid = "ABCDEF1234567890"
+username = "admin"
+password = "password123"
+channel_id = 2
+stream = "main"
+idle_disconnect = true
+max_encryption = "none"
+discovery = "local"
+
+[cameras.mqtt]
+enable_motion = true
+enable_light = false
+battery_update = 3000
+
+[cameras.pause]
+bridge_gaps = false
+gap_threshold_secs = 2.0
+preview_overlay = false
+"#;
+		let config = parse_config(toml_str).expect("should parse full config");
+		assert_eq!(config.bind_addr, "192.168.1.10");
+		assert_eq!(config.bind_port, 9000);
+
+		let mqtt_server = config.mqtt.as_ref().expect("mqtt should be present");
+		assert_eq!(mqtt_server.broker_addr, "192.168.1.50");
+		assert_eq!(mqtt_server.port, 1884);
+
+		let cam = &config.cameras[0];
+		assert_eq!(cam.name, "backyard");
+		assert_eq!(cam.uid, Some("ABCDEF1234567890".to_string()));
+		assert!(cam.address.is_none());
+		assert_eq!(cam.channel_id, 2);
+		assert_eq!(cam.stream, StreamConfig::Main);
+		assert_eq!(cam.idle_disconnect, Some(true));
+		assert_eq!(cam.max_encryption, MaxEncryption::None);
+		assert_eq!(cam.discovery, DiscoveryMethod::Local);
+		assert!(!cam.mqtt.enable_light);
+		assert_eq!(cam.mqtt.battery_update, 3000);
+		assert_eq!(cam.pause.bridge_gaps, Some(false));
+		assert!((cam.pause.gap_threshold_secs - 2.0).abs() < f64::EPSILON);
+		assert!(!cam.pause.preview_overlay);
+
+		validate_config(&config).expect("full config should be valid");
+	}
+
+	#[test]
+	fn discovery_features_can_be_narrowed() {
+		for (features, want) in [
+			("", Feature::ALL.to_vec()),
+			(
+				"features = ['camera', 'battery']",
+				vec![Feature::Camera, Feature::Battery],
+			),
+		] {
+			let root =
+				format!("[mqtt]\nbroker_addr = 'b'\n[mqtt.discovery]\ntopic = 'ha'\n{features}");
+			let discovery = parse(&root, CAM1).unwrap().mqtt.unwrap().discovery.unwrap();
+			assert_eq!(discovery.features, want.into_iter().collect(), "{features}");
+		}
+	}
+
+	#[test]
+	fn resolve_idle_disconnect_timeout_table() {
+		for (idle, alias, want) in [
+			(None, None, 45),
+			(Some(10.0), None, 10),
+			(None, Some(20.0), 20),
+			(Some(60.0), Some(10.0), 60),
+		] {
+			let mut cam = test_helpers::minimal_camera_config("c");
+			cam.idle_disconnect_timeout_secs = idle;
+			cam.pause.timeout = alias;
+			let got = resolve_idle_disconnect_timeout(&cam);
+			assert_eq!(got.as_secs(), want, "{idle:?} {alias:?}");
+		}
+	}
+
+	#[test]
+	fn neolink_spelling_sets_the_same_field() {
+		for (neolink, ours) in [
+			(
+				"tls_client_auth = 'required'",
+				"tls_client_auth = 'require'",
+			),
+			("[mqtt]\nserver = 'b'", "[mqtt]\nbroker_addr = 'b'"),
+			(
+				"[[users]]\nusername = 'u'\npassword = 'p'",
+				"[[users]]\nname = 'u'\npass = 'p'",
+			),
+		] {
+			let config = |root| parse(root, CAM1).unwrap();
+			assert_eq!(config(neolink), config(ours), "{neolink}");
+		}
+		for (neolink, ours) in [
+			("pass = 'p'", "password = 'p'"),
+			("stream = 'both'", "stream = 'all'"),
+			("idle = true", "idle_disconnect = true"),
+			("idle_disc = true", "idle_disconnect = true"),
+			("channel = 1", "channel_id = 1"),
+			("enable = false", "enabled = false"),
+			("verbose = true", "debug = true"),
+		] {
+			let config = |line| parse("", &format!("name = 'c'\nusername = 'a'\n{line}")).unwrap();
+			assert_eq!(config(neolink), config(ours), "{neolink}");
+		}
+	}
+
+	#[test]
+	fn a_root_key_inside_a_section_is_named_with_its_section() {
+		for (toml, says) in [
+			(
+				"[mqtt]\nbroker_addr = 'b'\ncertificate = 'c'",
+				"`certificate` is inside `[mqtt]`",
+			),
+			(
+				"[mqtt]\ncertificate = 'c'\ncloud_password = 's'",
+				"`cloud_password` is inside `[mqtt]`",
+			),
+			(
+				"[mqtt.discovery]\ntopic = 't'\nbind_port = 1",
+				"`bind_port` is inside `[mqtt.discovery]`",
+			),
+			(
+				"[push_listener]\nbind_addr = 'x'",
+				"`bind_addr` is inside `[push_listener]`. Move it to the document root as `bind`",
+			),
+			(
+				"[[cameras]]\nname = 'c'\nstream_prune_grace_secs = 3",
+				"`stream_prune_grace_secs` is inside `[cameras[0]]`",
+			),
+		] {
+			let err = parse_config(toml).unwrap_err();
+			assert!(err.contains(says), "{toml}\n-> {err}");
+		}
+	}
+
+	#[test]
+	fn validate_rejects_unparseable_webhook_advertise() {
+		for bad in [
+			"",
+			"bairelay.example.com",
+			"192.0.2.1",
+			"192.0.2.1:0",
+			"192.0.2.1:http",
+			":8780",
+			"[2001:db8::1]",
+			"2001:db8::1",
+			"bad host:8780",
+			"host/path:8780",
+			"192.0.2.1:8780/hook",
+			"192.0.2.1:65536",
+			"0.0.0.0:8780",
+			"[::]:8780",
+			"224.0.0.1:8780",
+			"[ff02::1]:8780",
+		] {
+			let root = format!("[webhook]\nenable = true\nwebhook_advertise = '{bad}'");
+			let err = check(&root, CAM1).expect_err(bad);
+			assert!(err.contains("webhook_advertise"), "{bad:?}: {err}");
+		}
+	}
+
+	#[test]
+	fn webhook_advertise_parses_host_and_port() {
+		for (raw, host, port, shown) in [
+			("192.0.2.1:8780", "192.0.2.1", 8780, "192.0.2.1:8780"),
+			(
+				"bairelay.example.com:80",
+				"bairelay.example.com",
+				80,
+				"bairelay.example.com:80",
+			),
+			(
+				"[2001:db8::1]:8780",
+				"2001:db8::1",
+				8780,
+				"[2001:db8::1]:8780",
+			),
+			(" 192.0.2.1:8780 ", "192.0.2.1", 8780, "192.0.2.1:8780"),
+		] {
+			let adv = parse_webhook_advertise(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+			assert_eq!(adv.host, host, "{raw:?}");
+			assert_eq!(adv.port, port, "{raw:?}");
+			assert_eq!(adv.to_string(), shown, "{raw:?}");
+		}
+	}
+
+	#[test]
+	fn webhook_advertise_loopback_hosts() {
+		for (raw, loopback) in [
+			("127.0.0.1:8780", true),
+			("127.1.2.3:8780", true),
+			("[::1]:8780", true),
+			("[::ffff:127.0.0.1]:8780", true),
+			("localhost:8780", true),
+			("LocalHost:8780", true),
+			("localhost.:8780", true),
+			("192.0.2.1:8780", false),
+			("[2001:db8::1]:8780", false),
+			("example.com:8780", false),
+			("localhost.example.com:8780", false),
+		] {
+			let adv = parse_webhook_advertise(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+			assert_eq!(adv.is_loopback(), loopback, "{raw:?}");
+		}
+	}
+
 	fn advertising(enable: bool, advertise: &str) -> Config {
 		Config {
 			webhook: Some(WebhookConfig {
@@ -1863,80 +2419,6 @@ mod tests {
 	}
 
 	#[test]
-	fn cloud_camera_without_uid_is_rejected() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			cloud_account = "owner@example.com"
-			cloud_password = "secret"
-
-			[[cameras]]
-			name = "hallway"
-			address = "192.168.1.50:9000"
-			username = "admin"
-			discovery = "cloud"
-		"#;
-		let cfg = parse_config(toml).expect("parse");
-		let err = validate_config(&cfg).expect_err("cloud needs a uid");
-		assert!(err.contains("requires a uid"), "got: {err}");
-	}
-
-	#[test]
-	fn malformed_address_is_rejected_and_hostname_accepted() {
-		let mk = |addr: &str| {
-			format!(
-				"[[cameras]]\nname = \"cam1\"\naddress = \"{addr}\"\nusername = \"admin\"\npassword = \"pw\"\n"
-			)
-		};
-		for bad in ["cam1:abc", ":9000", "[::1"] {
-			let cfg = parse_config(&mk(bad)).expect("parse");
-			let err = validate_config(&cfg).expect_err(bad);
-			assert!(
-				err.contains("cam1") && err.contains("invalid address"),
-				"got: {err}"
-			);
-		}
-		for good in [
-			"cam1.example.com",
-			"cam1.example.com:9000",
-			"127.0.0.1:9000",
-		] {
-			validate_config(&parse_config(&mk(good)).expect("parse")).expect(good);
-		}
-	}
-
-	#[test]
-	fn cloud_camera_without_account_is_rejected() {
-		let toml = r#"
-			bind = "0.0.0.0"
-
-			[[cameras]]
-			name = "hallway"
-			uid = "9527000TESTCAM00"
-			username = "admin"
-			discovery = "cloud"
-		"#;
-		let cfg = parse_config(toml).expect("parse");
-		let err = validate_config(&cfg).expect_err("cloud needs an account");
-		assert!(err.contains("cloud_account"), "got: {err}");
-	}
-
-	#[test]
-	fn non_cloud_camera_still_requires_password() {
-		let toml = r#"
-			bind = "0.0.0.0"
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			discovery = "relay"
-		"#;
-		let cfg = parse_config(toml).expect("parse");
-		let err = validate_config(&cfg).expect_err("relay camera needs a password");
-		assert!(err.contains("password is required"), "got: {err}");
-	}
-
-	#[test]
 	fn wake_server_block_absent_yields_none() {
 		let toml = r#"
 			bind = "0.0.0.0"
@@ -2014,25 +2496,6 @@ mod tests {
 		assert_eq!(pl.push_listener_addr.as_deref(), Some("10.0.0.5"));
 		assert_eq!(pl.push_listener_port, 8443);
 		assert!((pl.motion_wake_hold_secs - 12.5).abs() < f64::EPSILON);
-	}
-
-	#[test]
-	fn push_listener_rejects_unknown_field() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[push_listener]
-			enable = true
-			totally_made_up = "x"
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		assert!(toml::from_str::<Config>(toml).is_err());
 	}
 
 	#[test]
@@ -2122,7 +2585,7 @@ mod tests {
 		};
 		assert!(validate_config(&with(dir.path())).is_ok());
 		for bad in [
-			std::path::Path::new("relative/dir"),
+			std::path::Path::new("src"),
 			&dir.path().join("missing"),
 			&file,
 		] {
