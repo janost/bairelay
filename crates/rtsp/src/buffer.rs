@@ -35,10 +35,6 @@ impl LastFrameBuffer {
 	pub fn video_snapshot(&self) -> Option<VideoBurst> {
 		self.video.read().expect("video lock poisoned").clone()
 	}
-
-	pub fn has_video(&self) -> bool {
-		self.video.read().expect("video lock poisoned").is_some()
-	}
 }
 
 impl Default for LastFrameBuffer {

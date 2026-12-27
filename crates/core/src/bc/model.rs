@@ -35,10 +35,6 @@ pub const MSG_ID_MOTION: u32 = 33;
 pub const MSG_ID_SET_SERVICE_PORTS: u32 = 36;
 /// Get service ports
 pub const MSG_ID_GET_SERVICE_PORTS: u32 = 37;
-/// Get Email setting
-pub const MSG_ID_GET_EMAIL: u32 = 42;
-/// Set email settings
-pub const MSG_ID_SET_EMAIL: u32 = 43;
 /// Get users and general system info
 pub const MSG_ID_GET_ABILITY_SUPPORT: u32 = 58;
 /// Update, create and remove users
@@ -53,18 +49,8 @@ pub const MSG_ID_GET_GENERAL: u32 = 104;
 pub const MSG_ID_SET_GENERAL: u32 = 105;
 /// Read the camera's DST configuration
 pub const MSG_ID_GET_DST: u32 = 106;
-/// Write the camera's DST configuration (presumed, never sent)
-pub const MSG_ID_SET_DST: u32 = 107;
 /// Snapshot to get a jpeg image
 pub const MSG_ID_SNAP: u32 = 109;
-/// Used to grab the UID
-pub const MSG_ID_UID: u32 = 114;
-/// Used to pass the token and client ID for push notifications
-pub const MSG_ID_PUSH_INFO: u32 = 124;
-/// Send a test email configuration
-pub const MSG_ID_TEST_EMAIL: u32 = 141;
-/// StreamInfoList messages have this ID
-pub const MSG_ID_STREAM_INFO_LIST: u32 = 146;
 /// Used to get the abilities of a user
 pub const MSG_ID_ABILITY_INFO: u32 = 151;
 /// Get the available PTZ position presets
@@ -83,14 +69,8 @@ pub const MSG_ID_SET_LED_STATUS: u32 = 209;
 pub const MSG_ID_GET_PIR_ALARM: u32 = 212;
 /// Setting PIR status messages have this ID
 pub const MSG_ID_START_PIR_ALARM: u32 = 213;
-/// Set Email Task
-pub const MSG_ID_SET_EMAIL_TASK: u32 = 216;
-/// Get Email Task
-pub const MSG_ID_GET_EMAIL_TASK: u32 = 217;
 /// UDP Keep alive
 pub const MSG_ID_UDP_KEEP_ALIVE: u32 = 234;
-/// Battery message initiaed by the camera
-pub const MSG_ID_BATTERY_INFO_LIST: u32 = 252;
 /// Battery message initiaed by the client
 pub const MSG_ID_BATTERY_INFO: u32 = 253;
 /// Used for to play sounds like the siren

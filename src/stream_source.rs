@@ -2244,7 +2244,7 @@ mod tests {
 			args.translator_state.lock().unwrap().detected_codec = codec;
 			assert_eq!(apply(&args, &packet), None, "{case}");
 			assert!(rx.try_recv().is_err(), "{case}");
-			assert!(!args.last_frame.has_video(), "{case}");
+			assert!(args.last_frame.video_snapshot().is_none(), "{case}");
 		}
 	}
 
@@ -2269,7 +2269,7 @@ mod tests {
 
 		let detected = args.translator_state.lock().unwrap().detected_codec;
 		assert_eq!(detected, Some(VideoCodec::H265));
-		assert!(args.last_frame.has_video());
+		assert!(args.last_frame.video_snapshot().is_some());
 		let sdp = args.sdp_params.read().unwrap().video.clone().unwrap();
 		assert_eq!(sdp.codec, VideoCodec::H265);
 		assert!(sdp.vps.is_some(), "VPS must be captured for H.265");
