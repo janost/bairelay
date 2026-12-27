@@ -33,8 +33,9 @@ pub enum Outcome {
 	Presets {
 		presets: Vec<Preset>,
 	},
+	/// RFC 3339 with the local offset.
 	SetTime {
-		utc: String,
+		time: String,
 	},
 	Version {
 		model: String,
@@ -94,7 +95,7 @@ pub enum Outcome {
 	},
 	UserChanged {
 		name: String,
-		action: String,
+		action: UserChange,
 	},
 	Abilities {
 		username: String,
@@ -103,6 +104,14 @@ pub enum Outcome {
 		/// `kind` is `rw` or `ro`.
 		entries: Vec<AbilityEntry>,
 	},
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum UserChange {
+	Added,
+	PasswordChanged,
+	Deleted,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -170,7 +179,10 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			format!("Floodlight: {}\n", if *state { "on" } else { "off" }),
 			String::new(),
 		),
-		Outcome::SetTime { utc } => (String::new(), format!("ok (set camera clock to {})\n", utc)),
+		Outcome::SetTime { time } => (
+			String::new(),
+			format!("ok (set camera clock to {})\n", time),
+		),
 		Outcome::Battery {
 			percent,
 			voltage_mv,
@@ -328,6 +340,11 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			(out, String::new())
 		}
 		Outcome::UserChanged { name, action } => {
+			let action = match action {
+				UserChange::Added => "added",
+				UserChange::PasswordChanged => "password changed for",
+				UserChange::Deleted => "deleted",
+			};
 			(String::new(), format!("ok ({} user '{}')\n", action, name))
 		}
 		Outcome::Abilities {
@@ -577,6 +594,10 @@ mod tests {
 			path: path.map(Into::into),
 			format: "jpeg".into(),
 		};
+		let user = |action| Outcome::UserChanged {
+			name: "bob".into(),
+			action,
+		};
 		let control = |speed| Outcome::PtzControl {
 			direction: "up".into(),
 			amount: 3,
@@ -605,12 +626,17 @@ mod tests {
 			(control(None), "ok (up by 3)\n"),
 			(Outcome::PtzZoom { amount: 2.5 }, "ok (zoomed to 2.50)\n"),
 			(
-				Outcome::UserChanged {
-					name: "bob".into(),
-					action: "added".into(),
+				Outcome::SetTime {
+					time: "2026-04-24T19:43:17+02:00".into(),
 				},
-				"ok (added user 'bob')\n",
+				"ok (set camera clock to 2026-04-24T19:43:17+02:00)\n",
 			),
+			(user(UserChange::Added), "ok (added user 'bob')\n"),
+			(
+				user(UserChange::PasswordChanged),
+				"ok (password changed for user 'bob')\n",
+			),
+			(user(UserChange::Deleted), "ok (deleted user 'bob')\n"),
 		] {
 			let (stdout, stderr) = format_success(Mode::Human, &outcome);
 			assert_eq!(stderr, text, "{outcome:?}");
@@ -674,6 +700,13 @@ mod tests {
 				}),
 			),
 			(
+				Outcome::UserChanged {
+					name: "bob".into(),
+					action: UserChange::PasswordChanged,
+				},
+				json!({ "ok": true, "name": "bob", "action": "password_changed" }),
+			),
+			(
 				webhook_unsupported(None),
 				json!({
 					"ok": true,
@@ -717,14 +750,5 @@ mod tests {
 	#[test]
 	fn sanitize_display_escapes_controls_only() {
 		assert_eq!(sanitize_display("ok é\n\t\u{7f}"), "ok é\\n\\t\\u{7f}");
-	}
-
-	#[test]
-	fn human_set_time_mentions_utc() {
-		let r = Outcome::SetTime {
-			utc: "2026-04-24T19:43:17Z".into(),
-		};
-		let (_, stderr) = format_success(Mode::Human, &r);
-		assert!(stderr.contains("2026-04-24T19:43:17Z"));
 	}
 }

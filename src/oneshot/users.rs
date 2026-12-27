@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
-use super::output::{Outcome, UserInfo};
+use super::output::{Outcome, UserChange, UserInfo};
 
 #[derive(Debug, Clone, Copy)]
 pub enum UserType {
@@ -74,7 +74,7 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 			);
 			Ok(Outcome::UserChanged {
 				name,
-				action: "added".into(),
+				action: UserChange::Added,
 			})
 		}
 		Action::Password { name, password } => {
@@ -83,7 +83,7 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 				.context("modify_user failed")?;
 			Ok(Outcome::UserChanged {
 				name,
-				action: "password changed for".into(),
+				action: UserChange::PasswordChanged,
 			})
 		}
 		Action::Delete { name } => {
@@ -96,7 +96,7 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 			);
 			Ok(Outcome::UserChanged {
 				name,
-				action: "deleted".into(),
+				action: UserChange::Deleted,
 			})
 		}
 	}
@@ -184,7 +184,7 @@ mod tests {
 				run(&*fake, add).await.unwrap(),
 				Outcome::UserChanged {
 					name: "new".into(),
-					action: "added".into(),
+					action: UserChange::Added,
 				}
 			);
 			assert_eq!(
@@ -210,7 +210,7 @@ mod tests {
 			outcome,
 			Outcome::UserChanged {
 				name: "u".into(),
-				action: "password changed for".into(),
+				action: UserChange::PasswordChanged,
 			}
 		);
 		assert_eq!(
@@ -234,7 +234,7 @@ mod tests {
 			outcome,
 			Outcome::UserChanged {
 				name: "gone".into(),
-				action: "deleted".into(),
+				action: UserChange::Deleted,
 			}
 		);
 		assert_eq!(

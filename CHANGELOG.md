@@ -179,6 +179,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
 - users: `users <camera> add` and `delete` read the list again and fail when the camera did not make the change; a camera that ignored it without an answer was reported as done
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
+- set-time: `--json` returns the clock that was set as RFC 3339 in `time`, for example `2026-12-27T07:15:00+01:00`; the field was called `utc` and held local time in a format of its own. The message without `--json` shows the same text
+- users: `--json` returns `added`, `password_changed` or `deleted` in `action`; a changed password was `password changed for`
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
 - docs: the guide for cloud cameras said that video never takes Reolink's relay, but it can, for them and for every camera with only a `uid`; README.md lists the discovery modes and how to keep bairelay off Reolink's servers
