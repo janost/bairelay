@@ -530,7 +530,7 @@ Two paths produce the same PKI shape:
 
 ### `client_auth = "require"` rejection timing
 
-Under TLS 1.3 with rustls 0.23, the server's "client cert required" alert can arrive either during the handshake or on the first write/read, depending on whether the client refused to send a cert in `CertificateRequest` mid-handshake. Tests accept either failure mode (`tls_handshake::require_mode_rejects_client_without_cert`).
+Under TLS 1.3 with rustls 0.23, the server's "client cert required" alert can arrive either during the handshake or on the first write/read, depending on whether the client refused to send a cert in `CertificateRequest` mid-handshake. The test accepts either failure mode (`tls_handshake::client_auth_modes`).
 
 ### TOML key placement: top-level vs section-scoped
 

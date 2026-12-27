@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -28,58 +29,44 @@ impl StreamProvider for EmptyProvider {
 	}
 }
 
+struct Identity {
+	chain: Vec<CertificateDer<'static>>,
+	key: PrivateKeyDer<'static>,
+}
+
+/// A CA with one server and one client certificate.
 struct Pki {
-	server_chain: Vec<CertificateDer<'static>>,
-	server_key: PrivateKeyDer<'static>,
-	ca_root_store: Arc<RootCertStore>,
-	client_chain: Vec<CertificateDer<'static>>,
-	client_key: PrivateKeyDer<'static>,
+	roots: Arc<RootCertStore>,
+	server: Identity,
+	client: Identity,
 }
 
 fn make_pki() -> Pki {
-	use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
-
-	let ca_kp = KeyPair::generate().unwrap();
 	let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
 	ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
 	ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-	ca_params.distinguished_name = {
-		let mut dn = rcgen::DistinguishedName::new();
-		dn.push(rcgen::DnType::CommonName, "bairelay-test-ca");
-		dn
-	};
-	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_kp).unwrap();
-
-	let server_kp = KeyPair::generate().unwrap();
-	let server_params =
-		CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
-	let server_cert = server_params.signed_by(&server_kp, &ca).unwrap();
-
-	let client_kp = KeyPair::generate().unwrap();
-	let client_params = CertificateParams::new(vec!["test-client".into()]).unwrap();
-	let client_cert = client_params.signed_by(&client_kp, &ca).unwrap();
-
+	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
 	let mut roots = RootCertStore::empty();
 	roots.add(ca.der().clone()).unwrap();
 
+	let identity = |name: &str| {
+		let key = KeyPair::generate().unwrap();
+		let params = CertificateParams::new(vec![name.into()]).unwrap();
+		Identity {
+			chain: vec![params.signed_by(&key, &ca).unwrap().der().clone()],
+			key: PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+		}
+	};
 	Pki {
-		server_chain: vec![server_cert.der().clone()],
-		server_key: PrivateKeyDer::Pkcs8(server_kp.serialize_der().into()),
-		ca_root_store: Arc::new(roots),
-		client_chain: vec![client_cert.der().clone()],
-		client_key: PrivateKeyDer::Pkcs8(client_kp.serialize_der().into()),
+		roots: Arc::new(roots),
+		server: identity("localhost"),
+		client: identity("test-client"),
 	}
 }
 
 async fn spawn_tls_server(tls: TlsConfig) -> (SocketAddr, CancellationToken) {
-	// Another process could take the port before `serve` binds it again.
-	let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let addr = probe.local_addr().unwrap();
-	drop(probe);
-
-	let cancel = CancellationToken::new();
-	let server_cancel = cancel.clone();
-	let provider: Arc<dyn StreamProvider> = Arc::new(EmptyProvider);
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
 	let cfg = ServerConfig {
 		bind: addr,
 		realm: "tls-test".to_string(),
@@ -87,266 +74,91 @@ async fn spawn_tls_server(tls: TlsConfig) -> (SocketAddr, CancellationToken) {
 		tls: Some(tls),
 		max_connections: None,
 	};
-	tokio::spawn(async move {
-		let _ = RtspServer::serve(cfg, provider, server_cancel).await;
-	});
-
-	for _ in 0..20 {
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		if TcpStream::connect(addr).await.is_ok() {
-			break;
-		}
-	}
+	let cancel = CancellationToken::new();
+	tokio::spawn(RtspServer::serve_with_listener(
+		listener,
+		cfg,
+		Arc::new(EmptyProvider),
+		cancel.clone(),
+	));
 	(addr, cancel)
 }
 
-fn client_builder() -> rustls::ConfigBuilder<RustlsClientConfig, rustls::WantsVerifier> {
+/// The status line of the reply to OPTIONS, empty when the server closes the connection. Under
+/// TLS 1.3 the handshake of the client succeeds before the server judges the certificate.
+async fn options(
+	addr: SocketAddr,
+	roots: &Arc<RootCertStore>,
+	client: Option<&Identity>,
+) -> String {
 	let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-	RustlsClientConfig::builder_with_provider(provider)
+	let config = ClientConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
 		.unwrap()
-}
-
-fn make_client_config(roots: &Arc<RootCertStore>) -> Arc<RustlsClientConfig> {
-	let mut store = RootCertStore::empty();
-	for c in roots.roots.iter() {
-		store.roots.push(c.clone());
-	}
-	let cfg = client_builder()
-		.with_root_certificates(store)
-		.with_no_client_auth();
-	Arc::new(cfg)
-}
-
-fn make_client_config_with_cert(
-	roots: &Arc<RootCertStore>,
-	chain: Vec<CertificateDer<'static>>,
-	key: PrivateKeyDer<'static>,
-) -> Arc<RustlsClientConfig> {
-	let mut store = RootCertStore::empty();
-	for c in roots.roots.iter() {
-		store.roots.push(c.clone());
-	}
-	let cfg = client_builder()
-		.with_root_certificates(store)
-		.with_client_auth_cert(chain, key)
-		.expect("with_client_auth_cert");
-	Arc::new(cfg)
-}
-
-#[tokio::test]
-async fn tls_handshake_completes_for_no_client_auth() {
-	let pki = make_pki();
-	let tls = TlsConfig::build(pki.server_chain, pki.server_key, ClientAuthMode::None)
-		.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let connector = TlsConnector::from(make_client_config(&pki.ca_root_store));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	let res = connector.connect(server_name, tcp).await;
-	assert!(res.is_ok(), "handshake must succeed: {res:?}");
-
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn require_mode_rejects_client_without_cert() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let pki = make_pki();
-	let tls = TlsConfig::build(
-		pki.server_chain,
-		pki.server_key,
-		ClientAuthMode::Require {
-			roots: Arc::clone(&pki.ca_root_store),
-		},
-	)
-	.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let connector = TlsConnector::from(make_client_config(&pki.ca_root_store));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	// Under TLS 1.3 the client may learn of the refusal only on its first read or write.
-	match connector.connect(server_name, tcp).await {
-		Err(_) => {} // Handshake-time rejection — expected.
-		Ok(mut tls_stream) => {
-			let _ = tls_stream
-				.write_all(b"OPTIONS rtsp://x/ RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-				.await;
-			let mut buf = [0u8; 1024];
-			let res = tokio::time::timeout(Duration::from_secs(2), tls_stream.read(&mut buf))
-				.await
-				.expect("read deadline");
-			assert!(
-				matches!(res, Ok(0) | Err(_)),
-				"server must drop connection: got {res:?}"
-			);
-		}
-	}
-
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn request_mode_accepts_client_without_cert() {
-	let pki = make_pki();
-	let tls = TlsConfig::build(
-		pki.server_chain,
-		pki.server_key,
-		ClientAuthMode::Request {
-			roots: Arc::clone(&pki.ca_root_store),
-		},
-	)
-	.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let connector = TlsConnector::from(make_client_config(&pki.ca_root_store));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	let res = connector.connect(server_name, tcp).await;
-	assert!(
-		res.is_ok(),
-		"handshake must succeed without client cert in Request mode: {res:?}"
-	);
-
-	cancel.cancel();
-}
-
-fn make_wrong_ca_client_chain() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-	use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
-
-	let ca_kp = KeyPair::generate().unwrap();
-	let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-	ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-	ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-	ca_params.distinguished_name = {
-		let mut dn = rcgen::DistinguishedName::new();
-		dn.push(rcgen::DnType::CommonName, "wrong-ca");
-		dn
+		.with_root_certificates(Arc::clone(roots));
+	let config = match client {
+		None => config.with_no_client_auth(),
+		Some(id) => config
+			.with_client_auth_cert(id.chain.clone(), id.key.clone_key())
+			.unwrap(),
 	};
-	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_kp).unwrap();
 
-	let client_kp = KeyPair::generate().unwrap();
-	let client_params = CertificateParams::new(vec!["wrong-client".into()]).unwrap();
-	let client_cert = client_params.signed_by(&client_kp, &ca).unwrap();
-
-	(
-		vec![client_cert.der().clone()],
-		PrivateKeyDer::Pkcs8(client_kp.serialize_der().into()),
-	)
+	let tcp = TcpStream::connect(addr).await.unwrap();
+	let name = ServerName::try_from("localhost").unwrap();
+	let Ok(mut stream) = TlsConnector::from(Arc::new(config))
+		.connect(name, tcp)
+		.await
+	else {
+		return String::new();
+	};
+	let _ = stream
+		.write_all(b"OPTIONS rtsps://localhost/ RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+		.await;
+	let mut buf = [0u8; 1024];
+	let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+		.await
+		.expect("neither a reply nor a closed connection")
+		.unwrap_or(0);
+	let reply = String::from_utf8_lossy(&buf[..n]);
+	reply.lines().next().unwrap_or_default().to_string()
 }
 
 #[tokio::test]
-async fn require_mode_rejects_client_cert_signed_by_wrong_ca() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn client_auth_modes() {
 	let pki = make_pki();
-	let tls = TlsConfig::build(
-		pki.server_chain,
-		pki.server_key,
-		ClientAuthMode::Require {
-			roots: Arc::clone(&pki.ca_root_store),
-		},
-	)
-	.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let (wrong_chain, wrong_key) = make_wrong_ca_client_chain();
-	let connector = TlsConnector::from(make_client_config_with_cert(
-		&pki.ca_root_store,
-		wrong_chain,
-		wrong_key,
-	));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	// Under TLS 1.3 the client may learn of the refusal only on its first read or write.
-	match connector.connect(server_name, tcp).await {
-		Err(_) => {} // Handshake-time rejection.
-		Ok(mut tls_stream) => {
-			let _ = tls_stream
-				.write_all(b"OPTIONS rtsp://x/ RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-				.await;
-			let mut buf = [0u8; 1024];
-			let res = tokio::time::timeout(Duration::from_secs(2), tls_stream.read(&mut buf))
-				.await
-				.expect("read deadline");
-			assert!(
-				matches!(res, Ok(0) | Err(_)),
-				"server must drop wrong-CA client: got {res:?}"
-			);
-		}
+	let other_ca = make_pki();
+	let request = || ClientAuthMode::Request {
+		roots: Arc::clone(&pki.roots),
+	};
+	let require = || ClientAuthMode::Require {
+		roots: Arc::clone(&pki.roots),
+	};
+	for (case, client_auth, client, served) in [
+		("none, no certificate", ClientAuthMode::None, None, true),
+		("request, no certificate", request(), None, true),
+		("request, our CA", request(), Some(&pki.client), true),
+		(
+			"request, other CA",
+			request(),
+			Some(&other_ca.client),
+			false,
+		),
+		("require, no certificate", require(), None, false),
+		("require, our CA", require(), Some(&pki.client), true),
+		(
+			"require, other CA",
+			require(),
+			Some(&other_ca.client),
+			false,
+		),
+	] {
+		let server = &pki.server;
+		let tls =
+			TlsConfig::build(server.chain.clone(), server.key.clone_key(), client_auth).unwrap();
+		let (addr, cancel) = spawn_tls_server(tls).await;
+		let status = options(addr, &pki.roots, client).await;
+		let expected = if served { "RTSP/1.0 200 OK" } else { "" };
+		assert_eq!(status, expected, "{case}");
+		cancel.cancel();
 	}
-
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn request_mode_rejects_client_cert_signed_by_wrong_ca() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let pki = make_pki();
-	let tls = TlsConfig::build(
-		pki.server_chain,
-		pki.server_key,
-		ClientAuthMode::Request {
-			roots: Arc::clone(&pki.ca_root_store),
-		},
-	)
-	.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let (wrong_chain, wrong_key) = make_wrong_ca_client_chain();
-	let connector = TlsConnector::from(make_client_config_with_cert(
-		&pki.ca_root_store,
-		wrong_chain,
-		wrong_key,
-	));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	match connector.connect(server_name, tcp).await {
-		Err(_) => {} // Handshake-time rejection.
-		Ok(mut tls_stream) => {
-			let _ = tls_stream
-				.write_all(b"OPTIONS rtsp://x/ RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-				.await;
-			let mut buf = [0u8; 1024];
-			let res = tokio::time::timeout(Duration::from_secs(2), tls_stream.read(&mut buf))
-				.await
-				.expect("read deadline");
-			assert!(
-				matches!(res, Ok(0) | Err(_)),
-				"server must drop wrong-CA client even in Request mode: got {res:?}"
-			);
-		}
-	}
-
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn require_mode_accepts_valid_client_cert() {
-	let pki = make_pki();
-	let tls = TlsConfig::build(
-		pki.server_chain,
-		pki.server_key,
-		ClientAuthMode::Require {
-			roots: Arc::clone(&pki.ca_root_store),
-		},
-	)
-	.expect("build TlsConfig");
-	let (addr, cancel) = spawn_tls_server(tls).await;
-
-	let connector = TlsConnector::from(make_client_config_with_cert(
-		&pki.ca_root_store,
-		pki.client_chain,
-		pki.client_key,
-	));
-	let tcp = TcpStream::connect(addr).await.unwrap();
-	let server_name = ServerName::try_from("localhost").unwrap();
-	let res = connector.connect(server_name, tcp).await;
-	assert!(
-		res.is_ok(),
-		"handshake with valid client cert must succeed: {res:?}"
-	);
-
-	cancel.cancel();
 }

@@ -92,115 +92,48 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn fu_indicator_preserves_forbidden_and_nri_bits() {
-		// F=1 (a NAL a middlebox flagged as damaged), NRI=3, type 5.
-		let mut nal = vec![0xE5u8];
-		nal.extend(vec![0xCC; 100]);
-		let mut c = RtpCounters { ssrc: 1, seq: 0 };
-		let pkts = packetize_fu_a(&nal, &mut c, 0, true, 64);
-		for p in &pkts {
-			assert_eq!(p[12], 0xE0 | 28, "FU indicator");
-			assert_eq!(p[13] & 0x1F, 5, "FU header type");
+	fn fu_a_fragments_join_to_the_nal() {
+		const MTU: usize = 64;
+		const FRAGMENT: usize = MTU - 14;
+		for (body_len, count) in [(FRAGMENT + 1, 2), (2 * FRAGMENT, 2), (2 * FRAGMENT + 1, 3)] {
+			// F=1 (a NAL a middlebox flagged as damaged), NRI=3, type 5.
+			let nal: Vec<u8> = std::iter::once(0xE5)
+				.chain((0..=255).cycle().take(body_len))
+				.collect();
+			let mut c = RtpCounters {
+				ssrc: 1,
+				seq: 65_535,
+			};
+			let pkts = packetize_fu_a(&nal, &mut c, 9000, true, MTU);
+			assert_eq!(pkts.len(), count, "{body_len}");
+			let mut joined = vec![(pkts[0][12] & 0xE0) | (pkts[0][13] & 0x1F)];
+			for (i, p) in pkts.iter().enumerate() {
+				let (first, last) = (i == 0, i + 1 == count);
+				assert!(p.len() <= MTU, "{body_len}, {i}");
+				assert_eq!(p[1] & 0x80 != 0, last, "marker: {body_len}, {i}");
+				let seq = 65_535u16.wrapping_add(i as u16);
+				assert_eq!(p[2..4], seq.to_be_bytes(), "{body_len}, {i}");
+				assert_eq!(p[12], 0xE0 | FU_A_TYPE, "{body_len}, {i}");
+				let start_end = u8::from(first) << 7 | u8::from(last) << 6;
+				assert_eq!(p[13], start_end | 5, "{body_len}, {i}");
+				joined.extend_from_slice(&p[14..]);
+			}
+			assert_eq!(joined, nal, "{body_len}");
 		}
 	}
 
 	#[test]
-	fn packetize_fu_a_emits_exact_count_at_mtu_boundary() {
-		// 12 bytes of RTP header and 2 of FU header.
-		let mtu = 64usize;
-		let max_payload = mtu - 14;
-		let mut c = RtpCounters {
-			ssrc: 0xAAAA,
-			seq: 0,
-		};
-		let mut nal = vec![0x65u8]; // header
-		nal.extend(vec![0xCC; max_payload * 2]);
-		let pkts = packetize_fu_a(&nal, &mut c, 100, true, mtu);
-		assert_eq!(pkts.len(), 2, "exactly two fragments at the boundary");
-	}
-
-	#[test]
-	fn packetize_fu_a_sequence_numbers_are_monotonic() {
-		let mut c = RtpCounters { ssrc: 1, seq: 1000 };
-		let mut nal = vec![0x65u8];
-		nal.extend(vec![0xDD; 5000]);
-		let pkts = packetize_fu_a(&nal, &mut c, 0, true, 1400);
-		assert!(pkts.len() >= 4);
-		let seqs: Vec<u16> = pkts
-			.iter()
-			.map(|p| u16::from_be_bytes([p[2], p[3]]))
-			.collect();
-		for window in seqs.windows(2) {
-			assert_eq!(
-				window[1].wrapping_sub(window[0]),
-				1,
-				"seq jumped: {} -> {}",
-				window[0],
-				window[1]
-			);
-		}
-	}
-
-	#[test]
-	fn single_nal_produces_one_packet_with_marker() {
-		let mut c = RtpCounters {
-			ssrc: 0x1234,
-			seq: 100,
-		};
+	fn single_nal_produces_one_packet() {
 		let nal = &[0x41, 0xaa, 0xbb];
-		let pkt = packetize_single(nal, &mut c, 9000, true);
-		assert_eq!(pkt.len(), 12 + 3);
-		assert_eq!(pkt[1], 0x80 | H264_PAYLOAD_TYPE);
-		assert_eq!(&pkt[12..], nal);
-		assert_eq!(c.seq, 101);
-	}
-
-	#[test]
-	fn single_nal_without_marker() {
-		let mut c = RtpCounters {
-			ssrc: 0x1234,
-			seq: 100,
-		};
-		let pkt = packetize_single(&[0x41, 0xaa], &mut c, 9000, false);
-		assert_eq!(pkt[1], H264_PAYLOAD_TYPE); // no marker bit
-	}
-}
-
-#[cfg(test)]
-mod fu_a_tests {
-	use super::*;
-
-	#[test]
-	fn fu_a_two_fragments() {
-		let mut c = RtpCounters {
-			ssrc: 0x4242,
-			seq: 0,
-		};
-		let mut nal = vec![0x65]; // NRI=3, type=5
-		nal.extend(vec![0xaa; 2760]);
-		let pkts = packetize_fu_a(&nal, &mut c, 9000, true, 1400);
-		assert_eq!(pkts.len(), 2);
-
-		assert_eq!(pkts[0][12] & 0xE0, 0x60, "NRI preserved");
-		assert_eq!(pkts[0][12] & 0x1F, FU_A_TYPE);
-		assert_eq!(pkts[0][13] & 0x80, 0x80, "Start bit");
-		assert_eq!(pkts[0][13] & 0x40, 0, "End clear");
-		assert_eq!(pkts[0][13] & 0x1F, 5, "NAL type preserved");
-		assert_eq!(pkts[0][1] & 0x80, 0, "no marker on first");
-
-		assert_eq!(pkts[1][13] & 0x80, 0, "Start clear on last");
-		assert_eq!(pkts[1][13] & 0x40, 0x40, "End bit");
-		assert_eq!(pkts[1][1] & 0x80, 0x80, "marker on last");
-	}
-
-	#[test]
-	fn fu_a_three_fragments_middle_has_neither_bit() {
-		let mut c = RtpCounters { ssrc: 1, seq: 0 };
-		let mut nal = vec![0x65];
-		nal.extend(vec![0xcc; 5000]);
-		let pkts = packetize_fu_a(&nal, &mut c, 9000, false, 1400);
-		assert_eq!(pkts.len(), 4);
-		assert_eq!(pkts[1][13] & 0xC0, 0);
-		assert_eq!(pkts[2][13] & 0xC0, 0);
+		for (marker, byte1) in [(true, 0x80 | H264_PAYLOAD_TYPE), (false, H264_PAYLOAD_TYPE)] {
+			let mut c = RtpCounters {
+				ssrc: 0x1234,
+				seq: 100,
+			};
+			let pkt = packetize_single(nal, &mut c, 9000, marker);
+			assert_eq!(pkt[1], byte1, "marker: {marker}");
+			assert_eq!(&pkt[12..], nal, "marker: {marker}");
+			assert_eq!(c.seq, 101, "marker: {marker}");
+		}
 	}
 }

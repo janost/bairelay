@@ -163,6 +163,7 @@ mod tests {
 		};
 		let packets = dispatch(&frame, &mut counters);
 		assert_eq!(packets.len(), 1);
+		assert_eq!(packets[0][1], 0x80 | 97, "marker and payload type");
 		// AU-headers-length: 16 bits.
 		assert_eq!(packets[0][12..14], [0x00, 0x10]);
 	}

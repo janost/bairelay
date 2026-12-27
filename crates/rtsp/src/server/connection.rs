@@ -1041,81 +1041,24 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn handle_connection_closes_on_initial_request_timeout() {
-		use std::net::Ipv4Addr;
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (client, server) = tokio::io::duplex(64 * 1024);
-		let cancel = CancellationToken::new();
-		let task = tokio::spawn(async move {
-			handle_connection(
-				server,
-				provider,
-				vec![],
-				"test".into(),
-				Arc::new(crate::server::udp_pool::UdpPortPool::new()),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				false,
-				cancel.clone(),
-			)
-			.await;
-		});
-
-		tokio::task::yield_now().await;
-		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
-
-		let res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
-		assert!(
-			res.is_ok(),
-			"handle_connection must close on initial-request timeout"
-		);
-		drop(client);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn handle_connection_reaps_post_request_idleness_when_no_session() {
-		use std::net::Ipv4Addr;
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (mut client, server) = tokio::io::duplex(64 * 1024);
-		let cancel = CancellationToken::new();
-		let cancel_for_task = cancel.clone();
-		let task = tokio::spawn(async move {
-			handle_connection(
-				server,
-				provider,
-				vec![],
-				"test".into(),
-				Arc::new(crate::server::udp_pool::UdpPortPool::new()),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				false,
-				cancel_for_task,
-			)
-			.await;
-		});
-
+	async fn silence_without_a_session_closes_the_connection() {
 		use tokio::io::AsyncWriteExt;
-		client
-			.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut sink = vec![0u8; 4096];
-		use tokio::io::AsyncReadExt;
-		let _ = tokio::time::timeout(
-			std::time::Duration::from_millis(100),
-			client.read(&mut sink),
-		)
-		.await;
-
-		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
-		let res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
-		assert!(
-			res.is_ok(),
-			"handler must reap idle pre-session connection past the rolling deadline"
-		);
-		let _ = cancel;
+		let options = "OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n";
+		for (after_15_s, closes_after) in [("", 15), (options, 30)] {
+			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+			tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+			client.write_all(after_15_s.as_bytes()).await.unwrap();
+			let silent_since = tokio::time::Instant::now();
+			tokio::time::timeout(std::time::Duration::from_secs(60), task)
+				.await
+				.unwrap_or_else(|_| panic!("the connection stays open: {after_15_s:?}"))
+				.unwrap();
+			assert_eq!(
+				silent_since.elapsed().as_secs(),
+				closes_after,
+				"{after_15_s:?}"
+			);
+		}
 	}
 
 	#[tokio::test(start_paused = true)]

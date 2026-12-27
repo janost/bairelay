@@ -91,33 +91,37 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn packetize_fu_emits_exact_count_at_mtu_boundary() {
-		// 12 bytes of RTP header, 2 of NAL header and 1 of FU header.
-		let mtu = 64usize;
-		let max_payload = mtu - 15;
-		let mut c = RtpCounters { ssrc: 1, seq: 0 };
-		let mut nal = vec![0x26u8, 0x01]; // 2-byte H.265 header
-		nal.extend(vec![0xCC; max_payload * 3]);
-		let pkts = packetize_fu(&nal, &mut c, 0, true, mtu);
-		assert_eq!(pkts.len(), 3, "exactly three fragments at the boundary");
-	}
-
-	#[test]
-	fn packetize_fu_sequence_numbers_are_monotonic() {
-		let mut c = RtpCounters {
-			ssrc: 1,
-			seq: 50_000,
-		};
-		let mut nal = vec![0x26u8, 0x01];
-		nal.extend(vec![0xCC; 5000]);
-		let pkts = packetize_fu(&nal, &mut c, 0, true, 1400);
-		assert!(pkts.len() >= 4);
-		let seqs: Vec<u16> = pkts
-			.iter()
-			.map(|p| u16::from_be_bytes([p[2], p[3]]))
-			.collect();
-		for window in seqs.windows(2) {
-			assert_eq!(window[1].wrapping_sub(window[0]), 1);
+	fn fu_fragments_join_to_the_nal() {
+		const MTU: usize = 64;
+		const FRAGMENT: usize = MTU - 15;
+		for (body_len, count) in [(FRAGMENT + 1, 2), (2 * FRAGMENT, 2), (2 * FRAGMENT + 1, 3)] {
+			// F=1, IDR_W_RADL, layer 33, temporal id 1.
+			let nal: Vec<u8> = [0xA7, 0x0A]
+				.into_iter()
+				.chain((0..=255).cycle().take(body_len))
+				.collect();
+			let mut c = RtpCounters {
+				ssrc: 1,
+				seq: 65_535,
+			};
+			let pkts = packetize_fu(&nal, &mut c, 9000, true, MTU);
+			assert_eq!(pkts.len(), count, "{body_len}");
+			let mut joined = vec![
+				(pkts[0][12] & 0x81) | (pkts[0][14] & 0x3F) << 1,
+				pkts[0][13],
+			];
+			for (i, p) in pkts.iter().enumerate() {
+				let (first, last) = (i == 0, i + 1 == count);
+				assert!(p.len() <= MTU, "{body_len}, {i}");
+				assert_eq!(p[1] & 0x80 != 0, last, "marker: {body_len}, {i}");
+				let seq = 65_535u16.wrapping_add(i as u16);
+				assert_eq!(p[2..4], seq.to_be_bytes(), "{body_len}, {i}");
+				assert_eq!(p[12..14], [0x81 | FU_TYPE << 1, 0x0A], "{body_len}, {i}");
+				let start_end = u8::from(first) << 7 | u8::from(last) << 6;
+				assert_eq!(p[14], start_end | 19, "{body_len}, {i}");
+				joined.extend_from_slice(&p[15..]);
+			}
+			assert_eq!(joined, nal, "{body_len}");
 		}
 	}
 
@@ -128,41 +132,5 @@ mod tests {
 		let pkt = packetize_single(nal, &mut c, 0, true);
 		assert_eq!(pkt[1], 0x80 | H265_PAYLOAD_TYPE);
 		assert_eq!(&pkt[12..], nal);
-	}
-
-	#[test]
-	fn fu_fragments_large_idr() {
-		let mut c = RtpCounters { ssrc: 1, seq: 0 };
-		let mut nal = vec![0x26, 0x01]; // IDR_W_RADL, layer=0, tid=0, plus1=1
-		nal.extend(vec![0xcc; 5000]);
-		let pkts = packetize_fu(&nal, &mut c, 0, true, 1400);
-		assert!(pkts.len() >= 4);
-		// FU type in payload byte 0 (bits 1-6) is 49
-		assert_eq!((pkts[0][12] >> 1) & 0x3F, FU_TYPE);
-		// Start bit on first
-		assert_eq!(pkts[0][14] & 0x80, 0x80);
-		// End bit on last
-		let last = pkts.len() - 1;
-		assert_eq!(pkts[last][14] & 0x40, 0x40);
-		// Marker bit only on last
-		assert_eq!(pkts[0][1] & 0x80, 0);
-		assert_eq!(pkts[last][1] & 0x80, 0x80);
-	}
-
-	#[test]
-	fn fu_middle_fragment_has_neither_start_nor_end() {
-		let mut c = RtpCounters { ssrc: 1, seq: 0 };
-		let mut nal = vec![0x26, 0x01];
-		nal.extend(vec![0xcc; 5000]);
-		let pkts = packetize_fu(&nal, &mut c, 0, false, 1400);
-		assert!(pkts.len() >= 3, "expected at least 3 fragments");
-		for pkt in &pkts[1..pkts.len() - 1] {
-			assert_eq!(
-				pkt[14] & 0x80,
-				0,
-				"middle fragment should not have Start bit"
-			);
-			assert_eq!(pkt[14] & 0x40, 0, "middle fragment should not have End bit");
-		}
 	}
 }

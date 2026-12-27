@@ -175,6 +175,7 @@ mod tests {
 	use crate::provider::{Frame, StreamError, StreamProvider, SubscriptionHandle};
 	use crate::sdp::{SdpParams, VideoParams};
 	use crate::url::StreamKind;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	struct NoopProvider;
 
@@ -231,10 +232,14 @@ mod tests {
 			)
 			.await
 		});
-		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-		let _conn = tokio::net::TcpStream::connect(addr)
+		let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+		client
+			.write_all(b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 1\r\n\r\n")
 			.await
-			.expect("server must accept after pre-bind");
+			.unwrap();
+		let mut status = [0u8; 12];
+		client.read_exact(&mut status).await.unwrap();
+		assert_eq!(&status, b"RTSP/1.0 200");
 		cancel.cancel();
 		let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
 			.await
@@ -245,8 +250,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn max_connections_caps_concurrent_handlers() {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
 		let cfg = ServerConfig {

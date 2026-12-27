@@ -160,47 +160,35 @@ mod tests {
 	}
 
 	#[test]
-	fn video_only_sdp_parses() {
-		let p = SdpParams {
+	fn h264_and_aac_sdp_text() {
+		let sdp = build(&SdpParams {
 			server_ip: "192.168.1.5".into(),
 			session_id: "1".into(),
 			session_name: "cam1".into(),
 			video: Some(sample_video_h264()),
-			audio: None,
-		};
-		let sdp = build(&p);
-		let s = Session::parse(sdp.as_bytes()).expect("valid SDP");
-		assert_eq!(s.medias.len(), 1);
-		assert_eq!(s.medias[0].media, "video");
-	}
-
-	#[test]
-	fn h264_sdp_includes_profile_level_id_and_sprop() {
-		let p = SdpParams {
-			server_ip: "127.0.0.1".into(),
-			session_id: "1".into(),
-			session_name: "cam1".into(),
-			video: Some(sample_video_h264()),
-			audio: None,
-		};
-		let sdp = build(&p);
-		assert!(sdp.contains("profile-level-id=42001f"));
-		assert!(sdp.contains("sprop-parameter-sets=Z0IAHw==,aM44gA=="));
-	}
-
-	#[test]
-	fn video_and_aac_sdp_has_two_media_sections() {
-		let p = SdpParams {
-			server_ip: "127.0.0.1".into(),
-			session_id: "1".into(),
-			session_name: "cam1".into(),
-			video: Some(sample_video_h264()),
 			audio: Some(sample_audio_aac()),
-		};
-		let sdp = build(&p);
+		});
+		let expected = [
+			"v=0",
+			"o=- 1 1 IN IP4 192.168.1.5",
+			"s=cam1",
+			"c=IN IP4 192.168.1.5",
+			"t=0 0",
+			"a=control:*",
+			"a=range:npt=now-",
+			"m=video 0 RTP/AVP 96",
+			"a=rtpmap:96 H264/90000",
+			"a=fmtp:96 packetization-mode=1;profile-level-id=42001f;sprop-parameter-sets=Z0IAHw==,aM44gA==",
+			"a=control:trackID=0",
+			"m=audio 0 RTP/AVP 97",
+			"a=rtpmap:97 mpeg4-generic/16000/1",
+			"a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1408",
+			"a=control:trackID=1",
+			"",
+		];
+		assert_eq!(sdp, expected.join("\r\n"));
 		let s = Session::parse(sdp.as_bytes()).expect("valid SDP");
 		assert_eq!(s.medias.len(), 2);
-		assert_eq!(s.medias[1].media, "audio");
 	}
 
 	#[test]
@@ -234,10 +222,9 @@ mod tests {
 			audio: None,
 		};
 		let sdp = build(&p);
-		assert!(sdp.contains("H265/90000"));
-		assert!(sdp.contains("sprop-vps="));
-		assert!(sdp.contains("sprop-sps="));
-		assert!(sdp.contains("sprop-pps="));
+		assert!(sdp.contains("a=rtpmap:96 H265/90000\r\n"), "{sdp}");
+		let fmtp = "a=fmtp:96 sprop-vps=QAE=;sprop-sps=QgE=;sprop-pps=RAE=\r\n";
+		assert!(sdp.contains(fmtp), "{sdp}");
 	}
 
 	#[test]
@@ -275,19 +262,5 @@ mod tests {
 		let sdp = build(&p);
 		assert!(!sdp.contains("m=audio"), "{sdp}");
 		assert!(!sdp.contains("config="));
-	}
-
-	#[test]
-	fn track_ids_are_sequential() {
-		let p = SdpParams {
-			server_ip: "127.0.0.1".into(),
-			session_id: "1".into(),
-			session_name: "cam1".into(),
-			video: Some(sample_video_h264()),
-			audio: Some(sample_audio_aac()),
-		};
-		let sdp = build(&p);
-		assert!(sdp.contains("trackID=0"));
-		assert!(sdp.contains("trackID=1"));
 	}
 }
