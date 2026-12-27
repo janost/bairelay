@@ -4,13 +4,10 @@ use crate::config::{
 };
 
 pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
-	// An overlay may leave out `cameras` and a camera's `username`, which `Config` requires: inject
-	// empty ones. The edited table has no spans, so field errors name only the key.
+	// An overlay may leave out a camera's `username`, which `Config` requires: inject an empty one.
+	// The edited table has no spans, so field errors name only the key.
 	let mut table: toml::Table = parse_toml(toml_src)?;
 	validate_top_level_key_placement(&table)?;
-	table
-		.entry("cameras")
-		.or_insert_with(|| toml::Value::Array(Vec::new()));
 	if let Some(toml::Value::Array(cams)) = table.get_mut("cameras") {
 		for cam in cams {
 			if let Some(t) = cam.as_table_mut() {

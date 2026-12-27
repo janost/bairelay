@@ -114,6 +114,7 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub talk_dir: Option<std::path::PathBuf>,
 
+	#[serde(default)]
 	pub cameras: Vec<CameraConfig>,
 }
 
@@ -1293,7 +1294,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			return Err(format!("Camera '{}': password is required", cam.name));
 		}
 		if cam.discovery == DiscoveryMethod::Cloud
-			&& (cam.cloud_account.is_none() || cam.cloud_password.is_none())
+			&& (config.cloud_account.is_none() || config.cloud_password.is_none())
 		{
 			return Err(format!(
 				"Camera '{}': discovery = \"cloud\" requires top-level \

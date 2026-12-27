@@ -2,113 +2,55 @@ use assert_cmd::Command;
 use predicates::str::contains;
 use tempfile::TempDir;
 
-#[test]
-fn render_hassio_config_produces_valid_config() {
+/// Renders as the add-on's run script does, and lets `check-config` read the result.
+fn render(cameras: &str, overlay: &str, mqtt: [&str; 4]) -> String {
 	let tmp = TempDir::new().unwrap();
-	let opts = tmp.path().join("options.json");
-	let overlay = tmp.path().join("overlay.toml");
-	let out = tmp.path().join("merged.toml");
-
-	std::fs::write(
-		&opts,
-		r#"{
-			"topic_prefix": "bairelay",
-			"log_level": "info",
-			"cameras": [{"name": "Hallway", "address": "192.168.1.50", "password": "secret"}]
-		}"#,
-	)
-	.unwrap();
-	std::fs::write(
-		&overlay,
-		r#"
-[wake_server]
-enable = true
-
-[[cameras]]
-name = "Hallway"
-username = "admin"
-channel_id = 0
-"#,
-	)
-	.unwrap();
-
+	let path = |name: &str| tmp.path().join(name).to_str().unwrap().to_owned();
+	let (options, config, out) = (path("options.json"), path("config.toml"), path("out.toml"));
+	let form = format!(r#"{{"topic_prefix":"bairelay","log_level":"info","cameras":{cameras}}}"#);
+	std::fs::write(&options, form).unwrap();
+	std::fs::write(&config, overlay).unwrap();
+	let [host, port, user, pass] = mqtt;
 	Command::cargo_bin("bairelay")
 		.unwrap()
-		.args([
-			"render-hassio-config",
-			"--options-json",
-			opts.to_str().unwrap(),
-			"--overlay",
-			overlay.to_str().unwrap(),
-			"--mqtt-host",
-			"core-mosquitto",
-			"--mqtt-port",
-			"1883",
-			"--mqtt-user",
-			"addons",
-			"--mqtt-pass",
-			"pw",
-			"--output",
-			out.to_str().unwrap(),
-		])
+		.args(["render-hassio-config", "--options-json", &options])
+		.args(["--overlay", &config, "--output", &out])
+		.args(["--mqtt-host", host, "--mqtt-port", port])
+		.args(["--mqtt-user", user, "--mqtt-pass", pass])
 		.assert()
 		.success();
-
-	let rendered = std::fs::read_to_string(&out).unwrap();
-	assert!(rendered.contains("core-mosquitto"));
-	assert!(rendered.contains("Hallway"));
-	assert!(rendered.contains("[wake_server]"));
-
 	Command::cargo_bin("bairelay")
 		.unwrap()
-		.args(["check-config", "-c", out.to_str().unwrap()])
+		.args(["check-config", "-c", &out])
 		.assert()
 		.success();
+	std::fs::read_to_string(out).unwrap()
 }
 
 #[test]
-fn render_hassio_config_accepts_port_zero_sentinel() {
-	// The add-on's run script passes port 0 when Home Assistant offers no MQTT service.
-	let tmp = TempDir::new().unwrap();
-	let opts = tmp.path().join("options.json");
-	let out = tmp.path().join("merged.toml");
-
-	std::fs::write(
-		&opts,
-		r#"{
-			"topic_prefix": "bairelay",
-			"log_level": "info",
-			"cameras": [{"name": "Hallway", "address": "192.168.1.50", "password": "secret"}]
-		}"#,
-	)
-	.unwrap();
-
-	Command::cargo_bin("bairelay")
-		.unwrap()
-		.args([
-			"render-hassio-config",
-			"--options-json",
-			opts.to_str().unwrap(),
-			"--mqtt-host",
-			"",
-			"--mqtt-port",
-			"0",
-			"--mqtt-user",
-			"",
-			"--mqtt-pass",
-			"",
-			"--output",
-			out.to_str().unwrap(),
-		])
-		.assert()
-		.success();
-
-	let rendered = std::fs::read_to_string(&out).unwrap();
-	assert!(
-		!rendered.contains("[mqtt]"),
-		"mqtt should be absent when no service injection"
-	);
-	assert!(rendered.contains("Hallway"));
+fn bairelay_accepts_what_it_rendered() {
+	const HALLWAY: &str = r#"[{"name":"Hallway","address":"192.168.1.50","password":"secret"}]"#;
+	const MOSQUITTO: [&str; 4] = ["core-mosquitto", "1883", "addons", "pw"];
+	// The run script passes port 0 when Home Assistant offers no MQTT service.
+	const NO_BROKER: [&str; 4] = ["", "0", "", ""];
+	const CLOUD: &str = "cloud_account = 'me@example.com'\ncloud_password = 'secret'\n[[cameras]]\nname = 'Door'\nusername = 'admin'\nuid = '9527000ABCDEF123'\ndiscovery = 'cloud'";
+	for (cameras, overlay, mqtt, says) in [
+		(
+			HALLWAY,
+			"[wake_server]\nenable = true\n[[cameras]]\nname = 'Hallway'\nchannel_id = 0",
+			MOSQUITTO,
+			&["core-mosquitto", "Hallway", "[wake_server]"][..],
+		),
+		(HALLWAY, "", NO_BROKER, &["Hallway"]),
+		("[]", CLOUD, MOSQUITTO, &["me@example.com", "Door"]),
+		("[]", "", NO_BROKER, &[]),
+	] {
+		let rendered = render(cameras, overlay, mqtt);
+		for text in says {
+			assert!(rendered.contains(text), "{text}:\n{rendered}");
+		}
+		assert_eq!(rendered.contains("[mqtt]"), mqtt == MOSQUITTO, "{rendered}");
+	}
 }
 
 #[test]
