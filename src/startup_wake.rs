@@ -310,6 +310,7 @@ mod tests {
 					codec: bairelay_rtsp::codec::VideoCodec::H264,
 					iframe_nals: vec![vec![0x65, 0xaa].into()],
 					captured_pts_90khz: 0,
+					audio_pts: 1,
 				});
 			handle.set_driver_for_test(driver());
 			*handle.audio_presence().write().unwrap() = before;

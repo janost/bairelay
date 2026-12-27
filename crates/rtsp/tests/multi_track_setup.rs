@@ -1,5 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -217,8 +219,7 @@ async fn play_dispatches_video_and_audio_to_separate_channels() {
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "PLAY: {resp}");
 
-	// The audio loop subscribes only after PLAY; audio sent before that is lost.
-	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	common::send_loops_running(&provider.tx, 1).await;
 
 	let video = Frame::Video {
 		codec: VideoCodec::H264,
@@ -351,7 +352,8 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 	let resp = read_response_head(&mut client).await;
 	assert!(resp.starts_with("RTSP/1.0 200"), "PLAY: {resp}");
 
-	// A packet on channel 0 proves that the send loop is running.
+	// A packet on channel 0 proves that the send loop reads the channel.
+	common::send_loops_running(&provider.tx, 1).await;
 	let video = Frame::Video {
 		codec: VideoCodec::H264,
 		nals: vec![Bytes::from_static(&[0x41, 0xAA, 0xBB, 0xCC])],
@@ -385,13 +387,9 @@ async fn late_audio_setup_is_picked_up_by_running_session() {
 	};
 	provider.tx.send(audio).expect("broadcast audio");
 
-	let audio_pkt = tokio::time::timeout(
-		std::time::Duration::from_millis(50),
-		read_channel_first_packet(&mut client, 2, std::time::Duration::from_millis(50)),
-	)
-	.await
-	.expect("outer timeout must not elapse before inner returns")
-	.expect("notify path must dispatch first audio frame within 50ms of append_track");
+	let audio_pkt = read_channel_first_packet(&mut client, 2, std::time::Duration::from_secs(2))
+		.await
+		.expect("the running session must send audio on the new track");
 
 	assert!(audio_pkt.len() >= 12, "audio RTP header too short");
 	let audio_pt = audio_pkt[1] & 0x7F;

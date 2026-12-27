@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -339,8 +341,7 @@ async fn udp_transport_end_to_end() {
 	let resp = read_rtsp_response(&mut stream).await;
 	assert_eq!(resp.status, 200, "PLAY should return 200");
 
-	// Let the session task attach to the broadcast.
-	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	common::send_loops_running(&frames_tx, 1).await;
 	let _ = frames_tx.send(keyframe_access_unit(9000));
 
 	let mut buf = [0u8; 2048];
@@ -543,9 +544,7 @@ async fn multi_client_fanout() {
 	let (mut s1, _sid1) = setup_and_play_tcp(addr).await;
 	let (mut s2, _sid2) = setup_and_play_tcp(addr).await;
 
-	// Let both session tasks attach to the broadcast.
-	tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
+	common::send_loops_running(&frames_tx, 2).await;
 	let _ = frames_tx.send(keyframe_access_unit(9000));
 
 	let ch1 = await_interleaved_rtp(&mut s1, std::time::Duration::from_secs(2)).await;

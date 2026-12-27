@@ -11,6 +11,9 @@ pub struct VideoBurst {
 	pub iframe_nals: Vec<Bytes>,
 	/// The camera's own timestamp, so that the replay and the live stream share one clock.
 	pub captured_pts_90khz: u32,
+	/// The RTP time of the sound at the moment of this keyframe. Never 0: ffmpeg ignores
+	/// `rtptime=0`.
+	pub audio_pts: u32,
 }
 
 /// One per stream: a burst of another stream has another codec and another clock.
@@ -53,6 +56,7 @@ mod tests {
 			codec: VideoCodec::H264,
 			iframe_nals: vec![Bytes::from_static(&[0x65, 0xaa])],
 			captured_pts_90khz: 0,
+			audio_pts: 1,
 		}
 	}
 

@@ -7,7 +7,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::buffer::VideoBurst;
+use crate::buffer::{LastFrameBuffer, VideoBurst};
+use crate::provider::SessionGuard;
 use crate::server::transport::Transport;
 
 /// Holds the send loop back until PLAY (RFC 2326 §10.5) and hands it the burst that `RTP-Info`
@@ -79,8 +80,8 @@ pub struct TrackEntry {
 
 pub struct SessionEntry {
 	pub cancel: CancellationToken,
-	/// Holds the camera's wake lock until the entry is dropped.
-	pub subscription: crate::provider::SubscriptionHandle,
+	pub last_frame: Arc<LastFrameBuffer>,
+	_guard: SessionGuard,
 	/// What the first SETUP asked for, before any fallback from `Extern` to `Sub`.
 	pub path: crate::url::ResolvedPath,
 	pub last_activity: Mutex<Instant>,
@@ -92,13 +93,15 @@ pub struct SessionEntry {
 impl SessionEntry {
 	pub fn new(
 		cancel: CancellationToken,
-		subscription: crate::provider::SubscriptionHandle,
+		last_frame: Arc<LastFrameBuffer>,
+		guard: SessionGuard,
 		path: crate::url::ResolvedPath,
 		tracks: Vec<TrackEntry>,
 	) -> Self {
 		Self {
 			cancel,
-			subscription,
+			last_frame,
+			_guard: guard,
 			path,
 			last_activity: Mutex::new(Instant::now()),
 			tracks: Arc::new(Mutex::new(tracks)),
@@ -260,31 +263,18 @@ pub(crate) mod tests {
 	use std::sync::Arc;
 	use tokio_util::sync::CancellationToken;
 
-	pub(crate) fn stub_path() -> crate::url::ResolvedPath {
-		crate::url::ResolvedPath {
+	pub(crate) fn stub_entry(cancel: CancellationToken, tracks: Vec<TrackEntry>) -> SessionEntry {
+		let path = crate::url::ResolvedPath {
 			camera: "cam".into(),
 			stream: crate::url::StreamKind::Main,
-		}
-	}
-
-	pub(crate) fn stub_subscription() -> crate::provider::SubscriptionHandle {
-		use crate::buffer::LastFrameBuffer;
-		use crate::provider::{Frame, SubscriptionHandle};
-		use crate::sdp::SdpParams;
-
-		let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(1);
-		SubscriptionHandle {
-			frames: rx,
-			sdp_params: SdpParams {
-				server_ip: "0".into(),
-				session_id: "0".into(),
-				session_name: "test".into(),
-				video: None,
-				audio: None,
-			},
-			last_frame: Arc::new(LastFrameBuffer::new()),
-			guard: Box::new(()),
-		}
+		};
+		SessionEntry::new(
+			cancel,
+			Arc::new(LastFrameBuffer::new()),
+			Box::new(()),
+			path,
+			tracks,
+		)
 	}
 
 	fn track() -> TrackEntry {
@@ -301,12 +291,7 @@ pub(crate) mod tests {
 	fn sweep_expired_removes_and_cancels_stale_entries() {
 		let registry = SessionRegistry::new();
 		let cancel = CancellationToken::new();
-		let entry = SessionEntry::new(
-			cancel.clone(),
-			stub_subscription(),
-			stub_path(),
-			vec![track()],
-		);
+		let entry = stub_entry(cancel.clone(), vec![track()]);
 		registry.insert("sess-1".to_string(), entry);
 
 		let removed = registry.sweep_expired(Duration::from_nanos(0));
@@ -318,12 +303,7 @@ pub(crate) mod tests {
 	async fn touch_all_refreshes_every_session() {
 		let registry = SessionRegistry::new();
 		for id in ["a", "b"] {
-			let entry = SessionEntry::new(
-				CancellationToken::new(),
-				stub_subscription(),
-				stub_path(),
-				vec![],
-			);
+			let entry = stub_entry(CancellationToken::new(), vec![]);
 			registry.insert(id.to_string(), entry);
 		}
 		tokio::time::advance(Duration::from_millis(30)).await;
@@ -340,21 +320,11 @@ pub(crate) mod tests {
 		let cancel_b = CancellationToken::new();
 		registry.insert(
 			"sess-a".to_string(),
-			SessionEntry::new(
-				cancel_a.clone(),
-				stub_subscription(),
-				stub_path(),
-				vec![track()],
-			),
+			stub_entry(cancel_a.clone(), vec![track()]),
 		);
 		registry.insert(
 			"sess-b".to_string(),
-			SessionEntry::new(
-				cancel_b.clone(),
-				stub_subscription(),
-				stub_path(),
-				vec![track()],
-			),
+			stub_entry(cancel_b.clone(), vec![track()]),
 		);
 		assert!(registry.contains("sess-a"));
 		assert!(registry.contains("sess-b"));

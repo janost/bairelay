@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::provider::StreamProvider;
+use crate::provider::{StreamProvider, SubscriptionHandle};
 use crate::rtsp::auth::{Nonce, UserCred};
 use crate::server::registry::SessionRegistry;
 use crate::server::udp_pool::UdpPortPool;
@@ -658,10 +658,17 @@ async fn handle_setup(
 		control_uri: parsed.uri.clone(),
 	};
 	let cancel = CancellationToken::new();
-	let frames_rx = subscription.frames.resubscribe();
+	// The entry must not keep `frames`: a receiver that nobody reads holds the last 64 frames.
+	let SubscriptionHandle {
+		frames,
+		last_frame,
+		guard,
+		..
+	} = subscription;
 	let entry = crate::server::registry::SessionEntry::new(
 		cancel.clone(),
-		subscription,
+		last_frame,
+		guard,
 		resolved,
 		vec![first_track],
 	);
@@ -669,7 +676,7 @@ async fn handle_setup(
 	let play = Arc::clone(&entry.play);
 	state.sessions.insert(session_id.clone(), entry);
 	tokio::spawn(crate::server::session_task::run(
-		frames_rx,
+		frames,
 		tracks,
 		Arc::clone(&state.sessions),
 		session_id.clone(),
@@ -758,7 +765,7 @@ async fn handle_play(
 	let Some((play, last_frame, tracks)) = state.sessions.with_entry(sid, |e| {
 		(
 			Arc::clone(&e.play),
-			Arc::clone(&e.subscription.last_frame),
+			Arc::clone(&e.last_frame),
 			Arc::clone(&e.tracks),
 		)
 	}) else {
@@ -785,8 +792,8 @@ async fn handle_play(
 	Ok(())
 }
 
-/// RFC 2326 §12.33. Only a replayed keyframe gets an `rtptime`: the first live timestamp is not
-/// known yet.
+/// RFC 2326 §12.33. The first sound is live and the first picture a stored one, so players need the
+/// `rtptime` of both tracks for the same moment. Without a replay no first timestamp is known.
 fn rtp_info(
 	tracks: &std::sync::Mutex<Vec<crate::server::registry::TrackEntry>>,
 	replay: Option<&crate::buffer::VideoBurst>,
@@ -797,8 +804,12 @@ fn rtp_info(
 		.iter()
 		.map(|t| {
 			let mut s = format!("url={};seq={}", t.control_uri, t.initial_seq);
-			if let (TrackKind::Video, Some(b)) = (t.kind, replay) {
-				s.push_str(&format!(";rtptime={}", b.captured_pts_90khz));
+			if let Some(burst) = replay {
+				let rtptime = match t.kind {
+					TrackKind::Video => burst.captured_pts_90khz,
+					TrackKind::Audio => burst.audio_pts,
+				};
+				s.push_str(&format!(";rtptime={rtptime}"));
 			}
 			s
 		})
@@ -888,7 +899,7 @@ mod tests {
 	}
 
 	use crate::buffer::LastFrameBuffer;
-	use crate::provider::{Frame, StreamError, SubscriptionHandle};
+	use crate::provider::{Frame, StreamError};
 	use crate::rtsp::auth::Nonce;
 	use crate::sdp::{SdpParams, VideoParams};
 	use std::net::Ipv4Addr;
@@ -1665,6 +1676,7 @@ mod tests {
 			codec: crate::codec::VideoCodec::H264,
 			iframe_nals: vec![bytes::Bytes::from_static(&[0x65, 0xaa, 0xbb])],
 			captured_pts_90khz: 12_345,
+			audio_pts: 6_789,
 		});
 		let (mut client, cancel, task) = spawn_connection(provider);
 		let mut rr = ResponseReader::default();
@@ -1699,6 +1711,7 @@ mod tests {
 		assert!(video_info.starts_with(&format!("url={video_uri};seq=")));
 		assert!(video_info.ends_with(";rtptime=12345"), "{video_info}");
 		assert!(audio_info.starts_with(&format!("url={audio_uri};seq=")));
+		assert!(audio_info.ends_with(";rtptime=6789"), "{audio_info}");
 		let seq: u16 = video_info
 			.split(';')
 			.find_map(|p| p.strip_prefix("seq="))

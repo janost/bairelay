@@ -59,7 +59,7 @@ fn build_runtime_for_kind(
 /// Video and audio have a loop each: in a shared loop every 4K IDR held the audio back for up to
 /// 1.4 s. When one loop ends by itself, the session ends and cancels `connection`.
 pub async fn run(
-	frames: broadcast::Receiver<Frame>,
+	mut frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
 	sessions: Arc<SessionRegistry>,
 	session_id: String,
@@ -75,7 +75,8 @@ pub async fn run(
 		replay = play.wait() => replay,
 	};
 
-	// Video keeps the original receiver and with it the frames sent since SETUP; audio starts now.
+	// The replay covers the start, and a receiver from SETUP would lag when PLAY comes late.
+	frames = frames.resubscribe();
 	let audio_frames = frames.resubscribe();
 	let mut joinset = tokio::task::JoinSet::new();
 
@@ -107,23 +108,28 @@ pub async fn run(
 }
 
 /// `None` ends the session, also after a lag: the decoder has lost frames that it needs, so the
-/// client must reconnect.
+/// client must reconnect. A loop that waits for a keyframe needs none of them: `may_lag`.
 async fn next_frame(
 	frames: &mut broadcast::Receiver<Frame>,
 	cancel: &CancellationToken,
 	kind: &'static str,
+	may_lag: bool,
 ) -> Option<Frame> {
-	tokio::select! {
-		biased;
-		_ = cancel.cancelled() => None,
-		recv = frames.recv() => match recv {
-			Ok(f) => Some(f),
+	loop {
+		let recv = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => return None,
+			recv = frames.recv() => recv,
+		};
+		match recv {
+			Ok(f) => return Some(f),
+			Err(broadcast::error::RecvError::Lagged(_)) if may_lag => {}
 			Err(broadcast::error::RecvError::Lagged(n)) => {
 				tracing::warn!(missed = n, kind, "subscriber lagged; dropping session");
-				None
+				return None;
 			}
-			Err(broadcast::error::RecvError::Closed) => None,
-		},
+			Err(broadcast::error::RecvError::Closed) => return None,
+		}
 	}
 }
 
@@ -135,23 +141,34 @@ async fn video_dispatch_loop(
 ) {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Video);
 
-	let mut awaiting_live_keyframe = false;
+	// While set, live P-frames lack their reference: only a keyframe after this timestamp goes out.
+	let mut awaiting_live_keyframe: Option<u32> = None;
 	if let Some(t) = track.as_mut()
 		&& let Some(burst) = replay
 	{
 		match replay_burst(&burst, t, &cancel).await {
-			Ok(sent) => {
-				// An empty burst must not hold live P-frames back until the next IDR.
-				awaiting_live_keyframe = sent;
-			}
+			// An empty burst must not hold live P-frames back until the next IDR.
+			Ok(sent) => awaiting_live_keyframe = sent.then_some(burst.captured_pts_90khz),
 			Err(()) => return,
 		}
 	}
 
-	while let Some(frame) = next_frame(&mut frames, &cancel, "video").await {
-		if !matches!(frame, Frame::Video { .. }) {
+	while let Some(frame) = next_frame(
+		&mut frames,
+		&cancel,
+		"video",
+		awaiting_live_keyframe.is_some(),
+	)
+	.await
+	{
+		let Frame::Video {
+			keyframe,
+			pts_90khz,
+			..
+		} = frame
+		else {
 			continue;
-		}
+		};
 
 		if track.is_none() {
 			track = build_runtime_for_kind(&session_tracks, TrackKind::Video);
@@ -160,11 +177,15 @@ async fn video_dispatch_loop(
 			continue;
 		};
 
-		// The burst is from an earlier GOP: P-frames before the next live IDR lack their reference.
-		if awaiting_live_keyframe {
-			match &frame {
-				Frame::Video { keyframe: true, .. } => awaiting_live_keyframe = false,
-				_ => continue,
+		if let Some(before) = awaiting_live_keyframe {
+			let step = pts_90khz.wrapping_sub(before).cast_signed();
+			if !keyframe || step < 0 {
+				continue;
+			}
+			awaiting_live_keyframe = None;
+			// The pacer sends a keyframe after it was stored: this is the one just replayed.
+			if step == 0 {
+				continue;
 			}
 		}
 
@@ -181,7 +202,7 @@ async fn audio_dispatch_loop(
 ) {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
 
-	while let Some(frame) = next_frame(&mut frames, &cancel, "audio").await {
+	while let Some(frame) = next_frame(&mut frames, &cancel, "audio", false).await {
 		if !matches!(frame, Frame::Audio { .. }) {
 			continue;
 		}
@@ -224,8 +245,7 @@ mod tests {
 
 	use crate::codec::VideoCodec;
 	use crate::provider::{AudioPayload, Frame};
-	use crate::server::registry::SessionEntry;
-	use crate::server::registry::tests::{stub_path, stub_subscription};
+	use crate::server::registry::tests::stub_entry;
 	use crate::server::transport::noop_transport_for_tests;
 	use bytes::Bytes;
 
@@ -242,10 +262,23 @@ mod tests {
 	fn video_frame(keyframe: bool, pts: u32) -> Frame {
 		Frame::Video {
 			codec: VideoCodec::H264,
-			nals: vec![Bytes::from_static(&[0x65, 0xaa, 0xbb])],
+			nals: vec![Bytes::from_static(if keyframe {
+				&[0x65, 0xaa, 0xbb]
+			} else {
+				&[0x41, 0xaa, 0xbb]
+			})],
 			pts_90khz: pts,
 			keyframe,
 			access_unit_end: true,
+		}
+	}
+
+	fn burst(pts: u32) -> VideoBurst {
+		VideoBurst {
+			codec: VideoCodec::H264,
+			iframe_nals: vec![Bytes::from_static(&[0x65, 0xaa, 0xbb, 0xcc])],
+			captured_pts_90khz: pts,
+			audio_pts: 1,
 		}
 	}
 
@@ -273,7 +306,7 @@ mod tests {
 		fn new(tracks: Vec<TrackEntry>, capacity: usize) -> Self {
 			let (tx, rx) = broadcast::channel::<Frame>(capacity);
 			let cancel = CancellationToken::new();
-			let entry = SessionEntry::new(cancel.clone(), stub_subscription(), stub_path(), tracks);
+			let entry = stub_entry(cancel.clone(), tracks);
 			let (tracks, play) = (Arc::clone(&entry.tracks), Arc::clone(&entry.play));
 			let sessions = Arc::new(SessionRegistry::new());
 			sessions.insert("sess".to_string(), entry);
@@ -317,27 +350,86 @@ mod tests {
 	}
 
 	#[derive(Default)]
-	struct Recorder(Mutex<Vec<Vec<u8>>>);
+	struct Recorder {
+		sent: Mutex<Vec<Vec<u8>>>,
+		/// Held by a test that plays a slow client.
+		link: tokio::sync::Mutex<()>,
+	}
 	#[async_trait::async_trait]
 	impl Transport for Recorder {
 		async fn send_rtp(&self, p: &[u8]) -> std::io::Result<()> {
-			self.0.lock().unwrap().push(p.to_vec());
+			let _link = self.link.lock().await;
+			self.sent.lock().unwrap().push(p.to_vec());
 			Ok(())
+		}
+	}
+	impl Recorder {
+		fn track(self: &Arc<Self>, kind: TrackKind) -> TrackEntry {
+			let transport = Arc::clone(self) as Arc<dyn Transport>;
+			TrackEntry {
+				transport,
+				..track(kind, 1)
+			}
+		}
+
+		fn timestamps(&self) -> Vec<u32> {
+			let sent = self.sent.lock().unwrap();
+			let timestamp = |p: &Vec<u8>| u32::from_be_bytes(p[4..8].try_into().unwrap());
+			sent.iter().map(timestamp).collect()
 		}
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn run_dispatches_video_frame_and_cancels_cleanly() {
-		let fx = Fixture::new(vec![track(TrackKind::Video, 0xdead_beef)], 32);
-		fx.play.open(None);
-		let cancel = fx.cancel.clone();
-		let connection = fx.connection.clone();
-		let (tx, handle) = fx.spawn();
-		tx.send(video_frame(true, 90_000)).unwrap();
-		yield_many(8).await;
-		cancel.cancel();
-		join(handle, "cancel").await;
-		assert!(!connection.is_cancelled(), "TEARDOWN keeps the connection");
+	async fn live_video_goes_on_where_the_replayed_keyframe_leaves_off() {
+		const KEY: bool = true;
+		const T: u32 = 900_000;
+		for (case, replayed, live, sent) in [
+			(
+				"the live copy of the replay comes later",
+				T,
+				vec![(KEY, T), (false, T + 3_600)],
+				vec![T, T + 3_600],
+			),
+			(
+				"P-frames of the GOP before",
+				T,
+				vec![(false, T + 3_600), (KEY, T + 7_200), (false, T + 10_800)],
+				vec![T, T + 7_200, T + 10_800],
+			),
+			(
+				"a keyframe older than the replay",
+				T,
+				vec![
+					(KEY, T - 7_200),
+					(false, T - 3_600),
+					(KEY, T),
+					(false, T + 1),
+				],
+				vec![T, T + 1],
+			),
+			(
+				"the timestamp wraps",
+				u32::MAX,
+				vec![(KEY, u32::MAX - 1), (false, u32::MAX), (KEY, 1), (false, 2)],
+				vec![u32::MAX, 1, 2],
+			),
+		] {
+			let rec = Arc::new(Recorder::default());
+			let fx = Fixture::new(vec![rec.track(TrackKind::Video)], 32);
+			fx.play.open(Some(burst(replayed)));
+			let cancel = fx.cancel.clone();
+			let connection = fx.connection.clone();
+			let (tx, handle) = fx.spawn();
+			yield_many(8).await;
+			for (keyframe, pts) in live {
+				tx.send(video_frame(keyframe, pts)).unwrap();
+			}
+			yield_many(8).await;
+			assert_eq!(rec.timestamps(), sent, "{case}");
+			cancel.cancel();
+			join(handle, case).await;
+			assert!(!connection.is_cancelled(), "TEARDOWN keeps the connection");
+		}
 	}
 
 	#[tokio::test]
@@ -349,37 +441,34 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn nothing_is_sent_before_play_then_replay_starts_at_initial_seq() {
-		let rec = Arc::new(Recorder::default());
-		let mut video = track(TrackKind::Video, 0x0101_0101);
-		video.transport = Arc::clone(&rec) as Arc<dyn Transport>;
-		video.initial_seq = 4242;
-		let fx = Fixture::new(vec![video], 32);
-		let play = Arc::clone(&fx.play);
-		let cancel = fx.cancel.clone();
-		let (tx, handle) = fx.spawn();
+	async fn a_late_play_gets_the_replay_and_then_live_video() {
+		for (replay, sent) in [
+			(Some(burst(12_345)), vec![12_345, 15_945]),
+			(None, vec![15_945]),
+		] {
+			let rec = Arc::new(Recorder::default());
+			let mut video = rec.track(TrackKind::Video);
+			video.initial_seq = 4242;
+			let fx = Fixture::new(vec![video], 2);
+			let play = Arc::clone(&fx.play);
+			let cancel = fx.cancel.clone();
+			let (tx, handle) = fx.spawn();
 
-		tx.send(video_frame(true, 1)).unwrap();
-		yield_many(8).await;
-		assert!(rec.0.lock().unwrap().is_empty(), "media before PLAY");
+			for pts in 0..10 {
+				tx.send(video_frame(true, pts)).unwrap();
+				yield_many(8).await;
+			}
+			assert!(rec.timestamps().is_empty(), "media before PLAY");
 
-		play.open(Some(VideoBurst {
-			codec: VideoCodec::H264,
-			iframe_nals: vec![Bytes::from_static(&[0x65, 0xaa, 0xbb, 0xcc])],
-			captured_pts_90khz: 12_345,
-		}));
-		yield_many(8).await;
-		{
-			let sent = rec.0.lock().unwrap();
-			let first = sent.first().expect("replay sent");
-			assert_eq!(u16::from_be_bytes([first[2], first[3]]), 4242);
-			assert_eq!(
-				u32::from_be_bytes([first[4], first[5], first[6], first[7]]),
-				12_345
-			);
+			play.open(replay);
+			yield_many(8).await;
+			tx.send(video_frame(true, 15_945)).unwrap();
+			yield_many(8).await;
+			assert_eq!(rec.timestamps(), sent);
+			assert_eq!(rec.sent.lock().unwrap()[0][2..4], 4242u16.to_be_bytes());
+			cancel.cancel();
+			join(handle, "cancel after PLAY").await;
 		}
-		cancel.cancel();
-		join(handle, "cancel after replay").await;
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -393,12 +482,10 @@ mod tests {
 		tx.send(audio_frame(0)).unwrap();
 		yield_many(8).await;
 		let rec = Arc::new(Recorder::default());
-		let mut audio = track(TrackKind::Audio, 2);
-		audio.transport = Arc::clone(&rec) as Arc<dyn Transport>;
-		tracks.lock().unwrap().push(audio);
+		tracks.lock().unwrap().push(rec.track(TrackKind::Audio));
 		tx.send(audio_frame(160)).unwrap();
 		yield_many(8).await;
-		assert_eq!(rec.0.lock().unwrap().len(), 1);
+		assert_eq!(rec.timestamps(), [160]);
 		cancel.cancel();
 		join(handle, "cancel").await;
 	}
@@ -414,17 +501,34 @@ mod tests {
 		assert!(sessions.is_empty());
 	}
 
-	#[tokio::test]
-	async fn run_exits_on_broadcast_lagged() {
-		let fx = Fixture::new(vec![track(TrackKind::Video, 1)], 2);
-		fx.play.open(None);
-		for i in 0..10 {
-			let _ = fx.tx.send(video_frame(false, i));
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_ends_the_session_unless_the_next_keyframe_covers_it() {
+		for (replay, sent) in [(None, vec![1]), (Some(burst(1)), vec![1, 1_000])] {
+			let goes_on = replay.is_some();
+			let rec = Arc::new(Recorder::default());
+			let fx = Fixture::new(vec![rec.track(TrackKind::Video)], 2);
+			fx.play.open(replay);
+			let cancel = fx.cancel.clone();
+			let sessions = Arc::clone(&fx.sessions);
+			let (tx, handle) = fx.spawn();
+
+			let slow = rec.link.lock().await;
+			yield_many(8).await;
+			tx.send(video_frame(true, 1)).unwrap();
+			yield_many(8).await;
+			for pts in 2..12 {
+				tx.send(video_frame(false, pts)).unwrap();
+				yield_many(8).await;
+			}
+			drop(slow);
+			yield_many(8).await;
+			let _ = tx.send(video_frame(true, 1_000));
+			yield_many(8).await;
+			assert_eq!(rec.timestamps(), sent);
+			assert_eq!(sessions.is_empty(), !goes_on);
+			cancel.cancel();
+			join(handle, "after a lag").await;
 		}
-		let sessions = Arc::clone(&fx.sessions);
-		let (_tx, handle) = fx.spawn();
-		join(handle, "lagged").await;
-		assert!(sessions.is_empty());
 	}
 
 	#[tokio::test]
@@ -438,7 +542,7 @@ mod tests {
 				.await
 				.is_err()
 		);
-		assert!(rec.0.lock().unwrap().is_empty());
+		assert!(rec.timestamps().is_empty());
 	}
 
 	struct FailingTransport;
@@ -461,7 +565,7 @@ mod tests {
 			fx.play.open(None);
 			let connection = fx.connection.clone();
 			let (tx, handle) = fx.spawn();
-			// The audio loop sees only frames sent after the start.
+			// The loops see only frames sent after the start.
 			yield_many(8).await;
 			tx.send(frame).unwrap();
 			join(handle, &format!("{kind:?} send failed")).await;
@@ -488,7 +592,7 @@ mod tests {
 			let burst = VideoBurst {
 				codec,
 				iframe_nals: vec![big.into()],
-				captured_pts_90khz: 0,
+				..burst(0)
 			};
 			let res = replay_burst(&burst, &mut failing_track(), &CancellationToken::new()).await;
 			assert!(res.is_err());

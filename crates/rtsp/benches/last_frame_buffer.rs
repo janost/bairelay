@@ -10,6 +10,7 @@ fn video_replace_snapshot(c: &mut Criterion) {
 		codec: bairelay_rtsp::codec::VideoCodec::H264,
 		iframe_nals: vec![Bytes::from(vec![0x65u8; 16 * 1024]); 4],
 		captured_pts_90khz: 0,
+		audio_pts: 1,
 	};
 
 	let mut group = c.benchmark_group("last_frame_buffer/video");

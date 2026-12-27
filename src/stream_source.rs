@@ -1243,6 +1243,8 @@ fn handle_iframe(
 		codec,
 		iframe_nals,
 		captured_pts_90khz: burst_pts,
+		// A stream has one audio codec, so one of the two counters stays 0.
+		audio_pts: state.aac_pts_next.max(state.g711_pts_next).max(1),
 	};
 	last_frame.replace_video(burst);
 
@@ -1936,6 +1938,7 @@ mod tests {
 			codec: VideoCodec::H265,
 			iframe_nals: vec![Bytes::from_static(&[0x26, 0x01, 0xaf, 0x08, 0x46])],
 			captured_pts_90khz: pts,
+			audio_pts: 1,
 		}
 	}
 
@@ -2049,6 +2052,7 @@ mod tests {
 			codec: VideoCodec::H265,
 			iframe_nals: Vec::new(),
 			captured_pts_90khz: 0,
+			audio_pts: 1,
 		});
 		let mut rx = src.subscribe_for_test();
 		tokio::time::advance(Duration::from_millis(500)).await;
@@ -2776,6 +2780,21 @@ mod tests {
 		);
 	}
 
+	fn audio_pts_at_a_keyframe(state: &mut StreamTranslatorState) -> u32 {
+		let last_frame = Arc::new(LastFrameBuffer::new());
+		let sdp_params =
+			StreamSourceParts::new("u", RtspStreamKind::Main, Duration::MAX).sdp_params;
+		let iframe = BcMediaIframe {
+			video_type: VideoType::H264,
+			microseconds: 0,
+			time: None,
+			data: vec![0x00, 0x00, 0x01, 0x65, 0xaa],
+		};
+		let (tx, _) = broadcast::channel(1);
+		handle_iframe(&iframe, &tx, None, &last_frame, &sdp_params, state).expect("a keyframe");
+		last_frame.video_snapshot().unwrap().audio_pts
+	}
+
 	#[test]
 	fn apply_bcmedia_packet_assigns_monotonic_aac_pts() {
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
@@ -2822,6 +2841,9 @@ mod tests {
 			state.g711_pts_next, 0,
 			"G.711 counter should not advance on AAC"
 		);
+		assert_eq!(audio_pts_at_a_keyframe(&mut state), 3 * 1024);
+		let mut before_audio = StreamTranslatorState::default();
+		assert_eq!(audio_pts_at_a_keyframe(&mut before_audio), 1);
 	}
 
 	#[test]
@@ -2875,6 +2897,7 @@ mod tests {
 			expected = expected.wrapping_add(observed_sample_counts[i]);
 		}
 		assert_eq!(state.g711_pts_next, expected);
+		assert_eq!(audio_pts_at_a_keyframe(&mut state), expected);
 		assert_eq!(
 			state.aac_pts_next, 0,
 			"AAC counter should not advance on ADPCM"

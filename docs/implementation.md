@@ -336,13 +336,13 @@ Why split: the unified loop the per-kind dispatchers replaced consumed `Frame::V
 
 Audio bursting on the wire ALSO needed the audio pacer's `snap_on_past` fix above — the dispatch split alone is necessary but not sufficient.
 
-Asymmetry: the video child takes ownership of the original `frames` receiver passed into `run()` (preserving its read position so any pre-PLAY buffered frames + lag detection both flow through it), while the audio child gets a fresh `resubscribe()`. Audio losing a few buffered frames at session start is benign — receivers expect to start at "now" anyway.
+Both receivers start when the PLAY gate opens, not at SETUP: a client may wait longer than the 64 frames of the channel before it sends PLAY. The replayed keyframe covers the start. Until a live keyframe continues it, the video child skips P-frames and a lag does not end the session. It compares timestamps: the pacer sends a keyframe up to `stream_latency_ms` after the buffer has stored it, so the live copy of the replayed keyframe is skipped, an older one too, and a newer one is sent.
 
 There is no track-append notification. Late-SETUP append picks up the new track via the per-child lazy resolution on the next matching-kind frame.
 
 ## RTCP
 
-The session task does not emit periodic Sender Reports. The receiver falls back to RTP-arrival-time A-V sync, which is what live camera feeds actually need at our latency targets — the audio + video pacers hold the wire cadence at `clock_rate` and the receiver derives slope from successive RTP packets directly.
+The session task does not emit Sender Reports: mpv and ffmpeg re-anchor on each one. The PLAY response aligns the tracks instead. `RTP-Info` gives both tracks the `rtptime` of the same moment, the replayed keyframe: its own timestamp and the audio counter when it came from the camera (`VideoBurst::audio_pts`). ffmpeg takes both as zero; without them it takes the first packet of each track, a stored keyframe and live sound, which are up to a keyframe interval apart. A camera that sends its sound in bursts (Argus) can leave a fixed offset. After that the pacers hold the wire cadence at `clock_rate`, and the receiver derives the slope from successive RTP packets.
 
 The SR builder was deleted along with the rest of the unused RTCP plumbing; git history has it if a future sink needs precise NTP↔RTP. The server also never sends RTCP over UDP, but it keeps the advertised RTCP port bound so client receiver reports do not draw ICMP port-unreachable.
 
