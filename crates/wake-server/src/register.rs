@@ -47,6 +47,25 @@ impl Bursts {
 	}
 }
 
+/// By configured UID: the last heartbeat, and whether a refusal is in the log since then.
+#[derive(Default)]
+struct Heard(HashMap<String, (Option<std::time::Instant>, bool)>);
+
+impl Heard {
+	/// A client asks twice a second until its time is up: only the first refusal is logged.
+	fn log_refusal(&mut self, uid: &str, src: SocketAddr, now: std::time::Instant) {
+		let (last, logged) = self.0.entry(uid.to_string()).or_default();
+		if std::mem::replace(logged, true) {
+			return;
+		}
+		let reason = match last {
+			Some(at) => format!("last heartbeat {} s ago", (now - *at).as_secs()),
+			None => "no heartbeat since the start".to_string(),
+		};
+		info!(%src, uid = %UidTail(uid), reason, "wake-server cannot wake camera");
+	}
+}
+
 pub(crate) async fn run(
 	sock: Arc<UdpSocket>,
 	registry: Arc<CameraRegistry>,
@@ -57,6 +76,7 @@ pub(crate) async fn run(
 	let local = sock.local_addr().ok();
 	info!(?local, "wake-server register listening");
 	let mut bursts = Bursts::default();
+	let mut heard = Heard::default();
 	let mut buf = vec![0u8; 4096];
 	loop {
 		tokio::select! {
@@ -69,8 +89,10 @@ pub(crate) async fn run(
 					Ok(p) => p,
 					Err(e) => { warn!(error = %e, "register recv_from"); continue; }
 				};
-				handle(&sock, &registry, &anchors, &mut bursts, &cfg, src, &buf[..n], &cancel)
-					.await;
+				handle(
+					&sock, &registry, &anchors, &mut bursts, &mut heard, &cfg, src, &buf[..n], &cancel,
+				)
+				.await;
 			}
 		}
 	}
@@ -82,6 +104,7 @@ async fn handle(
 	registry: &Arc<CameraRegistry>,
 	anchors: &Arc<SessionAnchors>,
 	bursts: &mut Bursts,
+	heard: &mut Heard,
 	cfg: &RuntimeConfig,
 	src: SocketAddr,
 	raw: &[u8],
@@ -95,8 +118,10 @@ async fn handle(
 		}
 	};
 	match payload {
-		UdpXml::D2rHb(hb) => handle_heartbeat(sock, registry, cfg, src, tid, hb).await,
-		UdpXml::C2rC(c) => handle_connect(sock, registry, bursts, cfg, src, tid, c, cancel).await,
+		UdpXml::D2rHb(hb) => handle_heartbeat(sock, registry, heard, cfg, src, tid, hb).await,
+		UdpXml::C2rC(c) => {
+			handle_connect(sock, registry, bursts, heard, cfg, src, tid, c, cancel).await
+		}
 		UdpXml::D2rR(r) => handle_register(sock, anchors, cfg, src, tid, r).await,
 		UdpXml::D2rDisc(disc) => {
 			debug!(%src, sid = disc.sid, "D2R_DISC");
@@ -157,6 +182,7 @@ async fn handle_connect(
 	sock: &Arc<UdpSocket>,
 	registry: &CameraRegistry,
 	bursts: &mut Bursts,
+	heard: &mut Heard,
 	cfg: &RuntimeConfig,
 	src: SocketAddr,
 	tid: u32,
@@ -172,6 +198,9 @@ async fn handle_connect(
 	match cam {
 		None => {
 			debug!(%src, uid = ?c.uid, "C2R_C for unknown or stale UID");
+			if let Some(uid) = cfg.configured_uid(&c.uid) {
+				heard.log_refusal(uid, src, now);
+			}
 			let reply = UdpXml::R2cCr(R2cCr {
 				dev: None,
 				dmap: None,
@@ -300,6 +329,7 @@ async fn wake_burst(
 async fn handle_heartbeat(
 	sock: &UdpSocket,
 	registry: &CameraRegistry,
+	heard: &mut Heard,
 	cfg: &RuntimeConfig,
 	src: SocketAddr,
 	tid: u32,
@@ -312,6 +342,7 @@ async fn handle_heartbeat(
 	};
 	// Reply to the UDP source, not to `hb.dev`: that is the camera's address behind its NAT.
 	let now = tokio::time::Instant::now().into_std();
+	heard.0.insert(uid.to_string(), (Some(now), false));
 	// Before the upsert, so that a camera that was away comes back as new and not as moved.
 	// Info and warn lines end up in bug reports, so they show only the UID tail.
 	for evicted in registry.purge_stale(now, cfg.stale_after()) {

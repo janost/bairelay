@@ -53,7 +53,7 @@ async fn send_all(to: SocketAddr, packets: Vec<UdpXml>, last: UdpXml) {
 }
 
 #[tokio::test]
-async fn an_unknown_camera_is_named_once_and_text_from_packets_is_quoted() {
+async fn a_camera_that_is_not_served_is_named_once_and_text_from_packets_is_quoted() {
 	let sink = Sink::default();
 	let writer = sink.clone();
 	let _guard = tracing::subscriber::set_default(
@@ -119,6 +119,8 @@ async fn an_unknown_camera_is_named_once_and_text_from_packets_is_quoted() {
 	}));
 	send_all(mid, queries, d2m_q(CAM.into())).await;
 	let packets = vec![
+		c2r_c(CAM.into(), String::new()),
+		c2r_c(CAM.into(), String::new()),
 		hb(forged(0)),
 		hb(CAM.into()),
 		UdpXml::D2rR(D2rR {
@@ -136,7 +138,13 @@ async fn an_unknown_camera_is_named_once_and_text_from_packets_is_quoted() {
 			did: 1,
 		}),
 	];
-	send_all(reg, packets, UdpXml::D2rDisc(D2rDisc { sid: 1 })).await;
+	let done = || UdpXml::D2rDisc(D2rDisc { sid: 1 });
+	send_all(reg, packets, done()).await;
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_secs(90)).await;
+	tokio::time::resume();
+	let twice = vec![c2r_c(CAM.into(), String::new()); 2];
+	send_all(reg, twice, done()).await;
 	cancel.cancel();
 
 	let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
@@ -145,6 +153,12 @@ async fn an_unknown_camera_is_named_once_and_text_from_packets_is_quoted() {
 		.filter(|l| l.contains(" INFO ") && l.contains("[[cameras]]"))
 		.collect();
 	assert_eq!(named.len(), 32, "{named:#?}");
+	let refused: Vec<_> = log
+		.lines()
+		.filter(|l| l.contains(" INFO ") && l.contains("cannot wake"))
+		.map(|l| (l.contains("no heartbeat since"), l.contains(" 90 s ago")))
+		.collect();
+	assert_eq!(refused, [(true, false), (false, true)], "{log}");
 	assert_eq!(log.matches("claimed_cli_ip").count(), 1, "{log}");
 	assert!(!log.contains("\nLINE"), "{log}");
 	assert!(!log.contains(" WARN "), "{log}");
