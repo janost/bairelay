@@ -12,7 +12,7 @@ Each stream produces `<cam>-<kind>.bcmedia`. No test reads this directory.
 
 ## abilityInfo XML
 
-Ground-truth `<AbilityInfo>` per camera — reference data for `MissingAbility` gate decisions on `email.rs` / `services.rs` / `users.rs` / `pushinfo.rs`:
+Ground-truth `<AbilityInfo>` per camera — reference data for `MissingAbility` gate decisions, for example in `services.rs` and `users.rs`:
 
 	cargo run --release -- abilities <CameraName> -c config.toml --json | jq -r .xml > tests/fixtures/<CameraName>.xml
 

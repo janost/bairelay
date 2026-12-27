@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manual-verification harness for .
+# Manual-verification harness for real cameras.
 #
 # Starts bairelay under `mqtt-rtsp`, waits for the RTSP listener to come up,
 # then runs each installed RTSP client against each configured camera for a
@@ -17,15 +17,13 @@
 #
 # --tls flag:
 #     Auto-runs tests/scripts/gen-test-certs.sh, drops a TLS-enabled wrapper
-#     config (operator's $CONFIG + certificate / tls_bind_port appended), and
+#     config (operator's $CONFIG with certificate / tls_bind_port inserted), and
 #     flips probe URLs to rtsps://$RTSP_HOST:$TLS_PORT/<cam>. Each client tool
 #     gets the appropriate CA-trust flag pointed at tests/test-certs/ca.pem.
 #     UDP probes are skipped under --tls (RTSP-over-TLS implies TCP-interleaved
 #     RTP). Logs land in tests/logs/manual-verify-tls/ so plain and TLS runs do
-#     not clobber each other. vlc is SKIPped under --tls because its CA-trust
-#     knob for self-signed roots is not portable in a script. The
-#     go2rtc relay stage is also SKIPped under --tls (go2rtc would need its own
-#     rtsps client config; out of scope here).
+#     not clobber each other. vlc and the go2rtc relay are left out too: vlc has
+#     no portable switch for a self-signed CA, go2rtc would need its own config.
 #
 # Environment:
 #     RUST_LOG   defaults to "bairelay=debug,bairelay_rtsp=debug,info"
@@ -164,8 +162,7 @@ if [ -n "$MQTT_CREDS_RAW" ]; then
 	MQTT_USER=$(printf '%s' "$MQTT_CREDS_RAW" | awk -F '"' '{print $2}')
 	MQTT_PASS=$(printf '%s' "$MQTT_CREDS_RAW" | awk -F '"' '{print $4}')
 fi
-# : mqtt.topic_prefix (default "bairelay"); matches
-# src/config.rs's default_topic_prefix.
+# The default matches src/config.rs's default_topic_prefix.
 MQTT_PREFIX=$(awk '/^\[mqtt\]/ {in_m=1; next} /^\[/ && !/^\[mqtt\]/ {in_m=0} in_m && /^topic_prefix *= *"/ { gsub(/^topic_prefix *= *"|"$/, ""); print; exit }' "$CONFIG")
 if [ -z "$MQTT_PREFIX" ]; then
 	MQTT_PREFIX="bairelay"
@@ -570,7 +567,7 @@ else
 fi
 echo ""
 
-# ── MQTT regression: LED toggle while the next stream runs ──────────────
+# ── MQTT regression: a query while a stream runs ────────────────────────
 
 if [ -n "${NO_MQTT:-}" ]; then
 	record SKIP "mqtt/query-battery" "NO_MQTT is set"
@@ -580,11 +577,8 @@ elif ! have mosquitto_pub || ! have mosquitto_sub; then
 	record SKIP "mqtt/query-battery" "mosquitto clients not installed"
 else
 	echo "=== MQTT regression: query/battery round-trip on $FIRST_CAM ==="
-	# Uses query/battery rather than a control topic because every Reolink
-	# camera answers battery queries — control/led is refused on Argus
-	# battery cameras ("Missing ability: ledState"). This check's purpose
-	# is to prove the MQTT bridge still round-trips while RTSP is running,
-	# not to assert LED capability.
+	# Proves that the MQTT bridge still answers while RTSP is running. Every
+	# battery camera answers this query; a mains camera refuses it.
 	MQTT_AUTH=()
 	if [ -n "$MQTT_USER" ]; then
 		MQTT_AUTH=(-u "$MQTT_USER" -P "$MQTT_PASS")

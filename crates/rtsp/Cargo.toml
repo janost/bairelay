@@ -33,7 +33,7 @@ rcgen = "0.14"
 # arbitrary byte input; the contract is "no panic for any input".
 proptest = "1"
 # Benchmarks: pin throughput regressions on hot-path packetizers and
-# the last-frame buffer. Run with `cargo bench -p bairelay_rtsp`.
+# the last-frame buffer. Run with `cargo bench -p bairelay-rtsp`.
 criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]

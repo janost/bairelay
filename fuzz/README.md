@@ -14,19 +14,23 @@ compiles this crate.
 | Binary | Drives | Surface |
 |---|---|---|
 | `wake_server_decode_discovery` | `bairelay_wake_server::packet::decode_discovery` | Wake-server UDP entry on ports 9999 + 58200, LAN-exposed. |
-| `bcudp_deserialize` | `neolink_core::bcudp::BcUdp::deserialize` | Every camera/relay UDP frame (Discovery, Ack, Data). |
-| `bc_deserialize` | `neolink_core::fuzz_api::parse_bc` (wraps `Bc::deserialize`) | Every TCP Baichuan modern message. |
-| `bcxml_try_parse` | `neolink_core::fuzz_api::parse_bc_xml` (wraps `BcXml::try_parse`) | Largest serde struct surface in the project. |
+| `bcudp_deserialize` | `bairelay_neolink_core::bcudp::BcUdp::deserialize` | Every camera/relay UDP frame (Discovery, Ack, Data). |
+| `bc_deserialize` | `bairelay_neolink_core::fuzz_api::parse_bc` (wraps `Bc::deserialize`) | Every TCP Baichuan modern message. |
+| `bcxml_try_parse` | `bairelay_neolink_core::fuzz_api::parse_bc_xml` (wraps `BcXml::try_parse`) | Largest serde struct surface in the project. |
 | `aac_parse_adts` | `bairelay_rtsp::codec::aac::parse_adts` | ADTS audio frame header; RTP timestamp slope depends on it. |
 | `nal_split_decode` | `bairelay_rtsp::codec::nal::{split_annex_b, is_decodable_nal}` | Per-NAL hot path. |
-| `udp_flow_state` | `neolink_core::fuzz_api::flow_state_drive_arbitrary` (drives `UdpFlowState`) | BcUdp reorder / ack state machine; bounded-state invariants. |
+| `udp_flow_state` | `bairelay_neolink_core::fuzz_api::flow_state_drive_arbitrary` (drives `UdpFlowState`) | BcUdp reorder / ack state machine; bounded-state invariants. |
 | `adpcm_decode_block` | `bairelay_rtsp::transcode::adpcm::AdpcmDecoder::decode_block` | Camera ADPCM audio blocks. |
-| `webhook_http_request` | `neolink_core::fuzz_api::parse_http_request` | Webhook listener HTTP request framing and the request length it reports, LAN-exposed. |
-| `webhook_body` | `neolink_core::fuzz_api::{parse_webhook_body, alarm_events_from_xml}` | Webhook JSON body and forwarded cmd 33 XML. |
+| `webhook_http_request` | `bairelay_neolink_core::fuzz_api::parse_http_request` | Webhook listener HTTP request framing and the request length it reports, LAN-exposed. |
+| `webhook_body` | `bairelay_neolink_core::fuzz_api::{parse_webhook_body, alarm_events_from_xml}` | Webhook JSON body and forwarded cmd 33 XML. |
 
-The `neolink_core` targets reach `pub(crate)` parsers via the
+The `bairelay_neolink_core` targets reach `pub(crate)` parsers via the
 `fuzz_api` module that the `fuzz-api` Cargo feature exposes. Production
 builds never compile that module.
+
+Two parsers have no target, only property tests that run in each
+`cargo test`: the RTSP request (`crates/rtsp/src/server/connection.rs`)
+and the BcMedia stream (`crates/core/src/bcmedia/codex.rs`).
 
 ## Setup
 
@@ -102,6 +106,6 @@ and `fuzz/logs/` are gitignored.
 1. New `fuzz_targets/<name>.rs` with a `fuzz_target!(|data: &[u8]| { … })` body.
 2. New `[[bin]]` block in `Cargo.toml`.
 3. If the target needs an otherwise-private parser, expose it through
-   `neolink_core::fuzz_api` (or whichever crate hosts it). Keep the
+   `bairelay_neolink_core::fuzz_api` (or whichever crate hosts it). Keep the
    shim trivial — fuzz harnesses must not rebuild context the
    production code path doesn't already build.

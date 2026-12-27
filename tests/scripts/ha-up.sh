@@ -20,11 +20,7 @@
 #     calling user; mosquitto-clients for ha-verify.sh.
 #   * macOS: colima + docker CLI installed (brew install colima docker
 #     mosquitto).
-#   * HA container created once with the bind mount documented in the
-#     testing doc.
-#   * tests/scripts/ha-config/configuration.yaml configured for bairelay
-#     (in-repo so the rig travels; gitignored — HA persists tokens and
-#     secrets here).
+#   * HA container created once; without one this script prints the command.
 #
 # Exit codes:
 #     0  HA is up and responding on http://localhost:8123
@@ -62,7 +58,7 @@ while [ $# -gt 0 ]; do
 		--config-only) CONFIG_ONLY=1; shift ;;
 		--wait) WAIT_SECONDS="$2"; shift 2 ;;
 		--help|-h)
-			sed -n '3,31p' "$0"
+			sed -n '2,28p' "$0"
 			exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac

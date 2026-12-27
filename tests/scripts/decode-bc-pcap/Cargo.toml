@@ -6,12 +6,8 @@ publish = false
 description = "Offline decoder for captured Reolink Baichuan-over-UDP sessions. Replays tcpdump captures through bairelay_neolink_core's Bc / BcUdp parsers + AES-CFB and prints decrypted Bc messages."
 
 # Standalone, deliberately NOT a workspace member — see the matching
-# `exclude` entry in the repo-root Cargo.toml. Built with:
-#
-#   cargo run --manifest-path tests/scripts/decode-bc-pcap/Cargo.toml -- \
-#     <pcap> <camera-ip[:port]> <password>
-#
-# See `README.md` in this directory for the full invocation + I/O contract.
+# `exclude` entry in the repo-root Cargo.toml. `README.md` in this directory
+# has the usage.
 
 [dependencies]
 # `pcap-decode-api` is the feature gate that exposes `Session` + `Direction`

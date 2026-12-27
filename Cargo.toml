@@ -28,9 +28,8 @@ members = [
 exclude = ["fuzz", "tests/scripts/decode-bc-pcap"]
 # Without this, bare `cargo test` / `cargo build` / `cargo clippy`
 # from the workspace root operates only on the root crate and silently
-# skips every member crate (bairelay_neolink_core's ~686 tests included). The
-# `--workspace` flag works either way; this just makes the bare form
-# do the right thing.
+# skips every member crate. The `--workspace` flag works either way; this
+# just makes the bare form do the right thing.
 default-members = [
 	".",
 	"crates/core",
@@ -39,10 +38,8 @@ default-members = [
 	"crates/wake-server",
 ]
 
-# Single source of truth for version / edition / license across the
-# workspace. Bumping `version` here cascades to every member crate;
-# `build.rs` picks up the same value via CARGO_PKG_VERSION_{MAJOR,MINOR}
-# and resets the build counter when the prefix changes.
+# Single source of truth for version, edition and license; every member
+# inherits it.
 [workspace.package]
 version = "1.1.2"
 edition = "2024"

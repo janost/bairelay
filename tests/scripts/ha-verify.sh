@@ -1,29 +1,11 @@
 #!/usr/bin/env bash
-# End-to-end Home Assistant ingestion check for .
+# End-to-end check that Home Assistant can show bairelay's streams.
+# docs/testing.md, "End-to-end verification", describes the steps.
 #
-# Pipeline:
-#   1. Ensure HA container is up (via tests/scripts/ha-up.sh; on macOS
-#      this also covers the colima Docker host).
-#   2. Build + start bairelay mqtt-rtsp on 0.0.0.0:8554.
-#   3. Hold wake locks on each camera via MQTT control/wakeup.
-#   4. Provision one "Generic Camera" config entry per bairelay stream
-#      via HA's REST config-flow API. Idempotent: existing entries with
-#      the same stream_source are reused. Entries are PERMANENT: this
-#      script never deletes them, because the HA instance is dedicated
-#      to bairelay testing and we want the cameras visible between runs
-#      for manual inspection.
-#   5. Resolve entry_id -> entity_id via the /api/template Jinja surface.
-#   6. Pull a snapshot two ways per stream:
-#        * HA /api/camera_proxy (Generic Camera + ffmpeg: wrapper).
-#        * go2rtc native RTSP via the container's unix socket.
-#      Assert each JPEG is >=1024 bytes and starts with ff d8 ff.
-#      's root-cause fix (bairelay no longer emits in-band
-#      VPS/SPS/PPS — SDP sprop-* is authoritative out-of-band carriage)
-#      means /api/camera_proxy now works for HEVC main too.
-#   7. Tear bairelay down. On macOS, if ha-up.sh (or this script, via
-#      ha-up.sh) started colima, stop it and remove the marker file.
-#      Linux has no colima to manage. Leave HA container + entries
-#      untouched in either case.
+# The Generic Camera entries that this script creates in HA are PERMANENT:
+# the HA instance is dedicated to bairelay testing, and we want the cameras
+# visible between runs. On macOS, colima is stopped at the end if ha-up.sh
+# started it.
 #
 # Usage:
 #     tests/scripts/ha-verify.sh               # run against tests/bairelay-test.toml
@@ -36,19 +18,11 @@
 #                                              # image instead of cargo-built
 #                                              # bairelay; see docs/testing.md
 #
-# Prerequisites (one-time — see docs/testing.md):
-#   * Linux: docker (or podman with docker shim) reachable as the
-#     calling user; mosquitto-clients installed.
-#   * macOS: colima + docker + mosquitto installed (brew install ...).
-#   * HA container created with --network=host and
-#     tests/scripts/ha-config/configuration.yaml (in-repo, gitignored)
-#     configured for bairelay.
-#   * tests/ha-token contains a long-lived HA access token.
-#   * config.toml configured for the real cameras.
+# Prerequisites (one-time — see docs/testing.md): docker, the mosquitto
+# clients, the HA container, tests/ha-token and tests/bairelay-test.toml.
 #
 # Exit codes:
-#     0  every probe passed (HA proxy + go2rtc native). As of #        HEVC main succeeds via /api/camera_proxy directly — no KNOWN
-#        classifier.
+#     0  every probe passed (HA proxy + go2rtc native)
 #     1  one or more streams failed or have no entity, or go2rtc is missing
 #     2  setup error
 
@@ -91,7 +65,7 @@ while [ $# -gt 0 ]; do
 		--no-build) NO_BUILD=1; shift ;;
 		--bairelay-as-container) AS_CONTAINER=1; shift ;;
 		--keep-colima) KEEP_COLIMA=1; shift ;;
-		--help|-h) sed -n '3,50p' "$0"; exit 0 ;;
+		--help|-h) sed -n '2,28p' "$0"; exit 0 ;;
 		*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 done
@@ -202,19 +176,14 @@ MQTT_LINE=$(grep -E '^[[:space:]]*credentials' "$CONFIG" | head -1)
 MQTT_USER=$(sed -E 's/.*"([^"]+)",\s*"([^"]+)".*/\1/' <<< "$MQTT_LINE")
 MQTT_PASS=$(sed -E 's/.*"([^"]+)",\s*"([^"]+)".*/\2/' <<< "$MQTT_LINE")
 MQTT_BROKER=$(grep -E '^[[:space:]]*broker_addr' "$CONFIG" | sed -E 's/.*"([^"]+)".*/\1/')
-# Test rig moved the broker to port 1884 in 0c20d8d; without an explicit
-# `-p`, mosquitto_pub silently defaulted to 1883 and the wake-publish
-# silently fell on the floor (Error: Bad file descriptor — connect to a
-# nothing-listening port). Read the port from the config so the wake
-# publishes actually land.
+# The test broker is not on the default port 1883.
 MQTT_PORT=$(grep -E '^[[:space:]]*port[[:space:]]*=' "$CONFIG" \
 	| head -1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')
 if [ -z "$MQTT_PORT" ]; then
 	MQTT_PORT=1883
 fi
 
-# : mqtt.topic_prefix (default "bairelay"); fall back if absent
-# from the config — matches src/config.rs's default_topic_prefix.
+# The default matches src/config.rs's default_topic_prefix.
 MQTT_PREFIX=$(grep -E '^[[:space:]]*topic_prefix' "$CONFIG" | sed -E 's/.*"([^"]+)".*/\1/')
 if [ -z "$MQTT_PREFIX" ]; then
 	MQTT_PREFIX="bairelay"
