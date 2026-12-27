@@ -405,11 +405,11 @@ async fn handle_describe(
 		}
 	};
 
-	// The stream source knows neither this connection's address nor its session.
-	let mut sdp_params = sub.sdp_params.clone();
-	sdp_params.server_ip = advertised_server_ip(state).to_string();
-	sdp_params.session_id = generate_session_id_for_sdp();
-	let sdp = crate::sdp::build(&sdp_params);
+	let sdp = crate::sdp::build(
+		&sub.sdp_params,
+		advertised_server_ip(state),
+		generate_session_id_for_sdp(),
+	);
 	// Release the wake lock before the write.
 	drop(sub);
 
@@ -443,13 +443,12 @@ fn advertised_server_ip(state: &Arc<ConnectionState>) -> std::net::IpAddr {
 }
 
 /// RFC 4566 only asks for uniqueness, so Unix seconds will do.
-fn generate_session_id_for_sdp() -> String {
+fn generate_session_id_for_sdp() -> u64 {
 	use std::time::{SystemTime, UNIX_EPOCH};
-	let secs = SystemTime::now()
+	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map(|d| d.as_secs())
-		.unwrap_or(1);
-	format!("{secs}")
+		.unwrap_or(1)
 }
 
 /// Shortens text from the client for the log.
@@ -950,20 +949,15 @@ mod tests {
 			Ok(SubscriptionHandle {
 				frames: rx,
 				sdp_params: SdpParams {
-					server_ip: "0.0.0.0".to_string(),
-					session_id: "0".to_string(),
 					session_name: camera.to_string(),
 					video: Some(VideoParams {
 						codec: crate::codec::VideoCodec::H264,
-						payload_type: 96,
 						sps: vec![0x67, 0x42, 0x00, 0x1f],
 						pps: vec![0x68, 0xce],
 						vps: None,
-						profile_level_id: [0x42, 0x00, 0x1f],
 					}),
 					audio: (camera != "silent").then_some(AudioParams {
 						codec: crate::codec::AudioCodec::G711Ulaw,
-						payload_type: 0,
 						sample_rate: 8_000,
 						channels: 1,
 						asc_hex: None,

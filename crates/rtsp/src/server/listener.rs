@@ -236,16 +236,12 @@ mod tests {
 			Ok(SubscriptionHandle {
 				frames: rx,
 				sdp_params: SdpParams {
-					server_ip: "0.0.0.0".to_string(),
-					session_id: "0".to_string(),
 					session_name: camera.to_string(),
 					video: Some(VideoParams {
 						codec: crate::codec::VideoCodec::H264,
-						payload_type: 96,
 						sps: vec![],
 						pps: vec![],
 						vps: None,
-						profile_level_id: [0x42, 0x00, 0x1f],
 					}),
 					audio: None,
 				},

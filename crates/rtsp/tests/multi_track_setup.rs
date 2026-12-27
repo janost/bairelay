@@ -77,20 +77,15 @@ impl StreamProvider for EmittingMockProvider {
 		Ok(SubscriptionHandle {
 			frames: self.tx.subscribe(),
 			sdp_params: SdpParams {
-				server_ip: "127.0.0.1".into(),
-				session_id: "1".into(),
 				session_name: "cam".into(),
 				video: Some(VideoParams {
 					codec: VideoCodec::H264,
-					payload_type: 96,
 					sps: vec![0x67, 0x42, 0, 0x1f],
 					pps: vec![0x68, 0xce, 0x38, 0x80],
 					vps: None,
-					profile_level_id: [0x42, 0, 0x1f],
 				}),
 				audio: Some(AudioParams {
 					codec: AudioCodec::Aac,
-					payload_type: 97,
 					sample_rate: 16000,
 					channels: 1,
 					asc_hex: Some("1408".into()),

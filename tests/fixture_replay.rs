@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -149,8 +148,6 @@ impl StreamProvider for FakeStreamProvider {
 
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: session_id(),
 			session_name: format!("{camera}/{kind}"),
 			video: None,
 			audio: None,
@@ -347,11 +344,6 @@ fn video_pts_us(packet: &BcMedia) -> Option<u32> {
 fn no_op_guard() -> SessionGuard {
 	struct NoOpGuard;
 	Box::new(NoOpGuard)
-}
-
-fn session_id() -> String {
-	static COUNTER: AtomicU64 = AtomicU64::new(1);
-	COUNTER.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
 fn synthetic_h265_iframe_bytes() -> Vec<u8> {
@@ -1792,8 +1784,6 @@ async fn fixture_replay_bridges_injected_gap() {
 
 	// One IDR through the production translator fills the SDP and the burst that bridging repeats.
 	let sdp_seed: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
-		server_ip: "127.0.0.1".to_string(),
-		session_id: session_id(),
 		session_name: "cam1/main".to_string(),
 		video: None,
 		audio: None,

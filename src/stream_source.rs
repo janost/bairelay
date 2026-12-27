@@ -164,8 +164,6 @@ impl StreamSourceParts {
 	fn new(camera_name: &str, kind: RtspStreamKind, gap_threshold: Duration) -> Self {
 		let (tx, _) = broadcast::channel::<Frame>(BROADCAST_CAPACITY);
 		let sdp_params: Arc<RwLock<SdpParams>> = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: format!("{camera_name}/{kind}"),
 			video: None,
 			audio: None,
@@ -1228,18 +1226,11 @@ fn handle_iframe(
 	let (iframe_nals, sps_bytes, pps_bytes, vps_bytes) = extract_iframe_parts(codec, &nals);
 
 	if let (Some(sps), Some(pps)) = (sps_bytes.as_ref(), pps_bytes.as_ref()) {
-		let profile_level_id = if sps.len() >= 4 {
-			[sps[1], sps[2], sps[3]]
-		} else {
-			[0u8; 3]
-		};
 		let video_params = VideoParams {
 			codec,
-			payload_type: 96,
 			sps: sps.clone(),
 			pps: pps.clone(),
 			vps: vps_bytes.clone(),
-			profile_level_id,
 		};
 		if let Ok(mut guard) = sdp_params.write() {
 			guard.video = Some(video_params);
@@ -1541,9 +1532,7 @@ fn handle_aac(
 	gap_state: &Mutex<GapState>,
 ) {
 	use bairelay_rtsp::codec::AudioCodec;
-	use bairelay_rtsp::codec::aac::{
-		AAC_PAYLOAD_TYPE, build_audio_specific_config_hex, parse_adts,
-	};
+	use bairelay_rtsp::codec::aac::{build_audio_specific_config_hex, parse_adts};
 	use bairelay_rtsp::provider::AudioPayload;
 	use bairelay_rtsp::sdp::AudioParams;
 
@@ -1578,7 +1567,6 @@ fn handle_aac(
 			if w.audio.is_none() {
 				w.audio = Some(AudioParams {
 					codec: AudioCodec::Aac,
-					payload_type: AAC_PAYLOAD_TYPE,
 					sample_rate: header.sample_rate,
 					channels: header.channels,
 					asc_hex: Some(asc),
@@ -1711,7 +1699,7 @@ fn handle_adpcm(
 	gap_state: &Mutex<GapState>,
 ) {
 	use bairelay_rtsp::codec::AudioCodec;
-	use bairelay_rtsp::codec::g711::{G711_PAYLOAD_TYPE, encode as g711_encode};
+	use bairelay_rtsp::codec::g711::encode as g711_encode;
 	use bairelay_rtsp::provider::AudioPayload;
 	use bairelay_rtsp::sdp::AudioParams;
 	use bairelay_rtsp::transcode::{adpcm::AdpcmDecoder, resample::decimate_16_to_8};
@@ -1745,7 +1733,6 @@ fn handle_adpcm(
 		if w.audio.is_none() {
 			w.audio = Some(AudioParams {
 				codec: AudioCodec::G711Ulaw,
-				payload_type: G711_PAYLOAD_TYPE,
 				sample_rate: 8_000,
 				channels: 1,
 				asc_hex: None,
@@ -2080,8 +2067,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2124,8 +2109,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2168,8 +2151,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(16);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2298,8 +2279,6 @@ mod tests {
 	fn codec_after_iframe(tag: VideoType, data: Vec<u8>) -> Option<VideoCodec> {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2354,8 +2333,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2399,8 +2376,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2444,8 +2419,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(16);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2534,8 +2507,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2619,8 +2590,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2650,7 +2619,6 @@ mod tests {
 		assert_eq!(audio.codec, AudioCodec::Aac);
 		assert_eq!(audio.sample_rate, 16_000);
 		assert_eq!(audio.channels, 1);
-		assert_eq!(audio.payload_type, 97);
 		assert_eq!(audio.asc_hex.as_deref(), Some("1408"));
 
 		match rx.try_recv().expect("audio frame broadcast") {
@@ -2682,8 +2650,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2711,7 +2677,6 @@ mod tests {
 		assert_eq!(audio.codec, AudioCodec::G711Ulaw);
 		assert_eq!(audio.sample_rate, 8_000);
 		assert_eq!(audio.channels, 1);
-		assert_eq!(audio.payload_type, 0);
 		assert!(audio.asc_hex.is_none());
 
 		match rx.try_recv().expect("audio frame broadcast") {
@@ -2741,8 +2706,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -2808,8 +2771,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
 			session_name: "u".into(),
 			video: None,
 			audio: None,
@@ -2859,8 +2820,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
 			session_name: "u".into(),
 			video: None,
 			audio: None,
@@ -2942,8 +2901,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(16);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "test".to_string(),
 			video: None,
 			audio: None,
@@ -3024,8 +2981,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "test".to_string(),
 			video: None,
 			audio: None,
@@ -3098,8 +3053,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3132,8 +3085,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3176,16 +3127,12 @@ mod tests {
 	async fn stream_source_await_sdp_ready_returns_when_video_set() {
 		let src = StreamSource::start_inert_for_test();
 		src.set_sdp_params_for_test(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: Some(bairelay_rtsp::sdp::VideoParams {
 				codec: bairelay_rtsp::codec::VideoCodec::H264,
-				payload_type: 96,
 				sps: vec![],
 				pps: vec![],
 				vps: None,
-				profile_level_id: [0x42, 0x00, 0x1F],
 			}),
 			audio: None,
 		});
@@ -3326,8 +3273,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3348,8 +3293,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3371,8 +3314,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3484,34 +3425,6 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_iframe_short_sps_populates_zero_profile_level_id() {
-		let (tx, _rx) = broadcast::channel::<Frame>(4);
-		let last_frame = Arc::new(LastFrameBuffer::new());
-		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
-			session_name: "unit".to_string(),
-			video: None,
-			audio: None,
-		}));
-		let iframe = bairelay_neolink_core::bcmedia::model::BcMediaIframe {
-			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
-			microseconds: 0,
-			data: vec![
-				0x00, 0x00, 0x01, 0x67, 0x42, // SPS only 2 bytes
-				0x00, 0x00, 0x01, 0x68, 0xce, // PPS
-				0x00, 0x00, 0x01, 0x65, 0xaa, // IDR
-			],
-			time: None,
-		};
-		let mut s = StreamTranslatorState::default();
-		handle_iframe(&iframe, &tx, None, &last_frame, &sdp_params, &mut s).unwrap();
-		let guard = sdp_params.read().unwrap();
-		let v = guard.video.as_ref().expect("video populated");
-		assert_eq!(v.profile_level_id, [0u8; 3]);
-	}
-
-	#[test]
 	fn extract_iframe_parts_h265_skips_empty_nal_and_non_parameter() {
 		let empty = Bytes::new();
 		let trail = Bytes::from_static(&[0x02, 0x01, 0x00]); // type=1 (TRAIL_N)
@@ -3530,8 +3443,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3562,8 +3473,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3626,8 +3535,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3678,8 +3585,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3726,8 +3631,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3774,8 +3677,6 @@ mod tests {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3824,8 +3725,6 @@ mod tests {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
-			server_ip: "0.0.0.0".to_string(),
-			session_id: "0".to_string(),
 			session_name: "unit".to_string(),
 			video: None,
 			audio: None,
@@ -3890,8 +3789,6 @@ mod tests {
 			video_pace_tx: None,
 			last_frame,
 			sdp_params: Arc::new(RwLock::new(SdpParams {
-				server_ip: "0.0.0.0".to_string(),
-				session_id: "0".to_string(),
 				session_name: "unit".to_string(),
 				video: None,
 				audio: None,

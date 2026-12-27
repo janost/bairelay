@@ -111,20 +111,15 @@ mod tests {
 
 	fn sdp(video: bool, audio: bool) -> SdpParams {
 		SdpParams {
-			server_ip: "0".into(),
-			session_id: "0".into(),
 			session_name: "u".into(),
 			video: video.then(|| VideoParams {
 				codec: VideoCodec::H264,
-				payload_type: 96,
 				sps: vec![0x67, 0x42, 0, 0x1f],
 				pps: vec![0x68, 0xce, 0x38, 0x80],
 				vps: None,
-				profile_level_id: [0x42, 0, 0x1f],
 			}),
 			audio: audio.then_some(AudioParams {
 				codec: AudioCodec::Aac,
-				payload_type: 97,
 				sample_rate: 16_000,
 				channels: 1,
 				asc_hex: None,
