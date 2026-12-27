@@ -1,7 +1,7 @@
 //! Rules about the source text that rustc and clippy cannot check.
 
 use regex::Regex;
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 /// Path and lines of every `.rs` file in the repository.
 fn sources() -> Vec<(String, Vec<String>)> {
@@ -143,4 +143,60 @@ fn every_test_checks_something() {
 		}
 	}
 	report("a test without a check cannot fail", &hits);
+}
+
+/// `query/pir` and `query/battery` publish these whole, so only serde names some of their fields.
+const PUBLISHED: [&str; 6] = [
+	"RfAlarmCfg",
+	"TimeBlockList",
+	"TimeBlock",
+	"AlarmHandle",
+	"AlarmHandleItem",
+	"BatteryInfo",
+];
+
+/// All crates are `pub` throughout, so rustc is silent when the last caller goes. A name that occurs
+/// twice, such as `run`, is not found.
+#[test]
+fn every_public_name_is_used_in_production() {
+	let public = Regex::new(
+		r"^\s*pub (?:(?:async |const |unsafe )*(?:fn|const|static|struct|enum|trait|type) (\w+)|(\w+): )",
+	)
+	.unwrap();
+	let sources = sources();
+	let mut uses = HashMap::new();
+	for (path, lines) in &sources {
+		for w in production(path, lines)
+			.iter()
+			.flat_map(|l| code(l).split(|c: char| !c.is_alphanumeric() && c != '_'))
+		{
+			*uses.entry(w).or_insert(0) += 1;
+		}
+	}
+	let mut hits = Vec::new();
+	for (path, lines) in &sources {
+		let lines = production(path, lines);
+		let mut owner = "";
+		for (i, line) in lines.iter().enumerate() {
+			let Some(p) = public.captures(line) else {
+				continue;
+			};
+			let name = p.get(1).or(p.get(2)).unwrap().as_str();
+			owner = p.get(1).map_or(owner, |item| item.as_str());
+			let published = p.get(2).is_some() && PUBLISHED.contains(&owner);
+			let gated = lines[..i]
+				.iter()
+				.rev()
+				.take_while(|l| l.trim_start().starts_with(['#', '/']))
+				.any(|l| l.contains("cfg(") && l.contains("test"));
+			if uses[name] == 1 && !gated && !published {
+				hits.push(format!("{path}:{} {name}", i + 1));
+			}
+		}
+	}
+	report(
+		"no production code uses it: delete it, or put it under #[cfg(test)] when only tests need it; \
+		 a struct that is published whole goes into PUBLISHED",
+		&hits,
+	);
 }
