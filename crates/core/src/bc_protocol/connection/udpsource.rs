@@ -157,14 +157,12 @@ impl UdpFlowState {
 	/// Drop the packets that the camera has received from the resend buffer.
 	pub fn handle_ack(&mut self, ack: UdpAck) {
 		let start = ack.packet_id;
-		if start != 0xffffffff {
-			// `start` is u32::MAX while the camera has nothing. `sent` never spans 2^31 ids.
-			self.sent.retain(|&k, _| (k.wrapping_sub(start) as i32) > 0);
-			for (idx, &value) in ack.payload.iter().enumerate() {
-				if value > 0 {
-					let packet_id = start.wrapping_add(1).wrapping_add(idx as u32);
-					self.sent.remove(&packet_id);
-				}
+		// `start` is u32::MAX while the camera has nothing. `sent` never spans 2^31 ids.
+		self.sent.retain(|&k, _| (k.wrapping_sub(start) as i32) > 0);
+		for (idx, &value) in ack.payload.iter().enumerate() {
+			if value > 0 {
+				let packet_id = start.wrapping_add(1).wrapping_add(idx as u32);
+				self.sent.remove(&packet_id);
 			}
 		}
 		log::trace!("sent: {}", self.sent.len());
@@ -1108,8 +1106,12 @@ mod tests {
 			recv_bytes_per_sec: 0,
 			payload: vec![0, 1],
 		});
-		let left: Vec<u32> = s.resend_packets().iter().map(|p| p.packet_id).collect();
-		assert_eq!(left, vec![1, u32::MAX]);
+		let left = |s: &UdpFlowState| -> Vec<u32> {
+			s.resend_packets().iter().map(|p| p.packet_id).collect()
+		};
+		assert_eq!(left(&s), vec![1, u32::MAX]);
+		s.handle_ack(UdpAck::empty(DID));
+		assert_eq!(left(&s), vec![1], "u32::MAX is a packet too");
 	}
 
 	#[test]
