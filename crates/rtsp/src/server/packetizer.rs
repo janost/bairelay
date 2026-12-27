@@ -97,42 +97,34 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn dispatch_h264_single_nal_produces_one_packet() {
-		for (access_unit_end, marker) in [(true, 0x80), (false, 0)] {
-			let mut counters = RtpCounters { ssrc: 1, seq: 0 };
-			let frame = Frame::Video {
-				codec: VideoCodec::H264,
-				nals: vec![Bytes::from_static(&[0x67, 0x42, 0x00, 0x1F])],
-				pts_90khz: 9000,
-				keyframe: true,
-				access_unit_end,
-			};
-			let packets = dispatch(&frame, &mut counters);
-			assert_eq!(packets.len(), 1, "access unit end: {access_unit_end}");
-			assert_eq!(
-				packets[0][1] & 0x80,
-				marker,
-				"access unit end: {access_unit_end}"
-			);
+	fn only_the_last_packet_of_an_access_unit_has_the_marker() {
+		for (codec, header) in [
+			(VideoCodec::H264, &[0x65][..]),
+			(VideoCodec::H265, &[0x26, 0x01]),
+		] {
+			let small = Bytes::from([header, &[0xAA; 10]].concat());
+			let large = Bytes::from([header, &[0xAA; DEFAULT_MTU]].concat());
+			for (nals, access_unit_end) in [
+				(vec![small.clone(), large.clone()], true),
+				(vec![large.clone(), small.clone()], true),
+				(vec![small, large], false),
+			] {
+				let case = format!(
+					"{codec:?}, first: {} bytes, {access_unit_end}",
+					nals[0].len()
+				);
+				let frame = Frame::Video {
+					codec,
+					nals,
+					pts_90khz: 9000,
+					keyframe: true,
+					access_unit_end,
+				};
+				let packets = dispatch(&frame, &mut RtpCounters { ssrc: 1, seq: 0 });
+				let markers: Vec<bool> = packets.iter().map(|p| p[1] & 0x80 != 0).collect();
+				assert_eq!(markers, [false, false, access_unit_end], "{case}");
+			}
 		}
-	}
-
-	#[test]
-	fn dispatch_h264_large_nal_produces_fu_a_fragments() {
-		let mut counters = RtpCounters { ssrc: 1, seq: 0 };
-		let mut big = vec![0x41];
-		big.extend(vec![0xAA; 3000]);
-		let frame = Frame::Video {
-			codec: VideoCodec::H264,
-			nals: vec![Bytes::from(big)],
-			pts_90khz: 9000,
-			keyframe: false,
-			access_unit_end: true,
-		};
-		let packets = dispatch(&frame, &mut counters);
-		assert!(packets.len() >= 2);
-		assert_eq!(packets.last().unwrap()[1] & 0x80, 0x80);
-		assert_eq!(packets[0][1] & 0x80, 0);
 	}
 
 	#[test]
@@ -166,32 +158,5 @@ mod tests {
 		assert_eq!(packets[0][1], 0x80 | 97, "marker and payload type");
 		// AU-headers-length: 16 bits.
 		assert_eq!(packets[0][12..14], [0x00, 0x10]);
-	}
-
-	#[test]
-	fn dispatch_h265_large_nal_fragments_via_fu() {
-		let mut nal = vec![0x26, 0x01]; // IDR_W_RADL header
-		nal.extend(std::iter::repeat_n(0xAB, DEFAULT_MTU * 2));
-		let mut counters = RtpCounters { ssrc: 3, seq: 0 };
-		let frame = Frame::Video {
-			codec: VideoCodec::H265,
-			nals: vec![Bytes::from(nal)],
-			pts_90khz: 9000,
-			keyframe: true,
-			access_unit_end: true,
-		};
-		let packets = dispatch(&frame, &mut counters);
-		assert!(
-			packets.len() >= 2,
-			"large H.265 NAL must fragment, got {}",
-			packets.len()
-		);
-		let last = packets.last().unwrap();
-		assert_eq!(last[1] & 0x80, 0x80, "final FU packet carries the marker");
-		assert_eq!(
-			packets[0][1] & 0x80,
-			0,
-			"intermediate FU packets clear the marker"
-		);
 	}
 }

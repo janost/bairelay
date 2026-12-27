@@ -910,6 +910,7 @@ mod tests {
 	use crate::provider::{Frame, StreamError};
 	use crate::rtsp::auth::Nonce;
 	use crate::sdp::{SdpParams, VideoParams};
+	use crate::server::registry::TrackKind;
 	use std::net::Ipv4Addr;
 
 	#[derive(Default)]
@@ -919,7 +920,8 @@ mod tests {
 		error: std::sync::Mutex<Option<StreamError>>,
 		known: Vec<String>,
 		burst: std::sync::Mutex<Option<crate::buffer::VideoBurst>>,
-		requested: std::sync::Mutex<Vec<crate::url::StreamKind>>,
+		/// Each `subscribe` with its user.
+		requested: std::sync::Mutex<Vec<(crate::url::StreamKind, Option<String>)>>,
 		/// The streams end when a test clears this.
 		streams: std::sync::Mutex<Vec<tokio::sync::broadcast::Sender<Frame>>>,
 	}
@@ -939,9 +941,10 @@ mod tests {
 			&self,
 			camera: &str,
 			kind: crate::url::StreamKind,
-			_user: Option<&str>,
+			user: Option<&str>,
 		) -> Result<SubscriptionHandle, StreamError> {
-			self.requested.lock().unwrap().push(kind);
+			let mut requested = self.requested.lock().unwrap();
+			requested.push((kind, user.map(str::to_string)));
 			if let Some(error) = self.error.lock().unwrap().take() {
 				return Err(error);
 			}
@@ -978,6 +981,9 @@ mod tests {
 			})
 		}
 	}
+
+	/// `alice:pw`
+	const ALICE: &str = "Basic YWxpY2U6cHc=";
 
 	fn alice() -> Vec<UserCred> {
 		vec![UserCred {
@@ -1513,16 +1519,21 @@ mod tests {
 			known: vec!["cam1".into()],
 			..Default::default()
 		});
-		let (state, mut client) = make_state(provider.clone());
+		let (state, mut client) = make_state_with_users(provider.clone(), alice());
+		let user = Some("alice".to_string());
 		for (method, path) in [("DESCRIBE", "extern"), ("SETUP", "extern/trackID=0")] {
 			let req = format!(
-				"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+				"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nAuthorization: {ALICE}\r\n\r\n"
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
 			let (head, _) = read_response(&mut client).await;
 			assert_eq!(status_of(&head), 200, "{method}");
 			let requested = std::mem::take(&mut *provider.requested.lock().unwrap());
-			assert_eq!(requested, [Extern, Sub], "{method}");
+			assert_eq!(
+				requested,
+				[(Extern, user.clone()), (Sub, user.clone())],
+				"{method}"
+			);
 		}
 	}
 
@@ -1540,17 +1551,22 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn describe_and_setup_check_the_login_and_pause_after_a_wrong_one() {
-		use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+		use crate::url::StreamKind::Main;
+		// `alice:wrong`
+		let wrong = "Basic YWxpY2U6d3Jvbmc=";
 		for (method, path) in [("DESCRIBE", "main"), ("SETUP", "main/trackID=0")] {
-			for (login, status, pause_secs) in
-				[("", 401, 0), ("alice:wrong", 401, 1), ("alice:pw", 200, 0)]
-			{
-				let (state, mut client) =
-					make_state_with_users(MockProv::with_cameras(&["cam1"]), alice());
+			for (login, status, pause_secs) in [
+				("", 401, 0),
+				("Bearer x", 401, 0),
+				(wrong, 401, 1),
+				(ALICE, 200, 0),
+			] {
+				let provider = MockProv::with_cameras(&["cam1"]);
+				let (state, mut client) = make_state_with_users(provider.clone(), alice());
 				let authorization = if login.is_empty() {
 					String::new()
 				} else {
-					format!("Authorization: Basic {}\r\n", B64.encode(login))
+					format!("Authorization: {login}\r\n")
 				};
 				let req = format!(
 					"{method} rtsp://x/cam1/{path} RTSP/1.0\r\nCSeq: 4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n{authorization}\r\n"
@@ -1564,6 +1580,13 @@ mod tests {
 				);
 				let (head, _) = read_response(&mut client).await;
 				assert_eq!(status_of(&head), status, "{method} {login:?}");
+				let served = if status == 200 {
+					vec![(Main, Some("alice".to_string()))]
+				} else {
+					vec![]
+				};
+				let requested = provider.requested.lock().unwrap().clone();
+				assert_eq!(requested, served, "{method} {login:?}");
 				let offers_digest = head.contains("WWW-Authenticate: Digest");
 				assert_eq!(offers_digest, status == 401, "{method} {login:?}: {head}");
 				assert!(
@@ -1672,6 +1695,24 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_setup_names_its_track() {
+		for (path, kind) in [
+			("cam1/main", TrackKind::Video),
+			("cam1/main/trackID=0", TrackKind::Video),
+			("cam1/main/trackID=1", TrackKind::Audio),
+		] {
+			let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
+			let req = format!(
+				"SETUP rtsp://x/{path} RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+			);
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let sid = session_of(&read_response(&mut client).await.0);
+			let tracks = state.sessions.tracks_arc(&sid).unwrap();
+			assert_eq!(tracks.lock().unwrap()[0].kind, kind, "{path}");
+		}
+	}
+
+	#[tokio::test]
 	async fn setup_append_for_other_presentation_returns_459() {
 		let provider = MockProv::with_cameras(&["cam1", "cam2"]);
 		let (state, mut client) = make_state(provider);
@@ -1701,7 +1742,7 @@ mod tests {
 			captured_pts_90khz: 12_345,
 			audio_pts: 6_789,
 		});
-		let (mut client, cancel, task) = spawn_connection(provider);
+		let (mut client, cancel, task) = spawn_connection(provider.clone());
 		let mut rr = ResponseReader::default();
 		let video_uri = "rtsp://x/cam1/main/trackID=0";
 		let audio_uri = "rtsp://x/cam1/main/trackID=1";
@@ -1716,12 +1757,16 @@ mod tests {
 			.unwrap();
 		assert_eq!(status_of(&rr.next(&mut client).await), 200);
 
+		// The second PLAY comes before the send loop has taken the replay.
 		let play =
 			format!("PLAY rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n");
-		client.write_all(play.as_bytes()).await.unwrap();
+		client.write_all(play.repeat(2).as_bytes()).await.unwrap();
 		let head = rr.next(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(rr.frames.is_empty(), "media arrived before the PLAY reply");
+		let again = rr.next(&mut client).await;
+		assert_eq!(status_of(&again), 200);
+		assert!(!again.contains("RTP-Info"), "{again}");
 		let rtp_info = head
 			.split("\r\n")
 			.find_map(|l| l.strip_prefix("RTP-Info: "))
@@ -1742,6 +1787,18 @@ mod tests {
 		assert_eq!(channel, 0);
 		assert_eq!(u16::from_be_bytes([rtp[2], rtp[3]]), seq);
 		assert_eq!(u32::from_be_bytes([rtp[4], rtp[5], rtp[6], rtp[7]]), 12_345);
+
+		let live = Frame::Video {
+			codec: crate::codec::VideoCodec::H264,
+			nals: vec![bytes::Bytes::from_static(&[0x65, 0xcc])],
+			pts_90khz: 15_945,
+			keyframe: true,
+			access_unit_end: true,
+		};
+		provider.streams.lock().unwrap()[0].send(live).unwrap();
+		let (_, rtp) = rr.frame(&mut client).await;
+		assert_eq!(rtp[2..4], seq.wrapping_add(1).to_be_bytes());
+		assert_eq!(rtp[4..8], 15_945u32.to_be_bytes(), "one replay, then live");
 
 		let resume = format!(
 			"PAUSE rtsp://x/cam1/main/ RTSP/1.0\r\nCSeq: 4\r\nSession: {sid}\r\n\r\n{play}"

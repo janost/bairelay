@@ -162,3 +162,16 @@ async fn client_auth_modes() {
 		cancel.cancel();
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_starts_the_handshake_is_dropped_after_10_s() {
+	let Identity { chain, key } = make_pki().server;
+	let tls = TlsConfig::build(chain, key, ClientAuthMode::None).unwrap();
+	let (addr, cancel) = spawn_tls_server(tls).await;
+	let mut client = TcpStream::connect(addr).await.unwrap();
+	let connected = tokio::time::Instant::now();
+	let read = tokio::time::timeout(Duration::from_secs(60), client.read(&mut [0u8; 1])).await;
+	assert_eq!(read.expect("the connection stays open").unwrap(), 0);
+	assert_eq!(connected.elapsed().as_secs(), 10);
+	cancel.cancel();
+}

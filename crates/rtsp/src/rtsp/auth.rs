@@ -223,7 +223,7 @@ where
 mod basic_tests {
 	use super::*;
 
-	fn users() -> Vec<UserCred> {
+	pub(super) fn users() -> Vec<UserCred> {
 		vec![
 			UserCred {
 				name: "alice".into(),
@@ -237,22 +237,19 @@ mod basic_tests {
 	}
 
 	#[test]
-	fn accepts_valid_creds() {
-		// base64("alice:wonderland") = YWxpY2U6d29uZGVybGFuZA==
-		assert_eq!(
-			verify_basic("Basic YWxpY2U6d29uZGVybGFuZA==", &users()).unwrap(),
-			"alice"
-		);
-	}
-
-	#[test]
-	fn rejects_wrong_password() {
-		// base64("alice:wrong")
-		// The name goes to the log and must not carry the password.
-		assert_eq!(
-			verify_basic("Basic YWxpY2U6d3Jvbmc=", &users()),
-			Err(AuthError::BadCredentials("alice".into()))
-		);
+	fn a_login_needs_the_name_and_the_password_of_one_user() {
+		for (login, result) in [
+			("alice:wonderland", Ok("alice")),
+			("bob:builder", Ok("bob")),
+			("bob:wonderland", Err("bob")),
+			("carol:wonderland", Err("carol")),
+			// The name goes to the log and must not carry the password.
+			("alice:wrong", Err("alice")),
+		] {
+			let result = result.map_err(|name: &str| AuthError::BadCredentials(name.into()));
+			let header = format!("Basic {}", BASE64.encode(login));
+			assert_eq!(verify_basic(&header, &users()), result, "{login}");
+		}
 	}
 
 	#[test]
@@ -271,14 +268,8 @@ mod basic_tests {
 
 #[cfg(test)]
 mod digest_tests {
+	use super::basic_tests::users;
 	use super::*;
-
-	fn alice() -> Vec<UserCred> {
-		vec![UserCred {
-			name: "alice".into(),
-			password: "wonderland".into(),
-		}]
-	}
 
 	#[test]
 	fn digest_response_matches_rfc7616_worked_example() {
@@ -314,7 +305,7 @@ mod digest_tests {
 	#[test]
 	fn verify_accepts_live555_style_no_qop_digest() {
 		// live555 omits `qop`, `nc` and `cnonce` although the challenge offers `qop`.
-		let users = alice();
+		let users = users();
 		let uri = "rtsp://host/cam1/main";
 		let resp = digest_response_no_qop("alice", "bairelay", "wonderland", "DESCRIBE", uri, "n1")
 			.to_ascii_uppercase();
@@ -331,12 +322,18 @@ mod digest_tests {
 			value: "abcd".into(),
 			created: tokio::time::Instant::now(),
 		};
-		assert!(
-			build_digest_challenge("bairelay", &n, false)
-				.starts_with(r#"Digest realm="bairelay", nonce="abcd""#)
-		);
-		assert!(!build_digest_challenge("bairelay", &n, false).contains("stale"));
-		assert!(build_digest_challenge("bairelay", &n, true).contains("stale=true"));
+		for (stale, challenge) in [
+			(
+				false,
+				r#"Digest realm="bairelay", nonce="abcd", algorithm=MD5, qop="auth""#,
+			),
+			(
+				true,
+				r#"Digest realm="bairelay", nonce="abcd", stale=true, algorithm=MD5, qop="auth""#,
+			),
+		] {
+			assert_eq!(build_digest_challenge("bairelay", &n, stale), challenge);
+		}
 	}
 
 	#[test]
@@ -351,42 +348,32 @@ mod digest_tests {
 
 	#[test]
 	fn verify_accepts_correct_response() {
-		let users = alice();
-		let realm = "bairelay";
-		let nonce = "fixednonce";
-		let method = "DESCRIBE";
-		let uri = "rtsp://host/cam1";
-		let nc = "00000001";
-		let cnonce = "mycnonce";
-		let qop = "auth";
-		let resp = digest_response(
-			"alice",
-			realm,
-			"wonderland",
-			method,
-			uri,
-			nonce,
-			nc,
-			cnonce,
-			qop,
-		);
-		let authz = format!(
-			r#"Digest username="alice", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{resp}", qop={qop}, nc={nc}, cnonce="{cnonce}""#
-		);
-		let got = verify_digest(&authz, method, uri, &users, realm, |n| n == nonce).unwrap();
-		assert_eq!(got, "alice");
+		let users = users();
+		let (realm, nonce, uri) = ("bairelay", "fixednonce", "rtsp://host/cam1");
+		for UserCred { name, password } in &users {
+			let response = digest_response(
+				name, realm, password, "DESCRIBE", uri, nonce, "00000001", "c", "auth",
+			);
+			let authz = format!(
+				r#"Digest username="{name}", realm="{realm}", nonce="{nonce}", uri="{uri}", response="{response}", qop=auth, nc=00000001, cnonce="c""#
+			);
+			let got = verify_digest(&authz, "DESCRIBE", uri, &users, realm, |n| n == nonce);
+			assert_eq!(got, Ok(name.as_str()));
+		}
 	}
 
 	#[test]
 	fn verify_rejects_bad_headers() {
-		let users = alice();
-		let refused = || AuthError::BadCredentials("alice".into());
-		let wrong_password = digest_response(
-			"alice", "bairelay", "wrong", "OPTIONS", "/", "n", "00000001", "c", "auth",
-		);
-		let wrong_password = format!(
-			r#"Digest username="alice", nonce="n", uri="/", response="{wrong_password}", qop=auth, nc=00000001, cnonce="c""#
-		);
+		let users = users();
+		let refused = |name: &str| AuthError::BadCredentials(name.into());
+		let signed = |name: &str, password: &str| {
+			let response = digest_response(
+				"alice", "bairelay", password, "OPTIONS", "/", "n", "00000001", "c", "auth",
+			);
+			format!(
+				r#"Digest username="{name}", nonce="n", uri="/", response="{response}", qop=auth, nc=00000001, cnonce="c""#
+			)
+		};
 		let no_digest = r#"Digest username="alice", nonce="n", uri="/", response="abcd""#;
 		let auth_int = r#"Digest username="alice", nonce="n", uri="/", response="x", qop=auth-int"#;
 		let two_schemes = r#"Basic YWxpY2U6d29uZGVybGFuZA== Digest username="alice""#;
@@ -396,8 +383,9 @@ mod digest_tests {
 			("Digest ", true, AuthError::Malformed),
 			(auth_int, true, AuthError::Malformed),
 			(no_digest, false, AuthError::StaleNonce),
-			(no_digest, true, refused()),
-			(&wrong_password, true, refused()),
+			(no_digest, true, refused("alice")),
+			(&signed("alice", "wrong"), true, refused("alice")),
+			(&signed("bob", "wonderland"), true, refused("bob")),
 		] {
 			let got = verify_digest(header, "OPTIONS", "/", &users, "bairelay", |_| nonce_ok);
 			assert_eq!(got, Err(error), "{header:?}, nonce ok: {nonce_ok}");
@@ -406,7 +394,7 @@ mod digest_tests {
 
 	#[test]
 	fn verify_compares_the_signed_path_with_the_requested_one() {
-		let users = alice();
+		let users = users();
 		for (signed, requested, accepted) in [
 			("rtsp://host/cam1", "rtsp://host/cam1", true),
 			("rtsp://host/cam1", "rtsp://host/cam2", false),
