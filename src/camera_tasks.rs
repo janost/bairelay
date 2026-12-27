@@ -1507,10 +1507,7 @@ mod tests {
 
 		tx.send(FloodlightStatusList {
 			version: "1.1".to_string(),
-			floodlight_status_list: vec![FloodlightStatus {
-				channel_id: 0,
-				status: 1,
-			}],
+			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
 		})
 		.await
 		.unwrap();

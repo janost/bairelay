@@ -64,8 +64,7 @@ mod tests {
 					req,
 					BcXml {
 						support: Some(Support {
-							version: "1.1".to_string(),
-							channel_num: Some(1),
+							ptz_mode: Some("pt".to_string()),
 							..Default::default()
 						}),
 						..Default::default()
@@ -76,7 +75,6 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let s = cam.get_support().await.expect("ok");
-		assert_eq!(s.version, "1.1");
-		assert_eq!(s.channel_num, Some(1));
+		assert_eq!(s.ptz_mode.as_deref(), Some("pt"));
 	}
 }

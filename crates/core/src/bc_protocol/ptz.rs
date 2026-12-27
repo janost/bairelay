@@ -485,11 +485,7 @@ mod tests {
 						req,
 						BcXml {
 							ptz_zoom_focus: Some(PtzZoomFocus {
-								zoom: HelperPosition {
-									cur_pos: 1500,
-									min_pos,
-									max_pos,
-								},
+								zoom: HelperPosition { min_pos, max_pos },
 								..Default::default()
 							}),
 							..Default::default()

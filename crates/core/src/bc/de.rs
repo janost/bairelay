@@ -402,8 +402,6 @@ mod tests {
 			panic!("{body:?}");
 		};
 		assert_eq!(info.device_type.as_deref(), Some("ipc"));
-		let resolution = info.resolution.expect("resolution");
-		assert_eq!((resolution.width, resolution.height), (3840, 2160));
 	}
 
 	#[test]

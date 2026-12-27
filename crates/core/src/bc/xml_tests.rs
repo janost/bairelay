@@ -22,20 +22,10 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<DeviceInfo version="1.1"><type>smart_bell</type><resolution>
-		<resolutionName>2560*1920</resolutionName><width>2560</width><height>1920</height>
-		</resolution></DeviceInfo>"#,
+		r#"<DeviceInfo version="1.1"><type>smart_bell</type></DeviceInfo>"#,
 		|x| {
-			let d = x.device_info.as_ref().unwrap();
-			d.device_type.as_deref() == Some("smart_bell")
-				&& matches!(
-					d.resolution,
-					Some(Resolution {
-						width: 2560,
-						height: 1920,
-						..
-					})
-				)
+			let info = x.device_info.as_ref().unwrap();
+			info.device_type.as_deref() == Some("smart_bell")
 		},
 	),
 	(
@@ -157,8 +147,7 @@ const BLOCKS: &[Block] = &[
 	),
 	(
 		r#"<AlarmEventList version="1.1"><AlarmEvent version="1.1"><channelId>0</channelId>
-		<status>MD</status><AItype>people</AItype><recording>1</recording>
-		<timeStamp>1710000000</timeStamp></AlarmEvent></AlarmEventList>"#,
+		<status>MD</status><AItype>people</AItype></AlarmEvent></AlarmEventList>"#,
 		|x| {
 			let e = &x.alarm_event_list.as_ref().unwrap().alarm_events[0];
 			(e.status.as_str(), e.ai_type.as_deref()) == ("MD", Some("people"))
@@ -185,12 +174,11 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<PtzZoomFocus version="1.1"><channelId>0</channelId>
-		<zoom><maxPos>4000</maxPos><minPos>1000</minPos><curPos>2500</curPos></zoom>
-		<focus><maxPos>300</maxPos><minPos>100</minPos><curPos>200</curPos></focus></PtzZoomFocus>"#,
+		r#"<PtzZoomFocus version="1.1"><zoom><maxPos>4000</maxPos><minPos>1000</minPos></zoom>
+		</PtzZoomFocus>"#,
 		|x| {
-			let p = x.ptz_zoom_focus.as_ref().unwrap();
-			(p.zoom.max_pos, p.zoom.min_pos, p.focus.cur_pos) == (4000, 1000, 200)
+			let zoom = &x.ptz_zoom_focus.as_ref().unwrap().zoom;
+			(zoom.max_pos, zoom.min_pos) == (4000, 1000)
 		},
 	),
 	(
@@ -210,7 +198,7 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<FloodlightStatusList version="1.1"><FloodlightStatus><channel>0</channel><status>1</status>
+		r#"<FloodlightStatusList version="1.1"><FloodlightStatus><status>1</status>
 		</FloodlightStatus></FloodlightStatusList>"#,
 		|x| {
 			let f = &x
@@ -218,7 +206,7 @@ const BLOCKS: &[Block] = &[
 				.as_ref()
 				.unwrap()
 				.floodlight_status_list[0];
-			(f.channel_id, f.status) == (0, 1)
+			f.status == 1
 		},
 	),
 	(
@@ -289,10 +277,6 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<Uid version="1.1"><uid>ABCDEF0123456789</uid></Uid>"#,
-		|x| x.uid.as_ref().unwrap().uid == "ABCDEF0123456789",
-	),
-	(
 		r#"<audioPlayInfo><channelId>0</channelId><playMode>0</playMode><playDuration>0</playDuration>
 		<playTimes>2</playTimes><onOff>1</onOff></audioPlayInfo>"#,
 		|x| {
@@ -331,20 +315,14 @@ const BLOCKS: &[Block] = &[
 		},
 	),
 	(
-		r#"<Support version="1.1"><IOInputPortNum>0</IOInputPortNum><IOOutputPortNum>0</IOOutputPortNum>
-		<diskNum>1</diskNum><channelNum>2</channelNum><audioNum>1</audioNum><ptzMode>pt</ptzMode>
-		<audioTalk>1</audioTalk><email>1</email><rtsp>1</rtsp><onvif>1</onvif>
-		<largeBattery>1</largeBattery><item><chnID>0</chnID><ptzType>2</ptzType><rfCfg>1</rfCfg>
-		<battery>1</battery><ledCtrl>1</ledCtrl><ptzControl>1</ptzControl><ptzPreset>1</ptzPreset>
-		<motion>1</motion><snap>1</snap><h264Profile>7</h264Profile></item><item><chnID>1</chnID>
-		<battery>0</battery><aitype>1</aitype><doorbellVersion>16</doorbellVersion></item></Support>"#,
+		r#"<Support><ptzMode>pt</ptzMode><ptzCfg>1</ptzCfg><item><chnID>0</chnID><battery>1</battery>
+		<ledCtrl>1</ledCtrl></item><item><chnID>1</chnID><battery>0</battery><aitype>1</aitype>
+		<doorbellVersion>16</doorbellVersion></item></Support>"#,
 		|x| {
 			let s = x.support.as_ref().unwrap();
 			let (first, second) = (&s.items[0], &s.items[1]);
-			(s.channel_num, s.large_battery, s.rtsp) == (Some(2), Some(1), Some(1))
-				&& s.ptz_mode.as_deref() == Some("pt")
-				&& (first.chn_id, first.ptz_type, first.battery) == (0, Some(2), Some(1))
-				&& (first.ptz_preset, first.h264_profile) == (Some(1), Some(7))
+			(s.ptz_mode.as_deref(), s.ptz_cfg) == (Some("pt"), Some(1))
+				&& (first.chn_id, first.battery, first.led_ctrl) == (0, Some(1), Some(1))
 				&& (second.chn_id, second.battery, second.ai_type) == (1, Some(0), Some(1))
 				&& second.doorbell_version == Some(16)
 		},
@@ -424,9 +402,27 @@ fn bcxml_blocks_survive_a_missing_element() {
 fn xml_extension_roundtrip_with_every_field() {
 	let xml = r#"<?xml version="1.0" encoding="UTF-8" ?><Extension version="1.1">
 		<binaryData>1</binaryData><userName>admin</userName><token>system, network</token>
-		<channelId>2</channelId><rfId>3</rfId><checkPos>16</checkPos><checkValue>42</checkValue>
-		<encryptLen>256</encryptLen></Extension>"#;
+		<channelId>2</channelId><rfId>3</rfId><encryptLen>256</encryptLen></Extension>"#;
 	let parsed = Extension::try_parse(xml.as_bytes()).expect("parse");
 	let written = String::from_utf8(parsed.serialize(vec![]).expect("write")).expect("UTF-8");
 	assert_eq!(elements(&written), elements(xml));
+}
+
+/// serde gives up the whole message for one odd or repeated value in a field.
+#[test]
+fn elements_that_we_do_not_read_can_hold_anything() {
+	let xml = body(
+		"<Support><wifi/><ftp>-1</ftp><smartHome/><smartHome/><item><chnID>0</chnID>\
+		<motion>yes</motion><ledCtrl>1</ledCtrl></item></Support>\
+		<AlarmEventList><AlarmEvent><status>MD</status><recording/><timeStamp>4000000000</timeStamp>\
+		</AlarmEvent></AlarmEventList>",
+	);
+	let xml = BcXml::try_parse(xml.as_bytes()).unwrap();
+	assert_eq!(xml.support.unwrap().items[0].led_ctrl, Some(1));
+	assert_eq!(xml.alarm_event_list.unwrap().alarm_events[0].status, "MD");
+
+	let extension = "<Extension><binaryData>1</binaryData><encryptLen>1024</encryptLen>\
+		<checkPos/><checkValue>3000000000</checkValue></Extension>";
+	let extension = Extension::try_parse(extension.as_bytes()).unwrap();
+	assert_eq!(extension.encrypt_len, Some(1024));
 }

@@ -78,6 +78,8 @@ Reolink firmware routinely adds and removes XML fields between model generations
 - Add `#[serde(default)]` to the missing field in the relevant struct.
 - Add a regression test capturing the new XML payload shape in `crates/core/src/bc/xml_tests.rs`.
 
+Give an element a field only when code reads it or writes it. serde fails the whole message for one field with an odd or repeated value, and skips an element that has no field.
+
 Camera XML is decoded with `parse_lossy_utf8` (`crates/core/src/bc/xml.rs`): invalid UTF-8 bytes become U+FFFD before parsing, because quick-xml rejects a whole document on one bad byte and firmware can carry legacy-encoded text in fields bairelay never reads. Nesting depth is capped at quick-xml's default recursion limit of 128, and the length at `MAX_XML_LEN` (256 KiB), because parsed XML takes many times its length in memory. A longer text counts as unparseable. The 8 MiB of `bc::de::MAX_BC_BODY_LEN` are for pictures.
 
 An XML parse failure does not end the connection. `bc::de` consumes the frame, logs a warning, drops an unparseable `<Extension>` and passes an unparseable payload on as `BcPayloads::Binary`, so only the request waiting for that reply fails.

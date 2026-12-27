@@ -59,9 +59,6 @@ pub struct BcXml {
 	)]
 	/// SystemGeneral xml is sent or received as part of the clock get/setting
 	pub system_general: Option<Settings>,
-	/// Received as part of the Genral system info request
-	#[serde(default, rename = "Norm", skip_serializing_if = "Option::is_none")]
-	pub norm: Option<Norm>,
 	/// Daylight-saving configuration, the reply to `MSG_ID_GET_DST`; see [`Dst`]
 	#[serde(default, rename = "Dst", skip_serializing_if = "Option::is_none")]
 	pub dst: Option<Dst>,
@@ -143,25 +140,12 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub ability_info: Option<AbilityInfo>,
-	/// Sent to register a client for push notifications
-	#[serde(default, rename = "PushInfo", skip_serializing_if = "Option::is_none")]
-	pub push_info: Option<PushInfo>,
 	/// Received on request for a link type
 	#[serde(default, rename = "LinkType", skip_serializing_if = "Option::is_none")]
 	pub link_type: Option<LinkType>,
 	/// Received AND send for the snap message
 	#[serde(default, rename = "Snap", skip_serializing_if = "Option::is_none")]
 	pub snap: Option<Snap>,
-	/// The list of streams and their configuration
-	#[serde(
-		default,
-		rename = "StreamInfoList",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub stream_info_list: Option<StreamInfoList>,
-	/// The camera's UID
-	#[serde(default, rename = "Uid", skip_serializing_if = "Option::is_none")]
-	pub uid: Option<Uid>,
 	/// The floodlight settings for automatically turning on/off on schedule/motion
 	#[serde(
 		default,
@@ -215,12 +199,6 @@ pub struct BcXml {
 	/// For changing onvif server port
 	#[serde(default, rename = "OnvifPort", skip_serializing_if = "Option::is_none")]
 	pub onvif_port: Option<Settings>,
-	/// Email for setting the email notifications
-	#[serde(default, rename = "Email", skip_serializing_if = "Option::is_none")]
-	pub email: Option<Email>,
-	/// EmailTask for turning the email notifications on/off
-	#[serde(default, rename = "EmailTask", skip_serializing_if = "Option::is_none")]
-	pub email_task: Option<EmailTask>,
 	/// Read and write users
 	#[serde(default, rename = "UserList", skip_serializing_if = "Option::is_none")]
 	pub user_list: Option<UserList>,
@@ -453,9 +431,6 @@ pub struct DeviceInfo {
 	/// Version of device info
 	#[serde(default, rename = "@version")]
 	pub version: Option<String>,
-	/// Resolution; absent on floodlights
-	#[serde(default)]
-	pub resolution: Option<Resolution>,
 	/// Device class, e.g. `"wifi_solo_ipc"` (battery camera) or `"smart_bell"` (doorbell)
 	#[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
 	pub device_type: Option<String>,
@@ -488,20 +463,6 @@ pub struct VersionInfo {
 	/// Unusure possibly a more detailed hardware version e.g. `"IPC_51716M110000000100000"`
 	#[serde(default)]
 	pub detail: String,
-}
-
-/// Resolution xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct Resolution {
-	/// Resolution name is in the format "width*height" i.e. "2304*1296"
-	#[serde(default, rename = "resolutionName")]
-	pub name: String,
-	/// Width of the stream in pixels
-	#[serde(default)]
-	pub width: u32,
-	/// Height of the stream in pixels
-	#[serde(default)]
-	pub height: u32,
 }
 
 /// Requests the start of a stream
@@ -552,16 +513,6 @@ pub struct Extension {
 	/// The rfID used in the PIR
 	#[serde(default, rename = "rfId", skip_serializing_if = "Option::is_none")]
 	pub rf_id: Option<u8>,
-	/// Encrypted binary has this to verify successful decryption
-	#[serde(default, rename = "checkPos", skip_serializing_if = "Option::is_none")]
-	pub check_pos: Option<u32>,
-	/// Encrypted binary has this to verify successful decryption
-	#[serde(
-		default,
-		rename = "checkValue",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub check_value: Option<i32>,
 	/// Used in newer encrypted payload packets
 	#[serde(
 		default,
@@ -580,22 +531,9 @@ impl Default for Extension {
 			token: None,
 			channel_id: None,
 			rf_id: None,
-			check_pos: None,
-			check_value: None,
 			encrypt_len: None,
 		}
 	}
-}
-
-/// Norm xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct Norm {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	// This is usually just `"NTSC"`
-	#[serde(default)]
-	norm: String,
 }
 
 /// The camera adds DST itself, on top of the base UTC offset in `<SystemGeneral>`: a `<timeZone>`
@@ -708,9 +646,6 @@ pub struct HaCfg {
 /// FloodlightStatus xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct FloodlightStatus {
-	/// Channel ID of floodlight
-	#[serde(default, rename = "channel")]
-	pub channel_id: u8,
 	/// On or off
 	#[serde(default)]
 	pub status: u8,
@@ -955,12 +890,6 @@ pub struct AlarmEvent {
 	/// AI status. Known values are `"people"` or `"none"`
 	#[serde(default, rename = "AItype", skip_serializing_if = "Option::is_none")]
 	pub ai_type: Option<String>,
-	/// The recording status. Known values `0` or `1`
-	#[serde(default)]
-	pub recording: i32,
-	/// The timestamp associated with the recording. `0` if not recording
-	#[serde(default, rename = "timeStamp")]
-	pub timeStamp: i32,
 }
 
 /// The Ptz messages used to move the camera
@@ -1118,20 +1047,6 @@ pub struct AbilityInfoSubModule {
 	pub ability_value: String,
 }
 
-/// PushInfo XML
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct PushInfo {
-	/// The token from FCM registration
-	#[serde(default)]
-	pub token: String,
-	/// The phone type, known values: `reo_iphone`
-	#[serde(default, rename = "phoneType")]
-	pub phone_type: String,
-	/// A client ID, seems to be an all CAPS MD5 hash of something
-	#[serde(default, rename = "clientID")]
-	pub client_id: String,
-}
-
 /// The Link Type contains the type of connection present
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct LinkType {
@@ -1181,85 +1096,15 @@ pub struct Snap {
 	pub picture_size: Option<u32>,
 }
 
-/// The primary reply when asked about the stream info
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct StreamInfoList {
-	/// The stream infos. There is usually only one of these
-	#[serde(default, rename = "StreamInfo")]
-	pub stream_infos: Vec<StreamInfo>,
-}
-
-/// The individual reply about the stream info
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct StreamInfo {
-	/// Bits in the channel number. Observed values `1`
-	#[serde(default, rename = "channelBits")]
-	pub channel_bits: u32,
-	/// List of encode tabeles. These hold the actual stream data
-	#[serde(default, rename = "encodeTable")]
-	pub encode_tables: Vec<EncodeTable>,
-}
-
-/// The settings of one stream
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct EncodeTable {
-	/// The internal name of the stream observed values `"mainStream"`, `"subStream"`
-	#[serde(default, rename = "type")]
-	pub name: String,
-	/// The resolution of the stream
-	#[serde(default)]
-	pub resolution: StreamResolution,
-	/// The default framerate. This is sometimes an index into the table
-	#[serde(default, rename = "defaultFramerate")]
-	pub default_framerate: u32,
-	/// The default bitrate. This is sometimes an index into the table
-	#[serde(default, rename = "defaultBitrate")]
-	pub default_bitrate: u32,
-	/// Table of valid framerates
-	#[serde(default, rename = "framerateTable")]
-	pub framerate_table: String,
-	/// Table of valid bitrates
-	#[serde(default, rename = "bitrateTable")]
-	pub bitrate_table: String,
-}
-
-/// The resolution of the stream
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct StreamResolution {
-	/// Width of the stream
-	#[serde(default)]
-	pub width: u32,
-	/// Height of the stream
-	#[serde(default)]
-	pub height: u32,
-}
-
-/// Uid xml
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct Uid {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// This the UID of the camera
-	#[serde(default)]
-	pub uid: String,
-}
-
 /// PtzZoomFocus xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct PtzZoomFocus {
 	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// Channel ID
-	#[serde(default, rename = "channelId")]
-	pub channel_id: u8,
-	/// Max, min and current zoom. (Read Only)
+	/// The range of the zoom
 	#[serde(default)]
 	pub zoom: HelperPosition,
-	/// Max, min and current focus. (Read Only)
-	#[serde(default)]
-	pub focus: HelperPosition,
 }
 
 /// StartZoomFocus xml
@@ -1278,7 +1123,7 @@ pub struct StartZoomFocus {
 	pub move_pos: u32,
 }
 
-/// Helper for Max, Min, Curr pos of zoom/focus
+/// The highest and the lowest position of the zoom
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct HelperPosition {
 	/// Max value
@@ -1287,305 +1132,20 @@ pub struct HelperPosition {
 	/// Min value
 	#[serde(default, rename = "minPos")]
 	pub min_pos: u32,
-	/// Curr value
-	#[serde(default, rename = "curPos")]
-	pub cur_pos: u32,
 }
 
 /// Support xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Support {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// IO port number (input)
-	#[serde(
-		default,
-		rename = "IOInputPortNum",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub io_input_port_num: Option<u32>,
-	/// IO port number (output)
-	#[serde(
-		default,
-		rename = "IOOutputPortNum",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub io_output_port_num: Option<u32>,
-	#[serde(default, rename = "diskNum")]
-	/// Number of disks
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub disk_num: Option<u32>,
-	/// Number of video channels
-	#[serde(
-		default,
-		rename = "channelNum",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub channel_num: Option<u32>,
-	/// Number of audio channels
-	#[serde(default, rename = "audioNum", skip_serializing_if = "Option::is_none")]
-	pub audio_num: Option<u32>,
 	/// The supported PTZ Mode: pt
 	#[serde(default, rename = "ptzMode", skip_serializing_if = "Option::is_none")]
 	pub ptz_mode: Option<String>,
 	/// PTZ cfg: 0
 	#[serde(default, rename = "ptzCfg", skip_serializing_if = "Option::is_none")]
 	pub ptz_cfg: Option<u32>,
-	/// Use b485 ptz
-	#[serde(default, rename = "b485", skip_serializing_if = "Option::is_none")]
-	pub B485: Option<u32>,
-	/// Support autoupdate
-	#[serde(
-		default,
-		rename = "autoUpdate",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub auto_update: Option<u32>,
-	/// Support push notificaion alarms
-	#[serde(default, rename = "pushAlarm", skip_serializing_if = "Option::is_none")]
-	pub push_alarm: Option<u32>,
-	/// Support ftp
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub ftp: Option<u32>,
-	/// Support test for ftp
-	#[serde(default, rename = "ftpTest", skip_serializing_if = "Option::is_none")]
-	pub ftp_test: Option<u32>,
-	/// Support email notification
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub email: Option<u32>,
-	/// Support wifi connections
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub wifi: Option<u32>,
-	/// Support recording
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub record: Option<u32>,
-	/// Support test for wifi
-	#[serde(default, rename = "wifiTest", skip_serializing_if = "Option::is_none")]
-	pub wifi_test: Option<u32>,
-	/// Support rtsp
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub rtsp: Option<u32>,
-	/// Support onvif
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub onvif: Option<u32>,
-	/// Support audio talk
-	#[serde(default, rename = "audioTalk", skip_serializing_if = "Option::is_none")]
-	pub audio_talk: Option<u32>,
-	/// RF version
-	#[serde(default, rename = "rfVersion", skip_serializing_if = "Option::is_none")]
-	pub rf_version: Option<u32>,
-	/// Support rtmp
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub rtmp: Option<u32>,
-	/// Has external stream
-	#[serde(
-		default,
-		rename = "noExternStream",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub no_extern_stream: Option<u32>,
-	/// Time format
-	#[serde(
-		default,
-		rename = "timeFormat",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub time_format: Option<u32>,
-	/// DDNS version
-	#[serde(
-		default,
-		rename = "ddnsVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub ddns_version: Option<u32>,
-	/// Email version
-	#[serde(
-		default,
-		rename = "emailVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub email_version: Option<u32>,
-	/// Push notification version
-	#[serde(
-		default,
-		rename = "pushVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub push_version: Option<u32>,
-	/// Push notification type: 1
-	#[serde(default, rename = "pushType", skip_serializing_if = "Option::is_none")]
-	pub push_type: Option<u32>,
-	/// Support audio alarm
-	#[serde(
-		default,
-		rename = "audioAlarm",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub audio_alarm: Option<u32>,
-	/// Support AP
-	#[serde(default, rename = "apMode", skip_serializing_if = "Option::is_none")]
-	pub ap_mode: Option<u32>,
-	/// Could version
-	#[serde(
-		default,
-		rename = "cloudVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub cloud_version: Option<u32>,
-	/// Replay version
-	#[serde(
-		default,
-		rename = "replayVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub replay_version: Option<u32>,
-	/// mobComVersion
-	#[serde(
-		default,
-		rename = "mobComVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub mob_com_version: Option<u32>,
-	/// Export images
-	#[serde(
-		default,
-		rename = "ExportImport",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub export_import: Option<u32>,
-	/// Language version
-	#[serde(
-		default,
-		rename = "languageVer",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub language_ver: Option<u32>,
-	/// Video standard
-	#[serde(
-		default,
-		rename = "videoStandard",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub video_standard: Option<u32>,
-	/// Support sync time
-	#[serde(default, rename = "syncTime", skip_serializing_if = "Option::is_none")]
-	pub sync_time: Option<u32>,
-	/// Support net port
-	#[serde(default, rename = "netPort", skip_serializing_if = "Option::is_none")]
-	pub net_port: Option<u32>,
-	/// NAS version
-	#[serde(
-		default,
-		rename = "nasVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub nas_version: Option<u32>,
-	/// Reboot required
-	#[serde(
-		default,
-		rename = "needReboot",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub need_reboot: Option<u32>,
-	/// Support reboot
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub reboot: Option<u32>,
-	/// Support Audio config
-	#[serde(default, rename = "audioCfg", skip_serializing_if = "Option::is_none")]
-	pub audio_cfg: Option<u32>,
-	/// Support network diagnosis
-	#[serde(
-		default,
-		rename = "networkDiagnosis",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub network_diagnosis: Option<u32>,
-	/// Support height adjustment
-	#[serde(
-		default,
-		rename = "heightDiffAdjust",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub height_diff_adjust: Option<u32>,
-	/// Support upgrade
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub upgrade: Option<u32>,
-	/// Support GPS
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub gps: Option<u32>,
-	/// Support power save config
-	#[serde(
-		default,
-		rename = "powerSavingCfg",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub power_saving_cfg: Option<u32>,
-	/// Login Locked
-	#[serde(
-		default,
-		rename = "loginLocked",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub login_locked: Option<u32>,
-	/// View plan
-	#[serde(default, rename = "viewPlan", skip_serializing_if = "Option::is_none")]
-	pub view_plan: Option<u32>,
-	/// Preview replay limit
-	#[serde(
-		default,
-		rename = "previewReplayLimit",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub preview_replay_limit: Option<u32>,
-	/// IOT link
-	#[serde(default, rename = "IOTLink", skip_serializing_if = "Option::is_none")]
-	pub iot_link: Option<u32>,
-	/// IOT link maximum actions
-	#[serde(
-		default,
-		rename = "IOTLinkActionMax",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub iot_link_action_max: Option<u32>,
-	/// Support record config
-	#[serde(default, rename = "recordCfg", skip_serializing_if = "Option::is_none")]
-	pub record_cfg: Option<u32>,
-	/// Has large battery
-	#[serde(
-		default,
-		rename = "largeBattery",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub large_battery: Option<u32>,
-	/// Smart home config
-	#[serde(default, rename = "smartHome", skip_serializing_if = "Option::is_none")]
-	pub smart_home: Option<SmartHome>,
 	/// Support config for specific channels
 	#[serde(default, rename = "item")]
 	pub items: Vec<SupportItem>,
-}
-
-/// List of smart home items
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct SmartHome {
-	/// Versionm
-	#[serde(default)]
-	pub version: u32,
-	/// The smarthome items
-	#[serde(default, rename = "item")]
-	pub items: Vec<SmartHomeItem>,
-}
-
-/// Smart home items, are name:version pairs
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct SmartHomeItem {
-	/// Name of item: Option<"googleHome">, "amazonAlexa"
-	#[serde(default)]
-	pub name: String,
-	/// Version of item: 1
-	#[serde(default)]
-	pub ver: u32,
 }
 
 /// Support Items for an individual channel
@@ -1594,100 +1154,15 @@ pub struct SupportItem {
 	/// Channel ID of the item
 	#[serde(default, rename = "chnID")]
 	pub chn_id: u32,
-	/// PTZ type of the channel
-	#[serde(default, rename = "ptzType", skip_serializing_if = "Option::is_none")]
-	pub ptz_type: Option<u32>,
-	/// RF config
-	#[serde(default, rename = "rfCfg", skip_serializing_if = "Option::is_none")]
-	pub rf_cfg: Option<u32>,
-	/// Has no audio
-	#[serde(default, rename = "noAudio", skip_serializing_if = "Option::is_none")]
-	pub no_audio: Option<u32>,
-	/// Support auto focus
-	#[serde(default, rename = "autoFocus", skip_serializing_if = "Option::is_none")]
-	pub auto_focus: Option<u32>,
-	/// Support video clip
-	#[serde(default, rename = "videoClip", skip_serializing_if = "Option::is_none")]
-	pub video_clip: Option<u32>,
 	/// Has battery
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub battery: Option<u32>,
-	/// ISP config
-	#[serde(default, rename = "ispCfg", skip_serializing_if = "Option::is_none")]
-	pub isp_cfg: Option<u32>,
-	/// OSD config
-	#[serde(default, rename = "osdCfg", skip_serializing_if = "Option::is_none")]
-	pub osd_cfg: Option<u32>,
-	/// Support battery analysis
-	#[serde(
-		default,
-		rename = "batAnalysis",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub bat_analysis: Option<u32>,
-	/// Supports dynamic resolution
-	#[serde(
-		default,
-		rename = "dynamicReso",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub dynamic_reso: Option<u32>,
-	/// Audio version
-	#[serde(
-		default,
-		rename = "audioVersion",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub audio_version: Option<u32>,
 	/// Supports LED control
 	#[serde(default, rename = "ledCtrl", skip_serializing_if = "Option::is_none")]
 	pub led_ctrl: Option<u32>,
-	/// Supports PTZ Control
-	#[serde(
-		default,
-		rename = "ptzControl",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub ptz_control: Option<u32>,
-	/// Supports new ISP config
-	#[serde(default, rename = "newIspCfg", skip_serializing_if = "Option::is_none")]
-	pub new_isp_cfg: Option<u32>,
-	/// Supports PTZ presets
-	#[serde(default, rename = "ptzPreset", skip_serializing_if = "Option::is_none")]
-	pub ptz_preset: Option<u32>,
-	/// Supports PTZ patrol
-	#[serde(default, rename = "ptzPatrol", skip_serializing_if = "Option::is_none")]
-	pub ptz_patrol: Option<u32>,
-	/// Supports PTZ Tattern
-	#[serde(
-		default,
-		rename = "ptzTattern",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub ptz_tattern: Option<u32>,
-	/// Supports Auto PT
-	#[serde(default, rename = "autoPt", skip_serializing_if = "Option::is_none")]
-	pub auto_pt: Option<u32>,
-	/// H264 Profile: 7
-	#[serde(
-		default,
-		rename = "h264Profile",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub h264_profile: Option<u32>,
-	/// Supports motion alarm
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub motion: Option<u32>,
 	/// AI Type
 	#[serde(default, rename = "aitype", skip_serializing_if = "Option::is_none")]
 	pub ai_type: Option<u32>,
-	/// Animal AI Type
-	#[serde(
-		default,
-		rename = "aiAnimalType",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub ai_animal_type: Option<u32>,
 	/// Doorbell version; present and non-zero on doorbells (e.g. `16`)
 	#[serde(
 		default,
@@ -1695,42 +1170,6 @@ pub struct SupportItem {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub doorbell_version: Option<u32>,
-	/// Supports time lapse
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub timelapse: Option<u32>,
-	/// Supports snap
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub snap: Option<u32>,
-	/// Supports encoding control
-	#[serde(default, rename = "encCtrl", skip_serializing_if = "Option::is_none")]
-	pub enc_ctrl: Option<u32>,
-	/// Has Zoom focus backlash
-	#[serde(
-		default,
-		rename = "zfBacklash",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub zf_backlash: Option<u32>,
-	/// Supports IOT Link Ability
-	#[serde(
-		default,
-		rename = "IOTLinkAbility",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub iot_link_ability: Option<u32>,
-	/// Supports IPC audio talk
-	#[serde(
-		default,
-		rename = "ipcAudioTalk",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub ipc_audio_talk: Option<u32>,
-	/// Supports Bino Config
-	#[serde(default, rename = "binoCfg", skip_serializing_if = "Option::is_none")]
-	pub bino_cfg: Option<u32>,
-	/// Supports thumbnail
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub thumbnail: Option<u32>,
 }
 
 /// Instruct camera to play an audio alarm, usually this is the siren
@@ -1811,104 +1250,6 @@ pub struct OnvifPort {
 	pub port: u32,
 	/// The enable status known values are `1`, `0`
 	pub enable: Option<u32>,
-}
-
-/// Email settings for notificaitons
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
-pub struct Email {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// SMTP server address
-	#[serde(default, rename = "smtpServer")]
-	pub smtp_server: String,
-	/// SMTP username
-	#[serde(default, rename = "userName")]
-	pub user_name: String,
-	/// SMTP password
-	#[serde(default)]
-	pub password: String,
-	/// Send email address
-	#[serde(default)]
-	pub address1: String,
-	/// Send email address can be empty
-	#[serde(default)]
-	pub address2: String,
-	/// Send email address can be empty
-	#[serde(default)]
-	pub address3: String,
-	/// 465
-	#[serde(default, rename = "smtpPort")]
-	pub smtp_port: u16,
-	/// Name of recipient to use on the email
-	#[serde(default, rename = "sendNickname")]
-	pub send_nickname: String,
-	/// Observed value `1`
-	#[serde(default)]
-	pub attachment: u8,
-	/// Observed value `picture`, `video`
-	#[serde(
-		default,
-		rename = "attachmentType",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub attachment_type: Option<String>,
-	/// Observed value `withText`
-	#[serde(default, rename = "textType")]
-	pub text_type: String,
-	/// Observed value `1`
-	#[serde(default)]
-	pub ssl: u8,
-	/// Observed value `30`
-	#[serde(default)]
-	pub interval: u32,
-	/// Max length of the message, observed value `127`; read only
-	#[serde(
-		default,
-		rename = "senderMaxLen",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub sender_max_len: Option<u32>,
-}
-
-/// Enables the email notifications and sets their times
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct EmailTask {
-	/// XML Version
-	#[serde(default, rename = "@version")]
-	pub version: String,
-	/// Channel number
-	#[serde(default, rename = "channelId")]
-	pub channel_id: u8,
-	/// 1 for enable 0 for disable
-	#[serde(default, rename = "enable")]
-	pub enable: u8,
-	/// The list of schedule to turn on/off the email notifications
-	#[serde(
-		default,
-		rename = "ScheduleList",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub schedule_list: Option<ScheduleList>,
-}
-
-/// List of schedule items for turning on/off the notifications
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct ScheduleList {
-	/// List of schedules
-	#[serde(default, rename = "Schedule")]
-	pub schedule: Schedule,
-}
-
-/// Schedule item for turning on/off the notifications
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
-pub struct Schedule {
-	/// The alarm type. Observed values: `MD`
-	#[serde(default, rename = "alarmType")]
-	pub alarm_type: String,
-	/// The list of time blocks
-	#[serde(default, rename = "timeBlockList")]
-	pub time_block_list: TimeBlockList,
 }
 
 /// List of users
@@ -2119,50 +1460,14 @@ fn test_deviceinfo_partial_deser() {
 "#
 	);
 
-	let b = BcXml::try_parse(sample.as_bytes()).unwrap();
-	match b {
-		BcXml {
-			device_info:
-				Some(DeviceInfo {
-					resolution:
-						Some(Resolution {
-							width: 3840,
-							height: 2160,
-							..
-						}),
-					..
-				}),
-			..
-		} => {}
-		_ => panic!(),
-	}
-}
-
-#[test]
-fn test_enc3_extension() {
-	for (elements, want) in [
-		(
-			"<encryptLen>1024</encryptLen><binaryData>1</binaryData>\
-			<checkPos>0</checkPos><checkValue>1667510320</checkValue>",
-			Extension {
-				encrypt_len: Some(1024),
-				binary_data: Some(1),
-				check_pos: Some(0),
-				check_value: Some(1667510320),
-				..Default::default()
-			},
-		),
-		(
-			"<checkPos>0</checkPos><checkValue>-1211658</checkValue>",
-			Extension {
-				check_pos: Some(0),
-				check_value: Some(-1211658),
-				..Default::default()
-			},
-		),
+	let bitrate = "<defaultBitrate>6144</defaultBitrate>";
+	assert!(sample.contains(bitrate));
+	for xml in [
+		sample.to_string(),
+		sample.replace(bitrate, "<defaultBitrate></defaultBitrate>"),
 	] {
-		let xml = format!(r#"<Extension version="1.1">{elements}</Extension>"#);
-		assert_eq!(Extension::try_parse(xml.as_bytes()).unwrap(), want);
+		let info = BcXml::try_parse(xml.as_bytes()).unwrap().device_info;
+		assert_eq!(info.unwrap().device_type.as_deref(), Some("ipc"));
 	}
 }
 

@@ -53,7 +53,6 @@ mod tests {
 	fn single_status(on: bool) -> FloodlightStatusList {
 		FloodlightStatusList {
 			floodlight_status_list: vec![FloodlightStatus {
-				channel_id: 0,
 				status: if on { 1 } else { 0 },
 			}],
 			..Default::default()

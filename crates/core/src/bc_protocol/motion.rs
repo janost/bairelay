@@ -144,8 +144,6 @@ mod tests {
 						version: "1".into(),
 						channel_id,
 						status: status.into(),
-						recording: 0,
-						timeStamp: 0,
 						ai_type: ai_type.map(Into::into),
 					}],
 				}),

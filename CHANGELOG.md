@@ -74,6 +74,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - BcMedia: cap frame size fields, resync on the next magic instead of clearing the buffer, reject AAC frames with mismatched size fields
 - BcMedia: drop a video frame with more than 1024 NAL units and limit the video that waits in the pacer to 32 MiB per stream; a hostile camera could use up the host's memory
 - XML from a camera is read up to 256 KiB, and a snapshot ends when it is longer than announced; one message of 8 MiB could take 320 MB of memory, also before the login
+- an empty, negative or repeated value in a part of a camera message that bairelay does not use no longer loses the whole message, such as the login reply, the capabilities or a motion event
 - an XML payload that fails to parse no longer ends the connection; legacy frames consume their body; binary mode keyed by (msg_id, msg_num)
 - an empty ability map (account cameras) no longer fails every gated command
 - snapshot subscribes before sending the request; PTZ zoom no longer panics on an inverted range

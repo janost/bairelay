@@ -151,10 +151,7 @@ mod tests {
 	async fn fake_with_every_reply() -> Arc<FakeCamera> {
 		let (tx, rx) = tokio::sync::mpsc::channel(1);
 		tx.send(FloodlightStatusList {
-			floodlight_status_list: vec![FloodlightStatus {
-				channel_id: 0,
-				status: 1,
-			}],
+			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
 			..Default::default()
 		})
 		.await

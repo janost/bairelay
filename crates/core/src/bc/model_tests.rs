@@ -137,5 +137,5 @@ fn bc_legacy_class_no_payload_offset_roundtrip() {
 		.unwrap();
 	let decoded = Bc::deserialize(&ctx, &mut BytesMut::from(bytes.as_slice())).unwrap();
 	assert_eq!(decoded.meta.class, 0x6514);
-	matches!(decoded.body, BcBody::LegacyMsg(_));
+	assert!(matches!(decoded.body, BcBody::LegacyMsg(_)));
 }

@@ -85,4 +85,4 @@ Captures live under `tests/logs/real-pcap/` (gitignored). Naming: `<topic>-<sour
 
 ## Protocol facts
 
-Bc message IDs are catalogued in `crates/core/src/bc/model.rs` (the `MSG_ID_*` constants); their XML schemas live in `crates/core/src/bc/xml.rs` (the structs referenced by `BcXml`'s fields, each with a doc comment describing wire semantics). Add new findings there.
+Bc message IDs are catalogued in `crates/core/src/bc/model.rs` (the `MSG_ID_*` constants). `crates/core/src/bc/xml.rs` has a struct for each XML block that bairelay uses, with only the elements that it reads or writes; the whole XML is in the output of this tool.

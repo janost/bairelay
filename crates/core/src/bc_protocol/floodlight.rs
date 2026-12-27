@@ -289,10 +289,7 @@ mod tests {
 
 		let list = || FloodlightStatusList {
 			version: "1".into(),
-			floodlight_status_list: vec![FloodlightStatus {
-				channel_id: 0,
-				status: 1,
-			}],
+			floodlight_status_list: vec![FloodlightStatus { status: 1 }],
 		};
 		let push = Bc::new_from_xml(
 			BcMeta {
