@@ -10,8 +10,8 @@ use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, Rg
 
 use crate::preview_state::PreviewState;
 
-// DejaVuSans 2.37 (Bitstream Vera derivative, permissive license).
-// sha256: 7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954
+// DejaVu Sans 2.37 with its license, cut by pyftsubset --unicodes=U+0020-007E --no-hinting --name-IDs='*'
+// sha256: ebe4845e24fe6c336bebbaa88e9cb21941598010d28d4e91974ffd959bd9cbca
 const FONT_BYTES: &[u8] = include_bytes!("assets/DejaVuSans.ttf");
 
 static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
@@ -203,6 +203,15 @@ mod tests {
 			let src = fake_jpeg(width, height);
 			let unchanged = render(&src, PreviewState::Sleeping) == src;
 			assert!(unchanged, "{width} x {height}");
+		}
+	}
+
+	#[test]
+	fn the_font_has_every_letter_of_the_captions() {
+		for state in [PreviewState::Connecting, PreviewState::Sleeping] {
+			for letter in state.caption().unwrap().chars() {
+				assert_ne!(font().glyph_id(letter).0, 0, "{letter}");
+			}
 		}
 	}
 
