@@ -176,9 +176,7 @@ mod tests {
 	async fn a_dropped_command_is_stopped_and_logged_out_within_a_second() {
 		use crate::oneshot::classify::{EXIT_CONNECTION, EXIT_INTERRUPTED, classify};
 		use bairelay_neolink_core::bc::model::*;
-		use bairelay_neolink_core::bc_protocol::connection::mock::{
-			MockConnection, inspect_xml, reply_200_empty,
-		};
+		use bairelay_neolink_core::bc_protocol::connection::mock::{MockConnection, inspect_xml};
 		use clap::Parser;
 		use std::future::pending;
 
@@ -203,7 +201,7 @@ mod tests {
 			for msg_id in requests {
 				let request = mock.expect_msg(*msg_id);
 				mock = match answers {
-					true => request.reply_with(reply_200_empty),
+					true => request.reply_ok(),
 					false => request.reply_none(),
 				};
 			}

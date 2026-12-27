@@ -146,8 +146,8 @@ mod tests {
 			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
 			.reply_with(some)
 			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(reply_200_empty);
-		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+			.reply_ok();
+		let cam = mock.camera(&[]).await;
 		let entry = |service, port, enabled| (service, ServicePort { port, enabled });
 		assert_eq!(
 			cam.get_service_ports().await.unwrap(),
@@ -189,7 +189,7 @@ mod tests {
 					.replace("<enable>1</enable>", &enable),
 				Some(enable) => block.replace("</ServerPort>", &format!("{enable}</ServerPort>")),
 			};
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
 				.reply_with(reply_services)
 				.expect_msg(MSG_ID_SET_SERVICE_PORTS)
@@ -197,9 +197,8 @@ mod tests {
 					assert_eq!(sent_block(req), want);
 					reply_200_empty(req)
 				})
-				.build()
+				.camera(&[])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
 			let done = cam.set_service_port(service, on, port).await;
 			done.unwrap_or_else(|e| panic!("{service:?}: {e}"));
 		}
@@ -210,7 +209,7 @@ mod tests {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
 			.reply_with(|req| reply_200_block(req, HTTP));
-		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let cam = mock.camera(&[]).await;
 		// A write would end the mock connection and give another error.
 		let err = cam.set_service_port(Service::Rtsp, Some(true), None).await;
 		let err = err.expect_err("no RTSP").to_string();

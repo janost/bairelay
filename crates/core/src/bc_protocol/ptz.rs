@@ -2,7 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
 
 /// Directions used for Ptz
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,7 +143,7 @@ mod tests {
 			(Direction::Right, "right"),
 			(Direction::Stop, "stop"),
 		] {
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_PTZ_CONTROL)
 				.reply_with_xml(move |req, xml| {
 					let p = xml.ptz_control.as_ref().expect("ptz_control");
@@ -156,10 +156,8 @@ mod tests {
 					assert_eq!(p.channel_id, 0);
 					reply_200_empty(req)
 				})
-				.build()
+				.camera(&["control"])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("control", true).await;
 			cam.send_ptz(d, 0.5).await.expect("send_ptz ok");
 		}
 	}
@@ -167,9 +165,7 @@ mod tests {
 	#[tokio::test]
 	async fn send_ptz_rejects_nan_inf_and_negative() {
 		for amount in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5_f32] {
-			let mock = MockConnection::new().build().await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("control", true).await;
+			let cam = MockConnection::new().camera(&["control"]).await;
 			let err = cam
 				.send_ptz(Direction::Up, amount)
 				.await
@@ -183,31 +179,24 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_ptz_preset_happy_path_parses_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_PTZ_PRESET)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ptz_preset: Some(PtzPreset {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							preset_list: PresetList {
-								preset: vec![Preset {
-									id: 1,
-									name: Some("home".to_string()),
-									command: "setPos".to_string(),
-								}],
-							},
-						}),
-						..Default::default()
+			.reply_xml(BcXml {
+				ptz_preset: Some(PtzPreset {
+					version: "1.1".to_string(),
+					channel_id: 0,
+					preset_list: PresetList {
+						preset: vec![Preset {
+							id: 1,
+							name: Some("home".to_string()),
+							command: "setPos".to_string(),
+						}],
 					},
-				)
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&["control"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
 		let p = cam.get_ptz_preset().await.expect("ok");
 		assert_eq!(p.preset_list.preset.len(), 1);
 		assert_eq!(p.preset_list.preset[0].id, 1);
@@ -215,7 +204,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn set_ptz_preset_happy_path() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
 			.reply_with_xml(|req, xml| {
 				let p = xml.ptz_preset.as_ref().expect("ptz_preset on SET request");
@@ -226,17 +215,15 @@ mod tests {
 				assert_eq!(preset.command, "setPos");
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["control"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
 		cam.set_ptz_preset(1, "home".to_string()).await.expect("ok");
 	}
 
 	#[tokio::test]
 	async fn moveto_ptz_preset_happy_path() {
 		// Same msg_id as `set_ptz_preset`: the wrong `command` would overwrite the preset.
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
 			.reply_with_xml(|req, xml| {
 				let p = xml.ptz_preset.as_ref().expect("ptz_preset on MOVE");
@@ -247,10 +234,8 @@ mod tests {
 				assert_eq!(preset.command, "toPos");
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["control"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
 		cam.moveto_ptz_preset(2).await.expect("ok");
 	}
 
@@ -261,19 +246,14 @@ mod tests {
 			("below", 1000, 2000, 500, 1000),
 			("inverted", 2000, 1000, 1500, 1000),
 		] {
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-				.reply_with(move |req| {
-					reply_200_xml(
-						req,
-						BcXml {
-							ptz_zoom_focus: Some(PtzZoomFocus {
-								zoom: HelperPosition { min_pos, max_pos },
-								..Default::default()
-							}),
-							..Default::default()
-						},
-					)
+				.reply_xml(BcXml {
+					ptz_zoom_focus: Some(PtzZoomFocus {
+						zoom: HelperPosition { min_pos, max_pos },
+						..Default::default()
+					}),
+					..Default::default()
 				})
 				.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
 				.reply_with_xml(move |req, xml| {
@@ -286,10 +266,8 @@ mod tests {
 					assert_eq!(zf.channel_id, 0);
 					reply_200_empty(req)
 				})
-				.build()
+				.camera(&["control"])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
-			cam.test_set_ability("control", true).await;
 			cam.zoom_to(asked)
 				.await
 				.unwrap_or_else(|e| panic!("{range}: {e}"));

@@ -3,7 +3,7 @@ use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_block, reply_200_empty, reply_200_xml, sent_block,
+	MockConnection, reply_200_block, reply_200_empty, sent_block,
 };
 
 /// Written when the camera sends no version.
@@ -71,16 +71,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn without_the_block_ha_cfg_is_unsupported_and_never_written() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_HA_CFG)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.expect_msg(MSG_ID_GET_HA_CFG)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
+			.reply_xml(BcXml::default())
 			.expect_msg(MSG_ID_GET_HA_CFG)
-			.reply_with(reply_200_empty)
-			.build()
+			.reply_ok()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		assert_eq!(cam.get_ha_cfg().await.expect("empty body"), None);
 		assert_eq!(cam.get_ha_cfg().await.expect("empty XML"), None);
 		// A write would end the mock connection and give another error.
@@ -110,7 +109,7 @@ mod tests {
 			(more, more_armed.as_str()),
 		] {
 			let sent = want.to_string();
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_GET_HA_CFG)
 				.reply_with(move |req| reply_200_block(req, stored))
 				.expect_msg(MSG_ID_SET_HA_CFG)
@@ -120,9 +119,8 @@ mod tests {
 				})
 				.expect_msg(MSG_ID_GET_HA_CFG)
 				.reply_with(|req| reply_200_block(req, ARMED))
-				.build()
+				.camera(&[])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
 			let back = cam.set_ha_cfg(&armed()).await.expect(stored);
 			assert_eq!(back, Some(armed()), "{stored}");
 		}

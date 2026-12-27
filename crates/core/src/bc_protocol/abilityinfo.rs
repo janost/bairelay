@@ -3,7 +3,7 @@ use crate::bc::{model::*, xml::*};
 use log::*;
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl AbilityInfo {
 	/// The section, the name and `"rw"` or `"ro"` of each ability.
@@ -83,37 +83,30 @@ mod tests {
 
 	#[tokio::test]
 	async fn populate_abilities_parses_ro_rw_and_skips_garbage() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							system: Some(AbilityInfoToken {
-								sub_module: vec![AbilityInfoSubModule {
-									channel_id: Some(0),
-									ability_value:
-										"reboot_rw, general_ro, nothing, odd_xx, , two_way_audio_rw"
-											.into(),
-								}],
-							}),
-							network: Some(AbilityInfoToken {
-								sub_module: vec![AbilityInfoSubModule {
-									channel_id: Some(0),
-									ability_value: "ping_rw".into(),
-								}],
-							}),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				ability_info: Some(AbilityInfo {
+					username: "admin".into(),
+					system: Some(AbilityInfoToken {
+						sub_module: vec![AbilityInfoSubModule {
+							channel_id: Some(0),
+							ability_value:
+								"reboot_rw, general_ro, nothing, odd_xx, , two_way_audio_rw".into(),
+						}],
+					}),
+					network: Some(AbilityInfoToken {
+						sub_module: vec![AbilityInfoSubModule {
+							channel_id: Some(0),
+							ability_value: "ping_rw".into(),
+						}],
+					}),
+					..Default::default()
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.populate_abilities().await.expect("ok");
 		cam.has_ability_ro("reboot").await.expect("ro ok");
 		cam.has_ability_rw("reboot").await.expect("rw ok");
@@ -128,12 +121,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn populate_abilities_propagates_err_from_get_abilityinfo() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
+			.reply_err(500)
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.populate_abilities().await.expect_err("err");
 		assert!(matches!(
 			err,

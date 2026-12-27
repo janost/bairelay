@@ -5,7 +5,7 @@ use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset, Week
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_block, reply_200_empty, reply_200_xml, reply_err_code, sent_block,
+	MockConnection, reply_200_block, reply_200_empty, sent_block,
 };
 
 impl BcCamera {
@@ -250,16 +250,11 @@ mod tests {
 		)
 		.assume_offset(UtcOffset::from_whole_seconds(7200).unwrap());
 
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						dst: Some(Dst::default()),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				dst: Some(Dst::default()),
+				..Default::default()
 			})
 			.expect_msg(MSG_ID_GET_GENERAL)
 			.reply_with(|req| reply_200_block(req, GENERAL))
@@ -268,10 +263,8 @@ mod tests {
 				assert_eq!(sent_block(req), general(-7200, [2026, 4, 23, 12, 30, 45]));
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["general"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
 		cam.set_time(dt).await.expect("ok");
 	}
 
@@ -284,32 +277,27 @@ mod tests {
 		)
 		.assume_offset(UtcOffset::from_whole_seconds(7200).unwrap());
 
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						dst: Some(Dst {
-							version: "1.1".to_string(),
-							enable: Some(1),
-							offset: Some(1),
-							start_month: Some(3),
-							start_week_index: Some(5),
-							start_weekday: Some("Sunday".to_string()),
-							start_hour: Some(2),
-							start_minute: Some(0),
-							start_second: Some(0),
-							end_month: Some(10),
-							end_week_index: Some(5),
-							end_weekday: Some("Sunday".to_string()),
-							end_hour: Some(3),
-							end_minute: Some(0),
-							end_second: Some(0),
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				dst: Some(Dst {
+					version: "1.1".to_string(),
+					enable: Some(1),
+					offset: Some(1),
+					start_month: Some(3),
+					start_week_index: Some(5),
+					start_weekday: Some("Sunday".to_string()),
+					start_hour: Some(2),
+					start_minute: Some(0),
+					start_second: Some(0),
+					end_month: Some(10),
+					end_week_index: Some(5),
+					end_weekday: Some("Sunday".to_string()),
+					end_hour: Some(3),
+					end_minute: Some(0),
+					end_second: Some(0),
+				}),
+				..Default::default()
 			})
 			.expect_msg(MSG_ID_GET_GENERAL)
 			.reply_with(|req| reply_200_block(req, GENERAL))
@@ -318,10 +306,8 @@ mod tests {
 				assert_eq!(sent_block(req), general(-3600, [2026, 5, 3, 15, 30, 45]));
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["general"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
 		cam.set_time(local).await.expect("ok");
 	}
 
@@ -336,14 +322,13 @@ mod tests {
 			});
 			reply
 		};
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
+			.reply_xml(BcXml::default())
 			.expect_msg(MSG_ID_GET_DST)
 			.reply_with(binary)
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		for payload in ["XML", "binary"] {
 			let err = cam.get_dst().await.expect_err(payload);
 			assert!(
@@ -357,7 +342,7 @@ mod tests {
 	async fn get_dst_with_binary_payload_containing_xml_succeeds() {
 		let dst = eu_dst_one_hour();
 		let dst_clone = dst.clone();
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
 			.reply_with(move |req| Bc {
 				meta: BcMeta {
@@ -380,9 +365,8 @@ mod tests {
 					)),
 				}),
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let got = cam.get_dst().await.expect("must succeed");
 		assert_eq!(got.enable, dst.enable);
 		assert_eq!(got.offset, dst.offset);
@@ -397,9 +381,9 @@ mod tests {
 		)
 		.assume_offset(UtcOffset::from_whole_seconds(7200).unwrap());
 
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| reply_err_code(req, 500))
+			.reply_err(500)
 			.expect_msg(MSG_ID_GET_GENERAL)
 			.reply_with(|req| reply_200_block(req, GENERAL))
 			.expect_msg(MSG_ID_SET_GENERAL)
@@ -407,21 +391,18 @@ mod tests {
 				assert_eq!(sent_block(req), general(-7200, [2026, 4, 23, 12, 30, 45]));
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["general"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
 		cam.set_time(dt).await.expect("ok");
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn set_time_without_an_answer_about_dst_changes_nothing() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
 			.reply_none()
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.set_time(OffsetDateTime::UNIX_EPOCH).await;
 		assert!(matches!(err, Err(Error::Timeout(_))), "{err:?}");
 	}

@@ -86,14 +86,12 @@ impl<'a> BcSubscription<'a> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::bc_protocol::BcCamera;
 	use crate::bc_protocol::connection::mock::MockConnection;
 
 	#[tokio::test]
 	async fn payload_stream_forwards_binary_bodies_and_errors() {
 		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		let conn = cam.get_connection();
 		let mut sub = BcSubscription::new(rx, None, &conn);
 

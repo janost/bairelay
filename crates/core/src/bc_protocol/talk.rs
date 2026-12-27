@@ -125,7 +125,7 @@ impl BcCamera {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
+	use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
 	use std::time::Duration;
 
 	fn ok_talk_config() -> TalkConfig {
@@ -147,13 +147,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_refused_talk_stop_names_its_code() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
+			.reply_err(500)
+			.camera(&["two_way_audio"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let err = cam.talk_stop().await.expect_err("should fail");
 		assert!(
 			matches!(
@@ -169,39 +167,25 @@ mod tests {
 
 	#[tokio::test]
 	async fn talk_ability_happy_path_parses_xml() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_TALKABILITY)
-			.reply_with(|req| {
-				Bc::new_from_xml(
-					BcMeta {
-						msg_id: MSG_ID_TALKABILITY,
-						channel_id: req.meta.channel_id,
-						msg_num: req.meta.msg_num,
-						stream_type: 0,
-						response_code: 200,
-						class: 0x6414,
-					},
-					BcXml {
-						talk_ability: Some(TalkAbility {
-							version: "1.1".to_string(),
-							duplex_list: vec![DuplexList {
-								duplex: vec!["FDX".to_string()],
-							}],
-							audio_stream_mode_list: vec![AudioStreamModeList {
-								audio_stream_mode: vec!["followVideoStream".to_string()],
-							}],
-							audio_config_list: vec![AudioConfigList {
-								audio_config: vec![ok_talk_config().audio_config],
-							}],
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				talk_ability: Some(TalkAbility {
+					version: "1.1".to_string(),
+					duplex_list: vec![DuplexList {
+						duplex: vec!["FDX".to_string()],
+					}],
+					audio_stream_mode_list: vec![AudioStreamModeList {
+						audio_stream_mode: vec!["followVideoStream".to_string()],
+					}],
+					audio_config_list: vec![AudioConfigList {
+						audio_config: vec![ok_talk_config().audio_config],
+					}],
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&["two_way_audio"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let ability = cam.talk_ability().await.expect("ability");
 		assert_eq!(ability.version, "1.1");
 		assert_eq!(ability.duplex_list.len(), 1);
@@ -213,8 +197,7 @@ mod tests {
 		let talk = async |change: fn(&mut AudioConfig)| {
 			let mut config = ok_talk_config();
 			change(&mut config.audio_config);
-			let mock = MockConnection::new().build().await;
-			let cam = BcCamera::from_mock_connection(mock).await;
+			let cam = MockConnection::new().camera(&[]).await;
 			cam.talk(&[0u8; 16], config).await.expect_err("bad config")
 		};
 		let err = talk(|audio| audio.audio_type = "aac".to_string()).await;
@@ -240,20 +223,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn talk_retries_once_on_422_config_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(|req| reply_err_code(req, 422))
+			.reply_err(422)
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.expect_msg(MSG_ID_TALKCONFIG)
 			.reply_with_xml(accept_config)
 			.expect_msg(MSG_ID_TALK)
 			.reply_none()
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
-			.build()
+			.reply_ok()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let talk = cam.talk(&[0u8; 32], short_talk_config());
 		tokio::time::timeout(Duration::from_secs(2), talk)
 			.await
@@ -270,7 +252,7 @@ mod tests {
 			.expect_msg(MSG_ID_TALK)
 			.reply_none()
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.build()
 			.await;
 		let script = mock.script();
@@ -319,16 +301,15 @@ mod tests {
 	async fn talk_pacing_does_not_drift() {
 		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(reply_200_empty);
+			.reply_ok();
 		for _ in 0..100 {
 			mock = mock.expect_msg(MSG_ID_TALK).reply_none();
 		}
-		let mock = mock
+		let cam = mock
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
-			.build()
+			.reply_ok()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let start = tokio::time::Instant::now();
 		cam.talk(&[0u8; 3200], short_talk_config())
 			.await
@@ -340,19 +321,17 @@ mod tests {
 	/// One full payload of 32 bytes, then one block of 8.
 	#[tokio::test]
 	async fn talk_short_last_payload_does_not_underflow() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.expect_msg(MSG_ID_TALK)
 			.reply_none()
 			.expect_msg(MSG_ID_TALK)
 			.reply_none()
 			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
-			.build()
+			.reply_ok()
+			.camera(&["two_way_audio"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		tokio::time::timeout(
 			Duration::from_secs(2),
 			cam.talk(&[0u8; 40], short_talk_config()),

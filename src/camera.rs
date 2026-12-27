@@ -2387,7 +2387,7 @@ mod tests {
 							// The link breaks at the second request, 10 s later.
 							let mock = MockConnection::new();
 							let mock = mock.expect_msg(MSG_ID_GET_SUPPORT).reply_none();
-							let camera = BcCamera::from_mock_connection(mock.build().await).await;
+							let camera = mock.camera(&[]).await;
 							Ok((Arc::new(camera), None))
 						}
 					};
@@ -2663,7 +2663,7 @@ mod tests {
 		] {
 			mock = mock.expect_msg(msg_id).reply_none();
 		}
-		let camera = Arc::new(BcCamera::from_mock_connection(mock.build().await).await);
+		let camera = Arc::new(mock.camera(&[]).await);
 		let driver = FakeCameraBuilder::new()
 			.with_support(|| Ok(Default::default()))
 			.with_linktype(|| Ok(Default::default()))
@@ -2720,7 +2720,7 @@ mod tests {
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let handle = test_camera(None, |config| config.power = Some(Battery));
 		let connection = MockConnection::new().expect_msg(MSG_ID_VIDEO).reply_none();
-		let camera = BcCamera::from_mock_connection(connection.build().await).await;
+		let camera = connection.camera(&[]).await;
 		let camera = Arc::new(camera);
 		*handle.bc_camera_concrete.write_recover() = Some(Arc::clone(&camera));
 		handle.set_driver_for_test(camera);

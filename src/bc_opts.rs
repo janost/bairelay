@@ -417,7 +417,7 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
 		let mock = MockConnection::new().expect_msg(MSG_ID_LOGIN).reply_none();
-		let camera = BcCamera::from_mock_connection(mock.build().await).await;
+		let camera = mock.camera(&[]).await;
 		let start = tokio::time::Instant::now();
 		let login = timeout(Duration::from_secs(100), login(&camera, &sample_cfg())).await;
 		let err = login.expect("no limit").expect_err("no answer");
@@ -431,9 +431,7 @@ mod tests {
 	async fn a_slow_question_for_the_abilities_does_not_undo_the_login() {
 		use bairelay_neolink_core::bc::model::{MSG_ID_ABILITY_INFO, MSG_ID_LOGIN};
 		use bairelay_neolink_core::bc::xml::{BcXml, Encryption};
-		use bairelay_neolink_core::bc_protocol::connection::mock::{
-			MockConnection, reply_200_xml, reply_err_code,
-		};
+		use bairelay_neolink_core::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
 
 		let (accept, accepted) = tokio::sync::oneshot::channel();
 		let mut mock = MockConnection::new()
@@ -458,7 +456,7 @@ mod tests {
 			});
 		for _ in 0..6 {
 			let asked = mock.expect_msg(MSG_ID_ABILITY_INFO);
-			mock = asked.reply_with(|req| reply_err_code(req, 400));
+			mock = asked.reply_err(400);
 		}
 		let mock = mock.expect_msg(MSG_ID_ABILITY_INFO).reply_none();
 		let mock = mock.build().await;

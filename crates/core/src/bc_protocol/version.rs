@@ -2,7 +2,7 @@ use super::{BcCamera, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
 	/// Request the [VersionInfo] xml
@@ -20,23 +20,17 @@ mod tests {
 
 	#[tokio::test]
 	async fn version_happy_path_parses_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_VERSION)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						version_info: Some(VersionInfo {
-							firmwareVersion: "v3.0.0.5649_25111355".to_string(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				version_info: Some(VersionInfo {
+					firmwareVersion: "v3.0.0.5649_25111355".to_string(),
+					..Default::default()
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("version", false).await;
 		let info = cam.version().await.expect("ok");
 		assert_eq!(info.firmwareVersion, "v3.0.0.5649_25111355");

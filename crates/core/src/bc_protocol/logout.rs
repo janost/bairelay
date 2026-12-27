@@ -47,9 +47,9 @@ mod tests {
 	async fn logout_is_sent_once_with_the_user_name() {
 		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGOUT)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.expect_msg(MSG_ID_REBOOT)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.build()
 			.await;
 		let script = mock.script();
@@ -70,8 +70,7 @@ mod tests {
 			.build()
 			.unwrap();
 		let session = async {
-			let mock = MockConnection::new().build().await;
-			let cam = BcCamera::from_mock_connection(mock).await;
+			let cam = MockConnection::new().camera(&[]).await;
 			let answer = cam.logout().await;
 			assert!(matches!(answer, Err(Error::DroppedConnection)));
 		};
@@ -110,8 +109,7 @@ mod tests {
 			});
 
 			let (sink, source) = session(ours, their_addr, 1, 2).split();
-			let mut client =
-				BcCamera::from_mock_connection(MockConnection::new().build().await).await;
+			let mut client = MockConnection::new().camera(&[]).await;
 			let connection = BcConnection::new(Box::new(sink), Box::new(source)).await;
 			client.connection = Arc::new(connection.unwrap());
 			client.logout().await.expect("logout should succeed");

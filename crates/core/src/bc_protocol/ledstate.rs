@@ -76,12 +76,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_ledstate_reads_both_leds() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_LED_STATUS)
 			.reply_with(|req| reply_200_block(req, LEDS))
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let leds = cam.get_ledstate().await.expect("ok");
 		assert_eq!((&*leds.state, &*leds.light_state), ("auto", "close"));
 	}

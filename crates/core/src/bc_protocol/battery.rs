@@ -6,7 +6,7 @@ use crate::bc::{model::*, xml::BatteryInfo};
 #[cfg(test)]
 use crate::bc::xml::BcXml;
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
 	/// Requests the current battery status of the camera
@@ -29,26 +29,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn battery_info_happy_path_parses_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_BATTERY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						battery_info: Some(BatteryInfo {
-							battery_percent: 73,
-							temperature: Some(21),
-							charge_status: "chargeComplete".to_string(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				battery_info: Some(BatteryInfo {
+					battery_percent: 73,
+					temperature: Some(21),
+					charge_status: "chargeComplete".to_string(),
+					..Default::default()
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&[])
 			.await;
-
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let info = cam
 			.battery_info()
 			.await

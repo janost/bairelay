@@ -487,7 +487,7 @@ mod tests {
 				reply(req)
 			});
 		}
-		let mut cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let mut cam = mock.camera(&[]).await;
 		cam.channel_id = CHANNEL;
 		cam
 	}

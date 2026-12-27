@@ -2,7 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
 
 impl BcCamera {
 	/// Returns all users configured on the camera.
@@ -92,34 +92,31 @@ impl BcCamera {
 mod tests {
 	use super::*;
 
+	/// The reply to a read of the users
+	fn users(user_list: Vec<User>) -> BcXml {
+		BcXml {
+			user_list: Some(UserList {
+				version: "1.1".to_string(),
+				user_list: Some(user_list),
+			}),
+			..Default::default()
+		}
+	}
+
 	async fn mock_get_then_set_users_inspect<F>(existing: Vec<User>, inspect: F) -> BcCamera
 	where
 		F: FnOnce(&BcXml) + Send + Sync + 'static,
 	{
-		let mock = MockConnection::new()
+		MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(move |req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(existing),
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_xml(users(existing))
 			.expect_msg(MSG_ID_UPDATE_USER_LIST)
 			.reply_with_xml(move |req, xml| {
 				inspect(xml);
 				reply_200_empty(req)
 			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		cam
+			.camera(&["user"])
+			.await
 	}
 
 	fn make_user(name: &str) -> User {
@@ -165,24 +162,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_existing_returns_err() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(vec![make_user("admin")]),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
+			.reply_xml(users(vec![make_user("admin")]))
+			.camera(&["user"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
 		let err = cam
 			.add_user("admin".to_string(), "pw".to_string(), 0)
 			.await
@@ -208,26 +192,13 @@ mod tests {
 
 	#[tokio::test]
 	async fn an_unknown_user_is_not_found() {
-		let users = |req: &Bc| {
-			reply_200_xml(
-				req,
-				BcXml {
-					user_list: Some(UserList {
-						version: "1.1".to_string(),
-						user_list: Some(vec![make_user("admin")]),
-					}),
-					..Default::default()
-				},
-			)
-		};
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(users)
+			.reply_xml(users(vec![make_user("admin")]))
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(users)
-			.build()
+			.reply_xml(users(vec![make_user("admin")]))
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let nobody = || "nobody".to_string();
 		for (command, result) in [
 			("modify", cam.modify_user(nobody(), "pw".to_string()).await),
@@ -257,26 +228,13 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn delete_user_no_reply_returns_ok() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(vec![make_user("admin")]),
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_xml(users(vec![make_user("admin")]))
 			.expect_msg(MSG_ID_UPDATE_USER_LIST)
 			.reply_none()
-			.build()
+			.camera(&["user"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
 		cam.delete_user("admin".to_string())
 			.await
 			.expect("no-reply path returns Ok");

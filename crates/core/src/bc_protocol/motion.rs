@@ -5,7 +5,7 @@ use tokio::task::JoinSet;
 use tracing::Instrument;
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 /// What a push says about motion. Of several events in one push the greatest counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,7 +151,7 @@ mod tests {
 	) {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_MOTION_REQUEST)
-			.reply_with(reply_200_empty)
+			.reply_ok()
 			.build()
 			.await;
 		let injector = mock.injector();

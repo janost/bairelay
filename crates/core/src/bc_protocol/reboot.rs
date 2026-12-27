@@ -2,7 +2,7 @@ use super::{BcCamera, Result};
 use crate::bc::model::*;
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
 	/// Reboot the camera
@@ -19,13 +19,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn reboot_happy_path() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_REBOOT)
-			.reply_with(reply_200_empty)
-			.build()
+			.reply_ok()
+			.camera(&["reboot"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("reboot", true).await;
 		cam.reboot().await.expect("reboot should succeed");
 	}
 }

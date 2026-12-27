@@ -673,8 +673,7 @@ mod bccamera_helpers_tests {
 
 	#[tokio::test]
 	async fn new_message_num_increments_monotonically() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		assert_eq!(cam.new_message_num(), 0);
 		assert_eq!(cam.new_message_num(), 1);
 		assert_eq!(cam.new_message_num(), 2);
@@ -683,8 +682,7 @@ mod bccamera_helpers_tests {
 	/// Account cameras never send a report (they answer 421).
 	#[tokio::test]
 	async fn empty_ability_map_lets_gated_calls_through() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		cam.has_ability_ro("ledState").await.expect("ro unknown");
 		cam.has_ability_rw("ledState").await.expect("rw unknown");
 		assert_eq!(cam.ability_advertised("ledState").await, None);
@@ -697,8 +695,7 @@ mod bccamera_helpers_tests {
 			(Some(false), None, Some("read")),
 			(Some(true), None, None),
 		] {
-			let mock = MockConnection::new().build().await;
-			let cam = BcCamera::from_mock_connection(mock).await;
+			let cam = MockConnection::new().camera(&[]).await;
 			cam.test_abilities_reported().await;
 			if let Some(read_write) = has {
 				cam.test_set_ability("feature", read_write).await;
@@ -723,8 +720,7 @@ mod bccamera_helpers_tests {
 	#[tokio::test]
 	async fn shutdown_clears_every_spawned_task() {
 		// A task that is not wired to the shared token would hang `join_next` on real hardware.
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		let pre = cam.get_connection().task_count().await;
 		assert!(pre > 0, "expected spawned tasks pre-shutdown, got {pre}");
 		cam.shutdown().await.expect("clean shutdown");

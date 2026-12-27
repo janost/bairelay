@@ -2,7 +2,7 @@ use super::{BcCamera, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
 	/// Get the [Support] xml: what the camera can do, such as PTZ and talk
@@ -19,23 +19,17 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_support_happy_path_parses_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_GET_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						support: Some(Support {
-							ptz_mode: Some("pt".to_string()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				support: Some(Support {
+					ptz_mode: Some("pt".to_string()),
+					..Default::default()
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let s = cam.get_support().await.expect("ok");
 		assert_eq!(s.ptz_mode.as_deref(), Some("pt"));
 	}

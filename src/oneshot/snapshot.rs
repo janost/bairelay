@@ -289,8 +289,7 @@ mod tests {
 	#[tokio::test]
 	async fn via_stream_propagates_start_video_error() {
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
+		let cam = MockConnection::new().camera(&[]).await;
 		// An empty ability map means "unknown" and lets the call through.
 		cam.test_set_ability("unrelated", false).await;
 		let err = via_stream(&cam, None).await.expect_err("should fail");

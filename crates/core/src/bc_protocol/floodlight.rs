@@ -100,7 +100,7 @@ mod tests {
 	#[tokio::test]
 	async fn set_floodlight_manual_happy_path() {
 		for (state, status) in [(true, 1), (false, 0)] {
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
 				.reply_with_xml(move |req, xml| {
 					let m = xml
@@ -113,9 +113,8 @@ mod tests {
 					assert_eq!(m.version, "1");
 					reply_200_empty(req)
 				})
-				.build()
+				.camera(&[])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
 			cam.set_floodlight_manual(state, 30)
 				.await
 				.unwrap_or_else(|e| panic!("{state}: {e}"));
@@ -143,7 +142,7 @@ mod tests {
 			.reply_with(reply.clone())
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
 			.reply_with(reply);
-		BcCamera::from_mock_connection(mock.build().await).await
+		mock.camera(&[]).await
 	}
 
 	#[tokio::test]

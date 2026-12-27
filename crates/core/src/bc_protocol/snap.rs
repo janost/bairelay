@@ -235,16 +235,15 @@ mod tests {
 
 	/// `get_snapshot` on a camera that sends the announced size and the chunks at once
 	async fn snapshot(picture_size: u32, chunks: Vec<Bc>) -> Result<Vec<u8>> {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_SNAP)
 			.reply_with_many(move |req| {
 				let mut replies = vec![snap_reply(req, picture_size)];
 				replies.extend(chunks);
 				replies
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		tokio::time::timeout(tokio::time::Duration::from_secs(5), cam.get_snapshot())
 			.await
 			.expect("did not hang")

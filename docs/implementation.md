@@ -426,26 +426,28 @@ Unset reads panic with `FakeCamera: <method> not configured for this test`. `*_p
 Scriptable request → reply harness for testing `BcCamera` command modules without a real socket:
 
 ```rust
-let mock = MockConnection::new()
-    .expect_msg(MSG_ID_BATTERY_INFO)
-    .reply_with(|req| reply_200_xml(req, BcXml { ... }))
-    .build()
+let cam = MockConnection::new()
+    .expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
+    .reply_xml(BcXml { ... })
+    .camera(&["user"])
     .await;
-let cam = BcCamera::from_mock_connection(mock).await;
-let info = cam.battery_info().await?;
+let users = cam.get_users().await?;
 ```
 
-Three reply helpers:
+`camera(&["user"])` is a logged-in camera that may read and write what the ability `user` covers. With `&[]` the camera has reported no abilities, so every check passes; `test_abilities_reported()` makes it one that reported and lists nothing. A test that needs `script()` or `injector()` calls `build()` and `BcCamera::from_mock_connection`.
 
-| Helper                              | Use                                          |
-|-------------------------------------|----------------------------------------------|
-| `reply_200_xml(req, xml)`           | Standard 200 OK with `BcXml` payload.        |
-| `reply_200_empty(req)`              | 200 OK, no payload (reboot, setters).        |
-| `reply_err_code(req, code)`         | Non-200 response code (error-path tests).    |
+The replies:
+
+| Method                | Use                                                                  |
+|-----------------------|----------------------------------------------------------------------|
+| `reply_xml(xml)`      | Standard 200 OK with `BcXml` payload.                                |
+| `reply_ok()`          | 200 OK, no payload (reboot, setters).                                |
+| `reply_err(code)`     | Non-200 response code (error-path tests).                            |
+| `reply_with(closure)` | Built from the request, for example with `reply_200_xml(req, xml)`.  |
 
 `reply_with_many(|req| vec![Bc, Bc, ...])` scripts multi-reply exchanges (e.g. snap.rs binary chunks). `reply_none()` drops the request silently — emulates a camera that ack'd via msg-id match but doesn't answer; pair with `tokio::time::timeout(Duration::from_millis(200), op)` so the test doesn't hang. `MockInjector` (`mock.injector()`) supports unsolicited inbound messages for `subscribe_to_id` push-semantics tests.
 
-`reply_with_xml(|req, xml| ...)` hands the request's `BcXml` payload to the closure before it builds the reply. Use it for set / control tests that need to pin the wire-shape of the request payload — without it, a regression that mapped (e.g.) `LightState::On` → `"close"` instead of `"open"` would still pass a shallow `reply_200_empty` test. Panics if the request is header-only or carries a binary payload — those shapes are caller errors when the test is trying to inspect a set/control request.
+`reply_with_xml(|req, xml| ...)` hands the request's `BcXml` payload to the closure before it builds the reply. Use it for set / control tests that need to pin the wire-shape of the request payload — without it, a regression that mapped (e.g.) `LightState::On` → `"close"` instead of `"open"` would still pass a shallow `reply_ok` test. Panics if the request is header-only or carries a binary payload — those shapes are caller errors when the test is trying to inspect a set/control request.
 
 A closure runs in the task of the mock, so its panic fails a test only through the missing reply. For a command that waits for no reply (`logout`, `start_video`, the keepalive answer, the audio of `talk`) take `mock.script()` before `from_mock_connection`; its `finished().await` returns the requests and panics when one is missing or wrong.
 

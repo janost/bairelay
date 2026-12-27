@@ -386,7 +386,7 @@ mod tests {
 		] {
 			let mut mock = MockConnection::new()
 				.expect_msg(MSG_ID_LOGIN)
-				.reply_with(|req| reply_200_xml(req, BcXml::default()))
+				.reply_xml(BcXml::default())
 				.build()
 				.await;
 			let script = mock.script();

@@ -20,6 +20,7 @@ use super::{BcConnSink, BcConnSource, BcConnection};
 use crate::Error;
 use crate::Result;
 use crate::bc::model::*;
+use crate::bc_protocol::BcCamera;
 
 /// Builds the replies to a request; an empty `Vec` is a camera that does not answer.
 pub type ReplyFn = Box<dyn FnOnce(&Bc) -> Vec<Bc> + Send + Sync>;
@@ -60,6 +61,16 @@ impl MockConnectionBuilder {
 	pub async fn build(self) -> MockConnection {
 		MockConnection::start(self.expectations).await
 	}
+
+	/// A camera on this mock that may read and write `abilities`. With `&[]` it has reported none, so
+	/// every ability check passes.
+	pub async fn camera(self, abilities: &[&str]) -> BcCamera {
+		let cam = BcCamera::from_mock_connection(self.build().await).await;
+		for ability in abilities {
+			cam.test_set_ability(*ability, true).await;
+		}
+		cam
+	}
 }
 
 /// An expected request that still needs its reply.
@@ -75,6 +86,21 @@ impl PendingReply {
 		F: FnOnce(&Bc) -> Bc + Send + Sync + 'static,
 	{
 		self.reply_with_many(move |bc| vec![f(bc)])
+	}
+
+	/// Reply 200 with `xml`.
+	pub fn reply_xml(self, xml: BcXml) -> MockConnectionBuilder {
+		self.reply_with(|req| reply_200_xml(req, xml))
+	}
+
+	/// Reply 200 without a payload.
+	pub fn reply_ok(self) -> MockConnectionBuilder {
+		self.reply_with(reply_200_empty)
+	}
+
+	/// Reply with the response code `code` and no payload.
+	pub fn reply_err(self, code: u16) -> MockConnectionBuilder {
+		self.reply_with(move |req| reply_err_code(req, code))
 	}
 
 	/// The camera takes the request and never answers.
@@ -306,8 +332,8 @@ pub(crate) fn reply_200_block(req: &Bc, block: &str) -> Bc {
 pub(crate) async fn settings_camera(
 	(get, block): (u32, &'static str),
 	(set, want): (u32, String),
-) -> crate::bc_protocol::BcCamera {
-	let mock = MockConnection::new()
+) -> BcCamera {
+	MockConnection::new()
 		.expect_msg(get)
 		.reply_with(move |req| reply_200_block(req, block))
 		.expect_msg(set)
@@ -315,9 +341,8 @@ pub(crate) async fn settings_camera(
 			assert_eq!(sent_block(req), want);
 			reply_200_empty(req)
 		})
-		.build()
-		.await;
-	crate::bc_protocol::BcCamera::from_mock_connection(mock).await
+		.camera(&[])
+		.await
 }
 
 /// The XML in the `<body>` of a request

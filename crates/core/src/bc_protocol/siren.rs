@@ -30,7 +30,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn siren_happy_path() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_PLAY_AUDIO)
 			.reply_with_xml(|req, xml| {
 				let info = xml
@@ -45,10 +45,8 @@ mod tests {
 				assert_eq!(info.channel_id, 0);
 				reply_200_empty(req)
 			})
-			.build()
+			.camera(&["siren"])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("siren", true).await;
 		cam.siren().await.expect("siren should succeed");
 	}
 }

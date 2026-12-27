@@ -4,7 +4,7 @@ use crate::bc::{model::*, xml::*};
 #[cfg(test)]
 use crate::bc_protocol::{
 	camera_driver::CameraDriver,
-	connection::mock::{MockConnection, reply_200_xml, reply_err_code},
+	connection::mock::{MockConnection, reply_200_xml},
 };
 
 impl BcCamera {
@@ -23,22 +23,16 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_linktype_happy_path_parses_reply() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_PING)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						link_type: Some(LinkType {
-							link_type: "LAN".to_string(),
-						}),
-						..Default::default()
-					},
-				)
+			.reply_xml(BcXml {
+				link_type: Some(LinkType {
+					link_type: "LAN".to_string(),
+				}),
+				..Default::default()
 			})
-			.build()
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let lt = cam.get_linktype().await.expect("ok");
 		assert_eq!(lt.link_type, "LAN");
 	}
@@ -47,7 +41,7 @@ mod tests {
 	#[tokio::test]
 	async fn keepalive_probe_takes_every_200_as_a_sign_of_life() {
 		for link_type in [Some("LAN"), None] {
-			let mock = MockConnection::new()
+			let cam = MockConnection::new()
 				.expect_msg(MSG_ID_PING)
 				.reply_with(move |req| {
 					let link_type = link_type.map(|link_type| LinkType {
@@ -59,9 +53,8 @@ mod tests {
 					};
 					reply_200_xml(req, xml)
 				})
-				.build()
+				.camera(&[])
 				.await;
-			let cam = BcCamera::from_mock_connection(mock).await;
 			let probed = cam.keepalive_probe().await;
 			assert!(probed.is_ok(), "{link_type:?}: {probed:?}");
 		}
@@ -69,12 +62,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_probe_forwards_other_errors() {
-		let mock = MockConnection::new()
+		let cam = MockConnection::new()
 			.expect_msg(MSG_ID_PING)
-			.reply_with(|req| reply_err_code(req, 400))
-			.build()
+			.reply_err(400)
+			.camera(&[])
 			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.keepalive_probe().await.expect_err("400 → err");
 		assert!(matches!(
 			err,
