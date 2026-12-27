@@ -31,7 +31,7 @@ Owns the application lifecycle:
 - Two-way audio (`src/talk/`) — WAV reader and linear resampler, plus the `TalkConfig` resolver shared by the `talk` one-shot and the MQTT `control/talk` topic.
 - TOML configuration loading and validation.
 - Camera orchestrator: spawns per-camera task trees, manages connections.
-- Wake-lock counter with dual `Notify` and Drop-based RAII guards.
+- Wake-lock counter with Drop-based RAII guards.
 - Watchdog: 30 s sweep reconciling camera state vs. active wake locks.
 - `Supervisor` (`src/supervisor.rs`) — named-spawn + cancel-on-shutdown for the long-running services (RTSP plain, RTSPS, wake server, push listener, webhook listener, watchdog, startup-wake). MQTT lives outside the supervisor: its event loop has a distinct cancel token because per-camera teardown publishes its final `disconnected` status via MQTT, so MQTT must outlive the orchestrator.
 - `MqttBackoff` (`src/mqtt_loop.rs`) — exponential backoff (1, 2, 4, 8, 16, 30 s) with log dedupe + 60 s relog window for the broker reconnect path.
@@ -174,20 +174,7 @@ Cancelling the global token shuts down everything. Each camera has a child token
 
 ### Wake lock + grace period
 
-```rust
-struct WakeLockInner {
-    count: AtomicUsize,
-    notify_release: Notify,   // signals 1 → 0
-    notify_acquire: Notify,   // signals 0 → 1
-}
-```
-
-Two separate notifications:
-
-- `notify_acquire` (0 → 1): wakes idle-disconnect cameras waiting for work.
-- `notify_release` (1 → 0): triggers the grace-period countdown.
-
-Both use `Notify::notify_one()` (not `notify_waiters()`) so a permit is stored when no waiter is registered — late `.notified().await` calls still fire. The grace-period timer listens on `notify_release` and starts a countdown; any new `acquire()` before the countdown expires resets it.
+`WakeLockCounter` (`src/wake_lock.rs`) is one `watch` channel with the number of guards and the time of the last release. A parked camera connects once the number is above zero, and the grace-period task ends the session once it has been zero for `idle_disconnect_timeout_secs` in one stretch.
 
 The watchdog also monitors wake-lock state and can force-disconnect via `request_disconnect()`, which cancels the camera's live session token (a child of the camera token). Between sessions it is a no-op, so a request that lands during teardown can't end the next session.
 

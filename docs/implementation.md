@@ -151,28 +151,9 @@ Reolink cameras autonomously track DST in a Bc message *separate* from `<SystemG
 
 ## Wake lock and grace period
 
-The wake-lock counter (`src/wake_lock.rs`) needs **two separate `Notify` instances**:
+The number of guards and the time of the last release change in one step of one `watch` channel (`src/wake_lock.rs`), and a waiter reads the current state, so it can neither miss a held lock nor act on an acquire of an earlier session. The watchdog also waits out the grace period after the last release, because the count alone would race a `control/wakeup` that arrives at that moment.
 
-```rust
-struct WakeLockInner {
-    count: AtomicUsize,
-    notify_release: Notify,   // 1 → 0
-    notify_acquire: Notify,   // 0 → 1
-}
-```
-
-- `notify_acquire` fires on 0 → 1 transition (idle-disconnect cameras need this to wake up when work arrives).
-- `notify_release` fires on 1 → 0 transition (the grace-period timer listens for this to start its countdown).
-
-A single-Notify design loses the acquire edge: a wakeup command would acquire the lock but the sleeping camera's `notified().await` (looking for release) would never fire.
-
-**`notify_one()` not `notify_waiters()`.** Both transitions use `Notify::notify_one()`, which stores a single permit when no waiter is registered. A late `.notified().await` therefore still fires. `notify_waiters()` would drop the edge if nobody is currently parked, producing a TOCTOU where an idle-disconnect camera that has logged "waiting for wake lock…" but has not yet polled `wait_for_acquire()` would miss startup-wake's acquire and park forever.
-
-**Stale-permit drain in `wait_for_acquire`.** `notify_one`'s stored permit closes the TOCTOU above but lingers across sessions: a permit set by a probe's 0→1 acquire stays in the slot until consumed. When grace fires and the run loop loops back to `wait_for_acquire().await`, the stale permit resolves the future immediately even though `count == 0` — the camera reconnects with no actual wake-lock holder, the new session has nobody keeping it alive, grace fires again 30 s later, repeat. The fix re-checks `is_idle()` after each notification and parks again on a stale permit; only return when the count is actually held.
-
-**`idle_since` timestamp for the watchdog gate.** `WakeLockCounter` records the wallclock instant of the most recent 1→0 release in a `Mutex<Option<Instant>>`. Cleared on the next 0→1 acquire. The watchdog reads `idle_since().elapsed() >= grace` instead of the instantaneous `is_idle()` it used to check — without the elapsed gate, the watchdog tick races every freshly-arrived `control/wakeup` MQTT publish and can tear a session down a few hundred ms before the wakeup acquire lands. With the gate, `grace_period.rs` handles the normal disconnect path and the watchdog is the safety net its docs always claimed (only fires if grace_period failed to fire, e.g. didn't get spawned or panicked).
-
-The grace period timer is reset by any new `acquire()` before its countdown expires, including a brief acquire+release that falls inside the countdown: `GracePeriod::run` re-derives its deadline from `idle_since()` after each sleep, so it returns only once the lock has been idle for the full duration in one stretch. `idle_since` uses `tokio::time::Instant` so paused-time tests drive it. Default grace is 45 s, configurable via `idle_disconnect_timeout_secs`. Keep this strictly above `stream_prune_grace_secs` (default 30 s) so a cached `StreamSource` can't outlive its Baichuan session.
+Default grace is 45 s, configurable via `idle_disconnect_timeout_secs`. Keep this strictly above `stream_prune_grace_secs` (default 30 s) so a cached `StreamSource` can't outlive its Baichuan session.
 
 ---
 

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use crate::wake_lock::WakeLockCounter;
 
@@ -18,26 +18,21 @@ impl GracePeriod {
 	}
 
 	/// Returns once the wake lock was idle for `duration` in one stretch; even an acquire+release
-	/// inside a sleep restarts it. A lock never acquired counts as idle from the call.
+	/// in between restarts it. A lock never acquired counts as idle from the call.
 	pub async fn run(self) {
 		let started = Instant::now();
+		let mut lock = self.wake_lock.subscribe();
 		loop {
-			// A release between the check and the await is not lost: it leaves a permit.
-			let released = self.wake_lock.notify_future();
-			if !self.wake_lock.is_idle() {
-				released.await;
+			let state = *lock.borrow_and_update();
+			if state.count > 0 {
+				// Cannot fail: `self` holds a sender.
+				let _ = lock.changed().await;
 				continue;
 			}
-			let idle_from = match self.wake_lock.idle_since() {
-				Some(at) => at,
-				None if self.wake_lock.is_idle() => started,
-				None => continue, // acquired just now
-			};
-			let deadline = idle_from + self.duration;
-			if Instant::now() >= deadline {
-				return; // Grace period expired — caller should disconnect
+			let deadline = state.idle_since.unwrap_or(started) + self.duration;
+			if timeout_at(deadline, lock.changed()).await.is_err() {
+				return;
 			}
-			tokio::time::sleep_until(deadline).await;
 		}
 	}
 }

@@ -455,9 +455,9 @@ The implementation drops the socket the instant `accept()` returns. There's no T
    the camera went back to sleep before bairelay reconnected) so HA
    never gets stuck on motion=on.
 
-10. With no other wake-lock holders, the camera goes idle, the
-    watchdog disconnects it, the camera resumes its sleep-mode
-    heartbeats.
+10. With no other wake-lock holders, the camera goes idle, the grace
+    period ends and bairelay disconnects, the camera resumes its
+    sleep-mode heartbeats.
 ```
 
 The fallback `motion=off` in step 9 can race with step 8's live `motion=off` in either order; HA dedups. If motion is *still* ongoing when the fallback fires (rare on Argus — most events are sub-30 s bursts), HA sees a brief `off` flicker before the in-session listener's next Stop. Acceptable trade-off — an occasional flicker beats an indefinitely stuck `on`.
@@ -474,7 +474,7 @@ Bind-permission caveat: port 443 needs root on Linux/macOS (or `CAP_NET_BIND_SER
 
 ### II.5.1 Live-verify recipe
 
-Same shape as Part I's recipe (`docs/testing.md` § "Local wake server live-verify"). Short version: enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + watchdog disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
+Same shape as Part I's recipe (`docs/testing.md` § "Local wake server live-verify"). Short version: enable both `[wake_server]` and `[push_listener]`, redirect both DNS names at the LAN resolver, run bairelay (with permission to bind 443), wait for the cameras to drop into idle-sleep, then trigger motion in front of one camera. Watch for `Motion push from camera (treating TCP-accept as motion edge) camera=<name> peer_ip=<ip>` in the bairelay log. The downstream `status/motion=on` MQTT publish + connect-loop reconnect + grace-period disconnect cycle is observable in the same log via `RUST_LOG=bairelay=debug`.
 
 ## II.6 Implementation pointers
 
