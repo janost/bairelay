@@ -1,5 +1,5 @@
 # Bairelay sample configuration. Copy to config.toml and edit.
-# Every commented-out key shows its default.
+# Commented-out keys show their default, or an example value where there is none.
 
 # Use "::" to listen on IPv6 as well.
 bind = "0.0.0.0"
@@ -52,8 +52,8 @@ bind = "0.0.0.0"
 # [mqtt.discovery]
 # topic = "homeassistant"
 # features = [
-#     "floodlight", "camera", "motion", "led", "ir",
-#     "reboot", "pt", "battery", "siren", "ai", "doorbell",
+#     "floodlight", "camera", "motion", "led", "ir", "reboot", "pt",
+#     "pt_preset", "battery", "siren", "pir", "ai", "doorbell",
 # ]
 
 
@@ -92,14 +92,16 @@ bind = "0.0.0.0"
 
 
 # ── Cameras ──
-# Name must match [A-Za-z0-9_-]+. Address OR uid is required.
+# Name must match [A-Za-z0-9_-]+. Give an address, a uid, or both.
+# A battery camera needs its uid: bairelay cannot wake it by address.
+# The uid is on the camera's sticker and in the Reolink app under Device Info.
 
 [[cameras]]
 name = "driveway"
 username = "admin"
 password = "camera-password"
 address = "192.168.1.187:9000"   # ip or hostname, optional :port
-# uid = "ABCDEF1234567890"
+uid = "ABCDEF1234567890"
 # channel_id = 0
 # stream = "all"              # none | all | main | sub | extern
 # discovery = "relay"         # local | remote | map | relay | cellular | cloud,

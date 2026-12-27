@@ -310,7 +310,7 @@ tests/scripts/ha-down.sh --colima-only # colima only (macOS; no-op on Linux)
 
 ### Test-rig bairelay config
 
-All HA-related testing uses `tests/bairelay-test.toml` (gitignored) instead of the live `config.toml`. Seed it once from `tests/bairelay-test.toml.example` and fill in real camera UIDs / passwords. The MQTT block points at the local test broker (`127.0.0.1:1884`); `[mqtt.discovery]` is at the top level so HA discovery actually fires (per-camera `discovery.topic` keys are silently ignored — `MqttConfig` lacks `deny_unknown_fields`). `[cameras.mqtt]` enables every per-camera feature flag so the dashboard sees the full set.
+All HA-related testing uses `tests/bairelay-test.toml` (gitignored) instead of the live `config.toml`. Seed it once from `tests/bairelay-test.toml.example` and fill in real camera UIDs / passwords. The MQTT block points at the local test broker (`127.0.0.1:1884`); `[mqtt.discovery]` is at the top level so HA discovery actually fires (a per-camera `discovery.topic` is ignored with a warning). `[cameras.mqtt]` enables every per-camera feature flag so the dashboard sees the full set.
 
 `ha-verify.sh` defaults to `tests/bairelay-test.toml`. Pass `-c <other.toml>` to override.
 
@@ -372,8 +372,8 @@ broker_addr = "127.0.0.1"
 
 [mqtt.discovery]
 topic = "homeassistant"        # HA's own discovery prefix (required)
-# features = ["floodlight", "camera", "motion", "led", "ir",
-#             "reboot", "pt", "battery", "siren", "ai", "doorbell"]   # default: all
+# features = ["floodlight", "camera", "motion", "led", "ir", "reboot", "pt",
+#             "pt_preset", "battery", "siren", "pir", "ai", "doorbell"]   # default: all
 ```
 
 Per camera, bairelay publishes a single HA device named after the camera (underscores → spaces, title-cased: `front_door` → `Front Door`). Entities per feature:

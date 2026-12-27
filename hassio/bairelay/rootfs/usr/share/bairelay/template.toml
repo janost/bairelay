@@ -4,12 +4,17 @@
 # changes take effect on the next restart.
 #
 # This template is written once on first start of the app. After that,
-# you own it — bairelay never rewrites it. Every commented-out key shows
-# its default value.
+# you own it — bairelay never rewrites it. Commented-out keys show their
+# default, or an example value where there is none.
 
 # Use "::" to listen on IPv6 as well.
 bind = "0.0.0.0"
 # bind_port = 8554
+
+# Reolink account, for cameras with discovery = "cloud" (account-bound cameras
+# that only accept the cloud-token sigV3 login). Shared by all cloud cameras.
+# cloud_account = "you@example.com"
+# cloud_password = "your-reolink-password"
 
 # TLS server. Plain RTSP keeps running on bind_port; TLS adds a second
 # listener on tls_bind_port. Set bind_port = 0 to disable plain.
@@ -22,6 +27,10 @@ bind = "0.0.0.0"
 
 # Grace window before idle StreamSources are pruned. 0 disables.
 # stream_prune_grace_secs = 30
+
+# Directory that MQTT control/talk WAV paths must lie under (absolute,
+# must exist; HA's /config is /homeassistant here). Unset, MQTT talk is refused.
+# talk_dir = "/homeassistant/bairelay/talk"
 
 
 # RTSP user accounts. Without any [[users]], connections are anonymous.
@@ -37,6 +46,9 @@ bind = "0.0.0.0"
 # broker_addr = "192.168.1.50"
 # port = 1883
 # credentials = ["user", "password"]
+# TLS to the broker (port usually 8883). tls = true alone trusts the
+# system CA store; ca (path or inline PEM) is for a private CA.
+# tls = true
 # ca = "/path/to/broker-ca.pem"
 # client_auth = ["/path/to/client.pem", "/path/to/client.key"]
 
@@ -48,8 +60,8 @@ bind = "0.0.0.0"
 # [mqtt.discovery]
 # topic = "homeassistant"
 # features = [
-#     "floodlight", "camera", "motion", "led", "ir",
-#     "reboot", "pt", "battery", "siren",
+#     "floodlight", "camera", "motion", "led", "ir", "reboot", "pt",
+#     "pt_preset", "battery", "siren", "pir", "ai", "doorbell",
 # ]
 
 
@@ -92,13 +104,15 @@ bind = "0.0.0.0"
 # block here only when you need to override per-camera fields the form
 # doesn't expose (channel_id, stream, discovery, max_encryption, MQTT
 # discovery features, pause behaviour, etc.). The `name` field must
-# match the form entry exactly. Example:
+# match the form entry exactly.
+# A battery camera needs its uid: bairelay cannot wake it by address.
+# The uid is on the camera's sticker and in the Reolink app under Device Info.
 #
 # [[cameras]]
 # name = "Cam1"                      # must match the form's `name`
 # channel_id = 0
 # stream = "all"                     # none | all | main | sub | extern
-# discovery = "local"                # local | remote | map | relay | cellular
+# discovery = "relay"                # local | remote | map | relay | cellular | cloud
 # max_encryption = "aes"             # none | aes | bcencrypt
 # power = "auto"                     # auto | battery | mains; auto reads the camera
 # idle_disconnect = true             # default by power: battery true, else false
@@ -106,7 +120,9 @@ bind = "0.0.0.0"
 #                                    # every *_secs setting: at most 86400 (1 day)
 # motion_wake_hold_secs = 30         # wake-lock hold after motion stops
 # stream_latency_ms = 1500           # stream startup buffer, 0..5000; default by power: mains 200, else 1500
+# enabled = true
 # permitted_users = ["me"]
+# debug = false                      # trace-dump decrypted protocol payloads; logs credential hashes
 # webhook = false                    # report wake reasons via [webhook]; needs [webhook] enable
 #
 # [cameras.mqtt]
@@ -122,5 +138,17 @@ bind = "0.0.0.0"
 #
 # [cameras.pause]
 # bridge_gaps = true                 # fill gaps with last frame; default by power: mains false, else true
-# gap_threshold_secs = 1.0           # raise for low-fps sub streams
+# gap_threshold_secs = 3.0           # raise for low-fps sub streams
 # preview_overlay = true             # CONNECTING/SLEEPING caption on preview JPEG
+#
+# [cameras.talk_config]
+# Pins the two-way audio TalkConfig. Battery doorbells need this table,
+# even empty: without it the talk path queries TalkAbility and checks the
+# two_way_audio ability, which these cameras do not provide.
+# duplex = "FDX"
+# audio_stream_mode = "followVideoStream"
+# audio_type = "adpcm"               # only adpcm is supported
+# sample_rate = 16000                # Hz
+# sample_precision = 16
+# length_per_encoder = 1024          # >= 120; ADPCM block = length_per_encoder / 2 + 4 bytes
+# sound_track = "mono"

@@ -30,6 +30,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mains: no battery poller; the HA battery entity is not published, and one published earlier is retracted.
 - mains with an `address`: after TCP, the `uid` is searched on the local network only, and a camera found there is asked over TCP again. So a camera with a new IP address is found, and a down PoE camera never lands on the Reolink relay; a `cloud` camera uses TCP only. Before the first detection only an explicit `power = "mains"` counts.
 - without gap bridging, a stream with no video for 30 s is ended so clients reconnect, at most 3 times a minute per camera.
+- a battery camera without a `uid` cannot be woken once it sleeps: the `Connection failed` line says so, and so do the README and the sample config
 - the `Connected` log line carries `power`, `power_from`, the Support `battery` value or why detection found nothing, `device_type` and the session `path`.
 
 ### Home Assistant and MQTT
@@ -63,6 +64,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - hassio: a broker without a login works; bairelay logged in as the user `null`
 - hassio: the log no longer shows the passwords of the cameras and the broker; with `log_level: trace` the start script wrote them there when bairelay restarted
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
+- hassio: the `config.toml` that the app writes on its first start shows the right defaults for `gap_threshold_secs` and `discovery`, and names the keys for talk, the cloud account and TLS to the broker. The old file stays as it is: check it for `gap_threshold_secs = 1.0`
+- the feature lists to copy from the README and the sample config left out the PTZ preset select and the PIR switch; without `features` Home Assistant gets all entities
 - HA availability follows the bridge LWT as well as the camera; `{prefix}/status` is set `online` on every connect
 - discovery configs stay retained on shutdown, so HA keeps entities and their customisations across restarts
 - publishes never block on a dead broker; retained control messages are ignored

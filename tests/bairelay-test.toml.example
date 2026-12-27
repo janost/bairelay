@@ -14,8 +14,7 @@ topic_prefix = "bairelay"
 
 [mqtt.discovery]
 topic = "homeassistant"
-# features omitted → all 9 (battery, floodlight, camera, motion, led,
-# ir, reboot, pt, siren). The dashboard expects every entity to flow.
+# No `features`: that gives all of them, as the dashboard expects.
 
 [[cameras]]
 name = "Cam1"

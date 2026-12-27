@@ -539,7 +539,7 @@ Under TLS 1.3 with rustls 0.23, the server's "client cert required" alert can ar
 
 ### TOML key placement: top-level vs section-scoped
 
-`certificate`, `tls_bind_port`, `tls_client_auth`, `tls_client_ca` are **top-level** config keys. Any tooling that builds a `config.toml` programmatically must place them before the first `[section]` header (typically `[mqtt]` or `[[cameras]]`). TOML parses scalar key/value pairs as members of whichever table they appear under, so appending them at the end of an operator's config silently scopes them to the last table — and `[cameras.mqtt]` does not have `#[serde(deny_unknown_fields)]`, so the keys are dropped without any error message. `manual-verify.sh --tls` learned this the hard way; its awk wrapper now inserts before the first `^[[:space:]]*\[` line.
+`certificate`, `tls_bind_port`, `tls_client_auth`, `tls_client_ca` are **top-level** config keys. Any tooling that builds a `config.toml` programmatically must place them before the first `[section]` header (typically `[mqtt]` or `[[cameras]]`). TOML parses scalar key/value pairs as members of whichever table they appear under, so appending them at the end of an operator's config scopes them to the last table, and bairelay refuses to start (`misplaced top-level keys`). The awk wrapper of `manual-verify.sh --tls` therefore inserts before the first `^[[:space:]]*\[` line.
 
 ### Client-cert revocation: deliberately not checked
 

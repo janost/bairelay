@@ -164,6 +164,8 @@ Bairelay's config file is TOML. Start from `sample_config.toml` in the repo root
 
 A camera's `address` is an IP or hostname with an optional port (`192.168.1.187`, `cam1.lan:9000`, `[::1]:9000`). Hostnames are resolved on every connect attempt, so DNS or DHCP changes are picked up. Scoped IPv6 (`fe80::1%eth0`) and an empty port (`192.168.1.187:`) are rejected at startup and by `check-config`.
 
+Give a camera an `address`, a `uid`, or both. A battery camera needs its `uid`: bairelay cannot wake it by address. The uid is on the camera's sticker and in the Reolink app under Device Info.
+
 ### Migrating from Neolink
 
 Bairelay's config is **a deliberate near-superset of Neolink's** so existing configs mostly drop in. To migrate:
@@ -203,7 +205,6 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
    [mqtt.discovery]
    topic = "homeassistant"
-   features = ["floodlight", "camera", "motion", "led", "ir", "reboot", "pt", "battery", "siren", "ai", "doorbell"]
    ```
 
 7. **Talk (two-way audio) plays WAV files only.** `bairelay talk <camera> --file <wav> [--volume <gain>]` replaces `neolink talk --file-path`. The input must be a 16-bit PCM WAV of at most 60 s and 48 kHz (stereo input is downmixed, other rates are resampled linearly); there is no GStreamer, so there is no microphone source and no other container or codec. Over MQTT, publish an absolute host path to `<prefix>/<cam>/control/talk`; progress appears on `<prefix>/<cam>/status/talk` as `playing`, then `done` or `error: <code>`, where the code is one of `disabled`, `not_found`, `not_a_file`, `outside_talk_dir`, `decode`, `timeout`, `busy` or `camera` (no path or OS text is published).
@@ -245,7 +246,6 @@ topic_prefix = "bairelay"
 
 [mqtt.discovery]
 topic = "homeassistant"
-features = ["floodlight", "camera", "motion", "led", "ir", "reboot", "pt", "battery", "siren", "ai", "doorbell"]
 
 [[cameras]]
 name = "driveway"
@@ -276,7 +276,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 - **`stream_latency_ms`** — how long the pacers buffer before a stream starts playing, and so the latency bairelay adds. Battery cams send video in bursts with ~1.1 s gaps and need 1500; mains cams stream steadily and default to 200. `0` turns pacing off; at most 5000. Audio uses the same value capped at 500 ms.
 - **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains: instead, a stream with no video for 30 s is ended so clients reconnect to a fresh one, at most 3 times a minute per camera.
 - **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.
-- **MQTT discovery `features`** — the listed features cover every entity HA understands (the `ai` and `doorbell` entries add the AI object sensors and the doorbell press event). Drop `pt` for non-PTZ cameras, drop `floodlight` / `siren` for models without that hardware. Bairelay omits the entities for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive; the list is an opt-in cap. The entities of a feature that you drop disappear at the next connect of the camera.
+- **`[mqtt.discovery] features`** — unset, Home Assistant gets every entity that `[cameras.mqtt]` turns on (`enable_floodlight` and `enable_pir` are off by default). Bairelay omits those for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive. Set the list only to restrict them, to any of `floodlight`, `camera`, `motion`, `led`, `ir`, `reboot`, `pt`, `pt_preset`, `battery`, `siren`, `pir`, `ai` and `doorbell`. The entities of a feature that you drop disappear at the next connect of the camera.
 
 ### Discovery modes
 

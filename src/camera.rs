@@ -1312,11 +1312,17 @@ impl CameraHandle {
 							"Login refused; retrying after a long pause"
 						);
 					} else {
+						let no_uid = self.power() == Power::Battery && self.config.uid.is_none();
+						let hint = if no_uid {
+							": a sleeping battery camera can only be woken through its uid; set `uid` in the config"
+						} else {
+							""
+						};
 						tracing::warn!(
 							camera = %self.config.name,
 							error = %e,
 							retry_in_secs = delay.as_secs(),
-							"Connection failed"
+							"Connection failed{hint}"
 						);
 					}
 					delay
@@ -1863,6 +1869,7 @@ mod tests {
 		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 		let mut config = minimal_camera_config("cam-fail");
 		config.idle_disconnect = Some(false);
+		config.power = Some(crate::config::PowerSource::Battery);
 		config.address = Some("127.0.0.1:1".to_string());
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
@@ -1883,7 +1890,9 @@ mod tests {
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		let text = logs.text();
 		assert_eq!(text.matches("Connecting...").count(), 1, "{text}");
-		assert_eq!(text.matches("Connection failed").count(), 1, "{text}");
+		let failed =
+			"Connection failed: a sleeping battery camera can only be woken through its uid";
+		assert_eq!(text.matches(failed).count(), 1, "{text}");
 	}
 
 	#[tokio::test]
