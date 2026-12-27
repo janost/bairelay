@@ -28,7 +28,7 @@ impl IrMode {
 	}
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ControlCommand {
 	Floodlight {
 		camera: String,
