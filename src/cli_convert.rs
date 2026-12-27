@@ -10,10 +10,13 @@ pub fn should_emit_ansi(stderr_is_tty: bool, no_color_set: bool) -> bool {
 	stderr_is_tty && !no_color_set
 }
 
-/// A valid `rust_log` wins.
+/// A valid `rust_log` wins. A blank one, which docker compose makes of `${RUST_LOG}`, counts as unset.
 pub fn verbosity_env_filter(verbose: u8, rust_log: Option<&str>) -> EnvFilter {
-	if let Some(explicit) = rust_log.and_then(|v| EnvFilter::try_new(v).ok()) {
-		return explicit;
+	if let Some(explicit) = rust_log.filter(|v| !v.trim().is_empty()) {
+		match EnvFilter::try_new(explicit) {
+			Ok(filter) => return filter,
+			Err(e) => eprintln!("RUST_LOG is not a valid filter: {e}; using the default level"),
+		}
 	}
 	let directive = match verbose {
 		0 => "warn,bairelay=info,rumqttc=warn",
@@ -129,6 +132,8 @@ mod tests {
 			(2, None, "debug,bairelay=trace,bairelay_neolink_core=debug"),
 			(3, None, "trace"),
 			(3, Some("warn"), "warn"),
+			(0, Some(""), "warn,bairelay=info,rumqttc=warn"),
+			(1, Some(" "), "info,bairelay=debug"),
 			(1, Some("a=b=c"), "info,bairelay=debug"),
 		] {
 			// `to_string` sorts the directives.

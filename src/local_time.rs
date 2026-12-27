@@ -1,26 +1,10 @@
-//! The local UTC offset, read once in `main`: `time` refuses to read it when other threads run.
-//! After a DST change the daemon's log times are an hour off until it restarts.
-
-use std::sync::OnceLock;
-
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 
-static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
-
-/// Call this before the tokio runtime is built, or the offset falls back to UTC.
-pub fn init() {
-	let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-	let _ = LOCAL_OFFSET.set(offset);
-}
-
-pub fn offset() -> UtcOffset {
-	LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC)
-}
-
+/// In UTC if the system does not tell its time zone.
 pub fn now_local() -> OffsetDateTime {
-	OffsetDateTime::now_utc().to_offset(offset())
+	OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
 }
 
 pub struct LocalTimer;
@@ -31,16 +15,5 @@ impl FormatTime for LocalTimer {
 			time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 		let s = now_local().format(&fmt).map_err(|_| std::fmt::Error)?;
 		write!(w, "{}", s)
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn now_local_does_not_panic_and_uses_captured_offset() {
-		let dt = now_local();
-		assert_eq!(dt.offset(), offset());
 	}
 }

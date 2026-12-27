@@ -185,6 +185,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - talk: the error for a camera that does not advertise two-way audio says that a battery doorbell needs an empty `[cameras.talk_config]` table
 - services: after a port change of `baichuan` bairelay says that the port in `address` has to change too
 - `--help` explains the arguments of `ptz`, `services` and `users`
+- log: the times stay right after a clock change; they were an hour off until a restart
+- log: a mistake in `RUST_LOG` is reported, and an empty `RUST_LOG`, which docker compose makes of `RUST_LOG=${RUST_LOG}`, counts as not set; it hid everything but errors
 - set-time: `--json` returns the clock that was set as RFC 3339 in `time`, for example `2026-12-27T07:15:00+01:00`; the field was called `utc` and held local time in a format of its own. The message without `--json` shows the same text
 - users: `--json` returns `added`, `password_changed` or `deleted` in `action`; a changed password was `password changed for`
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)

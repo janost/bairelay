@@ -27,9 +27,6 @@ const DEFAULT_MAX_RTSP_CONNECTIONS: usize = 256;
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn main() -> Result<()> {
-	// Before the runtime starts: `time` refuses to read the local offset once there are threads.
-	bairelay::local_time::init();
-
 	let rt = tokio::runtime::Builder::new_multi_thread()
 		.enable_all()
 		.build()?;
@@ -45,7 +42,7 @@ async fn async_main() -> Result<()> {
 	// stdout carries the --json and JPEG output of the one-shots.
 	let ansi = should_emit_ansi(
 		std::io::IsTerminal::is_terminal(&std::io::stderr()),
-		std::env::var_os("NO_COLOR").is_some(),
+		std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
 	);
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
