@@ -19,8 +19,6 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
-	pub bind_addr: IpAddr,
-	pub bind_port: u16,
 	pub motion_wake_hold: Duration,
 	/// The wake server's `stale_after_ms`.
 	pub stale_after: Duration,
@@ -202,8 +200,6 @@ mod tests {
 
 	fn config(motion_wake_hold: Duration) -> RuntimeConfig {
 		RuntimeConfig {
-			bind_addr: "127.0.0.1".parse().unwrap(),
-			bind_port: 0,
 			motion_wake_hold,
 			stale_after: Duration::from_secs(80),
 		}
@@ -233,7 +229,7 @@ mod tests {
 				("STRANGER", "10.0.0.4:5000"),
 			] {
 				let now = tokio::time::Instant::now().into_std();
-				registry.upsert(uid, addr.parse().unwrap(), 1, now);
+				registry.upsert(uid, addr.parse().unwrap(), now);
 			}
 			let handles = [
 				handle_with_uid("known", Some("KNOWN")),

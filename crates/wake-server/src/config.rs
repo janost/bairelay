@@ -27,9 +27,6 @@ pub struct WakeServerConfig {
 
 	#[serde(default = "default_stale_after_ms")]
 	pub stale_after_ms: u64,
-
-	#[serde(skip)]
-	pub bind: Option<IpAddr>,
 }
 
 impl Default for WakeServerConfig {
@@ -40,7 +37,6 @@ impl Default for WakeServerConfig {
 			register_port: default_register_port(),
 			heartbeat_ms: default_heartbeat_ms(),
 			stale_after_ms: default_stale_after_ms(),
-			bind: None,
 		}
 	}
 }

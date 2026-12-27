@@ -45,25 +45,12 @@ impl SessionAnchors {
 			.copied()
 			.filter(|a| now.saturating_duration_since(a.issued_at) <= stale_after)
 	}
-
-	pub fn len(&self) -> usize {
-		self.by_uid
-			.lock()
-			.expect("SessionAnchors mutex poisoned")
-			.len()
-	}
-
-	/// True when no anchors are held (clippy `len_without_is_empty`).
-	pub fn is_empty(&self) -> bool {
-		self.len() == 0
-	}
 }
 
 #[derive(Debug, Clone)]
 pub struct CameraEntry {
 	/// The heartbeat's UDP source; the wake burst goes here.
 	pub addr: SocketAddr,
-	pub token: u64,
 	pub last_seen: Instant,
 	/// Set by the first [`Upsert::Moved`]: two senders that take turns must not fill the log.
 	moved: bool,
@@ -92,12 +79,11 @@ impl CameraRegistry {
 
 	/// The last heartbeat wins: if the first address stayed, a forger who comes first would lock the
 	/// camera out for good.
-	pub fn upsert(&self, uid: &str, addr: SocketAddr, token: u64, now: Instant) -> Upsert {
+	pub fn upsert(&self, uid: &str, addr: SocketAddr, now: Instant) -> Upsert {
 		let mut map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
 		let Some(entry) = map.get_mut(uid) else {
 			let entry = CameraEntry {
 				addr,
-				token,
 				last_seen: now,
 				moved: false,
 			};
@@ -105,7 +91,6 @@ impl CameraRegistry {
 			return Upsert::New;
 		};
 		let from = std::mem::replace(&mut entry.addr, addr);
-		entry.token = token;
 		entry.last_seen = now;
 		if entry.moved || from.ip() == addr.ip() {
 			return Upsert::Refreshed;
@@ -194,7 +179,7 @@ mod tests {
 		let moved = Upsert::Moved {
 			from: addr("10.0.0.1:2"),
 		};
-		for (token, from, expected) in [
+		for (beat, from, expected) in [
 			(1, "10.0.0.1:1", Upsert::New),
 			(2, "10.0.0.1:2", Upsert::Refreshed),
 			(3, "10.0.0.2:3", moved),
@@ -202,13 +187,13 @@ mod tests {
 			(5, "10.0.0.2:3", Upsert::Refreshed),
 		] {
 			// Each heartbeat comes before the last one is stale.
-			let now = t + Duration::from_secs(50 * token);
-			assert_eq!(reg.upsert(CAM, addr(from), token, now), expected, "{from}");
+			let now = t + Duration::from_secs(50 * beat);
+			assert_eq!(reg.upsert(CAM, addr(from), now), expected, "{from}");
 			let entry = reg.lookup_fresh(CAM, now, STALE).unwrap();
-			assert_eq!((entry.addr, entry.token), (addr(from), token));
+			assert_eq!(entry.addr, addr(from));
 			assert_eq!(reg.len(), 1);
 		}
-		reg.upsert("UID2", addr("10.0.0.3:1"), 6, t);
+		reg.upsert("UID2", addr("10.0.0.3:1"), t);
 		assert_eq!(reg.len(), 2);
 	}
 
@@ -216,8 +201,8 @@ mod tests {
 	fn a_camera_is_found_until_it_is_stale() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		reg.upsert(CAM, addr("10.0.0.1:5000"), 1, t);
-		reg.upsert("UID2", addr("10.0.0.2:6000"), 2, t);
+		reg.upsert(CAM, addr("10.0.0.1:5000"), t);
+		reg.upsert("UID2", addr("10.0.0.2:6000"), t);
 		let by_ip = |ip: &str, now| reg.lookup_by_ip(ip.parse().unwrap(), now, STALE);
 		let (edge, past) = (t + STALE, t + STALE + Duration::from_millis(1));
 		assert!(reg.lookup_fresh(CAM, edge, STALE).is_some());
@@ -231,8 +216,8 @@ mod tests {
 	fn purge_stale_evicts_only_stale_cameras_and_returns_their_uids() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		reg.upsert("OLD", addr("10.0.0.1:1"), 1, t);
-		reg.upsert(CAM, addr("10.0.0.2:2"), 2, t + Duration::from_secs(50));
+		reg.upsert("OLD", addr("10.0.0.1:1"), t);
+		reg.upsert(CAM, addr("10.0.0.2:2"), t + Duration::from_secs(50));
 		assert!(reg.purge_stale(t + STALE, STALE).is_empty());
 		let later = t + Duration::from_secs(80);
 		assert_eq!(reg.purge_stale(later, STALE), ["OLD"]);

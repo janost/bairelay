@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 
 use crate::WakeServerError;
 use crate::config::RuntimeConfig;
-use crate::packet::{decode_discovery, encode_discovery};
+use crate::packet::{decode_discovery, send_reply};
 use crate::registry::SessionAnchors;
 use crate::route::advertise_ip;
 
@@ -91,16 +91,7 @@ async fn handle(
 					port: reg_port,
 				}),
 			});
-			match encode_discovery(tid, reply) {
-				Ok(bytes) => {
-					if let Err(e) = sock.send_to(&bytes, src).await {
-						warn!(%src, error = %e, "middleman: send M2C_Q_R");
-					} else {
-						debug!(%src, "middleman -> M2C_Q_R");
-					}
-				}
-				Err(e) => warn!(%src, error = %e, "middleman: encode M2C_Q_R"),
-			}
+			send_reply(sock, src, tid, reply, "M2C_Q_R").await;
 		}
 		UdpXml::D2mQ(q) => {
 			let Some(uid) = cfg.configured_uid(&q.uid) else {
@@ -137,16 +128,7 @@ async fn handle(
 				token,
 				ac,
 			});
-			match encode_discovery(tid, reply) {
-				Ok(bytes) => {
-					if let Err(e) = sock.send_to(&bytes, src).await {
-						warn!(%src, error = %e, "middleman: send M2D_Q_R");
-					} else {
-						debug!(%src, "middleman -> M2D_Q_R");
-					}
-				}
-				Err(e) => warn!(%src, error = %e, "middleman: encode M2D_Q_R"),
-			}
+			send_reply(sock, src, tid, reply, "M2D_Q_R").await;
 		}
 		other => debug!(%src, ?other, "middleman: unexpected payload"),
 	}

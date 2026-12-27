@@ -3,6 +3,9 @@ use bairelay_neolink_core::bcudp::{
 	xml::UdpXml,
 };
 use bytes::BytesMut;
+use std::net::SocketAddr;
+use tokio::net::UdpSocket;
+use tracing::{debug, warn};
 
 use crate::WakeServerError;
 
@@ -21,6 +24,23 @@ pub fn encode_discovery(tid: u32, payload: UdpXml) -> Result<Vec<u8>, WakeServer
 	let buf = Vec::<u8>::new();
 	let buf = pkt.serialize(buf)?;
 	Ok(buf)
+}
+
+pub(crate) async fn send_reply(
+	sock: &UdpSocket,
+	dst: SocketAddr,
+	tid: u32,
+	payload: UdpXml,
+	name: &'static str,
+) {
+	let bytes = match encode_discovery(tid, payload) {
+		Ok(bytes) => bytes,
+		Err(e) => return warn!(%dst, error = %e, "encode {name}"),
+	};
+	match sock.send_to(&bytes, dst).await {
+		Ok(_) => debug!(%dst, "{name} ->"),
+		Err(e) => warn!(%dst, error = %e, "send {name}"),
+	}
 }
 
 pub fn random_sid() -> u32 {

@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::WakeServerError;
 use crate::config::RuntimeConfig;
-use crate::packet::{decode_discovery, encode_discovery, random_sid};
+use crate::packet::{decode_discovery, encode_discovery, random_sid, send_reply};
 use crate::registry::{CameraRegistry, SessionAnchors, Upsert};
 
 const WAKE_BURST_COUNT: usize = 10;
@@ -104,7 +104,7 @@ async fn handle(
 				sid: disc.sid,
 				rsp: 0,
 			});
-			send_reply(sock, src, tid, reply, "register: encode R2D_DC_R").await;
+			send_reply(sock, src, tid, reply, "R2D_DC_R").await;
 		}
 		UdpXml::D2rCr(cr) => {
 			debug!(%src, sid = cr.sid, rsp = cr.rsp, "D2R_C_R (camera awake)");
@@ -149,7 +149,7 @@ async fn handle_register(
 	};
 	debug!(%src, uid = ?r.uid, ac, "D2R_R");
 	let reply = UdpXml::R2dRr(R2dRr { rsp: -4, ac });
-	send_reply(sock, src, tid, reply, "register: encode R2D_R_R").await;
+	send_reply(sock, src, tid, reply, "R2D_R_R").await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -182,7 +182,7 @@ async fn handle_connect(
 				rsp: -1,
 				ac: 0,
 			});
-			send_reply(sock, src, tid, reply, "register: encode R2C_C_R(unknown)").await;
+			send_reply(sock, src, tid, reply, "R2C_C_R").await;
 		}
 		Some(entry) => {
 			let cam_addr = entry.addr;
@@ -192,8 +192,6 @@ async fn handle_connect(
 			if !start_burst {
 				debug!(%src, %cam_addr, sid, "C2R_C joins the wake burst in flight");
 			}
-			// Before the replies, so that the camera is likely awake when the client tries it.
-			let burst_sock = Arc::clone(sock);
 			// The IP is the UDP source, not `c.cli`: a client could aim the camera at any host.
 			// The port stays: a client may listen on another one.
 			let cli_src_ip = src.ip().to_string();
@@ -218,53 +216,21 @@ async fn handle_connect(
 				ip: relay_ip_for_camera,
 				port: cfg.register_port,
 			};
-			let cid = c.cid;
-			let cancel = cancel.clone();
 			if start_burst {
-				// The outer task only logs a panic of the burst; tokio would swallow it.
-				tokio::spawn(async move {
-					let burst = tokio::spawn(async move {
-						for i in 0..WAKE_BURST_COUNT {
-							let wake = UdpXml::R2dC(R2dC {
-								cli: cli.clone(),
-								cmap: cmap.clone(),
-								relay: relay.clone(),
-								sid,
-								cid,
-							});
-							match encode_discovery(tid, wake) {
-								Ok(bytes) => {
-									if let Err(e) = burst_sock.send_to(&bytes, cam_addr).await {
-										warn!(%cam_addr, i, error = %e, "wake burst send failed; aborting");
-										break;
-									}
-									debug!(%cam_addr, i, "R2D_C ->");
-								}
-								Err(e) => {
-									warn!(error = %e, "wake burst encode failed");
-									break;
-								}
-							}
-							if i + 1 < WAKE_BURST_COUNT {
-								tokio::select! {
-									_ = sleep(WAKE_BURST_INTERVAL) => {}
-									_ = cancel.cancelled() => {
-										debug!(%cam_addr, "wake burst cancelled mid-flight");
-										break;
-									}
-								}
-							}
-						}
-					});
-					if let Err(e) = burst.await
-						&& e.is_panic()
-					{
-						warn!(
-							%cam_addr, sid, cid,
-							"wake burst task panicked; camera will not receive R2D_C — operator should check logs",
-						);
-					}
+				let wake = UdpXml::R2dC(R2dC {
+					cli,
+					cmap,
+					relay,
+					sid,
+					cid: c.cid,
 				});
+				// Before the replies, so that the camera is likely awake when the client tries it.
+				match encode_discovery(tid, wake) {
+					Ok(wake) => {
+						tokio::spawn(wake_burst(Arc::clone(sock), cam_addr, wake, cancel.clone()));
+					}
+					Err(e) => warn!(%cam_addr, error = %e, "encode R2D_C"),
+				}
 			}
 
 			let cam_ip = entry.addr.ip().to_string();
@@ -288,7 +254,7 @@ async fn handle_connect(
 				rsp: 0,
 				ac: 0,
 			});
-			send_reply(sock, src, tid, reply, "register: encode R2C_C_R").await;
+			send_reply(sock, src, tid, reply, "R2C_C_R").await;
 
 			let r2t = UdpXml::R2cT(R2cT {
 				dev: Some(IpPort {
@@ -302,27 +268,32 @@ async fn handle_connect(
 				sid,
 				cid: c.cid,
 			});
-			send_reply(sock, src, tid, r2t, "register: encode R2C_T").await;
+			send_reply(sock, src, tid, r2t, "R2C_T").await;
 		}
 	}
 }
 
-async fn send_reply(
-	sock: &UdpSocket,
-	dst: SocketAddr,
-	tid: u32,
-	payload: UdpXml,
-	err_ctx: &'static str,
+async fn wake_burst(
+	sock: Arc<UdpSocket>,
+	cam_addr: SocketAddr,
+	wake: Vec<u8>,
+	cancel: CancellationToken,
 ) {
-	match encode_discovery(tid, payload) {
-		Ok(bytes) => {
-			if let Err(e) = sock.send_to(&bytes, dst).await {
-				warn!(%dst, error = %e, "register: send_to");
-			} else {
-				debug!(%dst, "register -> reply");
+	for i in 0..WAKE_BURST_COUNT {
+		if let Err(e) = sock.send_to(&wake, cam_addr).await {
+			warn!(%cam_addr, i, error = %e, "wake burst send failed; aborting");
+			return;
+		}
+		debug!(%cam_addr, i, "R2D_C ->");
+		if i + 1 < WAKE_BURST_COUNT {
+			tokio::select! {
+				_ = sleep(WAKE_BURST_INTERVAL) => {}
+				_ = cancel.cancelled() => {
+					debug!(%cam_addr, "wake burst cancelled mid-flight");
+					return;
+				}
 			}
 		}
-		Err(e) => warn!(error = %e, "{err_ctx}"),
 	}
 }
 
@@ -347,7 +318,7 @@ async fn handle_heartbeat(
 		info!(uid = %UidTail(&evicted), "wake-server deregistered stale camera");
 		debug!(uid = %evicted, "wake-server deregistered stale camera (full UID)");
 	}
-	match registry.upsert(uid, src, hb.token, now) {
+	match registry.upsert(uid, src, now) {
 		Upsert::New => {
 			info!(%src, uid = %UidTail(uid), "wake-server registered camera");
 			debug!(%src, uid, "wake-server registered camera (full UID)");
@@ -371,15 +342,6 @@ async fn handle_heartbeat(
 				hb: cfg.heartbeat_ms,
 			},
 		});
-		match encode_discovery(tid, reply) {
-			Ok(bytes) => {
-				if let Err(e) = sock.send_to(&bytes, src).await {
-					warn!(%src, error = %e, "register: send R2D_HB_R");
-				} else {
-					debug!(%src, "register -> R2D_HB_R");
-				}
-			}
-			Err(e) => warn!(%src, error = %e, "register: encode R2D_HB_R"),
-		}
+		send_reply(sock, src, tid, reply, "R2D_HB_R").await;
 	}
 }

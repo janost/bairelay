@@ -433,8 +433,6 @@ async fn async_main() -> Result<()> {
 				.map(|w| std::time::Duration::from_millis(w.stale_after_ms))
 				.unwrap_or_else(|| std::time::Duration::from_millis(80_000));
 			let cfg = bairelay::push_listener::RuntimeConfig {
-				bind_addr,
-				bind_port: pl_block.push_listener_port,
 				motion_wake_hold: std::time::Duration::from_secs_f64(
 					pl_block.motion_wake_hold_secs,
 				),

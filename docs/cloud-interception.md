@@ -340,7 +340,7 @@ After changing the DNS redirect, cameras may take a long time (>5 minutes observ
 | Camera registry + session anchors      | `crates/wake-server/src/registry.rs`                               |
 | `advertise_ip` (avoids `0.0.0.0` leak) | `crates/wake-server/src/route.rs`                                  |
 | `decode_discovery` / `encode_discovery`| `crates/wake-server/src/packet.rs`                                 |
-| Public entrypoints `run` / `run_with_sockets` | `crates/wake-server/src/lib.rs`                             |
+| Public entrypoint `run_with_sockets`   | `crates/wake-server/src/lib.rs`                                    |
 | In-process integration tests           | `crates/wake-server/tests/udp_loopback.rs`                         |
 | Operator-facing config schema          | `crates/wake-server/src/config.rs`, `sample_config.toml`           |
 | Orchestrator integration               | `src/main.rs` (the spawn block right before `orchestrator.run()`)  |

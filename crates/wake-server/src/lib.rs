@@ -11,15 +11,11 @@ mod middleman;
 mod register;
 
 use std::io;
-use std::net::SocketAddr;
 
 pub use config::WakeServerConfig;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WakeServerError {
-	#[error("wake server failed to bind to {addr}: {source}")]
-	Bind { addr: SocketAddr, source: io::Error },
-
 	#[error("wake server socket error: {0}")]
 	Socket(#[from] io::Error),
 
@@ -85,28 +81,4 @@ pub async fn run_with_sockets(
 	};
 	cancel.cancel();
 	res?
-}
-
-pub async fn run(
-	cfg: config::RuntimeConfig,
-	registry: Arc<registry::CameraRegistry>,
-	cancel: CancellationToken,
-) -> Result<(), WakeServerError> {
-	let middleman_addr = std::net::SocketAddr::new(cfg.bind, cfg.middleman_port);
-	let register_addr = std::net::SocketAddr::new(cfg.bind, cfg.register_port);
-	let middleman =
-		UdpSocket::bind(middleman_addr)
-			.await
-			.map_err(|source| WakeServerError::Bind {
-				addr: middleman_addr,
-				source,
-			})?;
-	let register =
-		UdpSocket::bind(register_addr)
-			.await
-			.map_err(|source| WakeServerError::Bind {
-				addr: register_addr,
-				source,
-			})?;
-	run_with_sockets(cfg, registry, middleman, register, cancel).await
 }
