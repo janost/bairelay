@@ -506,7 +506,7 @@ Local-time timestamps, ANSI colours when stderr is a TTY (disabled when piped or
 
 ### MQTT preview JPEGs
 
-By default each camera's `status/preview` topic publishes a base64-encoded JPEG while the camera is awake: one as soon as it is connected, then one every 30 s, or every 2 s on mains power. `preview_update` in `[cameras.mqtt]` sets another interval, and `query/preview` asks for a new picture at once. A 4K picture has 1 to 2 MB, so a short interval costs a battery camera as much radio time as a video stream. Between sessions the last JPEG stays on the topic with a `SLEEPING` / `CONNECTING` overlay. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
+By default each camera's `status/preview` topic publishes a base64-encoded JPEG while the camera is awake: one as soon as it is connected, then one every 30 s, or every 2 s on mains power. `preview_update` in `[cameras.mqtt]` sets another interval, and `query/preview` asks for a new picture at once. A 4K picture has 1 to 2 MB, so a short interval costs a battery camera as much radio time as a video stream. Between sessions the last JPEG stays on the topic with a `SLEEPING` / `CONNECTING` overlay. Disable per-camera with `enable_preview = false` in `[cameras.mqtt]`; Home Assistant then has no picture entity for the camera, and `query/preview` still publishes one picture per request. Note: rumqttc defaults `max_packet_size` to 10 KiB — bairelay raises it to 16 MiB internally so 4K snapshots don't crash the connection.
 
 ### Build version
 

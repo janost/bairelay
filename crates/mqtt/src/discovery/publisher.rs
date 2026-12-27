@@ -14,6 +14,7 @@ pub struct CameraEnableFlags {
 	pub floodlight: bool,
 	pub light: bool,
 	pub pir: bool,
+	pub preview: bool,
 }
 
 impl CameraEnableFlags {
@@ -25,12 +26,10 @@ impl CameraEnableFlags {
 			Feature::Floodlight => self.floodlight,
 			Feature::Led => self.light,
 			Feature::Pir => self.pir,
-			Feature::Camera
-			| Feature::Ir
-			| Feature::Reboot
-			| Feature::Pt
-			| Feature::PtPreset
-			| Feature::Siren => true,
+			Feature::Camera => self.preview,
+			Feature::Ir | Feature::Reboot | Feature::Pt | Feature::PtPreset | Feature::Siren => {
+				true
+			}
 		}
 	}
 }
@@ -113,6 +112,7 @@ mod tests {
 		floodlight: true,
 		light: true,
 		pir: true,
+		preview: true,
 	};
 	const PRESENT: CameraCapabilitiesView = hardware(Present);
 
@@ -179,6 +179,28 @@ mod tests {
 			assert!(!name.contains(device), "{name}");
 		}
 		assert_eq!(ids.len(), 21);
+	}
+
+	/// HA leaves these out when an action is for a whole area.
+	#[tokio::test]
+	async fn settings_and_the_battery_have_a_category() {
+		let presets = [(1, "Home".to_string())];
+		let sent = publish(&Feature::ALL, PRESENT, ALL_ON, Some(&presets)).await;
+		let categories = sent.iter().filter_map(|(topic, entity)| {
+			let category = entity.as_ref()?["entity_category"].as_str()?;
+			Some((topic.as_str(), category))
+		});
+		assert_eq!(
+			categories.collect::<Vec<_>>(),
+			[
+				("switch/floodlight_tasks", "config"),
+				("switch/led", "config"),
+				("select/ir", "config"),
+				("button/reboot", "config"),
+				("sensor/battery", "diagnostic"),
+				("switch/pir", "config"),
+			]
+		);
 	}
 
 	/// What Home Assistant sends for each control, read by the parser of the commands.
@@ -367,6 +389,15 @@ mod tests {
 					..ALL_ON
 				},
 				deleted: "switch/pir",
+				..BASE
+			},
+			Row {
+				name: "enable_preview = false",
+				flags: CameraEnableFlags {
+					preview: false,
+					..ALL_ON
+				},
+				deleted: "camera/camera",
 				..BASE
 			},
 		];

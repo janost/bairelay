@@ -234,6 +234,7 @@ impl DiscoveryContext<'_> {
 		}
 	}
 
+	/// Each one is a setting: without the category an HA action on a whole area switches it too.
 	fn switch(
 		&self,
 		suffix: &str,
@@ -243,6 +244,7 @@ impl DiscoveryContext<'_> {
 		state_topic: Option<String>,
 	) -> Entity {
 		let mut kind = json!({
+			"entity_category": "config",
 			"command_topic": command_topic,
 			"payload_on": "on",
 			"payload_off": "off",
@@ -295,6 +297,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 				"value_template": "{{ 'None' if value == 'unknown' else value }}",
 				"payload_on": "on",
 				"payload_off": "off",
+				"device_class": "motion",
 			});
 			// neolink's `md`, not `motion`: a migrated HA registry depends on it.
 			let icon = "mdi:motion-sensor";
@@ -311,6 +314,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 		// The state is the configured mode, not the live day/night switch.
 		Feature::Ir => {
 			let mut kind = json!({
+				"entity_category": "config",
 				"command_topic": topics::control_ir(prefix, cam),
 				"options": ["on", "off", "auto"],
 			});
@@ -322,7 +326,10 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 			vec![ir.with_presence(caps.ir_leds.unknown_as_present(), Some(status_topic))]
 		}
 		Feature::Reboot => {
-			let kind = json!({ "command_topic": topics::control_reboot(prefix, cam) });
+			let kind = json!({
+				"entity_category": "config",
+				"command_topic": topics::control_reboot(prefix, cam),
+			});
 			vec![ctx.entity("button", "reboot", "Reboot", "mdi:restart", kind)]
 		}
 		Feature::Pt => ["left", "right", "up", "down"]
@@ -366,6 +373,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 				"state_class": "measurement",
 				"unit_of_measurement": "%",
 				"device_class": "battery",
+				"entity_category": "diagnostic",
 			});
 			let battery = ctx.entity("sensor", "battery", "Battery", "mdi:battery", kind);
 			vec![battery.with_presence(caps.battery.unknown_as_present(), Some(status_topic))]
@@ -569,6 +577,7 @@ mod tests {
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/motion");
 		let template = "{{ 'None' if value == 'unknown' else value }}";
 		assert_eq!(v["value_template"], template);
+		assert_eq!(v["device_class"], "motion");
 	}
 
 	/// No state topic for unknown hardware: the camera's value may be a placeholder.

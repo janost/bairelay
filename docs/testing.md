@@ -392,6 +392,8 @@ Per camera, bairelay publishes a single HA device named after the camera (unders
 | AI         | `binary_sensor` × 3 (5 on doorbells) | person / vehicle / animal; face / package need a doorbell; `status/ai/<object>`; `unique_id` suffix `_ai_<object>` |
 | Doorbell   | `event`                           | `device_class: doorbell`, event type `press`; `status/doorbell`; suffix `_doorbell` |
 
+Status LED, IR, PIR, Floodlight Tasks and Reboot have the entity category `config`, Battery has `diagnostic`. HA leaves both out of the generated dashboards and out of actions on a whole area.
+
 PT buttons are gated on live capability detection via `BcCamera::get_support()` — no model-class guessing. If `get_support()` fails at connect (transient protocol error, mid-wake), bairelay asks again every 30 s and publishes the entities as soon as the camera answers.
 
 ### Verifying entries directly

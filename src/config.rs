@@ -696,6 +696,7 @@ impl From<&MqttConfig> for bairelay_mqtt::discovery::CameraEnableFlags {
 			floodlight: m.enable_floodlight,
 			light: m.enable_light,
 			pir: m.enable_pir,
+			preview: m.enable_preview,
 		}
 	}
 }

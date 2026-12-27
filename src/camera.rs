@@ -1921,21 +1921,34 @@ mod tests {
 			mqtt,
 			"bairelay".to_string(),
 			"homeassistant".to_string(),
-			[Feature::Camera, Feature::Motion].into(),
+			Feature::ALL.into(),
 			"test".to_string(),
 		);
-		let handle = CameraHandle::new(
-			minimal_camera_config("cam-dp"),
-			CancellationToken::new(),
-			None,
-		)
-		.with_discovery_publisher(publisher);
+		let mut config = minimal_camera_config("cam");
+		config.mqtt.enable_preview = false;
+		let handle = CameraHandle::new(config, CancellationToken::new(), None)
+			.with_discovery_publisher(publisher);
 		handle.publish_discovery().await.expect("publish ok");
 		assert_eq!(mock.published(), [], "capabilities unknown");
 
 		handle.set_capabilities_for_test(CameraCapabilities::default());
 		handle.publish_discovery().await.expect("publish ok");
-		assert!(mock.published().iter().any(|(_, p, _)| !p.is_empty()));
+		let published = mock.published();
+		let deleted = published
+			.iter()
+			.filter(|(_, payload, _)| payload.is_empty());
+		assert_eq!(
+			deleted
+				.map(|(topic, ..)| topic.as_str())
+				.collect::<Vec<_>>(),
+			[
+				"homeassistant/light/bairelay_cam_floodlight/config",
+				"homeassistant/switch/bairelay_cam_floodlight_tasks/config",
+				"homeassistant/camera/bairelay_cam_camera/config",
+				"homeassistant/switch/bairelay_cam_pir/config",
+			],
+			"floodlight and PIR are off by default"
+		);
 	}
 
 	#[tokio::test]
