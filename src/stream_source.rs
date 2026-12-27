@@ -17,11 +17,15 @@ use bairelay_rtsp::provider::Frame;
 use bairelay_rtsp::sdp::{SdpParams, VideoParams};
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
-use bairelay_neolink_core::bc_protocol::{BcCamera, StreamKind as CoreStreamKind};
+use bairelay_neolink_core::Error as CoreError;
+use bairelay_neolink_core::bc_protocol::{BcCamera, StreamKind as CoreStreamKind, VideoStream};
 use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, BcMediaPframe, VideoType};
 
 use crate::bcmedia_dump::{BcMediaDumpConfig, FrameDumper};
 use crate::locks::{MutexPoisonRecover as _, RwLockPoisonRecover as _};
+
+/// What [`VideoStream::get_data`] returns.
+type PacketResult = Result<Result<BcMedia, CoreError>, CoreError>;
 
 /// Video and audio frames, 1 to 2 s. Small on purpose: a session ends when it lags, and a longer
 /// queue would only hide a slow client.
@@ -338,7 +342,6 @@ impl StreamSource {
 	}
 
 	#[cfg(test)]
-	#[allow(private_bounds)]
 	pub(crate) fn start_with_packet_source<S>(
 		camera_name: String,
 		kind: RtspStreamKind,
@@ -346,7 +349,7 @@ impl StreamSource {
 		source: S,
 	) -> Arc<Self>
 	where
-		S: PacketSource + 'static,
+		S: VideoStream + 'static,
 	{
 		let parts = StreamSourceParts::new(&camera_name, kind);
 		let args = TranslatorLoopArgs {
@@ -507,17 +510,15 @@ struct PacketChannel(mpsc::UnboundedReceiver<BcMedia>);
 
 #[cfg(test)]
 #[async_trait::async_trait]
-impl PacketSource for PacketChannel {
-	async fn get_data(
-		&mut self,
-	) -> Result<
-		std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-		bairelay_neolink_core::Error,
-	> {
+impl VideoStream for PacketChannel {
+	async fn get_data(&mut self) -> PacketResult {
 		match self.0.recv().await {
 			Some(packet) => Ok(Ok(packet)),
 			None => std::future::pending().await,
 		}
+	}
+	async fn shutdown(&mut self) -> Result<(), CoreError> {
+		Ok(())
 	}
 }
 
@@ -854,8 +855,8 @@ async fn reader_task(args: ReaderTaskArgs) {
 	} = args;
 	// Marks the source dead on every exit, so that `CameraHandle::stream_source` replaces it.
 	let alive = cancel.clone().drop_guard();
-	let mut source = match camera.start_video(core_kind).await {
-		Ok(stream) => StreamDataSource(stream),
+	let mut stream = match camera.start_video(core_kind).await {
+		Ok(stream) => stream,
 		Err(e) => {
 			tracing::error!(error = %e, "start_video failed");
 			return;
@@ -882,10 +883,10 @@ async fn reader_task(args: ReaderTaskArgs) {
 		idle_grace,
 		stall,
 	};
-	drive_translator_loop(translator, &mut source).await;
+	drive_translator_loop(translator, &mut stream).await;
 	// Now rather than after the stop, which can take 2 s.
 	drop(alive);
-	let _ = source.0.shutdown().await;
+	let _ = stream.shutdown().await;
 }
 
 struct TranslatorLoopArgs {
@@ -909,32 +910,7 @@ struct TranslatorLoopArgs {
 	stall: StallGuard,
 }
 
-/// Lets tests script the packets.
-#[async_trait::async_trait]
-trait PacketSource: Send {
-	async fn get_data(
-		&mut self,
-	) -> Result<
-		std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-		bairelay_neolink_core::Error,
-	>;
-}
-
-struct StreamDataSource(bairelay_neolink_core::bc_protocol::StreamData);
-
-#[async_trait::async_trait]
-impl PacketSource for StreamDataSource {
-	async fn get_data(
-		&mut self,
-	) -> Result<
-		std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-		bairelay_neolink_core::Error,
-	> {
-		self.0.get_data().await
-	}
-}
-
-async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source: &mut S) {
+async fn drive_translator_loop<S: VideoStream>(args: TranslatorLoopArgs, source: &mut S) {
 	let TranslatorLoopArgs {
 		camera_name,
 		rtsp_kind,
@@ -1046,10 +1022,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 /// Returns `false` when the stream is over.
 #[allow(clippy::too_many_arguments)]
 fn process_stream_result(
-	result: Result<
-		std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-		bairelay_neolink_core::Error,
-	>,
+	result: PacketResult,
 	camera_name: &str,
 	rtsp_kind: RtspStreamKind,
 	tx: &broadcast::Sender<Frame>,
@@ -2599,7 +2572,7 @@ mod tests {
 		let live_at = Arc::clone(&args.last_live_frame_at);
 		let before = *live_at.lock().unwrap();
 		tokio::time::advance(Duration::from_secs(1)).await;
-		let end = Err(bairelay_neolink_core::Error::StreamFinished);
+		let end = Err(CoreError::StreamFinished);
 		let mut source = ScriptedSource {
 			queue: [Ok(Ok(adpcm_packet())), end].into(),
 		};
@@ -2608,27 +2581,20 @@ mod tests {
 	}
 
 	struct ScriptedSource {
-		queue: std::collections::VecDeque<
-			Result<
-				std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-				bairelay_neolink_core::Error,
-			>,
-		>,
+		queue: std::collections::VecDeque<PacketResult>,
 	}
 
 	#[async_trait::async_trait]
-	impl PacketSource for ScriptedSource {
-		async fn get_data(
-			&mut self,
-		) -> Result<
-			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
-			bairelay_neolink_core::Error,
-		> {
+	impl VideoStream for ScriptedSource {
+		async fn get_data(&mut self) -> PacketResult {
 			match self.queue.pop_front() {
 				Some(r) => r,
 				// Only `cancel` ends the loop now.
 				None => std::future::pending().await,
 			}
+		}
+		async fn shutdown(&mut self) -> Result<(), CoreError> {
+			Ok(())
 		}
 	}
 
@@ -2849,7 +2815,7 @@ mod tests {
 	#[tokio::test]
 	async fn ended_stream_marks_the_source_dead_and_closes_subscribers() {
 		let mut queue = std::collections::VecDeque::new();
-		queue.push_back(Err(bairelay_neolink_core::Error::StreamFinished));
+		queue.push_back(Err(CoreError::StreamFinished));
 		let src = StreamSource::start_with_packet_source(
 			"cam-x".to_string(),
 			RtspStreamKind::Main,
@@ -2880,7 +2846,7 @@ mod tests {
 		let gap_state = Arc::clone(&args.gap_state);
 		let last_emitted_pts = Arc::clone(&args.last_emitted_pts_90khz);
 		*gap_state.lock().unwrap() = GapState::Bridging;
-		let lost = Ok(Err(bairelay_neolink_core::Error::Other("link lost")));
+		let lost = Ok(Err(CoreError::Other("link lost")));
 		let mut source = ScriptedSource {
 			queue: [Ok(Ok(h264_iframe(1_000_000))), lost].into(),
 		};

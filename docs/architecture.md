@@ -272,7 +272,6 @@ A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }
 | `CameraDriver`     | `bairelay_neolink_core::bc_protocol::camera_driver`          | Subset of `BcCamera` the binary calls                |
 | `CameraDiscoverer` | `bairelay_neolink_core::bc_protocol::connection::discovery`  | The ways to find a camera                            |
 | `VideoStream`      | `bairelay_neolink_core::bc_protocol::stream`                 | `BcMedia` pull loop over `StreamData`                |
-| `PacketSource`     | `bairelay::stream_source` (binary)                  | `BcMedia` injection for translator-loop tests        |
 | `EventSource`      | `bairelay::mqtt_loop` (binary)                      | scripted MQTT events for `run_event_loop` tests      |
 | `StreamProvider`   | `bairelay_rtsp::provider`                           | RTSP server's view of a camera                       |
 
