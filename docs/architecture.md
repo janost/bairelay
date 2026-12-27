@@ -48,7 +48,7 @@ Vendored Baichuan protocol implementation. Modernised to edition 2024 with updat
 - `CameraDriver` — `dyn`-compatible trait mirroring the subset of `BcCamera` the binary's non-stream code paths call. Lets test code substitute a `FakeCamera` without a live camera session.
 - `BcConnection` — TCP/UDP connection management.
 - Discovery: `Discovery` struct with `CameraDiscoverer` trait (local broadcast, remote, map, relay, cellular).
-- Protocol encoding/decoding via `nom` parser + `cookie-factory` serialiser.
+- Protocol decoding via `nom` parsers, encoding via `bytes::BufMut`.
 - AES-CFB encryption, MD5 challenge-response authentication.
 - `VideoStream` trait over `StreamData` so video pull loops can be tested against `MockVideoStream`.
 
@@ -139,7 +139,7 @@ H.264 NAL → RTP (RFC 6184) and H.265 NAL → RTP (RFC 7798) packetisation are 
 | Encryption             | `aes` + `cfb-mode`     | latest  | AES-CFB for Baichuan             |
 | Hashing                | `md5`                  | 0.7.x   | Challenge-response auth          |
 | Parsing                | `nom`                  | 7.x     | Binary protocol parsing          |
-| Serialisation          | `cookie-factory`       | 0.3.x   | Binary protocol writing          |
+| Serialisation          | `bytes`                | 1.x     | Binary protocol writing          |
 | XML                    | `quick-xml`            | 0.42.x  | Camera XML messages              |
 | CRC                    | `crc32fast`            | 1.x     | Packet checksums                 |
 

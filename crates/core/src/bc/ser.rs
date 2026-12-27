@@ -1,183 +1,74 @@
 use super::model::*;
-use cookie_factory::bytes::*;
-use cookie_factory::sequence::tuple;
-use cookie_factory::{GenError, SerializeFn, WriteContext};
-use cookie_factory::{combinator::*, r#gen};
-use log::error;
-use std::io::Write;
+use crate::Error;
+use bytes::BufMut;
+use std::borrow::Cow;
 
 impl Bc {
-	pub(crate) fn serialize<W: Write>(
+	/// Appends this message to `buf` and returns it
+	pub(crate) fn serialize(
 		&self,
-		buf: W,
+		mut buf: Vec<u8>,
 		encryption_protocol: &EncryptionProtocol,
-	) -> Result<W, GenError> {
-		// The XML is serialized here and not in the closures below, so that a `quick_xml` error
-		// returns a `GenError` instead of a panic.
-		let body_buf;
-		let payload_offset;
-
-		match &self.body {
-			BcBody::ModernMsg(modern) => {
-				let ext_bytes: Option<Vec<u8>> = match &modern.extension {
-					Some(ext) => Some(ext.serialize(vec![]).map_err(|e| {
-						error!("Extension XML serialize failed: {e}");
-						GenError::CustomError(2)
-					})?),
-					None => None,
+	) -> Result<Vec<u8>, Error> {
+		let meta = &self.meta;
+		let encrypt = |xml: Vec<u8>| encryption_protocol.encrypt(meta.channel_id.into(), &xml);
+		let (extension, payload, payload_offset) = match &self.body {
+			BcBody::ModernMsg(ModernMsg { extension, payload }) => {
+				let extension = match extension {
+					Some(extension) => {
+						let xml = extension.serialize(vec![]);
+						encrypt(xml.map_err(|e| Error::Encode(format!("extension XML: {e}")))?)
+					}
+					None => vec![],
 				};
-				let payload_bytes: Option<Vec<u8>> = match &modern.payload {
-					Some(BcPayloads::BcXml(x)) => Some(x.serialize(vec![]).map_err(|e| {
-						error!("BcXml payload serialize failed: {e}");
-						GenError::CustomError(3)
-					})?),
-					Some(BcPayloads::Binary(b)) => Some(b.clone()),
-					None => None,
+				let payload = match payload {
+					Some(BcPayloads::BcXml(payload)) => {
+						let xml = payload.serialize(vec![]);
+						let xml = xml.map_err(|e| Error::Encode(format!("payload XML: {e}")))?;
+						Cow::Owned(encrypt(xml))
+					}
+					Some(BcPayloads::Binary(data)) => Cow::Borrowed(data.as_slice()),
+					None => Cow::default(),
 				};
-				let payload_is_xml = matches!(&modern.payload, Some(BcPayloads::BcXml(_)));
-
-				let (temp_buf, ext_len) = r#gen(
-					opt_ref(&ext_bytes, |b| {
-						bc_ext_bytes(self.meta.channel_id as u32, b, encryption_protocol)
-					}),
-					vec![],
-				)?;
-
-				payload_offset = if has_payload_offset(self.meta.class) {
-					Some(if modern.extension.is_some() {
-						ext_len as u32
-					} else {
-						0
-					})
-				} else {
-					None
-				};
-
-				let (temp_buf, _) = r#gen(
-					opt_ref(&payload_bytes, |b| {
-						bc_payload_bytes(
-							self.meta.channel_id as u32,
-							b,
-							payload_is_xml,
-							encryption_protocol,
-						)
-					}),
-					temp_buf,
-				)?;
-				body_buf = temp_buf;
+				let payload_offset = has_payload_offset(meta.class).then_some(extension.len());
+				(extension, payload, payload_offset)
 			}
-
-			BcBody::LegacyMsg(legacy) => {
-				let (buf, _) = r#gen(bc_legacy(legacy), vec![]).map_err(|e| {
-					error!("Send error: {}", e);
-					e
-				})?;
-				body_buf = buf;
-				payload_offset = None;
-			}
+			BcBody::LegacyMsg(legacy) => (vec![], Cow::Owned(legacy_body(legacy)?), None),
 		};
 
-		let header = BcHeader::from_meta(&self.meta, body_buf.len() as u32, payload_offset);
-
-		let (buf, _n) = r#gen(tuple((bc_header(&header), slice(body_buf))), buf)?;
-
+		buf.put_u32_le(MAGIC_HEADER);
+		buf.put_u32_le(meta.msg_id);
+		buf.put_u32_le((extension.len() + payload.len()) as u32);
+		buf.put_u8(meta.channel_id);
+		buf.put_u8(meta.stream_type);
+		buf.put_u16_le(meta.msg_num);
+		buf.put_u16_le(meta.response_code);
+		buf.put_u16_le(meta.class);
+		if let Some(offset) = payload_offset {
+			buf.put_u32_le(offset as u32);
+		}
+		buf.put_slice(&extension);
+		buf.put_slice(&payload);
 		Ok(buf)
 	}
 }
 
-fn bc_ext_bytes<W: Write>(
-	enc_offset: u32,
-	xml_bytes: &[u8],
-	encryption_protocol: &EncryptionProtocol,
-) -> impl SerializeFn<W> {
-	let enc_bytes = encryption_protocol.encrypt(enc_offset, xml_bytes);
-	slice(enc_bytes)
-}
-
-fn bc_payload_bytes<W: Write>(
-	enc_offset: u32,
-	payload_bytes: &[u8],
-	is_xml: bool,
-	encryption_protocol: &EncryptionProtocol,
-) -> impl SerializeFn<W> {
-	let bytes = if is_xml {
-		encryption_protocol.encrypt(enc_offset, payload_bytes)
-	} else {
-		payload_bytes.to_vec()
-	};
-	slice(bytes)
-}
-
-fn bc_header<W: Write>(header: &BcHeader) -> impl SerializeFn<W> {
-	tuple((
-		le_u32(MAGIC_HEADER),
-		le_u32(header.msg_id),
-		le_u32(header.body_len),
-		le_u8(header.channel_id),
-		le_u8(header.stream_type),
-		le_u16(header.msg_num),
-		le_u16(header.response_code),
-		le_u16(header.class),
-		opt(header.payload_offset, le_u32),
-	))
-}
-
-fn bc_legacy<W: Write>(legacy: &'_ LegacyMsg) -> impl SerializeFn<W> + '_ {
-	move |out: WriteContext<W>| {
-		use LegacyMsg::*;
-		match legacy {
-			LoginMsg { username, password } => {
-				if username.len() != 32 || password.len() != 32 {
-					return Err(GenError::CustomError(0));
-				}
-				tuple((
-					slice(username),
-					slice(password),
-					// The camera expects a body of 1836 bytes.
-					slice(&[0u8; 1772][..]),
-				))(out)
+fn legacy_body(legacy: &LegacyMsg) -> Result<Vec<u8>, Error> {
+	match legacy {
+		LegacyMsg::LoginMsg { username, password } => {
+			if username.len() != 32 || password.len() != 32 {
+				let why = "the user name and password of a legacy login need 32 bytes each";
+				return Err(Error::Encode(why.into()));
 			}
-			LoginUpgrade => slice(&[])(out),
-			UnknownMsg => {
-				// The parser does not keep the bytes of these messages.
-				Err(GenError::CustomError(1))
-			}
+			let mut body = [username.as_bytes(), password.as_bytes()].concat();
+			// The camera expects a body of 1836 bytes.
+			body.resize(1836, 0);
+			Ok(body)
 		}
+		LegacyMsg::LoginUpgrade => Ok(vec![]),
+		// The parser does not keep the bytes of these messages.
+		LegacyMsg::UnknownMsg => Err(Error::Encode("unknown legacy message".into())),
 	}
-}
-
-fn opt<W, T, F>(opt: Option<T>, ser: impl Fn(T) -> F) -> impl SerializeFn<W>
-where
-	F: SerializeFn<W>,
-	T: Copy,
-	W: Write,
-{
-	move |buf: WriteContext<W>| {
-		if let Some(val) = opt {
-			ser(val)(buf)
-		} else {
-			do_nothing()(buf)
-		}
-	}
-}
-
-fn opt_ref<'a, W, T, F, S>(opt: &'a Option<T>, ser: S) -> impl SerializeFn<W> + 'a
-where
-	F: SerializeFn<W>,
-	W: Write,
-	S: Fn(&'a T) -> F + 'a,
-{
-	move |buf: WriteContext<W>| {
-		if let Some(val) = opt {
-			ser(val)(buf)
-		} else {
-			do_nothing()(buf)
-		}
-	}
-}
-
-fn do_nothing<W>() -> impl SerializeFn<W> {
-	Ok
 }
 
 #[test]

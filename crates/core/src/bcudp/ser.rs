@@ -1,70 +1,43 @@
 use super::{crc::calc_crc, model::*, xml_crypto::encrypt};
 use crate::Error;
-use cookie_factory::SerializeFn;
-use cookie_factory::bytes::*;
-use cookie_factory::sequence::tuple;
-use cookie_factory::{combinator::*, r#gen};
-use log::error;
-use std::io::Write;
+use bytes::BufMut;
 
 impl BcUdp {
-	/// Serialize this BcUdp packet to `buf`, returning the writer.
-	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
-		let (buf, _) = match &self {
-			BcUdp::Discovery(payload) => {
-				// Serialized here because the cookie-factory closures below cannot return a `quick_xml` error.
-				let xml_bytes = payload.payload.serialize(vec![]).map_err(|e| {
-					error!("UdpXml payload serialize failed: {e}");
-					cookie_factory::GenError::CustomError(4)
-				})?;
-				let xml_payload = encrypt(payload.tid, &xml_bytes);
-				r#gen(bcudp_disc(payload, &xml_payload), buf)?
+	/// Appends this packet to `buf` and returns it
+	pub fn serialize(&self, mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
+		match self {
+			BcUdp::Discovery(packet) => {
+				let xml = packet.payload.serialize(vec![]);
+				let xml = xml.map_err(|e| Error::Encode(format!("UDP XML: {e}")))?;
+				let payload = encrypt(packet.tid, &xml);
+				buf.put_u32_le(MAGIC_HEADER_UDP_NEGO);
+				buf.put_u32_le(payload.len() as u32);
+				buf.put_u32_le(1);
+				buf.put_u32_le(packet.tid);
+				buf.put_u32_le(calc_crc(&payload));
+				buf.put_slice(&payload);
 			}
-			BcUdp::Ack(payload) => r#gen(bcudp_ack(payload), buf)?,
-			BcUdp::Data(payload) => r#gen(bcudp_data(payload), buf)?,
-		};
-
+			BcUdp::Ack(packet) => {
+				buf.put_u32_le(MAGIC_HEADER_UDP_ACK);
+				buf.put_i32_le(packet.connection_id);
+				buf.put_u32_le(0);
+				buf.put_u32_le(packet.group_id);
+				buf.put_u32_le(packet.packet_id);
+				buf.put_u32_le(packet.recv_bytes_per_sec);
+				buf.put_u32_le(packet.payload.len() as u32);
+				buf.put_slice(&packet.payload);
+			}
+			BcUdp::Data(packet) => {
+				buf.put_u32_le(MAGIC_HEADER_UDP_DATA);
+				buf.put_i32_le(packet.connection_id);
+				buf.put_u32_le(0);
+				buf.put_u32_le(packet.packet_id);
+				buf.put_u32_le(packet.payload.len() as u32);
+				buf.put_slice(&packet.payload);
+			}
+		}
 		Ok(buf)
 	}
-}
-
-fn bcudp_disc<'a, W: 'a + Write>(
-	payload: &'a UdpDiscovery,
-	xml_payload: &'a [u8],
-) -> impl SerializeFn<W> + 'a {
-	let checksum = calc_crc(xml_payload);
-	tuple((
-		le_u32(MAGIC_HEADER_UDP_NEGO),
-		le_u32(xml_payload.len() as u32),
-		le_u32(1),
-		le_u32(payload.tid),
-		le_u32(checksum),
-		slice(xml_payload),
-	))
-}
-
-fn bcudp_ack<'a, W: 'a + Write>(payload: &'a UdpAck) -> impl SerializeFn<W> + 'a {
-	tuple((
-		le_u32(MAGIC_HEADER_UDP_ACK),
-		le_i32(payload.connection_id),
-		le_u32(0),
-		le_u32(payload.group_id),
-		le_u32(payload.packet_id),
-		le_u32(payload.recv_bytes_per_sec),
-		le_u32(payload.payload.len() as u32),
-		slice(&payload.payload),
-	))
-}
-
-fn bcudp_data<'a, W: 'a + Write>(payload: &'a UdpData) -> impl SerializeFn<W> + 'a {
-	tuple((
-		le_u32(MAGIC_HEADER_UDP_DATA),
-		le_i32(payload.connection_id),
-		le_u32(0),
-		le_u32(payload.packet_id),
-		le_u32(payload.payload.len() as u32),
-		slice(&payload.payload),
-	))
 }
 
 #[cfg(test)]

@@ -120,9 +120,9 @@ pub enum Error {
 	#[error("camera not found: {0}")]
 	CameraNotFound(String),
 
-	/// Raised during a (de)seralisation error
+	/// A message or packet cannot be written; carries what is wrong with it
 	#[error("cannot encode the request: {0}")]
-	GenError(std::sync::Arc<cookie_factory::GenError>),
+	Encode(String),
 
 	/// Raised when a connection is subscribed to more than once for msg_num
 	#[error("Simultaneous subscription, {msg_num:?}")]
@@ -250,12 +250,6 @@ impl<T> From<tokio::sync::mpsc::error::SendError<T>> for Error {
 impl<T> From<tokio_util::sync::PollSendError<T>> for Error {
 	fn from(_: tokio_util::sync::PollSendError<T>) -> Self {
 		Error::TokioBcSendError
-	}
-}
-
-impl From<cookie_factory::GenError> for Error {
-	fn from(k: cookie_factory::GenError) -> Self {
-		Error::GenError(std::sync::Arc::new(k))
 	}
 }
 
@@ -470,12 +464,6 @@ mod tests {
 		let io: std::io::Error = std::io::Error::other("bad");
 		let io_err: Error = io.into();
 		assert_eq!(format!("{}", io_err), "bad");
-
-		let err: Error = cookie_factory::GenError::BufferTooSmall(1).into();
-		assert_eq!(
-			format!("{}", err),
-			"cannot encode the request: BufferTooSmall(1)"
-		);
 
 		let parse_err: Result<std::net::IpAddr, _> = "not-an-ip".parse();
 		let addr_err: Error = parse_err.unwrap_err().into();

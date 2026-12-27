@@ -27,7 +27,7 @@ fn bc_msg<'a>(context: &BcContext, buf: &'a [u8]) -> IResult<&'a [u8], Bc> {
 	let (buf, body) = bc_body(context, &header, buf)?;
 
 	let bc = Bc {
-		meta: header.to_meta(),
+		meta: header.meta,
 		body,
 	};
 
@@ -42,7 +42,7 @@ fn bc_body<'a>(context: &BcContext, header: &BcHeader, buf: &'a [u8]) -> IResult
 		// Consume the declared body whatever the message is (a login pads with 1772 bytes),
 		// or the stream desyncs.
 		let (buf, body_buf) = take(header.body_len).parse(buf)?;
-		let body = match header.msg_id {
+		let body = match header.meta.msg_id {
 			MSG_ID_LOGIN => complete(bc_legacy_login_msg)
 				.parse(body_buf)
 				.map(|(_, msg)| msg)
@@ -85,6 +85,7 @@ fn bc_modern_msg<'a>(
 		E::add_context(input, ctx, E::from_error_kind(input, kind))
 	}
 
+	let meta = &header.meta;
 	let ext_len = header.payload_offset.unwrap_or_default();
 
 	// Both come from the wire: `payload_offset > body_len` would underflow the subtraction below.
@@ -103,7 +104,7 @@ fn bc_modern_msg<'a>(
 	let processed_ext_buf = match context.get_encrypted() {
 		EncryptionProtocol::Unencrypted => ext_buf,
 		encryption_protocol => {
-			decrypted = encryption_protocol.decrypt(header.channel_id as u32, ext_buf);
+			decrypted = encryption_protocol.decrypt(meta.channel_id as u32, ext_buf);
 			&decrypted
 		}
 	};
@@ -136,7 +137,7 @@ fn bc_modern_msg<'a>(
 				// The buffer and the parse error can hold credentials: log them only when debugging.
 				warn!(
 					"Unable to parse extension XML: msg_id {} ({} bytes); ignoring the extension",
-					header.msg_id,
+					meta.msg_id,
 					processed_ext_buf.len()
 				);
 				if context.debug {
@@ -154,8 +155,8 @@ fn bc_modern_msg<'a>(
 	if payload_len > 0 {
 		const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
 		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
-		let encryption_protocol = match header {
-			BcHeader {
+		let encryption_protocol = match meta {
+			BcMeta {
 				msg_id: 1,
 				response_code,
 				..
@@ -166,24 +167,20 @@ fn bc_modern_msg<'a>(
 					_ => &BC_ENCRYPTED,
 				}
 			}
-			BcHeader { msg_id: 1, .. } => match &context.get_encrypted() {
+			BcMeta { msg_id: 1, .. } => match &context.get_encrypted() {
 				EncryptionProtocol::Aes(_) | EncryptionProtocol::FullAes(_) => &BC_ENCRYPTED,
 				n => *n,
 			},
 			_ => context.get_encrypted(),
 		};
 
-		if context
-			.in_bin_mode
-			.contains(&(header.msg_id, header.msg_num))
-			|| in_binary
-		{
+		if context.in_bin_mode.contains(&(meta.msg_id, meta.msg_num)) || in_binary {
 			payload = match (context.get_encrypted(), encrypted_len) {
 				(EncryptionProtocol::FullAes(_), Some(encrypted_len)) => {
 					// Only the first `encryptLen` bytes are ciphertext. The camera sends that number: clamp it.
 					let n = (encrypted_len as usize).min(payload_buf.len());
 					let mut data =
-						encryption_protocol.decrypt(header.channel_id as u32, &payload_buf[..n]);
+						encryption_protocol.decrypt(meta.channel_id as u32, &payload_buf[..n]);
 					data.extend_from_slice(&payload_buf[n..]);
 					Some(BcPayloads::Binary(data))
 				}
@@ -191,7 +188,7 @@ fn bc_modern_msg<'a>(
 			};
 		} else {
 			let processed_payload_buf =
-				encryption_protocol.decrypt(header.channel_id as u32, payload_buf);
+				encryption_protocol.decrypt(meta.channel_id as u32, payload_buf);
 			if context.debug {
 				log::trace!(
 					"Payload Txt: {:?}",
@@ -206,7 +203,7 @@ fn bc_modern_msg<'a>(
 					// The error can quote credentials or a webhook URL: log it only when debugging.
 					warn!(
 						"Unable to parse payload XML: msg_id {} ({} bytes); passing it on as binary",
-						header.msg_id,
+						meta.msg_id,
 						processed_payload_buf.len()
 					);
 					if context.debug {
@@ -254,13 +251,15 @@ fn bc_header(buf: &[u8]) -> IResult<&[u8], BcHeader> {
 	Ok((
 		buf,
 		BcHeader {
+			meta: BcMeta {
+				msg_id,
+				channel_id,
+				stream_type,
+				response_code,
+				msg_num,
+				class,
+			},
 			body_len,
-			msg_id,
-			channel_id,
-			stream_type,
-			msg_num,
-			response_code,
-			class,
 			payload_offset,
 		},
 	))
@@ -299,13 +298,13 @@ mod tests {
 
 			let (buf, header) = bc_header(sample).unwrap();
 			let (_, body) = bc_body(&context, &header, buf).unwrap();
-			assert_eq!(header.msg_id, 1);
+			assert_eq!(header.meta.msg_id, 1);
 			assert_eq!(header.body_len, body_len);
-			assert_eq!(header.channel_id, 0);
-			assert_eq!(header.stream_type, 0);
+			assert_eq!(header.meta.channel_id, 0);
+			assert_eq!(header.meta.stream_type, 0);
 			assert_eq!(header.payload_offset, None);
-			assert_eq!(header.response_code, response_code);
-			assert_eq!(header.class, 0x6614);
+			assert_eq!(header.meta.response_code, response_code);
+			assert_eq!(header.meta.class, 0x6614);
 			match body {
 				BcBody::ModernMsg(ModernMsg {
 					payload:
@@ -330,13 +329,13 @@ mod tests {
 
 		let (buf, header) = bc_header(&sample[..]).unwrap();
 		let (_, body) = bc_body(&context, &header, buf).unwrap();
-		assert_eq!(header.msg_id, 1);
+		assert_eq!(header.meta.msg_id, 1);
 		assert_eq!(header.body_len, 1836);
-		assert_eq!(header.channel_id, 0);
-		assert_eq!(header.stream_type, 0);
+		assert_eq!(header.meta.channel_id, 0);
+		assert_eq!(header.meta.stream_type, 0);
 		assert_eq!(header.payload_offset, None);
-		assert_eq!(header.response_code, 0xdc01);
-		assert_eq!(header.class, 0x6514);
+		assert_eq!(header.meta.response_code, 0xdc01);
+		assert_eq!(header.meta.class, 0x6514);
 		match body {
 			BcBody::LegacyMsg(LegacyMsg::LoginMsg { username, password }) => {
 				assert_eq!(username, "21232F297A57A5A743894A0E4A801FC\0");
@@ -356,13 +355,13 @@ mod tests {
 
 		let (buf, header) = bc_header(&sample[..]).unwrap();
 		let (_, body) = bc_body(&context, &header, buf).unwrap();
-		assert_eq!(header.msg_id, 1);
+		assert_eq!(header.meta.msg_id, 1);
 		assert_eq!(header.body_len, 0);
-		assert_eq!(header.channel_id, 0);
-		assert_eq!(header.stream_type, 0);
+		assert_eq!(header.meta.channel_id, 0);
+		assert_eq!(header.meta.stream_type, 0);
 		assert_eq!(header.payload_offset, Some(0x0));
-		assert_eq!(header.response_code, 0x190); // 400
-		assert_eq!(header.class, 0x0000);
+		assert_eq!(header.meta.response_code, 0x190); // 400
+		assert_eq!(header.meta.class, 0x0000);
 		match body {
 			BcBody::ModernMsg(ModernMsg {
 				extension: None,
@@ -382,13 +381,13 @@ mod tests {
 
 		let (buf, header) = bc_header(&sample[..]).unwrap();
 		let (_, body) = bc_body(&context, &header, buf).unwrap();
-		assert_eq!(header.msg_id, 1);
+		assert_eq!(header.meta.msg_id, 1);
 		assert_eq!(header.body_len, 2949);
-		assert_eq!(header.channel_id, 0);
-		assert_eq!(header.stream_type, 0);
+		assert_eq!(header.meta.channel_id, 0);
+		assert_eq!(header.meta.stream_type, 0);
 		assert_eq!(header.payload_offset, Some(0x0));
-		assert_eq!(header.response_code, 0xc8); // 200
-		assert_eq!(header.class, 0x0000);
+		assert_eq!(header.meta.response_code, 0xc8); // 200
+		assert_eq!(header.meta.class, 0x0000);
 
 		// `payload_offset == 0` means no extension: all of the body is XML.
 		let BcBody::ModernMsg(ModernMsg {

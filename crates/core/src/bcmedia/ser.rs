@@ -1,176 +1,103 @@
 use super::model::*;
 use crate::Error;
-use cookie_factory::SerializeFn;
-use cookie_factory::bytes::*;
-use cookie_factory::sequence::tuple;
-use cookie_factory::{combinator::*, r#gen};
-use std::io::Write;
+use bytes::BufMut;
 
 impl BcMedia {
-	/// Writes one frame, with its padding, and returns the writer
-	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
-		let (buf, _) = match &self {
-			BcMedia::InfoV1(payload) => r#gen(bcmedia_info_v1(payload), buf)?,
-			BcMedia::InfoV2(payload) => r#gen(bcmedia_info_v2(payload), buf)?,
-			BcMedia::Iframe(payload) => {
-				let pad_size = padding(payload.data.len() as u32);
-				r#gen(
-					tuple((
-						bcmedia_iframe(payload),
-						slice(&payload.data),
-						slice(&vec![0; pad_size as usize]),
-					)),
-					buf,
-				)?
+	/// Writes one frame, with its padding, and returns the buffer
+	pub fn serialize<B: BufMut>(&self, mut buf: B) -> Result<B, Error> {
+		match self {
+			BcMedia::InfoV1(info) => {
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_INFO_V1);
+				buf.put_u32_le(32);
+				buf.put_u32_le(info.video_width);
+				buf.put_u32_le(info.video_height);
+				buf.put_u8(0); // unknown. Known values 00/01
+				buf.put_u8(info.fps);
+				buf.put_u8(info.start_year);
+				buf.put_u8(info.start_month);
+				buf.put_u8(info.start_day);
+				buf.put_u8(info.start_hour);
+				buf.put_u8(info.start_min);
+				buf.put_u8(info.start_seconds);
+				buf.put_u8(info.end_year);
+				buf.put_u8(info.end_month);
+				buf.put_u8(info.end_day);
+				buf.put_u8(info.end_hour);
+				buf.put_u8(info.end_min);
+				buf.put_u8(info.end_seconds);
+				buf.put_u16_le(0);
 			}
-			BcMedia::Pframe(payload) => {
-				let pad_size = padding(payload.data.len() as u32);
-				r#gen(
-					tuple((
-						bcmedia_pframe(payload),
-						slice(&payload.data),
-						slice(&vec![0; pad_size as usize]),
-					)),
-					buf,
-				)?
+			BcMedia::InfoV2(info) => {
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_INFO_V2);
+				buf.put_u32_le(32);
+				buf.put_u32_le(info.video_width);
+				buf.put_u32_le(info.video_height);
+				buf.put_u8(0); // unknown. Known values 00/01
+				buf.put_u8(info.fps);
+				buf.put_u8(info.start_year);
+				buf.put_u8(info.start_month);
+				buf.put_u8(info.start_day);
+				buf.put_u8(info.start_hour);
+				buf.put_u8(info.start_min);
+				buf.put_u8(info.start_seconds);
+				buf.put_u8(info.end_year);
+				buf.put_u8(info.end_month);
+				buf.put_u8(info.end_day);
+				buf.put_u8(info.end_hour);
+				buf.put_u8(info.end_min);
+				buf.put_u8(info.end_seconds);
+				buf.put_u16_le(0);
 			}
-			BcMedia::Aac(payload) => {
-				let pad_size = padding(payload.data.len() as u32);
-				r#gen(
-					tuple((
-						bcmedia_aac(payload),
-						slice(&payload.data),
-						slice(&vec![0; pad_size as usize]),
-					)),
-					buf,
-				)?
+			BcMedia::Iframe(frame) => {
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_IFRAME);
+				put_codec(&mut buf, frame.video_type);
+				buf.put_u32_le(frame.data.len() as u32);
+				buf.put_u32_le(if frame.time.is_some() { 8 } else { 0 });
+				buf.put_u32_le(frame.microseconds);
+				buf.put_u32_le(0); // unknown. Known values 1-00/23/5A 2-00 3-00 4-00
+				if let Some(time) = frame.time {
+					buf.put_u32_le(time);
+					buf.put_u32_le(0); // unknown. Known values 1-00/06/29 2-00/01 3-00/C3 4-00
+				}
+				buf.put_slice(&frame.data);
+				buf.put_bytes(0, padding(frame.data.len() as u32) as usize);
 			}
-			BcMedia::Adpcm(payload) => {
-				// The padding also counts the 4 byte sub-header (see `samples/adpcm_0.raw`).
-				let pad_size = padding(payload.data.len() as u32 + 4);
-				r#gen(
-					tuple((
-						bcmedia_adpcm(payload),
-						slice(&payload.data),
-						slice(&vec![0; pad_size as usize]),
-					)),
-					buf,
-				)?
+			BcMedia::Pframe(frame) => {
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_PFRAME);
+				put_codec(&mut buf, frame.video_type);
+				buf.put_u32_le(frame.data.len() as u32);
+				buf.put_u32_le(0); // no additional header
+				buf.put_u32_le(frame.microseconds);
+				buf.put_u32_le(0); // unknown. Known values 1-00/23/5A 2-00 3-00 4-00
+				buf.put_slice(&frame.data);
+				buf.put_bytes(0, padding(frame.data.len() as u32) as usize);
 			}
-		};
-
+			BcMedia::Aac(audio) => {
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_AAC);
+				buf.put_u16_le(audio.data.len() as u16);
+				buf.put_u16_le(audio.data.len() as u16);
+				buf.put_slice(&audio.data);
+				buf.put_bytes(0, padding(audio.data.len() as u32) as usize);
+			}
+			BcMedia::Adpcm(audio) => {
+				// The sizes and the padding also count the 4 byte sub-header (`samples/adpcm_0.raw`).
+				let size = audio.data.len() as u32 + 4;
+				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_ADPCM);
+				buf.put_u16_le(size as u16);
+				buf.put_u16_le(size as u16);
+				buf.put_u16_le(MAGIC_HEADER_BCMEDIA_ADPCM_DATA);
+				buf.put_u16_le(((audio.data.len() - 4) / 2) as u16); // Block size without the header halved
+				buf.put_slice(&audio.data);
+				buf.put_bytes(0, padding(size) as usize);
+			}
+		}
 		Ok(buf)
 	}
 }
 
-fn bcmedia_info_v1<W: Write>(payload: &BcMediaInfoV1) -> impl SerializeFn<W> {
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_INFO_V1),
-		le_u32(32),
-		le_u32(payload.video_width),
-		le_u32(payload.video_height),
-		le_u8(0), // unknown. Known values 00/01
-		le_u8(payload.fps),
-		le_u8(payload.start_year),
-		le_u8(payload.start_month),
-		le_u8(payload.start_day),
-		le_u8(payload.start_hour),
-		le_u8(payload.start_min),
-		le_u8(payload.start_seconds),
-		le_u8(payload.end_year),
-		le_u8(payload.end_month),
-		le_u8(payload.end_day),
-		le_u8(payload.end_hour),
-		le_u8(payload.end_min),
-		le_u8(payload.end_seconds),
-		le_u8(0),
-		le_u8(0),
-	))
-}
-
-fn bcmedia_info_v2<W: Write>(payload: &BcMediaInfoV2) -> impl SerializeFn<W> {
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_INFO_V2),
-		le_u32(32),
-		le_u32(payload.video_width),
-		le_u32(payload.video_height),
-		le_u8(0), // unknown. Known values 00/01
-		le_u8(payload.fps),
-		le_u8(payload.start_year),
-		le_u8(payload.start_month),
-		le_u8(payload.start_day),
-		le_u8(payload.start_hour),
-		le_u8(payload.start_min),
-		le_u8(payload.start_seconds),
-		le_u8(payload.end_year),
-		le_u8(payload.end_month),
-		le_u8(payload.end_day),
-		le_u8(payload.end_hour),
-		le_u8(payload.end_min),
-		le_u8(payload.end_seconds),
-		le_u8(0),
-		le_u8(0),
-	))
-}
-
-fn bcmedia_iframe<W: Write>(payload: &BcMediaIframe) -> impl SerializeFn<W> {
-	let vid_string = match payload.video_type {
-		VideoType::H264 => "H264",
-		VideoType::H265 => "H265",
-	};
-	let (extra_header, extra_header_size) = if let Some(payload_time) = payload.time {
-		let extra_header = slice(
-			r#gen(tuple((le_u32(payload_time), le_u32(0))), vec![])
-				.expect("infallible: gen of fixed le_u32 tuple into Vec<u8> cannot fail")
-				.0,
-		);
-		let extra_header_size = 8;
-		(extra_header, extra_header_size)
-	} else {
-		let extra_header = slice(vec![]);
-		let extra_header_size = 0;
-		(extra_header, extra_header_size)
-	};
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_IFRAME),
-		string(vid_string),
-		le_u32(payload.data.len() as u32),
-		le_u32(extra_header_size), //  unknown. NVR channel count? Known values 1-00/08 2-00 3-00 4-00
-		le_u32(payload.microseconds),
-		le_u32(0), // unknown. Known values 1-00/23/5A 2-00 3-00 4-00
-		extra_header,
-	))
-}
-
-fn bcmedia_pframe<W: Write>(payload: &BcMediaPframe) -> impl SerializeFn<W> {
-	let vid_string = match payload.video_type {
-		VideoType::H264 => "H264",
-		VideoType::H265 => "H265",
-	};
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_PFRAME),
-		string(vid_string),
-		le_u32(payload.data.len() as u32),
-		le_u32(0), //  unknown. NVR channel count? Known values 1-00/08 2-00 3-00 4-00
-		le_u32(payload.microseconds),
-		le_u32(0), // unknown. Known values 1-00/23/5A 2-00 3-00 4-00
-	))
-}
-
-fn bcmedia_aac<W: Write>(payload: &BcMediaAac) -> impl SerializeFn<W> {
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_AAC),
-		le_u16(payload.data.len() as u16),
-		le_u16(payload.data.len() as u16),
-	))
-}
-
-fn bcmedia_adpcm<W: Write>(payload: &BcMediaAdpcm) -> impl SerializeFn<W> {
-	tuple((
-		le_u32(MAGIC_HEADER_BCMEDIA_ADPCM),
-		le_u16((payload.data.len() + 4) as u16), // Payload + 2 byte magic + 2byte block size
-		le_u16((payload.data.len() + 4) as u16), // Payload + 2 byte magic + 2byte block size
-		le_u16(MAGIC_HEADER_BCMEDIA_ADPCM_DATA), // magic
-		le_u16(((payload.data.len() - 4) / 2) as u16), // Block size without the header halved
-	))
+fn put_codec(buf: &mut impl BufMut, codec: VideoType) {
+	buf.put_slice(match codec {
+		VideoType::H264 => b"H264",
+		VideoType::H265 => b"H265",
+	});
 }

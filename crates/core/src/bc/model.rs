@@ -163,13 +163,8 @@ pub enum LegacyMsg {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct BcHeader {
+	pub meta: BcMeta,
 	pub body_len: u32,
-	pub msg_id: u32,
-	pub channel_id: u8,
-	pub stream_type: u8,
-	pub msg_num: u16,
-	pub response_code: u16,
-	pub class: u16,
 	pub payload_offset: Option<u32>,
 }
 
@@ -261,31 +256,7 @@ impl BcHeader {
 	pub fn is_modern(&self) -> bool {
 		// 0x6514: legacy, 20 bytes. 0x6614: modern, 20 bytes (the encrypted reply to the login).
 		// 0x6414 and 0x0000: modern, 24 bytes; the last 4 are the payload offset.
-		self.class != 0x6514
-	}
-
-	pub fn to_meta(&self) -> BcMeta {
-		BcMeta {
-			msg_id: self.msg_id,
-			msg_num: self.msg_num,
-			channel_id: self.channel_id,
-			response_code: self.response_code,
-			stream_type: self.stream_type,
-			class: self.class,
-		}
-	}
-
-	pub fn from_meta(meta: &BcMeta, body_len: u32, payload_offset: Option<u32>) -> BcHeader {
-		BcHeader {
-			payload_offset,
-			body_len,
-			msg_id: meta.msg_id,
-			channel_id: meta.channel_id,
-			stream_type: meta.stream_type,
-			response_code: meta.response_code,
-			msg_num: meta.msg_num,
-			class: meta.class,
-		}
+		self.meta.class != 0x6514
 	}
 }
 

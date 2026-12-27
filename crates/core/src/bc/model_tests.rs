@@ -90,7 +90,7 @@ fn bc_header_reversed_magic_accepted() {
 }
 
 #[test]
-fn bc_meta_to_meta_preserves_all_fields() {
+fn bc_meta_round_trips() {
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
 	let battery = || BcMeta {
 		msg_id: MSG_ID_BATTERY_INFO,

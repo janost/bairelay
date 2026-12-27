@@ -301,7 +301,6 @@ dependencies = [
  "base64",
  "bytes",
  "cfb-mode",
- "cookie-factory",
  "crc32fast",
  "delegate",
  "env_logger",
