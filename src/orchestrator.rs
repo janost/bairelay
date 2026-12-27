@@ -56,12 +56,13 @@ impl Orchestrator {
 
 		let cameras = config
 			.cameras
-			.into_iter()
+			.iter()
 			.filter(|c| c.enabled)
 			.map(|cam_config| {
 				let name = cam_config.name.clone();
 				let mut handle = CameraHandle::with_bcmedia_dump_and_prefix(
-					cam_config,
+					cam_config.clone(),
+					config.cloud_login(cam_config),
 					cancel.clone(),
 					mqtt_client.clone(),
 					topic_prefix.clone(),
@@ -198,6 +199,39 @@ mod tests {
 		});
 		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
 		assert_eq!(orch.get_camera("alpha").unwrap().topic_prefix(), "myprefix");
+	}
+
+	#[tokio::test]
+	async fn only_a_cloud_camera_connects_with_the_account() {
+		let config = crate::config::parse_config(
+			r#"
+			cloud_account = "owner@example.com"
+			cloud_password = "secret"
+
+			[[cameras]]
+			name = "cloud"
+			uid = "9527000TESTCAM00"
+			username = "admin"
+			discovery = "cloud"
+
+			[[cameras]]
+			name = "local"
+			uid = "9527000TESTCAM01"
+			username = "admin"
+			password = "pw"
+			"#,
+		)
+		.unwrap();
+		let orch = Orchestrator::new(config.clone(), CancellationToken::new(), None);
+		for (camera, want) in config.cameras.iter().zip([Some("owner@example.com"), None]) {
+			let handle = orch.get_camera(&camera.name).unwrap();
+			let daemon = handle.connect_options().await.unwrap();
+			let oneshot = crate::oneshot::runner::connect_options(&config, camera).await;
+			for (way, opts) in [("daemon", daemon), ("one-shot", oneshot.unwrap())] {
+				let account = opts.cloud.map(|login| login.account);
+				assert_eq!(account.as_deref(), want, "{way}: {}", camera.name);
+			}
+		}
 	}
 
 	#[tokio::test]

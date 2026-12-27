@@ -1,5 +1,5 @@
 use crate::bc;
-use crate::cloud::Sigv3Bundle;
+use crate::cloud::{CloudLogin, Sigv3Bundle};
 use crate::redact::UidTail;
 use futures::future::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -97,7 +97,6 @@ pub struct BcCamera {
 }
 
 /// Options used to construct a camera
-#[derive(Debug)]
 pub struct BcCameraOpt {
 	/// Channel the camera is on 0 unless using a NVR
 	pub channel_id: u8,
@@ -116,14 +115,8 @@ pub struct BcCameraOpt {
 	pub prefer_tcp: bool,
 	/// Credentials for login
 	pub credentials: Credentials,
-	/// Reolink account e-mail, only used with [`DiscoveryMethods::Cloud`]
-	pub cloud_account: Option<String>,
-	/// Reolink account password for account ("cloud") cameras.
-	pub cloud_password: Option<String>,
-	/// Trust token from `cloud-authorise`: lets the password grant pass without MFA
-	pub cloud_mfa_trust_token: Option<String>,
-	/// Refresh token from `cloud-authorise`: replaces the password grant, and so MFA
-	pub cloud_refresh_token: Option<String>,
+	/// Needed for [`DiscoveryMethods::Cloud`], not used otherwise
+	pub cloud: Option<CloudLogin>,
 	/// Toggle debug print of underlying data
 	pub debug: bool,
 }
@@ -453,29 +446,6 @@ impl BcCamera {
 		}))
 	}
 
-	async fn mint_cloud_bundle(options: &BcCameraOpt) -> Result<Sigv3Bundle> {
-		let account = options
-			.cloud_account
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("cloud_account not set for a 'cloud' camera".into()))?;
-		let password = options
-			.cloud_password
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("cloud_password not set for a 'cloud' camera".into()))?;
-		let uid = options
-			.uid
-			.as_deref()
-			.ok_or_else(|| Error::Cloud("camera uid required to mint the cloud bundle".into()))?;
-		crate::cloud::mint_bundle(
-			account,
-			password,
-			uid,
-			options.cloud_mfa_trust_token.as_deref(),
-			options.cloud_refresh_token.as_deref(),
-		)
-		.await
-	}
-
 	/// Finds the camera and connects to it. The login is a separate step,
 	/// [`BcCamera::login_with_maxenc`].
 	pub async fn new(options: &BcCameraOpt) -> Result<Self> {
@@ -484,7 +454,13 @@ impl BcCamera {
 
 		// Discovery wakes the camera, so first get what comes from Reolink alone.
 		let cloud = match options.discovery {
-			DiscoveryMethods::Cloud => Some(Self::mint_cloud_bundle(options).await?),
+			DiscoveryMethods::Cloud => {
+				let (Some(login), Some(uid)) = (&options.cloud, &options.uid) else {
+					let why = "a cloud camera needs the Reolink account and a uid";
+					return Err(Error::Cloud(why.into()));
+				};
+				Some(crate::cloud::mint_bundle(login, uid).await?)
+			}
 			_ => None,
 		};
 
@@ -873,10 +849,7 @@ mod find_camera_tests {
 			discovery,
 			prefer_tcp: false,
 			credentials: Credentials::new("admin", Some("pw")),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
+			cloud: None,
 			debug: false,
 		}
 	}
@@ -1047,15 +1020,20 @@ mod find_camera_tests {
 		assert_eq!(start.elapsed().as_secs(), 31);
 	}
 
-	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. Every
-	/// camera gets the account from the root of the config, and a password does not replace the token.
+	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. An
+	/// account does not make a cloud camera, and a password does not replace the token.
 	#[tokio::test]
 	async fn new_wants_the_cloud_token_before_discovery() {
 		for (discovery, stops_at_token) in [(Cloud, true), (Local, false)] {
 			let opts = BcCameraOpt {
 				addrs: vec![],
 				uid: None,
-				cloud_account: Some("you@example.com".into()),
+				cloud: Some(CloudLogin {
+					account: "you@example.com".into(),
+					password: "secret".into(),
+					mfa_trust_token: None,
+					refresh_token: None,
+				}),
 				..opts(TcpUdp, discovery)
 			};
 			let err = BcCamera::new(&opts).await.err().expect("no uid");
@@ -1183,32 +1161,6 @@ mod bccamera_opt_tests {
 	fn connection_protocol_default_is_tcp_udp() {
 		let p: ConnectionProtocol = Default::default();
 		assert!(matches!(p, ConnectionProtocol::TcpUdp));
-	}
-
-	#[test]
-	fn bccamera_opt_debug_does_not_leak_password() {
-		let opt = BcCameraOpt {
-			channel_id: 0,
-			addrs: vec!["127.0.0.1".parse().unwrap()],
-			uid: Some("UID".to_string()),
-			port: Some(9000),
-			protocol: ConnectionProtocol::Tcp,
-			discovery: resolution::DiscoveryMethods::Local,
-			prefer_tcp: false,
-			credentials: Credentials::new("admin".to_string(), Some("hunter2".to_string())),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		};
-		let dbg = format!("{opt:?}");
-		assert!(
-			!dbg.contains("hunter2"),
-			"Debug of BcCameraOpt must not include the password; got {dbg}"
-		);
-		assert!(dbg.contains("admin"), "username should still surface");
-		assert!(dbg.contains("******"), "redaction marker should surface");
 	}
 
 	#[test]

@@ -44,6 +44,19 @@ pub struct Sigv3Bundle {
 	pub cert_chain: String,
 }
 
+/// The Reolink account that mints the bundle. No `Debug`: every field but the account is a secret.
+#[derive(Clone)]
+pub struct CloudLogin {
+	/// E-mail address of the account
+	pub account: String,
+	/// Password of the account, not of the camera
+	pub password: String,
+	/// See [`CloudAuth::mfa_trust_token`]
+	pub mfa_trust_token: Option<String>,
+	/// See [`CloudAuth::refresh_token`]
+	pub refresh_token: Option<String>,
+}
+
 fn cloud<S: Into<String>>(msg: S) -> Error {
 	Error::Cloud(msg.into())
 }
@@ -102,13 +115,7 @@ fn token_exp(token_p: &str) -> Option<i64> {
 
 /// Mints the sigV3 bundle for `uid`, or returns the cached one. A stored trust or refresh token
 /// gets past MFA on a host that Reolink would challenge.
-pub async fn mint_bundle(
-	account: &str,
-	password: &str,
-	uid: &str,
-	mfa_trust_token: Option<&str>,
-	refresh_token: Option<&str>,
-) -> Result<Sigv3Bundle> {
+pub async fn mint_bundle(login: &CloudLogin, uid: &str) -> Result<Sigv3Bundle> {
 	let now = time::OffsetDateTime::now_utc().unix_timestamp();
 	if let Some((bundle, exp)) = cache().lock().unwrap().get(uid)
 		&& *exp - CACHE_MARGIN_SECS > now
@@ -116,7 +123,7 @@ pub async fn mint_bundle(
 		return Ok(bundle.clone());
 	}
 
-	let bundle = mint_uncached(account, password, uid, mfa_trust_token, refresh_token).await?;
+	let bundle = mint_uncached(login, uid).await?;
 	if let Some(exp) = token_exp(&bundle.token_p) {
 		cache()
 			.lock()
@@ -126,21 +133,14 @@ pub async fn mint_bundle(
 	Ok(bundle)
 }
 
-async fn mint_uncached(
-	account: &str,
-	password: &str,
-	uid: &str,
-	mfa_trust_token: Option<&str>,
-	refresh_token: Option<&str>,
-) -> Result<Sigv3Bundle> {
-	let login =
-		async || session_grant(&password_grant(account, password, mfa_trust_token).await?).await;
-	let bearer = match refresh_token {
+async fn mint_uncached(login: &CloudLogin, uid: &str) -> Result<Sigv3Bundle> {
+	let with_password = async || session_grant(&password_grant(login).await?).await;
+	let bearer = match &login.refresh_token {
 		Some(stored) => match session_grant(stored).await {
-			Err(Error::CloudRefused(_)) => login().await?,
+			Err(Error::CloudRefused(_)) => with_password().await?,
 			granted => granted?,
 		},
-		None => login().await?,
+		None => with_password().await?,
 	};
 
 	let body = serde_json::json!({ "uid": uid, "protocol": 3, "certChain": true });
@@ -158,18 +158,14 @@ async fn mint_uncached(
 }
 
 /// Returns a refresh token. The trust token of `cloud-authorise` gets the login past MFA.
-async fn password_grant(
-	account: &str,
-	password: &str,
-	mfa_trust_token: Option<&str>,
-) -> Result<String> {
+async fn password_grant(login: &CloudLogin) -> Result<String> {
 	let mut form = vec![
 		("client_id", CLIENT_ID),
 		("grant_type", "password"),
-		("username", account),
-		("password", password),
+		("username", &login.account),
+		("password", &login.password),
 	];
-	if let Some(token) = mfa_trust_token {
+	if let Some(token) = &login.mfa_trust_token {
 		form.push(("session_mode", "true"));
 		form.push(("mfa_trusted", "true"));
 		form.push(("mfa_trust_token", token));
@@ -333,7 +329,7 @@ pub const MFA_LOGIN_SCENARIO: &str = "users.login_with_password";
 /// Written by `cloud-authorise`, read with the config. Reolink always returns a refresh token, but
 /// no second trust token while one is active. A mint uses the refresh token first; if Reolink
 /// refuses it, the password with the trust token.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CloudAuth {
 	/// The account it belongs to; it is not used for another account
 	pub account: String,
@@ -729,9 +725,13 @@ mod tests {
 			.unwrap()
 			.insert(uid.to_owned(), (bundle, now + 3600));
 		// These credentials would fail on the network.
-		let got = mint_bundle("nobody@example.com", "wrong", uid, None, None)
-			.await
-			.unwrap();
+		let login = CloudLogin {
+			account: "nobody@example.com".into(),
+			password: "wrong".into(),
+			mfa_trust_token: None,
+			refresh_token: None,
+		};
+		let got = mint_bundle(&login, uid).await.unwrap();
 		assert_eq!(got.token_p, "P");
 		cache().lock().unwrap().remove(uid);
 	}
@@ -855,7 +855,13 @@ mod tests {
 
 		let mint = async |uid: &str, trust: Option<&str>, refresh: Option<&str>| {
 			requests.lock().unwrap().clear();
-			let got = mint_bundle("me@example.com", "pw", uid, trust, refresh).await;
+			let login = CloudLogin {
+				account: "me@example.com".into(),
+				password: "pw".into(),
+				mfa_trust_token: trust.map(Into::into),
+				refresh_token: refresh.map(Into::into),
+			};
+			let got = mint_bundle(&login, uid).await;
 			(got, std::mem::take(&mut *requests.lock().unwrap()))
 		};
 

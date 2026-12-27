@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver};
+use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver};
+use bairelay_neolink_core::cloud::CloudLogin;
 use bairelay_rtsp::provider::StreamError;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
@@ -101,6 +102,8 @@ pub(crate) enum SessionEnd {
 
 pub struct CameraHandle {
 	config: CameraConfig,
+	/// Only for `discovery = "cloud"`.
+	cloud: Option<CloudLogin>,
 	cancel: CancellationToken,
 	wake_lock: WakeLockCounter,
 	state: watch::Sender<CameraState>,
@@ -165,6 +168,7 @@ impl CameraHandle {
 	) -> Self {
 		Self::with_bcmedia_dump_and_prefix(
 			config,
+			None,
 			parent_cancel,
 			mqtt_client,
 			"bairelay".to_string(),
@@ -174,6 +178,7 @@ impl CameraHandle {
 
 	pub fn with_bcmedia_dump_and_prefix(
 		config: CameraConfig,
+		cloud: Option<CloudLogin>,
 		parent_cancel: CancellationToken,
 		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
 		topic_prefix: String,
@@ -184,6 +189,7 @@ impl CameraHandle {
 			.then(bairelay_neolink_core::ha_webhook::random_hex_token);
 		Self {
 			config,
+			cloud,
 			cancel: parent_cancel.child_token(),
 			wake_lock: WakeLockCounter::new(),
 			state: watch::Sender::new(CameraState::Disconnected),
@@ -698,9 +704,14 @@ impl CameraHandle {
 		futures::future::join_all(stops).await;
 	}
 
+	pub(crate) async fn connect_options(&self) -> anyhow::Result<BcCameraOpt> {
+		crate::bc_opts::build_bc_opts_resolved(&self.config, self.power(), self.cloud.as_ref())
+			.await
+	}
+
 	/// The string is the device type from the login reply.
 	async fn try_connect(&self) -> anyhow::Result<(Arc<BcCamera>, Option<String>)> {
-		let opts = crate::bc_opts::build_bc_opts_resolved(&self.config, self.power()).await?;
+		let opts = self.connect_options().await?;
 		let max_enc = crate::bc_opts::max_encryption(&self.config);
 		let camera = BcCamera::new(&opts).await?;
 		let device_info = camera.login_with_maxenc(max_enc).await?;
@@ -2237,6 +2248,7 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::with_bcmedia_dump_and_prefix(
 			config,
+			None,
 			cancel,
 			Some(mqtt),
 			"cams".to_string(),
@@ -2361,6 +2373,7 @@ mod tests {
 			.build();
 		let handle = Arc::new(CameraHandle::with_bcmedia_dump_and_prefix(
 			config,
+			None,
 			CancellationToken::new(),
 			Some(mqtt),
 			"bairelay".to_string(),

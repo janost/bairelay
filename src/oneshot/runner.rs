@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver};
+use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver};
 use futures::future::BoxFuture;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::bc_opts::{build_bc_opts_resolved, max_encryption};
 use crate::camera::CameraHandle;
-use crate::config::CameraConfig;
+use crate::config::{CameraConfig, Config, Power};
 use crate::oneshot::errors::InterruptedError;
 
 // Above the ~80 s that discovery needs for its 5 retries with backoff: it only ends a real hang.
@@ -16,15 +16,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const OP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// No detection in a one-shot: only an explicit `power` counts.
+pub(crate) async fn connect_options(config: &Config, cfg: &CameraConfig) -> Result<BcCameraOpt> {
+	let power = cfg.effective_power(Power::Unknown);
+	build_bc_opts_resolved(cfg, power, config.cloud_login(cfg).as_ref()).await
+}
+
 /// A signal skips the logout: once the connection drops, the camera parks by itself.
-pub async fn run<F, T>(cfg: &CameraConfig, cancel: CancellationToken, op: F) -> Result<T>
+pub async fn run<F, T>(
+	config: &Config,
+	cfg: &CameraConfig,
+	cancel: CancellationToken,
+	op: F,
+) -> Result<T>
 where
 	F: for<'a> FnOnce(&'a BcCamera) -> BoxFuture<'a, Result<T>>,
 {
-	run_with_op_timeout(cfg, cancel, OP_TIMEOUT, op).await
+	run_with_op_timeout(config, cfg, cancel, OP_TIMEOUT, op).await
 }
 
 pub async fn run_with_op_timeout<F, T>(
+	config: &Config,
 	cfg: &CameraConfig,
 	cancel: CancellationToken,
 	op_timeout: Duration,
@@ -38,10 +50,7 @@ where
 	tokio::select! {
 		_ = cancel.cancelled() => Err(InterruptedError::new().into()),
 		res = async move {
-			// No detection in a one-shot: only an explicit `power` counts.
-			let opts =
-				build_bc_opts_resolved(cfg, cfg.effective_power(crate::config::Power::Unknown))
-					.await?;
+			let opts = connect_options(config, cfg).await?;
 			let camera = timeout(CONNECT_TIMEOUT, BcCamera::new(&opts))
 				.await
 				.context("connect timed out")?
@@ -93,7 +102,7 @@ mod tests {
 		let op_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let op_ran_inner = op_ran.clone();
 
-		let result: Result<()> = run(&cfg, cancel, move |_cam| {
+		let result: Result<()> = run(&Config::default(), &cfg, cancel, move |_cam| {
 			let op_ran_inner = op_ran_inner.clone();
 			Box::pin(async move {
 				op_ran_inner.store(true, std::sync::atomic::Ordering::Relaxed);

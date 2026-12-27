@@ -1,4 +1,5 @@
 use bairelay_mqtt::discovery::Feature;
+use bairelay_neolink_core::cloud::{CloudAuth, CloudLogin};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -137,6 +138,10 @@ pub struct Config {
 	#[serde(default)]
 	pub cloud_password: Option<String>,
 
+	/// From `config-cloud-auth.json`, see [`apply_cloud_auth`].
+	#[serde(skip)]
+	pub cloud_auth: Option<CloudAuth>,
+
 	/// MQTT `control/talk` paths must lie under this; unset refuses MQTT talk. The CLI ignores it.
 	#[serde(default)]
 	pub talk_dir: Option<std::path::PathBuf>,
@@ -163,9 +168,26 @@ impl Default for Config {
 			stream_prune_grace_secs: default_prune_grace_secs(),
 			cloud_account: None,
 			cloud_password: None,
+			cloud_auth: None,
 			talk_dir: None,
 			cameras: Vec::new(),
 		}
+	}
+}
+
+impl Config {
+	/// `None` for a camera that logs in with its password.
+	pub fn cloud_login(&self, camera: &CameraConfig) -> Option<CloudLogin> {
+		if camera.discovery != DiscoveryMethod::Cloud {
+			return None;
+		}
+		let auth = self.cloud_auth.as_ref();
+		Some(CloudLogin {
+			account: self.cloud_account.clone()?,
+			password: self.cloud_password.clone()?,
+			mfa_trust_token: auth.and_then(|a| a.mfa_trust_token.clone()),
+			refresh_token: auth.and_then(|a| a.refresh_token.clone()),
+		})
 	}
 }
 
@@ -385,17 +407,6 @@ pub struct CameraConfig {
 
 	/// Copied from the document root by [`parse_config`].
 	#[serde(skip)]
-	pub cloud_account: Option<String>,
-	#[serde(skip)]
-	pub cloud_password: Option<String>,
-	/// From `config-cloud-auth.json`, see [`apply_cloud_auth`].
-	#[serde(skip)]
-	pub cloud_mfa_trust_token: Option<String>,
-	/// Refresh token from the same file; it replaces the password grant.
-	#[serde(skip)]
-	pub cloud_refresh_token: Option<String>,
-	/// Copied from the document root by [`parse_config`].
-	#[serde(skip)]
 	pub talk_dir: Option<std::path::PathBuf>,
 
 	#[serde(default, alias = "channel")]
@@ -541,10 +552,6 @@ impl Default for CameraConfig {
 			uid: None,
 			username: String::new(),
 			password: None,
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
 			talk_dir: None,
 			channel_id: 0,
 			stream: StreamConfig::default(),
@@ -946,8 +953,6 @@ pub fn parse_config(toml_str: &str) -> Result<Config, String> {
 	validate_top_level_key_placement(&parse_toml(toml_str)?)?;
 	let mut config: Config = parse_toml(toml_str)?;
 	for cam in &mut config.cameras {
-		cam.cloud_account = config.cloud_account.clone();
-		cam.cloud_password = config.cloud_password.clone();
 		cam.talk_dir = config.talk_dir.clone();
 	}
 	Ok(config)
@@ -970,7 +975,7 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 			return;
 		}
 	};
-	let auth: bairelay_neolink_core::cloud::CloudAuth = match serde_json::from_str(&raw) {
+	let auth: CloudAuth = match serde_json::from_str(&raw) {
 		Ok(a) => a,
 		Err(e) => {
 			tracing::warn!("ignoring {}: {e}", auth_path.display());
@@ -995,12 +1000,7 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 		);
 		return;
 	}
-	for cam in &mut config.cameras {
-		if matches!(cam.discovery, DiscoveryMethod::Cloud) {
-			cam.cloud_mfa_trust_token = auth.mfa_trust_token.clone();
-			cam.cloud_refresh_token = auth.refresh_token.clone();
-		}
-	}
+	config.cloud_auth = Some(auth);
 }
 
 pub mod test_helpers {
@@ -2377,6 +2377,7 @@ preview_overlay = false
 	fn cloud_config() -> Config {
 		let mut config = Config {
 			cloud_account: Some("owner@example.com".into()),
+			cloud_password: Some("secret".into()),
 			..Config::default()
 		};
 		let cloud = CameraConfig {
@@ -2474,7 +2475,7 @@ preview_overlay = false
 	}
 
 	#[test]
-	fn apply_cloud_auth_attaches_a_valid_token_to_cloud_cameras_only() {
+	fn only_a_cloud_camera_gets_the_account_and_a_valid_token() {
 		let auth = |account: &str, expires_in: i64| {
 			let expiry_unix_s = now_s() + expires_in;
 			serde_json::json!({
@@ -2495,18 +2496,16 @@ preview_overlay = false
 			std::fs::write(dir.path().join(CLOUD_AUTH_FILE), file).unwrap();
 			let mut config = cloud_config();
 			apply_cloud_auth(&mut config, &dir.path().join("config.toml"));
-			let tokens = config.cameras.iter().map(|c| {
-				(
-					c.cloud_mfa_trust_token.as_deref(),
-					c.cloud_refresh_token.as_deref(),
-				)
-			});
-			let cloud = if attached {
-				(Some("TT"), Some("RT"))
-			} else {
-				(None, None)
-			};
-			assert!(tokens.eq([cloud, (None, None)]), "{case}");
+			let login = config.cloud_login(&config.cameras[0]).expect(case);
+			assert_eq!(
+				(login.account.as_str(), login.password.as_str()),
+				("owner@example.com", "secret")
+			);
+			let token = |t: &str| attached.then(|| t.to_string());
+			assert_eq!(login.mfa_trust_token, token("TT"), "{case}");
+			assert_eq!(login.refresh_token, token("RT"), "{case}");
+			let password_camera = &config.cameras[1];
+			assert!(config.cloud_login(password_camera).is_none(), "{case}");
 		}
 	}
 
@@ -2523,7 +2522,7 @@ preview_overlay = false
 			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 			apply_cloud_auth(&mut config, &dir.path().join("config.toml"));
 			let out = logs.text();
-			assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
+			assert_eq!(config.cloud_auth, None);
 			let unreadable = format!("cannot read {}", auth_path.display());
 			assert_eq!(out.matches(&unreadable).count(), warnings, "{out}");
 			assert_eq!(out.matches("WARN").count(), warnings, "{out}");
@@ -2531,7 +2530,7 @@ preview_overlay = false
 	}
 
 	#[test]
-	fn cloud_camera_propagates_account_and_validates() {
+	fn cloud_camera_needs_no_password() {
 		let toml = r#"
 			bind = "0.0.0.0"
 			cloud_account = "owner@example.com"
@@ -2544,10 +2543,7 @@ preview_overlay = false
 			discovery = "cloud"
 		"#;
 		let cfg = parse_config(toml).expect("parse");
-		let cam = &cfg.cameras[0];
-		assert_eq!(cam.cloud_account.as_deref(), Some("owner@example.com"));
-		assert_eq!(cam.cloud_password.as_deref(), Some("secret"));
-		assert!(cam.password.is_none());
+		assert!(cfg.cameras[0].password.is_none());
 		validate_config(&cfg).expect("cloud camera with account is valid");
 	}
 

@@ -304,18 +304,24 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 			let op_timeout = crate::talk::clip_duration(&clip) + crate::talk::TALK_OP_MARGIN;
 			let volume = *volume;
 			let talk_cfg = cam_cfg.clone();
-			return runner::run_with_op_timeout(&cam_cfg, cancel, op_timeout, move |cam| {
-				async move {
-					crate::oneshot::talk::run(
-						cam as &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
-						&talk_cfg,
-						&clip,
-						volume,
-					)
-					.await
-				}
-				.boxed()
-			})
+			return runner::run_with_op_timeout(
+				&config,
+				&cam_cfg,
+				cancel,
+				op_timeout,
+				move |cam| {
+					async move {
+						crate::oneshot::talk::run(
+							cam as &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
+							&talk_cfg,
+							&clip,
+							volume,
+						)
+						.await
+					}
+					.boxed()
+				},
+			)
 			.await;
 		}
 		// Raw capture needs the concrete `BcCamera`, so it does not go through `dispatch_oneshot`.
@@ -326,7 +332,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		} = &cli.command
 		{
 			let out = out.clone();
-			return runner::run(&cam_cfg, cancel, move |cam| {
+			return runner::run(&config, &cam_cfg, cancel, move |cam| {
 				async move { snapshot::via_stream(cam, out.as_deref()).await }.boxed()
 			})
 			.await;
@@ -334,7 +340,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		let mut cmd = cli.command.clone();
 		// Prompt before connecting: the op timeout runs from connect.
 		crate::oneshot::password_source::resolve_command(&mut cmd)?;
-		runner::run(&cam_cfg, cancel, move |cam| {
+		runner::run(&config, &cam_cfg, cancel, move |cam| {
 			async move {
 				dispatch_oneshot(
 					cam as &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
@@ -438,10 +444,8 @@ discovery = "cloud"
 		)
 		.unwrap();
 		let config = load_config(&path).expect("valid cloud config");
-		assert_eq!(
-			config.cameras[0].cloud_mfa_trust_token.as_deref(),
-			Some("TT")
-		);
+		let auth = config.cloud_auth.expect("credential next to the config");
+		assert_eq!(auth.mfa_trust_token.as_deref(), Some("TT"));
 	}
 
 	#[test]

@@ -3,6 +3,7 @@ use bairelay_neolink_core::bc_protocol::Error as CoreError;
 use bairelay_neolink_core::bc_protocol::{
 	BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, MaxEncryption,
 };
+use bairelay_neolink_core::cloud::CloudLogin;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -122,7 +123,7 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<Vec<IpAddr>> {
 
 /// Does not resolve hostnames. A mains camera with an `address` is searched by its UID on the local
 /// network only: while it is down, the search could end on the Reolink relay.
-pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
+pub fn build_bc_opts(cfg: &CameraConfig, power: Power, cloud: Option<&CloudLogin>) -> BcCameraOpt {
 	let mut addrs = vec![];
 	let mut port = None;
 
@@ -134,9 +135,9 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	}
 
 	let lan_only = power == Power::Mains && cfg.address.is_some();
-	let cloud = cfg.discovery == config::DiscoveryMethod::Cloud;
+	let cloud_camera = cfg.discovery == config::DiscoveryMethod::Cloud;
 	let discovery = match cfg.discovery {
-		_ if lan_only && !cloud => DiscoveryMethods::Local,
+		_ if lan_only && !cloud_camera => DiscoveryMethods::Local,
 		config::DiscoveryMethod::Local => DiscoveryMethods::Local,
 		config::DiscoveryMethod::Remote => DiscoveryMethods::Remote,
 		config::DiscoveryMethod::Map => DiscoveryMethods::Map,
@@ -151,7 +152,7 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 		uid: cfg.uid.clone(),
 		port,
 		// A cloud camera has to keep `Cloud`, which selects its login, so it gets no search at all.
-		protocol: if lan_only && cloud {
+		protocol: if lan_only && cloud_camera {
 			ConnectionProtocol::Tcp
 		} else {
 			ConnectionProtocol::TcpUdp
@@ -162,10 +163,7 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 			username: cfg.username.clone(),
 			password: cfg.password.clone(),
 		},
-		cloud_account: cfg.cloud_account.clone(),
-		cloud_password: cfg.cloud_password.clone(),
-		cloud_mfa_trust_token: cfg.cloud_mfa_trust_token.clone(),
-		cloud_refresh_token: cfg.cloud_refresh_token.clone(),
+		cloud: cloud.cloned(),
 		debug: cfg.debug.unwrap_or(false),
 	}
 }
@@ -175,8 +173,9 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 pub async fn build_bc_opts_resolved(
 	cfg: &CameraConfig,
 	power: Power,
+	cloud: Option<&CloudLogin>,
 ) -> anyhow::Result<BcCameraOpt> {
-	let mut opts = build_bc_opts(cfg, power);
+	let mut opts = build_bc_opts(cfg, power, cloud);
 	if let Some(Ok(ParsedAddress {
 		host: AddressHost::Name(host),
 		..
@@ -227,14 +226,13 @@ mod tests {
 
 	#[test]
 	fn build_bc_opts_pins_every_field() {
-		let cfg = CameraConfig {
-			cloud_account: Some("owner".into()),
-			cloud_password: Some("cloud-pw".into()),
-			cloud_mfa_trust_token: Some("trust".into()),
-			cloud_refresh_token: Some("refresh".into()),
-			..sample_cfg()
+		let cloud = CloudLogin {
+			account: "owner".into(),
+			password: "cloud-pw".into(),
+			mfa_trust_token: None,
+			refresh_token: None,
 		};
-		let opts = build_bc_opts(&cfg, Power::Unknown);
+		let opts = build_bc_opts(&sample_cfg(), Power::Unknown, Some(&cloud));
 
 		assert_eq!(opts.channel_id, 0);
 		assert_eq!(opts.uid.as_deref(), Some("9527000TESTCAM00"));
@@ -243,16 +241,13 @@ mod tests {
 		assert!(matches!(opts.discovery, DiscoveryMethods::Relay));
 		assert_eq!(opts.credentials.username, "admin");
 		assert_eq!(opts.credentials.password.as_deref(), Some("s3cret"));
-		assert_eq!(opts.cloud_account.as_deref(), Some("owner"));
-		assert_eq!(opts.cloud_password.as_deref(), Some("cloud-pw"));
-		assert_eq!(opts.cloud_mfa_trust_token.as_deref(), Some("trust"));
-		assert_eq!(opts.cloud_refresh_token.as_deref(), Some("refresh"));
+		assert_eq!(opts.cloud.expect("cloud login").account, "owner");
 		assert!(opts.debug);
 		let unset = CameraConfig {
 			debug: None,
 			..sample_cfg()
 		};
-		let quiet = build_bc_opts(&unset, Power::Unknown);
+		let quiet = build_bc_opts(&unset, Power::Unknown, None);
 		assert!(!quiet.debug, "the wire dumps hold credentials");
 		assert!(opts.addrs.iter().any(|a| a.to_string() == "192.168.1.187"));
 	}
@@ -276,7 +271,7 @@ mod tests {
 				discovery,
 				..sample_cfg()
 			};
-			let opts = build_bc_opts(&cfg, power);
+			let opts = build_bc_opts(&cfg, power, None);
 			let tcp = matches!(opts.protocol, ConnectionProtocol::Tcp);
 			assert_eq!((tcp, opts.discovery), (tcp_only, wanted), "{case}");
 			assert_eq!(opts.prefer_tcp, prefer_tcp, "{case}");
@@ -318,7 +313,7 @@ mod tests {
 				discovery: setting,
 				..sample_cfg()
 			};
-			let got = build_bc_opts(&cfg, Power::Unknown).discovery;
+			let got = build_bc_opts(&cfg, Power::Unknown, None).discovery;
 			assert_eq!(got, want, "{setting:?}");
 		}
 	}
@@ -381,7 +376,9 @@ mod tests {
 	async fn build_bc_opts_resolved_fills_addrs_for_hostname() {
 		let mut cfg = sample_cfg();
 		cfg.address = Some("localhost:9000".into());
-		let opts = build_bc_opts_resolved(&cfg, Power::Unknown).await.unwrap();
+		let opts = build_bc_opts_resolved(&cfg, Power::Unknown, None)
+			.await
+			.unwrap();
 		assert!(opts.addrs.iter().any(|ip| ip.is_loopback()));
 		assert_eq!(opts.port, Some(9000));
 	}
@@ -400,8 +397,8 @@ mod tests {
 		cloud.discovery = config::DiscoveryMethod::Cloud;
 		for (mut cfg, power) in [(no_uid, Power::Unknown), (cloud, Power::Mains)] {
 			cfg.address = Some("nonexistent.invalid".into());
-			let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, power)).await;
-			let err = res.unwrap_err();
+			let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, power, None)).await;
+			let err = res.err().expect("no address");
 			assert!(
 				format!("{err:#}").contains("nonexistent.invalid"),
 				"{err:#}"
@@ -416,7 +413,7 @@ mod tests {
 		let mut cfg = sample_cfg();
 		cfg.uid = Some("UIDCAM1".into());
 		cfg.address = Some("nonexistent.invalid:9000".into());
-		let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, Power::Unknown)).await;
+		let (res, logs) = capture_warns(build_bc_opts_resolved(&cfg, Power::Unknown, None)).await;
 		let opts = res.unwrap();
 		assert!(opts.addrs.is_empty());
 		assert_eq!(opts.uid.as_deref(), Some("UIDCAM1"));
