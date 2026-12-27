@@ -2,16 +2,17 @@
 //! audio-video hitch.
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::buffer::VideoBurst;
 use crate::provider::Frame;
 use crate::rtp::RtpCounters;
-use crate::server::registry::{PlayGate, SessionRegistry, TrackEntry, TrackKind};
+use crate::server::registry::{SessionRegistry, SessionShared, TrackKind};
 use crate::server::transport::Transport;
 
 struct RuntimeTrack {
@@ -48,12 +49,9 @@ async fn dispatch_one(
 }
 
 /// `None` until a SETUP has added a track of this kind; for audio that can be after PLAY.
-fn build_runtime_for_kind(
-	shared: &Arc<Mutex<Vec<TrackEntry>>>,
-	kind: TrackKind,
-) -> Option<RuntimeTrack> {
-	let guard = shared.lock().expect("session tracks lock poisoned");
-	let entry = guard.iter().find(|t| t.kind == kind)?;
+fn build_runtime_for_kind(shared: &SessionShared, kind: TrackKind) -> Option<RuntimeTrack> {
+	let tracks = shared.tracks.lock().expect("tracks lock poisoned");
+	let entry = tracks.iter().find(|t| t.kind == kind)?;
 	Some(RuntimeTrack {
 		transport: Arc::clone(&entry.transport),
 		counters: RtpCounters::new(entry.ssrc, entry.initial_seq),
@@ -64,54 +62,42 @@ fn build_runtime_for_kind(
 /// 1.4 s. When one loop ends by itself, the session ends and cancels `connection`.
 pub async fn run(
 	frames: broadcast::Receiver<Frame>,
-	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
+	shared: Arc<SessionShared>,
 	sessions: Arc<SessionRegistry>,
 	session_id: String,
-	play: Arc<PlayGate>,
-	cancel: CancellationToken,
+	play: oneshot::Receiver<Option<VideoBurst>>,
 	connection: CancellationToken,
 ) {
 	let started = tokio::time::Instant::now();
-	send_until_the_end(frames, session_tracks, play, cancel, connection).await;
-	let _ = sessions.remove(&session_id);
+	send_until_the_end(frames, shared, play, connection).await;
+	sessions.remove(&session_id);
 	tracing::info!(secs = started.elapsed().as_secs(), "RTSP session ended");
 }
 
 async fn send_until_the_end(
 	mut frames: broadcast::Receiver<Frame>,
-	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
-	play: Arc<PlayGate>,
-	cancel: CancellationToken,
+	shared: Arc<SessionShared>,
+	play: oneshot::Receiver<Option<VideoBurst>>,
 	connection: CancellationToken,
 ) {
-	let replay = tokio::select! {
-		_ = cancel.cancelled() => return,
-		replay = play.wait() => replay,
+	// The session has ended before PLAY.
+	let Ok(replay) = play.await else {
+		return;
 	};
 
 	// The replay covers the start, and a receiver from SETUP would lag when PLAY comes late.
 	frames = frames.resubscribe();
 	let audio_frames = frames.resubscribe();
 	let mut joinset = tokio::task::JoinSet::new();
-
-	{
-		let session_tracks = Arc::clone(&session_tracks);
-		let play = Arc::clone(&play);
-		let cancel = cancel.clone();
-		let video = video_dispatch_loop(frames, replay, session_tracks, play, cancel);
-		joinset.spawn(video.in_current_span());
-	}
-	{
-		let session_tracks = Arc::clone(&session_tracks);
-		let cancel = cancel.clone();
-		let audio = audio_dispatch_loop(audio_frames, session_tracks, play, cancel);
-		joinset.spawn(audio.in_current_span());
-	}
+	let video = video_dispatch_loop(frames, replay, Arc::clone(&shared));
+	joinset.spawn(video.in_current_span());
+	let audio = audio_dispatch_loop(audio_frames, Arc::clone(&shared));
+	joinset.spawn(audio.in_current_span());
 
 	// `cancel` is checked first, because it ends the loops too.
 	tokio::select! {
 		biased;
-		_ = cancel.cancelled() => {}
+		_ = shared.cancel.cancelled() => {}
 		ended = joinset.join_next() => {
 			if let Some(Ok(Err(e))) = ended {
 				tracing::info!(error = %e, "cannot write to the player; its session ends");
@@ -119,7 +105,7 @@ async fn send_until_the_end(
 			connection.cancel();
 		}
 	}
-	cancel.cancel();
+	shared.cancel.cancel();
 	while joinset.join_next().await.is_some() {}
 }
 
@@ -152,25 +138,23 @@ async fn next_frame(
 async fn video_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
 	replay: Option<VideoBurst>,
-	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
-	play: Arc<PlayGate>,
-	cancel: CancellationToken,
+	shared: Arc<SessionShared>,
 ) -> io::Result<()> {
-	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Video);
+	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&shared, TrackKind::Video);
 
 	// While set, live P-frames lack their reference: only a keyframe after this timestamp goes out.
 	let mut awaiting_live_keyframe: Option<u32> = None;
 	if let Some(t) = track.as_mut()
 		&& let Some(burst) = replay
 	{
-		let sent = replay_burst(&burst, t, &cancel).await?;
+		let sent = replay_burst(&burst, t, &shared.cancel).await?;
 		// An empty burst must not hold live P-frames back until the next IDR.
 		awaiting_live_keyframe = sent.then_some(burst.captured_pts_90khz);
 	}
 
 	while let Some(frame) = next_frame(
 		&mut frames,
-		&cancel,
+		&shared.cancel,
 		"video",
 		awaiting_live_keyframe.is_some(),
 	)
@@ -186,7 +170,7 @@ async fn video_dispatch_loop(
 		};
 
 		let step = |before: u32| pts_90khz.wrapping_sub(before).cast_signed();
-		if play.is_paused() {
+		if shared.paused.load(Ordering::Relaxed) {
 			// Only forward: the pacer can still hold frames that are older than the replay.
 			if awaiting_live_keyframe.is_none_or(|before| step(before) > 0) {
 				awaiting_live_keyframe = Some(pts_90khz);
@@ -195,7 +179,7 @@ async fn video_dispatch_loop(
 		}
 
 		if track.is_none() {
-			track = build_runtime_for_kind(&session_tracks, TrackKind::Video);
+			track = build_runtime_for_kind(&shared, TrackKind::Video);
 		}
 		let Some(track) = track.as_mut() else {
 			continue;
@@ -212,32 +196,30 @@ async fn video_dispatch_loop(
 			}
 		}
 
-		dispatch_one(&frame, track, &cancel).await?;
+		dispatch_one(&frame, track, &shared.cancel).await?;
 	}
 	Ok(())
 }
 
 async fn audio_dispatch_loop(
 	mut frames: broadcast::Receiver<Frame>,
-	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
-	play: Arc<PlayGate>,
-	cancel: CancellationToken,
+	shared: Arc<SessionShared>,
 ) -> io::Result<()> {
-	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
+	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&shared, TrackKind::Audio);
 
-	while let Some(frame) = next_frame(&mut frames, &cancel, "audio", false).await {
-		if !matches!(frame, Frame::Audio { .. }) || play.is_paused() {
+	while let Some(frame) = next_frame(&mut frames, &shared.cancel, "audio", false).await {
+		if !matches!(frame, Frame::Audio { .. }) || shared.paused.load(Ordering::Relaxed) {
 			continue;
 		}
 
 		if track.is_none() {
-			track = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
+			track = build_runtime_for_kind(&shared, TrackKind::Audio);
 		}
 		let Some(track) = track.as_mut() else {
 			continue;
 		};
 
-		dispatch_one(&frame, track, &cancel).await?;
+		dispatch_one(&frame, track, &shared.cancel).await?;
 	}
 	Ok(())
 }
@@ -262,10 +244,12 @@ async fn replay_burst(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::sync::Mutex;
 	use std::time::Duration;
 
 	use crate::codec::VideoCodec;
 	use crate::provider::{AudioPayload, Frame};
+	use crate::server::registry::TrackEntry;
 	use crate::server::registry::tests::stub_entry;
 	use crate::server::transport::noop_transport_for_tests;
 	use bytes::Bytes;
@@ -314,9 +298,8 @@ mod tests {
 	struct Fixture {
 		tx: broadcast::Sender<Frame>,
 		rx: broadcast::Receiver<Frame>,
-		tracks: Arc<Mutex<Vec<TrackEntry>>>,
-		cancel: CancellationToken,
-		play: Arc<PlayGate>,
+		shared: Arc<SessionShared>,
+		started: oneshot::Receiver<Option<VideoBurst>>,
 		/// Holds one session, "sess".
 		sessions: Arc<SessionRegistry>,
 		connection: CancellationToken,
@@ -325,17 +308,15 @@ mod tests {
 	impl Fixture {
 		fn new(tracks: Vec<TrackEntry>, capacity: usize) -> Self {
 			let (tx, rx) = broadcast::channel::<Frame>(capacity);
-			let cancel = CancellationToken::new();
-			let entry = stub_entry(cancel.clone(), tracks);
-			let (tracks, play) = (Arc::clone(&entry.tracks), Arc::clone(&entry.play));
+			let (entry, started) = stub_entry(tracks);
+			let shared = Arc::clone(&entry.shared);
 			let sessions = Arc::new(SessionRegistry::new());
 			sessions.insert("sess".to_string(), entry);
 			Self {
 				tx,
 				rx,
-				tracks,
-				cancel,
-				play,
+				shared,
+				started,
 				sessions,
 				connection: CancellationToken::new(),
 			}
@@ -345,15 +326,19 @@ mod tests {
 		fn spawn(self) -> (broadcast::Sender<Frame>, tokio::task::JoinHandle<()>) {
 			let handle = tokio::spawn(run(
 				self.rx,
-				self.tracks,
+				self.shared,
 				self.sessions,
 				"sess".to_string(),
-				self.play,
-				self.cancel,
+				self.started,
 				self.connection,
 			));
 			(self.tx, handle)
 		}
+	}
+
+	fn play(sessions: &SessionRegistry, replay: Option<VideoBurst>) {
+		let play = sessions.with_entry("sess", |e| e.play.take()).unwrap();
+		play.unwrap().send(replay).unwrap();
 	}
 
 	async fn yield_many(n: usize) {
@@ -436,8 +421,8 @@ mod tests {
 		] {
 			let rec = Arc::new(Recorder::default());
 			let fx = Fixture::new(vec![rec.track(TrackKind::Video)], 32);
-			fx.play.open(Some(burst(replayed)));
-			let cancel = fx.cancel.clone();
+			play(&fx.sessions, Some(burst(replayed)));
+			let cancel = fx.shared.cancel.clone();
 			let connection = fx.connection.clone();
 			let (tx, handle) = fx.spawn();
 			yield_many(8).await;
@@ -453,11 +438,11 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn run_cancels_before_play_fires() {
+	async fn run_exits_when_the_session_ends_before_play() {
 		let fx = Fixture::new(vec![track(TrackKind::Video, 1)], 32);
-		fx.cancel.cancel();
+		fx.sessions.clear();
 		let (_tx, handle) = fx.spawn();
-		join(handle, "cancel before PLAY").await;
+		join(handle, "ended before PLAY").await;
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -470,8 +455,8 @@ mod tests {
 			let mut video = rec.track(TrackKind::Video);
 			video.initial_seq = 4242;
 			let fx = Fixture::new(vec![video], 2);
-			let play = Arc::clone(&fx.play);
-			let cancel = fx.cancel.clone();
+			let sessions = Arc::clone(&fx.sessions);
+			let cancel = fx.shared.cancel.clone();
 			let (tx, handle) = fx.spawn();
 
 			for pts in 0..10 {
@@ -480,7 +465,7 @@ mod tests {
 			}
 			assert!(rec.timestamps().is_empty(), "media before PLAY");
 
-			play.open(replay);
+			play(&sessions, replay);
 			yield_many(8).await;
 			tx.send(video_frame(true, 15_945)).unwrap();
 			yield_many(8).await;
@@ -496,9 +481,9 @@ mod tests {
 		let (video, audio) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));
 		let tracks = vec![video.track(TrackKind::Video), audio.track(TrackKind::Audio)];
 		let fx = Fixture::new(tracks, 32);
-		let play = Arc::clone(&fx.play);
-		let cancel = fx.cancel.clone();
-		play.open(Some(burst(90_000)));
+		let shared = Arc::clone(&fx.shared);
+		let pause = |on| shared.paused.store(on, Ordering::Relaxed);
+		play(&fx.sessions, Some(burst(90_000)));
 		let (tx, handle) = fx.spawn();
 		yield_many(8).await;
 		let send = async |first_pts: u32, keyframe| {
@@ -509,51 +494,51 @@ mod tests {
 		};
 
 		// The pacer can still hold frames that are older than the replay.
-		play.pause();
+		pause(true);
 		send(70_000, true).await;
-		play.open(None);
+		pause(false);
 		send(80_000, true).await;
 		assert_eq!(video.timestamps(), [90_000]);
 		assert_eq!(audio.timestamps(), [80_000]);
 
 		send(100_000, true).await;
-		play.pause();
+		pause(true);
 		send(110_000, true).await;
 		assert_eq!(video.timestamps()[1..], [100_000, 100_001]);
 		assert_eq!(audio.timestamps()[1..], [100_000]);
 
-		play.open(None);
+		pause(false);
 		send(120_000, false).await;
 		send(130_000, true).await;
 		assert_eq!(video.timestamps()[3..], [130_000, 130_001]);
 		assert_eq!(audio.timestamps()[2..], [120_000, 130_000]);
-		cancel.cancel();
+		shared.cancel.cancel();
 		join(handle, "cancel").await;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn run_picks_up_audio_track_appended_after_play() {
 		let fx = Fixture::new(vec![track(TrackKind::Video, 1)], 32);
-		fx.play.open(None);
-		let tracks = Arc::clone(&fx.tracks);
-		let cancel = fx.cancel.clone();
+		play(&fx.sessions, None);
+		let shared = Arc::clone(&fx.shared);
 		let (tx, handle) = fx.spawn();
 		// Audio before the track exists is dropped without ending the task.
 		tx.send(audio_frame(0)).unwrap();
 		yield_many(8).await;
 		let rec = Arc::new(Recorder::default());
-		tracks.lock().unwrap().push(rec.track(TrackKind::Audio));
+		let audio = rec.track(TrackKind::Audio);
+		shared.tracks.lock().unwrap().push(audio);
 		tx.send(audio_frame(160)).unwrap();
 		yield_many(8).await;
 		assert_eq!(rec.timestamps(), [160]);
-		cancel.cancel();
+		shared.cancel.cancel();
 		join(handle, "cancel").await;
 	}
 
 	#[tokio::test]
 	async fn run_exits_on_broadcast_closed() {
 		let fx = Fixture::new(vec![track(TrackKind::Video, 1)], 32);
-		fx.play.open(None);
+		play(&fx.sessions, None);
 		let sessions = Arc::clone(&fx.sessions);
 		let (tx, handle) = fx.spawn();
 		drop(tx);
@@ -567,8 +552,8 @@ mod tests {
 			let goes_on = replay.is_some();
 			let rec = Arc::new(Recorder::default());
 			let fx = Fixture::new(vec![rec.track(TrackKind::Video)], 2);
-			fx.play.open(replay);
-			let cancel = fx.cancel.clone();
+			play(&fx.sessions, replay);
+			let cancel = fx.shared.cancel.clone();
 			let sessions = Arc::clone(&fx.sessions);
 			let (tx, handle) = fx.spawn();
 
@@ -624,7 +609,7 @@ mod tests {
 			let mut failing = track(kind, 1);
 			failing.transport = Arc::new(FailingTransport);
 			let fx = Fixture::new(vec![failing], 32);
-			fx.play.open(None);
+			play(&fx.sessions, None);
 			let connection = fx.connection.clone();
 			let (tx, handle) = fx.spawn();
 			// The loops see only frames sent after the start.

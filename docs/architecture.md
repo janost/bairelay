@@ -67,7 +67,7 @@ Pure-Rust RTSP server:
 - Unsupported methods get 501 and keep the connection; empty-body SET_PARAMETER is a keepalive.
 - Per-session keepalive watchdog; digest auth (qop=auth and RFC 2069 no-qop for live555 clients) with 5 min nonce TTL, valid only for the camera and stream it was signed for; Basic challenge offered only over TLS (preemptive Basic on plain TCP is still verified).
 - 30 s slow-loris timer on every connection without a session. Each request renews it, also OPTIONS without a login, so the cap per address is what keeps one client from holding every slot.
-- `max_connections` semaphore (default unlimited at the crate boundary, `Some(256)` set by the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
+- `max_connections` semaphore (256 in the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
 - `Content-Length` capped at the request buffer maximum (64 KiB) with `checked_add` arithmetic.
 - `RtspServer::serve_with_listener` takes a bound `TcpListener`, so a port in use stops the daemon at startup.
 - `StreamProvider` trait — the binary implements via `CameraProvider`.

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::provider::StreamProvider;
 use crate::rtsp::auth::UserCred;
+use crate::server::connection::{ServerState, handle_connection};
 use crate::server::tls::TlsConfig;
 use crate::server::udp_pool::UdpPortPool;
 
@@ -34,13 +35,12 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
 
 #[derive(Clone)]
 pub struct ServerConfig {
-	pub bind: SocketAddr,
 	pub realm: String,
 	/// User credentials. Empty list means no authentication.
 	pub users: Vec<UserCred>,
 	pub tls: Option<TlsConfig>,
-	/// `None` means unlimited. Connections beyond the cap wait in the OS listen backlog.
-	pub max_connections: Option<usize>,
+	/// Connections beyond the cap wait in the OS listen backlog.
+	pub max_connections: usize,
 }
 
 pub struct RtspServer;
@@ -56,26 +56,29 @@ impl RtspServer {
 		config: ServerConfig,
 		provider: Arc<dyn StreamProvider>,
 		cancel: CancellationToken,
-	) -> std::io::Result<()> {
-		let acceptor: Option<TlsAcceptor> = config
-			.tls
-			.as_ref()
-			.map(|t| TlsAcceptor::from(Arc::clone(&t.server_config)));
+	) {
+		let ServerConfig {
+			realm,
+			users,
+			tls,
+			max_connections,
+		} = config;
+		let bind = listener
+			.local_addr()
+			.expect("a bound listener has an address");
+		let acceptor = tls.map(|t| TlsAcceptor::from(t.server_config));
 		let scheme = if acceptor.is_some() { "rtsps" } else { "rtsp" };
-		tracing::info!(
-			bind = %config.bind,
-			scheme,
-			max_connections = config.max_connections.map(|n| n as i64).unwrap_or(-1),
-			"RTSP server listening"
-		);
+		tracing::info!(%bind, scheme, max_connections, "RTSP server listening");
 
-		let udp_pool = Arc::new(UdpPortPool::new());
-		let server_bind_ip = config.bind.ip();
-
-		let conn_capacity = config
-			.max_connections
-			.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS);
-		let conn_sem = Arc::new(tokio::sync::Semaphore::new(conn_capacity));
+		let server = Arc::new(ServerState {
+			provider,
+			users,
+			realm,
+			udp_pool: Arc::new(UdpPortPool::new()),
+			bind_ip: bind.ip().to_canonical(),
+			is_tls: acceptor.is_some(),
+		});
+		let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_connections));
 		// Each connection of an address holds a clone, so its strong count is their number.
 		let mut peers: HashMap<IpAddr, Weak<()>> = HashMap::new();
 		let (mut full_warned_at, mut peer_warned_at) = (None, None);
@@ -84,24 +87,24 @@ impl RtspServer {
 			if conn_sem.available_permits() == 0 && warning_due(&mut full_warned_at) {
 				tracing::warn!(
 					scheme,
-					"all {conn_capacity} connections are taken; new players wait until one closes"
+					"all {max_connections} connections are taken; new players wait until one closes"
 				);
 			}
 			// Take the slot before `accept`, so that excess clients stay in the OS backlog.
 			let permit = tokio::select! {
 				_ = cancel.cancelled() => {
 					tracing::info!(scheme, "RTSP server shutting down");
-					return Ok(());
+					return;
 				}
 				p = Arc::clone(&conn_sem).acquire_owned() => match p {
 					Ok(p) => p,
-					Err(_) => return Ok(()), // semaphore closed
+					Err(_) => return, // semaphore closed
 				}
 			};
 			tokio::select! {
 				_ = cancel.cancelled() => {
 					tracing::info!(scheme, "RTSP server shutting down");
-					return Ok(());
+					return;
 				}
 				result = listener.accept() => {
 					let (stream, peer) = match result {
@@ -109,7 +112,7 @@ impl RtspServer {
 						Err(e) => {
 							tracing::warn!(error = %e, "accept failed");
 							tokio::select! {
-								_ = cancel.cancelled() => return Ok(()),
+								_ = cancel.cancelled() => return,
 								_ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
 							}
 						}
@@ -136,55 +139,22 @@ impl RtspServer {
 							tracing::warn!(error = %e, "local_addr() failed; falling back to loopback");
 							(std::net::Ipv4Addr::LOCALHOST, 0).into()
 						});
-					let provider = Arc::clone(&provider);
-					let users = config.users.clone();
-					let realm = config.realm.clone();
-					let pool = Arc::clone(&udp_pool);
-					let conn_cancel = cancel.clone();
-					match acceptor.as_ref() {
+					let (server, cancel) = (Arc::clone(&server), cancel.clone());
+					match acceptor.clone() {
 						None => {
 							tracing::debug!(peer = %peer, "new RTSP connection");
 							tokio::spawn(async move {
-								crate::server::connection::handle_connection(
-									stream,
-									provider,
-									users,
-									realm,
-									pool,
-									server_bind_ip,
-									peer,
-									local,
-									false,
-									conn_cancel,
-								)
-								.await;
+								handle_connection(stream, server, peer, local, cancel).await;
 								drop((permit, held));
 							});
 						}
-						Some(acc) => {
-							let acc = acc.clone();
+						Some(acceptor) => {
 							tracing::debug!(peer = %peer, "new RTSPS connection (TLS handshake pending)");
 							tokio::spawn(async move {
-								match tokio::time::timeout(
-									TLS_HANDSHAKE_TIMEOUT,
-									acc.accept(stream),
-								)
-								.await
-								{
+								let handshake = acceptor.accept(stream);
+								match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await {
 									Ok(Ok(tls)) => {
-										crate::server::connection::handle_connection(
-											tls,
-											provider,
-											users,
-											realm,
-											pool,
-											server_bind_ip,
-											peer,
-											local,
-											true,
-											conn_cancel,
-										)
-										.await;
+										handle_connection(tls, server, peer, local, cancel).await;
 									}
 									Ok(Err(e)) => {
 										tracing::warn!(peer = %peer, error = %e, "TLS handshake failed");
@@ -206,6 +176,8 @@ impl RtspServer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::net::SocketAddr;
+
 	use crate::provider::{Frame, StreamError, StreamProvider, SubscriptionHandle};
 	use crate::sdp::{SdpParams, VideoParams};
 	use crate::url::StreamKind;
@@ -241,24 +213,23 @@ mod tests {
 		}
 	}
 
-	type Served = tokio::task::JoinHandle<std::io::Result<()>>;
+	type Served = tokio::task::JoinHandle<()>;
 
-	async fn serve(max_connections: Option<usize>) -> (SocketAddr, CancellationToken, Served) {
+	async fn serve(max_connections: usize) -> (SocketAddr, CancellationToken, Served) {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
 		let cancel = CancellationToken::new();
 		let server = tokio::spawn(RtspServer::serve_with_listener(
 			listener,
-			config(addr, max_connections),
+			config(max_connections),
 			Arc::new(NoopProvider),
 			cancel.clone(),
 		));
 		(addr, cancel, server)
 	}
 
-	fn config(bind: SocketAddr, max_connections: Option<usize>) -> ServerConfig {
+	fn config(max_connections: usize) -> ServerConfig {
 		ServerConfig {
-			bind,
 			realm: "test".into(),
 			users: vec![],
 			tls: None,
@@ -288,16 +259,16 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_cancel_ends_the_server() {
-		let (addr, cancel, server) = serve(None).await;
+		let (addr, cancel, server) = serve(256).await;
 		assert!(is_served(&mut TcpStream::connect(addr).await.unwrap()).await);
 		cancel.cancel();
 		let res = tokio::time::timeout(Duration::from_secs(2), server).await;
-		assert!(matches!(res, Ok(Ok(Ok(())))), "{res:?}");
+		assert!(matches!(res, Ok(Ok(()))), "{res:?}");
 	}
 
 	#[tokio::test]
 	async fn max_connections_caps_concurrent_handlers() {
-		let (addr, cancel, _server) = serve(Some(1)).await;
+		let (addr, cancel, _server) = serve(1).await;
 		let mut first = TcpStream::connect(addr).await.unwrap();
 		assert!(is_served(&mut first).await);
 
@@ -313,7 +284,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn one_address_holds_at_most_64_connections() {
-		let (addr, cancel, _server) = serve(None).await;
+		let (addr, cancel, _server) = serve(256).await;
 		let mut held = Vec::new();
 		for n in 1..=64 {
 			let mut client = TcpStream::connect(addr).await.unwrap();
@@ -339,7 +310,6 @@ mod tests {
 	#[tokio::test]
 	async fn a_failing_accept_does_not_spin() {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
 		// After this each accept fails at once, as without free file descriptors.
 		let listener = listener.into_std().unwrap();
 		let socket = std::os::fd::OwnedFd::from(listener.try_clone().unwrap());
@@ -349,7 +319,7 @@ mod tests {
 
 		let mut server = std::pin::pin!(RtspServer::serve_with_listener(
 			listener,
-			config(addr, None),
+			config(256),
 			Arc::new(NoopProvider),
 			CancellationToken::new(),
 		));

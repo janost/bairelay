@@ -259,24 +259,19 @@ async fn async_main() -> Result<()> {
 				.await
 				.with_context(|| format!("RTSP bind failed on {bind}"))?;
 			let server_config = bairelay_rtsp::server::ServerConfig {
-				bind,
 				realm: "bairelay".to_string(),
 				users: rtsp_users.clone(),
 				tls: None,
-				max_connections: Some(DEFAULT_MAX_RTSP_CONNECTIONS),
+				max_connections: DEFAULT_MAX_RTSP_CONNECTIONS,
 			};
 			let provider_plain = Arc::clone(&provider);
-			sup.spawn("rtsp", move |cancel| async move {
-				if let Err(e) = bairelay_rtsp::server::RtspServer::serve_with_listener(
+			sup.spawn("rtsp", move |cancel| {
+				bairelay_rtsp::server::RtspServer::serve_with_listener(
 					listener,
 					server_config,
 					provider_plain,
 					cancel,
 				)
-				.await
-				{
-					tracing::error!(error = %e, "RTSP server exited");
-				}
 			});
 			info!("RTSP server started on {bind}");
 		}
@@ -287,24 +282,19 @@ async fn async_main() -> Result<()> {
 				.await
 				.with_context(|| format!("RTSPS bind failed on {tls_bind}"))?;
 			let server_config = bairelay_rtsp::server::ServerConfig {
-				bind: tls_bind,
 				realm: "bairelay".to_string(),
 				users: rtsp_users,
 				tls: Some(tls),
-				max_connections: Some(DEFAULT_MAX_RTSP_CONNECTIONS),
+				max_connections: DEFAULT_MAX_RTSP_CONNECTIONS,
 			};
 			let provider_tls = Arc::clone(&provider);
-			sup.spawn("rtsps", move |cancel| async move {
-				if let Err(e) = bairelay_rtsp::server::RtspServer::serve_with_listener(
+			sup.spawn("rtsps", move |cancel| {
+				bairelay_rtsp::server::RtspServer::serve_with_listener(
 					listener,
 					server_config,
 					provider_tls,
 					cancel,
 				)
-				.await
-				{
-					tracing::error!(error = %e, "RTSP TLS server exited");
-				}
 			});
 			info!("RTSP TLS (rtsps://) server started on {tls_bind}");
 		}

@@ -1,77 +1,15 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::buffer::{LastFrameBuffer, VideoBurst};
 use crate::provider::SessionGuard;
 use crate::server::transport::Transport;
-
-/// Holds the send loop back until PLAY (RFC 2326 §10.5) and hands it the burst that `RTP-Info`
-/// describes. RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
-pub struct PlayGate {
-	open: AtomicBool,
-	paused: AtomicBool,
-	notify: Notify,
-	replay: Mutex<Option<VideoBurst>>,
-}
-
-impl PlayGate {
-	pub fn new() -> Self {
-		Self {
-			open: AtomicBool::new(false),
-			paused: AtomicBool::new(false),
-			notify: Notify::new(),
-			replay: Mutex::new(None),
-		}
-	}
-
-	pub fn is_open(&self) -> bool {
-		self.open.load(Ordering::SeqCst)
-	}
-
-	pub fn is_paused(&self) -> bool {
-		self.paused.load(Ordering::SeqCst)
-	}
-
-	pub fn pause(&self) {
-		self.paused.store(true, Ordering::SeqCst);
-	}
-
-	/// A later call only ends a pause: a repeated PLAY must not replay again.
-	pub fn open(&self, replay: Option<VideoBurst>) {
-		self.paused.store(false, Ordering::SeqCst);
-		{
-			let mut slot = self.replay.lock().expect("replay lock poisoned");
-			if self.is_open() {
-				return;
-			}
-			*slot = replay;
-			self.open.store(true, Ordering::SeqCst);
-		}
-		self.notify.notify_waiters();
-	}
-
-	pub async fn wait(&self) -> Option<VideoBurst> {
-		// `notified()` registers for `notify_waiters` on creation, so an
-		// `open` between this line and the flag check is not lost.
-		let notified = self.notify.notified();
-		if !self.is_open() {
-			notified.await;
-		}
-		self.replay.lock().expect("replay lock poisoned").take()
-	}
-}
-
-impl Default for PlayGate {
-	fn default() -> Self {
-		Self::new()
-	}
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -89,52 +27,61 @@ pub struct TrackEntry {
 	pub control_uri: String,
 }
 
-pub struct SessionEntry {
+/// What the connection shares with the send loops of a session.
+#[derive(Default)]
+pub struct SessionShared {
 	pub cancel: CancellationToken,
+	/// One of each kind. The send loops see the tracks that a later SETUP adds.
+	pub tracks: Mutex<Vec<TrackEntry>>,
+	pub paused: AtomicBool,
+}
+
+pub struct SessionEntry {
+	pub shared: Arc<SessionShared>,
+	/// The first PLAY takes it and starts the send loops with the burst that `RTP-Info` describes.
+	/// RTP between two SETUPs broke the RECORD pipe of go2rtc's `ffmpeg:` source.
+	pub play: Option<oneshot::Sender<Option<VideoBurst>>>,
 	pub last_frame: Arc<LastFrameBuffer>,
 	_guard: SessionGuard,
 	/// What the first SETUP asked for, before any fallback from `Extern` to `Sub`.
 	pub path: crate::url::ResolvedPath,
 	pub has_audio: bool,
-	pub last_activity: Mutex<Instant>,
-	/// One of each kind. Shared with the send loop, which sees the tracks that a later SETUP adds.
-	pub tracks: Arc<Mutex<Vec<TrackEntry>>>,
-	pub play: Arc<PlayGate>,
+	last_activity: Instant,
 }
 
 impl SessionEntry {
 	pub fn new(
-		cancel: CancellationToken,
+		shared: Arc<SessionShared>,
+		play: oneshot::Sender<Option<VideoBurst>>,
 		last_frame: Arc<LastFrameBuffer>,
 		guard: SessionGuard,
 		path: crate::url::ResolvedPath,
 		has_audio: bool,
-		tracks: Vec<TrackEntry>,
 	) -> Self {
 		Self {
-			cancel,
+			shared,
+			play: Some(play),
 			last_frame,
 			_guard: guard,
 			path,
 			has_audio,
-			last_activity: Mutex::new(Instant::now()),
-			tracks: Arc::new(Mutex::new(tracks)),
-			play: Arc::new(PlayGate::new()),
+			last_activity: Instant::now(),
 		}
 	}
 
 	pub fn has_track(&self, kind: TrackKind) -> bool {
-		let tracks = self.tracks.lock().expect("tracks lock poisoned");
+		let tracks = self.shared.tracks.lock().expect("tracks lock poisoned");
 		tracks.iter().any(|t| t.kind == kind)
 	}
 }
 
 impl Drop for SessionEntry {
 	fn drop(&mut self) {
-		self.cancel.cancel();
+		self.shared.cancel.cancel();
 	}
 }
 
+/// Entries are dropped after the lock is released, because that drop also releases the wake lock.
 pub struct SessionRegistry {
 	entries: Mutex<HashMap<String, SessionEntry>>,
 }
@@ -153,29 +100,17 @@ impl SessionRegistry {
 			.insert(id, entry);
 	}
 
-	pub fn remove(&self, id: &str) -> Option<SessionEntry> {
+	pub fn remove(&self, id: &str) -> bool {
 		let entry = self
 			.entries
 			.lock()
 			.expect("registry lock poisoned")
-			.remove(id)?;
-		entry.cancel.cancel();
-		Some(entry)
+			.remove(id);
+		entry.is_some()
 	}
 
 	pub fn clear(&self) {
-		let entries: HashMap<String, SessionEntry> =
-			std::mem::take(&mut self.entries.lock().expect("registry lock poisoned"));
-		for (_, entry) in entries {
-			entry.cancel.cancel();
-		}
-	}
-
-	pub fn contains(&self, id: &str) -> bool {
-		self.entries
-			.lock()
-			.expect("registry lock poisoned")
-			.contains_key(id)
+		let _entries = std::mem::take(&mut *self.entries.lock().expect("registry lock poisoned"));
 	}
 
 	pub fn is_empty(&self) -> bool {
@@ -190,95 +125,57 @@ impl SessionRegistry {
 	}
 
 	/// Runs `f` under the registry lock, so `f` must not call the registry.
-	pub fn with_entry<R>(&self, id: &str, f: impl FnOnce(&SessionEntry) -> R) -> Option<R> {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		entries.get(id).map(f)
-	}
-
-	pub fn tracks_arc(&self, id: &str) -> Option<Arc<Mutex<Vec<TrackEntry>>>> {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		entries.get(id).map(|e| Arc::clone(&e.tracks))
+	pub fn with_entry<R>(&self, id: &str, f: impl FnOnce(&mut SessionEntry) -> R) -> Option<R> {
+		let mut entries = self.entries.lock().expect("registry lock poisoned");
+		entries.get_mut(id).map(f)
 	}
 
 	/// Replaces the track of the same kind, which closes its sockets. Does nothing when the session
 	/// is unknown.
 	pub fn set_track(&self, id: &str, track: TrackEntry) {
 		self.with_entry(id, |entry| {
-			let mut tracks = entry.tracks.lock().expect("tracks lock poisoned");
+			let mut tracks = entry.shared.tracks.lock().expect("tracks lock poisoned");
 			tracks.retain(|t| t.kind != track.kind);
 			tracks.push(track);
 		});
 	}
 
 	pub fn touch(&self, id: &str) {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		if let Some(entry) = entries.get(id) {
-			*entry
-				.last_activity
-				.lock()
-				.expect("last_activity lock poisoned") = Instant::now();
-		}
+		self.with_entry(id, |entry| entry.last_activity = Instant::now());
 	}
 
 	pub fn touch_all(&self) {
 		let now = Instant::now();
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		for entry in entries.values() {
-			*entry
-				.last_activity
-				.lock()
-				.expect("last_activity lock poisoned") = now;
+		let mut entries = self.entries.lock().expect("registry lock poisoned");
+		for entry in entries.values_mut() {
+			entry.last_activity = now;
 		}
 	}
 
 	/// Renews the sessions whose player sent RTCP over UDP since `last_call`. Counts from there,
 	/// so that a player that vanishes is swept no later than one that sent a request.
 	pub fn touch_alive(&self, last_call: Instant) {
-		let entries = self.entries.lock().expect("registry lock poisoned");
-		for entry in entries.values() {
-			let tracks = entry.tracks.lock().expect("tracks lock poisoned");
+		let mut entries = self.entries.lock().expect("registry lock poisoned");
+		for entry in entries.values_mut() {
+			let tracks = entry.shared.tracks.lock().expect("tracks lock poisoned");
 			// Not `any`: it stops at the first track, and the reports for the other would count later.
 			let alive = tracks.iter().filter(|t| t.transport.client_alive()).count() > 0;
 			if alive {
-				let mut last_activity = entry
-					.last_activity
-					.lock()
-					.expect("last_activity lock poisoned");
-				*last_activity = last_call.max(*last_activity);
+				entry.last_activity = entry.last_activity.max(last_call);
 			}
 		}
 	}
 
-	/// Returns the cameras of the removed sessions. Their entries are dropped after the lock is
-	/// released, because that drop also releases the wake lock.
+	/// Returns the cameras of the removed sessions.
 	pub fn sweep_expired(&self, max_idle: Duration) -> Vec<String> {
-		let expired: Vec<(String, SessionEntry)> = {
-			let mut entries = self.entries.lock().expect("registry lock poisoned");
-			let expired_ids: Vec<String> = entries
-				.iter()
-				.filter_map(|(id, entry)| {
-					let last = *entry
-						.last_activity
-						.lock()
-						.expect("last_activity lock poisoned");
-					if last.elapsed() > max_idle {
-						Some(id.clone())
-					} else {
-						None
-					}
-				})
-				.collect();
-			expired_ids
-				.into_iter()
-				.filter_map(|id| entries.remove(&id).map(|e| (id, e)))
-				.collect()
-		};
-		let mut cameras = Vec::with_capacity(expired.len());
-		for (_, entry) in expired {
-			entry.cancel.cancel();
-			cameras.push(entry.path.camera.clone());
-		}
-		cameras
+		let expired: Vec<(String, SessionEntry)> = self
+			.entries
+			.lock()
+			.expect("registry lock poisoned")
+			.extract_if(|_, entry| entry.last_activity.elapsed() > max_idle)
+			.collect();
+		let cameras = expired.iter().map(|(_, entry)| entry.path.camera.clone());
+		cameras.collect()
 	}
 }
 
@@ -294,38 +191,34 @@ pub(crate) mod tests {
 	use std::sync::Arc;
 	use tokio_util::sync::CancellationToken;
 
-	pub(crate) fn stub_entry(cancel: CancellationToken, tracks: Vec<TrackEntry>) -> SessionEntry {
+	pub(crate) fn stub_entry(
+		tracks: Vec<TrackEntry>,
+	) -> (SessionEntry, oneshot::Receiver<Option<VideoBurst>>) {
+		let shared = SessionShared {
+			tracks: Mutex::new(tracks),
+			..Default::default()
+		};
 		let path = crate::url::ResolvedPath {
 			camera: "cam".into(),
 			stream: crate::url::StreamKind::Main,
 		};
-		SessionEntry::new(
-			cancel,
-			Arc::new(LastFrameBuffer::new()),
-			Box::new(()),
-			path,
-			true,
-			tracks,
-		)
+		let (play, started) = oneshot::channel();
+		let last_frame = Arc::new(LastFrameBuffer::new());
+		let entry = SessionEntry::new(Arc::new(shared), play, last_frame, Box::new(()), path, true);
+		(entry, started)
 	}
 
-	fn track() -> TrackEntry {
-		TrackEntry {
-			kind: TrackKind::Video,
-			transport: crate::server::transport::noop_transport_for_tests(),
-			ssrc: 0xABCDEF01,
-			initial_seq: 0,
-			control_uri: String::new(),
-		}
+	fn insert(registry: &SessionRegistry, id: &str) -> CancellationToken {
+		let (entry, _) = stub_entry(vec![]);
+		let cancel = entry.shared.cancel.clone();
+		registry.insert(id.to_string(), entry);
+		cancel
 	}
 
 	#[test]
 	fn sweep_expired_removes_and_cancels_stale_entries() {
 		let registry = SessionRegistry::new();
-		let cancel = CancellationToken::new();
-		let entry = stub_entry(cancel.clone(), vec![track()]);
-		registry.insert("sess-1".to_string(), entry);
-
+		let cancel = insert(&registry, "sess-1");
 		let removed = registry.sweep_expired(Duration::from_nanos(0));
 		assert_eq!(removed, ["cam"]);
 		assert!(cancel.is_cancelled(), "expired entry's cancel token fires");
@@ -335,8 +228,7 @@ pub(crate) mod tests {
 	async fn touch_all_refreshes_every_session() {
 		let registry = SessionRegistry::new();
 		for id in ["a", "b"] {
-			let entry = stub_entry(CancellationToken::new(), vec![]);
-			registry.insert(id.to_string(), entry);
+			insert(&registry, id);
 		}
 		tokio::time::advance(Duration::from_millis(30)).await;
 		registry.touch_all();
@@ -348,25 +240,9 @@ pub(crate) mod tests {
 	#[test]
 	fn clear_drops_all_entries_and_fires_each_cancel_token() {
 		let registry = SessionRegistry::new();
-		let cancel_a = CancellationToken::new();
-		let cancel_b = CancellationToken::new();
-		registry.insert(
-			"sess-a".to_string(),
-			stub_entry(cancel_a.clone(), vec![track()]),
-		);
-		registry.insert(
-			"sess-b".to_string(),
-			stub_entry(cancel_b.clone(), vec![track()]),
-		);
-		assert!(registry.contains("sess-a"));
-		assert!(registry.contains("sess-b"));
-
+		let cancels = ["sess-a", "sess-b"].map(|id| insert(&registry, id));
 		registry.clear();
-
-		assert!(!registry.contains("sess-a"));
-		assert!(!registry.contains("sess-b"));
 		assert!(registry.is_empty());
-		assert!(cancel_a.is_cancelled(), "sess-a cancel token must fire");
-		assert!(cancel_b.is_cancelled(), "sess-b cancel token must fire");
+		assert!(cancels.iter().all(CancellationToken::is_cancelled));
 	}
 }

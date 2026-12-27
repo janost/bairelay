@@ -707,11 +707,10 @@ async fn spawn_server_with_provider(
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let bind = listener.local_addr().unwrap();
 	let config = ServerConfig {
-		bind,
 		realm: "bairelay-test".to_string(),
 		users,
 		tls: None,
-		max_connections: None,
+		max_connections: 256,
 	};
 	let cancel = CancellationToken::new();
 	tokio::spawn(RtspServer::serve_with_listener(

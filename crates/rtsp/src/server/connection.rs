@@ -1,10 +1,11 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use rtsp_types::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -13,20 +14,25 @@ use crate::rtsp::auth::{Nonce, UserCred};
 use crate::server::registry::SessionRegistry;
 use crate::server::udp_pool::UdpPortPool;
 
-pub(crate) struct ConnectionState {
+/// What all connections of a listener share.
+pub(crate) struct ServerState {
 	pub provider: Arc<dyn StreamProvider>,
 	pub users: Vec<UserCred>,
 	pub realm: String,
+	pub udp_pool: Arc<UdpPortPool>,
+	pub bind_ip: IpAddr,
+	pub is_tls: bool,
+}
+
+pub(crate) struct ConnectionState {
+	pub server: Arc<ServerState>,
 	pub current_nonce: Mutex<Nonce>,
 	pub sessions: Arc<SessionRegistry>,
-	pub udp_pool: Arc<UdpPortPool>,
-	pub server_bind_ip: IpAddr,
 	/// UDP media goes to this host.
 	pub peer: SocketAddr,
 	/// Source address of UDP media when the listener is bound to a wildcard: firewalls drop RTP
 	/// that does not come from the address of the RTSP connection.
 	pub local: SocketAddr,
-	pub is_tls: bool,
 	pub writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
 	/// Closes the connection. A send loop that ends by itself cancels it, so that the player
 	/// reconnects.
@@ -49,40 +55,26 @@ const MAX_SESSIONS: usize = 2;
 const INITIAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `peer` and `local` come from the bare TCP socket: a TLS stream does not expose them.
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip_all, fields(peer = %peer.ip().to_canonical(), tls = is_tls))]
-pub async fn handle_connection<S>(
+#[tracing::instrument(skip_all, fields(peer = %peer.ip().to_canonical(), tls = server.is_tls))]
+pub(crate) async fn handle_connection<S>(
 	stream: S,
-	provider: Arc<dyn StreamProvider>,
-	users: Vec<UserCred>,
-	realm: String,
-	udp_pool: Arc<UdpPortPool>,
-	server_bind_ip: IpAddr,
+	server: Arc<ServerState>,
 	peer: SocketAddr,
 	local: SocketAddr,
-	is_tls: bool,
 	cancel: CancellationToken,
 ) where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let (mut read_half, write_half) = tokio::io::split(stream);
-	let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
-		Arc::new(Mutex::new(Box::new(write_half)));
-
-	let state = Arc::new(ConnectionState {
-		provider,
-		users,
-		realm,
+	let state = ConnectionState {
+		server,
 		current_nonce: Mutex::new(Nonce::random()),
 		sessions: Arc::new(SessionRegistry::new()),
-		udp_pool,
-		server_bind_ip: server_bind_ip.to_canonical(),
 		peer: canonical(peer),
 		local: canonical(local),
-		is_tls,
-		writer: Arc::clone(&writer),
+		writer: Arc::new(Mutex::new(Box::new(write_half))),
 		closing: cancel.child_token(),
-	});
+	};
 
 	let mut buf = Vec::with_capacity(4096);
 	let mut keepalive_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -162,7 +154,7 @@ where
 
 /// One `read()` can carry several pipelined requests. `false` means close the connection.
 async fn process_buffered(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	buf: &mut Vec<u8>,
 	last_activity: &mut tokio::time::Instant,
 ) -> bool {
@@ -272,10 +264,7 @@ fn parse_content_length(headers: &[u8]) -> Option<usize> {
 
 /// An error tells the connection loop to close the socket.
 #[tracing::instrument(skip_all)]
-pub(crate) async fn dispatch_request(
-	state: &Arc<ConnectionState>,
-	req_bytes: &[u8],
-) -> io::Result<()> {
+pub(crate) async fn dispatch_request(state: &ConnectionState, req_bytes: &[u8]) -> io::Result<()> {
 	use crate::rtsp::message::{MessageError, RtspMethod, parse_request};
 
 	let parsed = match parse_request(req_bytes) {
@@ -328,7 +317,7 @@ async fn respond(
 const PUBLIC_METHODS: &str =
 	"OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER, PAUSE";
 
-async fn handle_options(state: &Arc<ConnectionState>, cseq: u32) -> io::Result<()> {
+async fn handle_options(state: &ConnectionState, cseq: u32) -> io::Result<()> {
 	respond(
 		state,
 		cseq,
@@ -341,7 +330,7 @@ async fn handle_options(state: &Arc<ConnectionState>, cseq: u32) -> io::Result<(
 
 /// An empty body is a keepalive. We have no settable parameters, so any other body gets 451.
 async fn handle_setparameter(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
@@ -352,7 +341,7 @@ async fn handle_setparameter(
 }
 
 async fn handle_getparameter(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
@@ -365,14 +354,17 @@ async fn handle_getparameter(
 }
 
 async fn handle_pause(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(sid) = &parsed.session else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let (status, extra) = match state.sessions.with_entry(sid, |e| e.play.pause()) {
+	let (status, extra) = match state
+		.sessions
+		.with_entry(sid, |e| e.shared.paused.store(true, Ordering::Relaxed))
+	{
 		Some(()) => (StatusCode::Ok, vec![("Session", sid.clone())]),
 		None => (StatusCode::SessionNotFound, vec![]),
 	};
@@ -380,7 +372,7 @@ async fn handle_pause(
 }
 
 async fn handle_describe(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
@@ -444,8 +436,8 @@ async fn handle_describe(
 
 fn server_addr(state: &ConnectionState) -> SocketAddr {
 	let mut addr = state.local;
-	if !state.server_bind_ip.is_unspecified() {
-		addr.set_ip(state.server_bind_ip);
+	if !state.server.bind_ip.is_unspecified() {
+		addr.set_ip(state.server.bind_ip);
 	}
 	addr
 }
@@ -489,13 +481,13 @@ fn stream_error_status(
 
 /// `None` when no users are configured. The error is the headers of the 401.
 async fn require_user(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> Result<Option<String>, Vec<(&'static str, String)>> {
 	use crate::rtsp::auth::{
 		AuthError, build_basic_challenge, build_digest_challenge, verify_basic, verify_digest,
 	};
-	if state.users.is_empty() {
+	if state.server.users.is_empty() {
 		return Ok(None);
 	}
 	let nonce = state.current_nonce.lock().await.clone();
@@ -504,10 +496,13 @@ async fn require_user(
 	let challenge = |nonce: &Nonce, stale: bool| {
 		let mut headers = vec![(
 			"WWW-Authenticate",
-			build_digest_challenge(&state.realm, nonce, stale),
+			build_digest_challenge(&state.server.realm, nonce, stale),
 		)];
-		if state.is_tls {
-			headers.push(("WWW-Authenticate", build_basic_challenge(&state.realm)));
+		if state.server.is_tls {
+			headers.push((
+				"WWW-Authenticate",
+				build_basic_challenge(&state.server.realm),
+			));
 		}
 		headers
 	};
@@ -515,14 +510,14 @@ async fn require_user(
 		return Err(challenge(&nonce, false));
 	};
 	let verified = if authz.to_ascii_lowercase().starts_with("basic ") {
-		verify_basic(authz, &state.users)
+		verify_basic(authz, &state.server.users)
 	} else {
 		verify_digest(
 			authz,
 			parsed.method.as_str(),
 			&parsed.uri,
-			&state.users,
-			&state.realm,
+			&state.server.users,
+			&state.server.realm,
 			|n| n == nonce.value && !nonce.is_stale(NONCE_TTL),
 		)
 	};
@@ -543,12 +538,12 @@ async fn require_user(
 }
 
 async fn handle_setup(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	use crate::rtsp::session::random_hex_id;
-	use crate::server::registry::{SessionEntry, TrackEntry, TrackKind};
+	use crate::server::registry::{SessionEntry, SessionShared, TrackEntry, TrackKind};
 
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
@@ -575,7 +570,8 @@ async fn handle_setup(
 	let Some(transport_header) = parsed.transport.as_deref() else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let transport_spec = match crate::rtsp::transport::parse(transport_header, state.is_tls) {
+	let transport_spec = match crate::rtsp::transport::parse(transport_header, state.server.is_tls)
+	{
 		Ok(t) => t,
 		Err(e) => {
 			tracing::info!(reason = ?clip(&e.to_string()), "transport not supported");
@@ -594,7 +590,7 @@ async fn handle_setup(
 				Some(StatusCode::AggregateOperationNotAllowed)
 			} else if kind == TrackKind::Audio && !e.has_audio {
 				Some(no_sound())
-			} else if e.play.is_open() && e.has_track(kind) {
+			} else if e.play.is_none() && e.has_track(kind) {
 				// The send loop has taken the transport of this track.
 				Some(StatusCode::MethodNotValidInThisState)
 			} else {
@@ -657,28 +653,28 @@ async fn handle_setup(
 		guard,
 	}) = subscription
 	{
-		let cancel = CancellationToken::new();
+		let shared = Arc::new(SessionShared {
+			tracks: std::sync::Mutex::new(vec![track]),
+			..Default::default()
+		});
+		let (play, started) = oneshot::channel();
 		let has_audio = sdp_params.audio.is_some();
 		let span = tracing::error_span!("stream", camera = %resolved.camera);
 		let entry = SessionEntry::new(
-			cancel.clone(),
+			Arc::clone(&shared),
+			play,
 			last_frame,
 			guard,
 			resolved,
 			has_audio,
-			vec![track],
 		);
-		let tracks = Arc::clone(&entry.tracks);
-		let play = Arc::clone(&entry.play);
 		state.sessions.insert(session_id.clone(), entry);
-		// The loop sends nothing until PLAY and sees the tracks that a later SETUP adds.
 		let session_task = crate::server::session_task::run(
 			frames,
-			tracks,
+			shared,
 			Arc::clone(&state.sessions),
 			session_id.clone(),
-			play,
-			cancel,
+			started,
 			state.closing.clone(),
 		);
 		tokio::spawn(session_task.instrument(span));
@@ -700,7 +696,7 @@ async fn handle_setup(
 }
 
 async fn build_transport(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	transport_spec: crate::rtsp::transport::TransportSpec,
 	track_ssrc: u32,
 ) -> Result<(Arc<dyn crate::server::transport::Transport>, String), StatusCode> {
@@ -724,7 +720,7 @@ async fn build_transport(
 			use crate::server::transport::{UdpUnicastTransport, with_port};
 			let t = UdpUnicastTransport::bind(
 				server_addr(state),
-				Arc::clone(&state.udp_pool),
+				Arc::clone(&state.server.udp_pool),
 				with_port(state.peer, client_rtp_port),
 			)
 			.await
@@ -746,18 +742,18 @@ async fn build_transport(
 }
 
 async fn handle_play(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(sid) = &parsed.session else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let Some((play, last_frame, tracks)) = state.sessions.with_entry(sid, |e| {
+	let Some((play, last_frame, shared)) = state.sessions.with_entry(sid, |e| {
 		(
-			Arc::clone(&e.play),
+			e.play.take(),
 			Arc::clone(&e.last_frame),
-			Arc::clone(&e.tracks),
+			Arc::clone(&e.shared),
 		)
 	}) else {
 		return respond(state, cseq, StatusCode::SessionNotFound, &[], None).await;
@@ -765,10 +761,10 @@ async fn handle_play(
 
 	let mut headers: Vec<(&'static str, String)> =
 		vec![("Session", sid.clone()), ("Range", "npt=now-".to_string())];
-	let first = !play.is_open();
+	let first = play.is_some();
 	// `RTP-Info` must describe the same burst that the send loop replays. After a PAUSE nothing is
 	// replayed, but ffmpeg starts its clocks again.
-	let burst = if first || play.is_paused() {
+	let burst = if first || shared.paused.load(Ordering::Relaxed) {
 		last_frame
 			.video_snapshot()
 			.filter(|b| !b.iframe_nals.is_empty())
@@ -776,12 +772,15 @@ async fn handle_play(
 		None
 	};
 	if first || burst.is_some() {
-		headers.push(("RTP-Info", rtp_info(&tracks, burst.as_ref(), first)));
+		headers.push(("RTP-Info", rtp_info(&shared.tracks, burst.as_ref(), first)));
 	}
 	respond(state, cseq, StatusCode::Ok, &headers, None).await?;
 	// Only after the reply (RFC 2326 §10.5): ffmpeg drops `$` packets while it waits for it, and
 	// the replayed IDR would be lost.
-	play.open(burst);
+	shared.paused.store(false, Ordering::Relaxed);
+	if let Some(play) = play {
+		let _ = play.send(burst);
+	}
 	Ok(())
 }
 
@@ -816,17 +815,18 @@ fn rtp_info(
 
 /// Some firmwares advertise an `Extern` stream that they do not serve, so fall back to `Sub`.
 async fn subscribe_with_extern_fallback(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	camera: &str,
 	kind: crate::url::StreamKind,
 	user: Option<&str>,
 ) -> Result<crate::provider::SubscriptionHandle, crate::provider::StreamError> {
-	match state.provider.subscribe(camera, kind, user).await {
+	match state.server.provider.subscribe(camera, kind, user).await {
 		Err(crate::provider::StreamError::Unavailable(_))
 			if kind == crate::url::StreamKind::Extern =>
 		{
 			tracing::debug!(camera, "Extern stream unavailable, falling back to Sub");
 			state
+				.server
 				.provider
 				.subscribe(camera, crate::url::StreamKind::Sub, user)
 				.await
@@ -836,15 +836,14 @@ async fn subscribe_with_extern_fallback(
 }
 
 async fn handle_teardown(
-	state: &Arc<ConnectionState>,
+	state: &ConnectionState,
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
 	let Some(sid) = &parsed.session else {
 		return respond(state, cseq, StatusCode::BadRequest, &[], None).await;
 	};
-	let removed = state.sessions.remove(sid);
-	let (status, extra) = if removed.is_some() {
+	let (status, extra) = if state.sessions.remove(sid) {
 		(StatusCode::Ok, vec![("Session", sid.clone())])
 	} else {
 		(StatusCode::SessionNotFound, vec![])
@@ -984,14 +983,14 @@ mod tests {
 
 	fn make_state(
 		provider: Arc<dyn crate::provider::StreamProvider>,
-	) -> (Arc<ConnectionState>, tokio::io::DuplexStream) {
+	) -> (ConnectionState, tokio::io::DuplexStream) {
 		make_state_with_users(provider, vec![])
 	}
 
 	fn make_state_with_users(
 		provider: Arc<dyn crate::provider::StreamProvider>,
 		users: Vec<UserCred>,
-	) -> (Arc<ConnectionState>, tokio::io::DuplexStream) {
+	) -> (ConnectionState, tokio::io::DuplexStream) {
 		make_state_full(provider, users, false)
 	}
 
@@ -999,25 +998,37 @@ mod tests {
 		provider: Arc<dyn crate::provider::StreamProvider>,
 		users: Vec<UserCred>,
 		is_tls: bool,
-	) -> (Arc<ConnectionState>, tokio::io::DuplexStream) {
-		let (client, server) = tokio::io::duplex(64 * 1024);
-		let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
-			Arc::new(Mutex::new(Box::new(server)));
-		let state = Arc::new(ConnectionState {
-			provider,
+	) -> (ConnectionState, tokio::io::DuplexStream) {
+		let (client, stream) = tokio::io::duplex(64 * 1024);
+		let server = ServerState {
 			users,
-			realm: "test-realm".into(),
+			is_tls,
+			..server_state(provider, Ipv4Addr::LOCALHOST.into())
+		};
+		let state = ConnectionState {
+			server: Arc::new(server),
 			current_nonce: Mutex::new(Nonce::random()),
 			sessions: Arc::new(SessionRegistry::new()),
-			udp_pool: Arc::new(UdpPortPool::new()),
-			server_bind_ip: Ipv4Addr::LOCALHOST.into(),
 			peer: (Ipv4Addr::LOCALHOST, 0).into(),
 			local: (Ipv4Addr::LOCALHOST, 0).into(),
-			is_tls,
-			writer,
+			writer: Arc::new(Mutex::new(Box::new(stream))),
 			closing: CancellationToken::new(),
-		});
+		};
 		(state, client)
+	}
+
+	fn server_state(
+		provider: Arc<dyn crate::provider::StreamProvider>,
+		bind_ip: IpAddr,
+	) -> ServerState {
+		ServerState {
+			provider,
+			users: vec![],
+			realm: "test-realm".into(),
+			udp_pool: Arc::new(UdpPortPool::new()),
+			bind_ip,
+			is_tls: false,
+		}
 	}
 
 	async fn read_response(client: &mut tokio::io::DuplexStream) -> (String, Vec<u8>) {
@@ -1064,7 +1075,7 @@ mod tests {
 	}
 
 	fn free_port_pairs(state: &ConnectionState) -> usize {
-		let leases = std::iter::from_fn(|| state.udp_pool.acquire().ok());
+		let leases = std::iter::from_fn(|| state.server.udp_pool.acquire().ok());
 		leases.collect::<Vec<_>>().len()
 	}
 
@@ -1194,25 +1205,20 @@ mod tests {
 
 	fn spawn_connection_with_addrs(
 		provider: Arc<dyn crate::provider::StreamProvider>,
-		server_bind_ip: IpAddr,
+		bind_ip: IpAddr,
 		local: SocketAddr,
 	) -> (
 		tokio::io::DuplexStream,
 		CancellationToken,
 		tokio::task::JoinHandle<()>,
 	) {
-		let (client, server) = tokio::io::duplex(256 * 1024);
+		let (client, stream) = tokio::io::duplex(256 * 1024);
 		let cancel = CancellationToken::new();
 		let task = tokio::spawn(handle_connection(
-			server,
-			provider,
-			vec![],
-			"test".into(),
-			Arc::new(crate::server::udp_pool::UdpPortPool::new()),
-			server_bind_ip,
+			stream,
+			Arc::new(server_state(provider, bind_ip)),
 			local,
 			local,
-			false,
 			cancel.clone(),
 		));
 		(client, cancel, task)
@@ -1494,15 +1500,15 @@ mod tests {
 		let req = b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n";
 		dispatch_request(&state, req).await.unwrap();
 		let sid = session_of(&read_response(&mut client).await.0);
-		let gate = state.sessions.with_entry(&sid, |e| Arc::clone(&e.play));
-		let gate = gate.unwrap();
+		let shared = state.sessions.with_entry(&sid, |e| Arc::clone(&e.shared));
+		let shared = shared.unwrap();
 		for (method, paused) in [("PAUSE", true), ("PLAY", false)] {
 			let req =
 				format!("{method} rtsp://x/cam1 RTSP/1.0\r\nCSeq: 6\r\nSession: {sid}\r\n\r\n");
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
 			let (head, _) = read_response(&mut client).await;
 			assert_eq!(status_of(&head), 200, "{method}");
-			assert_eq!(gate.is_paused(), paused, "{method}");
+			assert_eq!(shared.paused.load(Ordering::Relaxed), paused, "{method}");
 		}
 	}
 
@@ -1732,8 +1738,8 @@ mod tests {
 			);
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
 			let sid = session_of(&read_response(&mut client).await.0);
-			let tracks = state.sessions.tracks_arc(&sid).unwrap();
-			assert_eq!(tracks.lock().unwrap()[0].kind, kind, "{path}");
+			let has_track = state.sessions.with_entry(&sid, |e| e.has_track(kind));
+			assert_eq!(has_track, Some(true), "{path}");
 		}
 	}
 
@@ -1753,8 +1759,10 @@ mod tests {
 			let (head, _) = read_response(&mut client).await;
 			assert_eq!(status_of(&head), 459, "{uri}");
 		}
-		let tracks = state.sessions.tracks_arc(&sid).unwrap();
-		assert_eq!(tracks.lock().unwrap().len(), 1);
+		let added = state
+			.sessions
+			.with_entry(&sid, |e| e.has_track(TrackKind::Audio));
+		assert_eq!(added, Some(false));
 	}
 
 	#[tokio::test]
@@ -1914,7 +1922,8 @@ mod tests {
 		for is_tls in [true, false] {
 			let provider = MockProv::with_cameras(&["cam1"]);
 			let (state, mut client) = make_state_full(provider.clone(), vec![], is_tls);
-			let _ports: Vec<_> = std::iter::from_fn(|| state.udp_pool.acquire().ok()).collect();
+			let _ports: Vec<_> =
+				std::iter::from_fn(|| state.server.udp_pool.acquire().ok()).collect();
 			let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
 			dispatch_request(&state, req).await.unwrap();
 			let (head, _) = read_response(&mut client).await;
