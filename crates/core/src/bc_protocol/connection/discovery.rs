@@ -1304,10 +1304,24 @@ pub(crate) mod test_support {
 	use std::sync::Mutex;
 
 	pub(crate) enum Outcome {
-		OkDiscovery { addr: SocketAddr },
-		Err,
-		Hang,
 		Ok,
+		Err(Error),
+		Hang,
+	}
+
+	impl Outcome {
+		async fn resolve<T>(&self, found: T) -> Result<T> {
+			match self {
+				Outcome::Ok => Ok(found),
+				Outcome::Err(e) => Err(e.clone()),
+				Outcome::Hang => std::future::pending().await,
+			}
+		}
+
+		async fn discovery(&self) -> Result<DiscoveryResult> {
+			self.resolve(ok_discovery("127.0.0.1:9000".parse().unwrap()))
+				.await
+		}
 	}
 
 	#[derive(Default)]
@@ -1334,20 +1348,6 @@ pub(crate) mod test_support {
 		pub on_remote: Outcome,
 		pub on_map: Outcome,
 		pub on_relay: Outcome,
-	}
-
-	impl ScriptedDiscoverer {
-		pub fn new() -> Self {
-			Self {
-				log: Arc::new(CallLog::default()),
-				on_check_tcp: Outcome::Err,
-				on_get_registration: Outcome::Err,
-				on_local: Outcome::Err,
-				on_remote: Outcome::Err,
-				on_map: Outcome::Err,
-				on_relay: Outcome::Err,
-			}
-		}
 	}
 
 	fn dummy_socket() -> Arc<UdpSocket> {
@@ -1399,41 +1399,6 @@ pub(crate) mod test_support {
 		}
 	}
 
-	async fn resolve_discovery(outcome: &Outcome) -> Result<DiscoveryResult> {
-		match outcome {
-			Outcome::OkDiscovery { addr } => Ok(ok_discovery(*addr)),
-			Outcome::Err => Err(Error::DiscoveryTimeout),
-			Outcome::Hang => {
-				std::future::pending::<()>().await;
-				unreachable!()
-			}
-			Outcome::Ok => Err(Error::DiscoveryTimeout),
-		}
-	}
-
-	async fn resolve_unit(outcome: &Outcome) -> Result<()> {
-		match outcome {
-			Outcome::Ok => Ok(()),
-			Outcome::Err => Err(Error::DiscoveryTimeout),
-			Outcome::Hang => {
-				std::future::pending::<()>().await;
-				unreachable!()
-			}
-			Outcome::OkDiscovery { .. } => Ok(()),
-		}
-	}
-
-	async fn resolve_reg(outcome: &Outcome) -> Result<RegisterResult> {
-		match outcome {
-			Outcome::Ok | Outcome::OkDiscovery { .. } => Ok(dummy_reg_result()),
-			Outcome::Err => Err(Error::DiscoveryTimeout),
-			Outcome::Hang => {
-				std::future::pending::<()>().await;
-				unreachable!()
-			}
-		}
-	}
-
 	#[async_trait::async_trait]
 	impl CameraDiscoverer for ScriptedDiscoverer {
 		async fn check_tcp(&self, _addr: SocketAddr, _channel_id: u8) -> Result<()> {
@@ -1442,7 +1407,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("check_tcp", String::new()));
-			resolve_unit(&self.on_check_tcp).await
+			self.on_check_tcp.resolve(()).await
 		}
 		async fn get_registration(&self, uid: &str) -> Result<RegisterResult> {
 			self.log
@@ -1450,7 +1415,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("get_registration", uid.to_string()));
-			resolve_reg(&self.on_get_registration).await
+			self.on_get_registration.resolve(dummy_reg_result()).await
 		}
 		async fn local(
 			&self,
@@ -1462,7 +1427,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("local", uid.to_string()));
-			resolve_discovery(&self.on_local).await
+			self.on_local.discovery().await
 		}
 		async fn remote(&self, uid: &str, _r: &RegisterResult) -> Result<DiscoveryResult> {
 			self.log
@@ -1470,7 +1435,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("remote", uid.to_string()));
-			resolve_discovery(&self.on_remote).await
+			self.on_remote.discovery().await
 		}
 		async fn map(&self, _r: &RegisterResult) -> Result<DiscoveryResult> {
 			self.log
@@ -1478,7 +1443,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("map", String::new()));
-			resolve_discovery(&self.on_map).await
+			self.on_map.discovery().await
 		}
 		async fn relay(&self, _r: &RegisterResult) -> Result<DiscoveryResult> {
 			self.log
@@ -1486,7 +1451,7 @@ pub(crate) mod test_support {
 				.lock()
 				.unwrap()
 				.push(("relay", String::new()));
-			resolve_discovery(&self.on_relay).await
+			self.on_relay.discovery().await
 		}
 	}
 }

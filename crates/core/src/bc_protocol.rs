@@ -841,21 +841,26 @@ mod bccamera_helpers_tests {
 }
 
 #[cfg(test)]
-mod find_camera_guardrail_tests {
+mod find_camera_tests {
 	use super::*;
-	use crate::bc_protocol::resolution::DiscoveryMethods;
+	use crate::bc_protocol::connection::discovery::test_support::{
+		CallLog, Outcome, ScriptedDiscoverer, ok_discovery,
+	};
+	use ConnectionProtocol::{Tcp, TcpUdp, Udp};
+	use DiscoveryMethods::{Cellular, Cloud, Local, Map, None as NoUdp, Relay, Remote};
+	use std::time::Duration;
 
-	fn base_opts() -> BcCameraOpt {
+	fn opts(protocol: ConnectionProtocol, discovery: DiscoveryMethods) -> BcCameraOpt {
 		BcCameraOpt {
-			name: "cam-guard".into(),
+			name: "cam".into(),
 			channel_id: 0,
-			addrs: vec![],
-			uid: None,
+			addrs: vec!["192.0.2.1".parse().unwrap()],
+			uid: Some("UID".into()),
 			port: None,
-			protocol: ConnectionProtocol::Udp,
-			discovery: DiscoveryMethods::Local,
-			max_discovery_retries: 1,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
+			protocol,
+			discovery,
+			max_discovery_retries: 5,
+			credentials: Credentials::new("admin", Some("pw")),
 			cloud_account: None,
 			cloud_password: None,
 			cloud_mfa_trust_token: None,
@@ -864,16 +869,136 @@ mod find_camera_guardrail_tests {
 		}
 	}
 
+	/// One character each for TCP, local, registration, remote, map and relay: `+` succeeds, `-`
+	/// fails, `.` never answers, and `x` would succeed but must not be asked.
+	async fn search(
+		opts: &BcCameraOpt,
+		outcomes: &str,
+	) -> (Result<CameraLocation>, Vec<&'static str>) {
+		let mut codes = outcomes.chars();
+		let mut next = |error| match codes.next().unwrap() {
+			'+' | 'x' => Outcome::Ok,
+			'-' => Outcome::Err(error),
+			'.' => Outcome::Hang,
+			other => panic!("unknown outcome {other}"),
+		};
+		let log = Arc::new(CallLog::default());
+		let disc: Arc<dyn CameraDiscoverer> = Arc::new(ScriptedDiscoverer {
+			log: log.clone(),
+			on_check_tcp: next(Error::DroppedConnection),
+			on_local: next(Error::DiscoveryTimeout),
+			on_get_registration: next(Error::DiscoveryNoRelay("p2p (refused)".into())),
+			on_remote: next(Error::NoDev),
+			on_map: next(Error::CameraTerminate),
+			on_relay: next(Error::RelayTerminate),
+		});
+		let same = disc.clone();
+		let factory: RegFactory = Arc::new(move || {
+			let disc = same.clone();
+			Box::pin(async move { Ok(disc) })
+		});
+		let found = tokio::time::timeout(
+			Duration::from_secs(100),
+			BcCamera::find_camera_with_discoverer(opts, disc, factory),
+		)
+		.await
+		.expect("did not hang");
+		let asked = log.methods();
+		let methods = [
+			"check_tcp",
+			"local",
+			"get_registration",
+			"remote",
+			"map",
+			"relay",
+		];
+		for (method, code) in methods.iter().zip(outcomes.chars()) {
+			assert!(
+				code != 'x' || !asked.contains(method),
+				"{outcomes}: asked {method}"
+			);
+		}
+		(found, asked)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn find_camera_picks_the_path() {
+		let rows = [
+			(TcpUdp, Relay, "+xxxxx", Ok(SessionPath::Tcp)),
+			(TcpUdp, Relay, "-+....", Ok(SessionPath::Local)),
+			(Udp, Relay, "x.++xx", Ok(SessionPath::Remote)),
+			(Udp, Relay, "x.+.+x", Ok(SessionPath::Map)),
+			(Udp, Relay, "x.+..+", Ok(SessionPath::Relay)),
+			// A failure does not end the search.
+			(Udp, Remote, "x-++xx", Ok(SessionPath::Remote)),
+			(Udp, Map, "x-+-+x", Ok(SessionPath::Map)),
+			(Udp, Relay, "x-+--+", Ok(SessionPath::Relay)),
+			(Udp, Cellular, "xx+x-+", Ok(SessionPath::Relay)),
+			(
+				Tcp,
+				Relay,
+				"-xxxxx",
+				Err("Cannot contact camera at given address"),
+			),
+			(
+				Udp,
+				Local,
+				"x-xxxx",
+				Err("Timed out while waiting for camera reply"),
+			),
+			(
+				TcpUdp,
+				Relay,
+				"---xxx",
+				Err("Timed out while waiting for camera reply"),
+			),
+			(
+				TcpUdp,
+				Relay,
+				"--+---",
+				Err("Timed out while waiting for camera reply"),
+			),
+			(
+				Udp,
+				NoUdp,
+				"xxxxxx",
+				Err("Timed out while waiting for camera reply"),
+			),
+		];
+		for (protocol, discovery, outcomes, wanted) in rows {
+			let (found, _) = search(&opts(protocol, discovery), outcomes).await;
+			assert_eq!(
+				found.map(|l| l.path()).map_err(|e| e.to_string()),
+				wanted.map_err(String::from),
+				"{protocol:?} {discovery:?} {outcomes}"
+			);
+		}
+	}
+
+	/// Reolink updates a registration only when someone tries to connect, so the first can fail.
+	#[tokio::test(start_paused = true)]
+	async fn registration_is_tried_six_times_with_growing_pauses() {
+		for (outcomes, secs) in [("x--xxx", 31), ("x-.xxx", 31 + 6 * 8)] {
+			let start = tokio::time::Instant::now();
+			let (found, asked) = search(&opts(Udp, Relay), outcomes).await;
+			assert!(found.is_err(), "{outcomes}");
+			let rounds = asked.iter().filter(|m| **m == "get_registration");
+			assert_eq!(rounds.count(), 6, "{outcomes}");
+			assert_eq!(start.elapsed().as_secs(), secs, "{outcomes}");
+		}
+	}
+
 	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. Every
 	/// camera gets the account from the root of the config, and a password does not replace the token.
 	#[tokio::test]
 	async fn new_wants_the_cloud_token_before_discovery() {
-		use DiscoveryMethods::{Cloud, Local};
 		for (discovery, stops_at_token) in [(Cloud, true), (Local, false)] {
-			let mut opts = base_opts();
-			opts.discovery = discovery;
-			opts.credentials = Credentials::new("admin", Some("pw"));
-			opts.cloud_account = Some("you@example.com".into());
+			let opts = BcCameraOpt {
+				addrs: vec![],
+				uid: None,
+				cloud_account: Some("you@example.com".into()),
+				..opts(TcpUdp, discovery)
+			};
 			let err = BcCamera::new(&opts).await.err().expect("no uid");
 			assert!(
 				match err {
@@ -884,155 +1009,6 @@ mod find_camera_guardrail_tests {
 				"{discovery:?}: {err:?}"
 			);
 		}
-	}
-
-	#[tokio::test]
-	async fn find_camera_udp_without_uid_yields_cannot_init() {
-		let opts = base_opts();
-		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
-		assert!(
-			matches!(err, Error::CannotInitCamera),
-			"expected CannotInitCamera, got {err:?}"
-		);
-	}
-
-	#[tokio::test]
-	async fn find_camera_tcp_empty_addrs_falls_through() {
-		let mut opts = base_opts();
-		opts.protocol = ConnectionProtocol::Tcp;
-		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
-		assert!(matches!(err, Error::CannotInitCamera));
-	}
-
-	#[tokio::test]
-	async fn find_camera_tcp_udp_no_uid_no_addr_falls_through() {
-		let mut opts = base_opts();
-		opts.protocol = ConnectionProtocol::TcpUdp;
-		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
-		assert!(matches!(err, Error::CannotInitCamera));
-	}
-
-	#[tokio::test]
-	async fn find_camera_tcp_with_closed_port_falls_through_to_cannot_init() {
-		// A closed loopback port refuses at once, which avoids the 4 s TCP_WAIT.
-		let mut opts = base_opts();
-		opts.protocol = ConnectionProtocol::Tcp;
-		opts.addrs = vec!["127.0.0.1".parse().unwrap()];
-		opts.port = Some(1);
-		let err = tokio::time::timeout(
-			std::time::Duration::from_secs(10),
-			BcCamera::find_camera(&opts),
-		)
-		.await
-		.expect("did not hang")
-		.expect_err("must err");
-		assert!(matches!(err, Error::CannotInitCamera));
-	}
-
-	#[tokio::test]
-	async fn find_camera_udp_all_methods_disabled_returns_discovery_timeout() {
-		let mut opts = base_opts();
-		opts.uid = Some("UID123".into());
-		opts.discovery = DiscoveryMethods::None;
-		let err = BcCamera::find_camera(&opts)
-			.await
-			.expect_err("no methods → err");
-		assert!(
-			matches!(err, Error::DiscoveryTimeout),
-			"expected DiscoveryTimeout, got {err:?}",
-		);
-	}
-}
-
-#[cfg(test)]
-mod discoverer_fallback_tests {
-	use super::*;
-	use crate::bc_protocol::connection::discovery::test_support::{
-		CallLog, Outcome, ScriptedDiscoverer, ok_discovery,
-	};
-	use crate::bc_protocol::resolution::DiscoveryMethods;
-	use std::sync::Arc;
-	use std::time::Duration;
-
-	fn opts_udp_with_uid() -> BcCameraOpt {
-		BcCameraOpt {
-			name: "cam".into(),
-			channel_id: 0,
-			addrs: vec![],
-			uid: Some("UID".into()),
-			port: None,
-			protocol: ConnectionProtocol::Udp,
-			discovery: DiscoveryMethods::Local,
-			max_discovery_retries: 1,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		}
-	}
-
-	fn factory_of(
-		disc: Arc<dyn CameraDiscoverer>,
-	) -> (RegFactory, Arc<std::sync::atomic::AtomicUsize>) {
-		let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-		let counter2 = counter.clone();
-		let disc2 = disc.clone();
-		let factory: RegFactory = Arc::new(move || {
-			counter2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-			let d = disc2.clone();
-			Box::pin(async move { Ok::<Arc<dyn CameraDiscoverer>, Error>(d) })
-		});
-		(factory, counter)
-	}
-
-	async fn run_with_timeout(
-		opts: BcCameraOpt,
-		scripted: ScriptedDiscoverer,
-	) -> (Result<CameraLocation>, Arc<CallLog>) {
-		let log = scripted.log.clone();
-		let disc: Arc<dyn CameraDiscoverer> = Arc::new(scripted);
-		let (factory, _) = factory_of(disc.clone());
-		let res = tokio::time::timeout(
-			Duration::from_secs(5),
-			BcCamera::find_camera_with_discoverer(&opts, disc, factory),
-		)
-		.await
-		.expect("did not hang");
-		(res, log)
-	}
-
-	#[tokio::test]
-	async fn local_succeeds_skips_remote_map_relay() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9000".parse().unwrap(),
-		};
-		let opts = opts_udp_with_uid();
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("ok");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), Some("127.0.0.1".parse().unwrap()));
-		// The registration arm runs at the same time, so it may have been called too.
-		assert!(log.methods().contains(&"local"));
-	}
-
-	#[tokio::test]
-	async fn local_err_remote_err_map_err_relay_ok_wins() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_relay = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9001".parse().unwrap(),
-		};
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Relay;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("ok");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), None);
-		assert!(log.methods().contains(&"get_registration"));
-		assert!(log.methods().contains(&"relay"));
 	}
 
 	#[tokio::test]
@@ -1050,246 +1026,6 @@ mod discoverer_fallback_tests {
 			path: SessionPath::Relay,
 		};
 		assert_eq!(relayed.camera_ip(), None);
-	}
-
-	#[tokio::test]
-	async fn all_methods_disabled_short_circuits_to_timeout() {
-		let sc = ScriptedDiscoverer::new();
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::None;
-		let (res, _log) = run_with_timeout(opts, sc).await;
-		let err = res.expect_err("should err");
-		assert!(matches!(err, Error::DiscoveryTimeout));
-	}
-
-	#[tokio::test]
-	async fn registration_fails_until_max_retries_exhausted() {
-		let sc = ScriptedDiscoverer::new();
-		let mut opts = opts_udp_with_uid();
-		// Disable local so registration retries are observable.
-		opts.discovery = DiscoveryMethods::Relay;
-		opts.max_discovery_retries = 1;
-		let t0 = std::time::Instant::now();
-		let (res, _log) = run_with_timeout(opts, sc).await;
-		let err = res.expect_err("should err");
-		assert!(matches!(err, Error::DiscoveryTimeout));
-		assert!(t0.elapsed() < Duration::from_secs(4));
-	}
-
-	#[tokio::test]
-	async fn map_wins_when_local_and_remote_fail() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Err;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::Err;
-		sc.on_map = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9002".parse().unwrap(),
-		};
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Map;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("ok");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), None);
-		assert!(log.methods().contains(&"map"));
-	}
-
-	#[tokio::test]
-	async fn remote_wins_when_local_fails() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Err;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9003".parse().unwrap(),
-		};
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Remote;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("ok");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), None);
-		assert!(log.methods().contains(&"remote"));
-	}
-
-	#[tokio::test]
-	async fn relay_err_is_recorded_and_falls_through_to_timeout() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Err;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::Err;
-		sc.on_map = Outcome::Err;
-		sc.on_relay = Outcome::Err;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Relay;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let err = res.expect_err("should err");
-		assert!(matches!(err, Error::DiscoveryTimeout));
-		assert!(log.methods().contains(&"relay"));
-	}
-
-	#[tokio::test]
-	async fn map_err_is_recorded() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Err;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::Err;
-		sc.on_map = Outcome::Err;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Map;
-		let (res, _log) = run_with_timeout(opts, sc).await;
-		assert!(matches!(res, Err(Error::DiscoveryTimeout)));
-	}
-
-	#[tokio::test]
-	async fn remote_err_is_recorded() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Err;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::Err;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Remote;
-		let (res, _log) = run_with_timeout(opts, sc).await;
-		assert!(matches!(res, Err(Error::DiscoveryTimeout)));
-	}
-
-	#[tokio::test]
-	async fn tcp_with_discoverer_path_succeeds_via_check_tcp() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_check_tcp = Outcome::Ok;
-		let opts = BcCameraOpt {
-			name: "cam".into(),
-			channel_id: 0,
-			addrs: vec!["127.0.0.1".parse().unwrap()],
-			uid: None,
-			port: Some(9000),
-			protocol: ConnectionProtocol::Tcp,
-			discovery: DiscoveryMethods::Local,
-			max_discovery_retries: 1,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		};
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("ok");
-		assert!(matches!(loc, CameraLocation::Tcp(_)));
-		assert_eq!(loc.camera_ip(), Some("127.0.0.1".parse().unwrap()));
-		assert_eq!(log.methods(), vec!["check_tcp"]);
-	}
-
-	#[tokio::test]
-	async fn tcp_check_fails_falls_through_to_cannot_init_without_uid() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_check_tcp = Outcome::Err;
-		let opts = BcCameraOpt {
-			name: "cam".into(),
-			channel_id: 0,
-			addrs: vec!["127.0.0.1".parse().unwrap()],
-			uid: None,
-			port: Some(9000),
-			protocol: ConnectionProtocol::Tcp,
-			discovery: DiscoveryMethods::Local,
-			max_discovery_retries: 1,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		};
-		let (res, _log) = run_with_timeout(opts, sc).await;
-		let err = res.expect_err("should err");
-		assert!(matches!(err, Error::CannotInitCamera));
-	}
-
-	#[tokio::test]
-	async fn tcp_udp_hybrid_tcp_success_wins_without_uid_check() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_check_tcp = Outcome::Ok;
-		let opts = BcCameraOpt {
-			name: "cam".into(),
-			channel_id: 0,
-			addrs: vec!["127.0.0.1".parse().unwrap()],
-			uid: Some("UID".into()),
-			port: Some(9000),
-			protocol: ConnectionProtocol::TcpUdp,
-			discovery: DiscoveryMethods::Local,
-			max_discovery_retries: 1,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		};
-		let (res, log) = run_with_timeout(opts, sc).await;
-		assert!(matches!(res.expect("ok"), CameraLocation::Tcp(_)));
-		let methods = log.methods();
-		assert!(methods.contains(&"check_tcp"));
-		assert!(!methods.contains(&"local"), "local must not be called");
-	}
-
-	// `Outcome::Hang` on the losing arms proves that the select! cancels them: `Outcome::Err` returns
-	// at once and would prove nothing.
-
-	#[tokio::test]
-	async fn local_ok_cancels_remote_map_relay_hangers() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9000".parse().unwrap(),
-		};
-		sc.on_get_registration = Outcome::Hang;
-		sc.on_remote = Outcome::Hang;
-		sc.on_map = Outcome::Hang;
-		sc.on_relay = Outcome::Hang;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Relay; // enable all four arms
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("local must win quickly");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), Some("127.0.0.1".parse().unwrap()));
-		assert!(log.methods().contains(&"local"));
-	}
-
-	#[tokio::test]
-	async fn remote_ok_wins_when_local_and_map_relay_hang() {
-		// Map and relay start with a sleep of 250 ms and 500 ms, remote does not.
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Hang;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9001".parse().unwrap(),
-		};
-		sc.on_map = Outcome::Hang;
-		sc.on_relay = Outcome::Hang;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Relay;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("remote must win, others cancelled");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), None);
-		assert!(log.methods().contains(&"remote"));
-	}
-
-	#[tokio::test]
-	async fn map_ok_wins_when_local_remote_and_relay_hang() {
-		let mut sc = ScriptedDiscoverer::new();
-		sc.on_local = Outcome::Hang;
-		sc.on_get_registration = Outcome::Ok;
-		sc.on_remote = Outcome::Hang;
-		sc.on_map = Outcome::OkDiscovery {
-			addr: "127.0.0.1:9002".parse().unwrap(),
-		};
-		sc.on_relay = Outcome::Hang;
-		let mut opts = opts_udp_with_uid();
-		opts.discovery = DiscoveryMethods::Relay;
-		let (res, log) = run_with_timeout(opts, sc).await;
-		let loc = res.expect("map must win, relay sleep cancelled");
-		assert!(matches!(loc, CameraLocation::Udp { .. }));
-		assert_eq!(loc.camera_ip(), None);
-		assert!(log.methods().contains(&"map"));
 	}
 }
 
