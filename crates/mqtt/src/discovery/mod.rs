@@ -376,13 +376,6 @@ fn device_block(ctx: &DiscoveryContext, friendly: &str) -> DiscoveryDevice {
 	}
 }
 
-fn cam_topic(ctx: &DiscoveryContext, category: &str, leaf: &str) -> String {
-	format!(
-		"{}/{}/{}/{}",
-		ctx.topic_prefix, ctx.camera_name, category, leaf
-	)
-}
-
 fn config_topic(ctx: &DiscoveryContext, component: &str, unique_id: &str) -> String {
 	format!("{}/{}/{}/config", ctx.ha_topic, component, unique_id)
 }
@@ -400,9 +393,12 @@ pub fn build_floodlight_light(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>
 		icon: Some("mdi:spotlight-beam".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		state_topic: Some(cam_topic(ctx, "status", "floodlight")),
+		state_topic: Some(topics::status_floodlight(ctx.topic_prefix, ctx.camera_name)),
 		state_value_template: Some("{{ value_json.state }}".to_string()),
-		command_topic: Some(cam_topic(ctx, "control", "floodlight")),
+		command_topic: Some(topics::control_floodlight(
+			ctx.topic_prefix,
+			ctx.camera_name,
+		)),
 		payload_on: "on".to_string(),
 		payload_off: "off".to_string(),
 	};
@@ -418,10 +414,13 @@ pub fn build_floodlight_tasks_switch(ctx: &DiscoveryContext) -> Option<(String, 
 		icon: Some("mdi:spotlight-beam".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "floodlight_tasks"),
+		command_topic: topics::control_floodlight_tasks(ctx.topic_prefix, ctx.camera_name),
 		payload_off: "off".to_string(),
 		payload_on: "on".to_string(),
-		state_topic: Some(cam_topic(ctx, "status", "floodlight_tasks")),
+		state_topic: Some(topics::status_floodlight_tasks(
+			ctx.topic_prefix,
+			ctx.camera_name,
+		)),
 		state_off: Some("off".to_string()),
 		state_on: Some("on".to_string()),
 	};
@@ -437,7 +436,7 @@ pub fn build_camera(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:camera-iris".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		topic: cam_topic(ctx, "status", "preview"),
+		topic: topics::status_preview(ctx.topic_prefix, ctx.camera_name),
 		image_encoding: Encoding::Base64,
 	};
 	Some((config_topic(ctx, "camera", &unique_id), to_json(&payload)))
@@ -456,7 +455,7 @@ pub fn build_motion(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		availability: availability_block(ctx),
 		payload_off: "off".to_string(),
 		payload_on: "on".to_string(),
-		state_topic: cam_topic(ctx, "status", "motion"),
+		state_topic: topics::status_motion(ctx.topic_prefix, ctx.camera_name),
 	};
 	Some((
 		config_topic(ctx, "binary_sensor", &unique_id),
@@ -482,11 +481,11 @@ pub fn absent_hardware_retractions(ctx: &DiscoveryContext) -> Vec<String> {
 	let mut out = Vec::new();
 	if ctx.capabilities.status_led.is_absent() {
 		out.push(led_ids(ctx).1);
-		out.push(cam_topic(ctx, "status", "led"));
+		out.push(topics::status_led(ctx.topic_prefix, ctx.camera_name));
 	}
 	if ctx.capabilities.ir_leds.is_absent() {
 		out.push(ir_ids(ctx).1);
-		out.push(cam_topic(ctx, "status", "ir"));
+		out.push(topics::status_ir(ctx.topic_prefix, ctx.camera_name));
 	}
 	let caps = ctx.capabilities;
 	if caps.doorbell.is_absent() {
@@ -494,7 +493,10 @@ pub fn absent_hardware_retractions(ctx: &DiscoveryContext) -> Vec<String> {
 	}
 	if caps.battery.is_absent() {
 		out.push(battery_ids(ctx).1);
-		out.push(cam_topic(ctx, "status", "battery_level"));
+		out.push(topics::status_battery_level(
+			ctx.topic_prefix,
+			ctx.camera_name,
+		));
 	}
 	for object in AiObject::ALL {
 		if caps.retracts_ai_object(object) {
@@ -582,14 +584,14 @@ pub fn build_led(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:led-on".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "led"),
+		command_topic: topics::control_led(ctx.topic_prefix, ctx.camera_name),
 		payload_off: "off".to_string(),
 		payload_on: "on".to_string(),
 		// State only for confirmed hardware: with presence unknown the
 		// reply may be a placeholder, so no `status/led` is published.
 		state_topic: presence
 			.is_present()
-			.then(|| cam_topic(ctx, "status", "led")),
+			.then(|| topics::status_led(ctx.topic_prefix, ctx.camera_name)),
 		state_off: presence.is_present().then(|| "off".to_string()),
 		state_on: presence.is_present().then(|| "on".to_string()),
 	};
@@ -610,11 +612,11 @@ pub fn build_ir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:lightbulb-night".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "ir"),
+		command_topic: topics::control_ir(ctx.topic_prefix, ctx.camera_name),
 		options: vec!["on".to_string(), "off".to_string(), "auto".to_string()],
 		state_topic: presence
 			.is_present()
-			.then(|| cam_topic(ctx, "status", "ir")),
+			.then(|| topics::status_ir(ctx.topic_prefix, ctx.camera_name)),
 	};
 	Some((topic, to_json(&payload)))
 }
@@ -629,10 +631,10 @@ pub fn build_pir(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:motion-sensor".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "pir"),
+		command_topic: topics::control_pir(ctx.topic_prefix, ctx.camera_name),
 		payload_off: "off".to_string(),
 		payload_on: "on".to_string(),
-		state_topic: Some(cam_topic(ctx, "status", "pir")),
+		state_topic: Some(topics::status_pir(ctx.topic_prefix, ctx.camera_name)),
 		state_off: Some("off".to_string()),
 		state_on: Some("on".to_string()),
 	};
@@ -660,7 +662,7 @@ pub fn build_ptz_presets(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:target".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "ptz/preset"),
+		command_topic: topics::control_ptz_preset(ctx.topic_prefix, ctx.camera_name),
 		options,
 		state_topic: Some(crate::topics::status_ptz_preset(
 			ctx.topic_prefix,
@@ -679,7 +681,7 @@ pub fn build_reboot(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:restart".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "reboot"),
+		command_topic: topics::control_reboot(ctx.topic_prefix, ctx.camera_name),
 		payload_press: None,
 	};
 	Some((config_topic(ctx, "button", &unique_id), to_json(&payload)))
@@ -699,7 +701,7 @@ pub fn build_pt_buttons(ctx: &DiscoveryContext) -> Vec<(String, Vec<u8>)> {
 			icon: Some(format!("mdi:pan-{dir}")),
 			device: device_block(ctx, &friendly),
 			availability: availability_block(ctx),
-			command_topic: cam_topic(ctx, "control", "ptz"),
+			command_topic: topics::control_ptz(ctx.topic_prefix, ctx.camera_name),
 			payload_press: Some(dir.to_string()),
 		};
 		out.push((config_topic(ctx, "button", &unique_id), to_json(&payload)));
@@ -720,7 +722,7 @@ pub fn build_battery(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:battery".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		state_topic: cam_topic(ctx, "status", "battery_level"),
+		state_topic: topics::status_battery_level(ctx.topic_prefix, ctx.camera_name),
 		state_class: "measurement".to_string(),
 		unit_of_measurement: "%".to_string(),
 		device_class: Some("battery".to_string()),
@@ -737,7 +739,7 @@ pub fn build_siren(ctx: &DiscoveryContext) -> Option<(String, Vec<u8>)> {
 		icon: Some("mdi:bell".to_string()),
 		device: device_block(ctx, &friendly),
 		availability: availability_block(ctx),
-		command_topic: cam_topic(ctx, "control", "siren"),
+		command_topic: topics::control_siren(ctx.topic_prefix, ctx.camera_name),
 		payload_press: Some("on".to_string()),
 	};
 	Some((config_topic(ctx, "button", &unique_id), to_json(&payload)))

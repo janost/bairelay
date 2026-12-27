@@ -427,6 +427,66 @@ mod tests {
 		assert_eq!(topics.len(), 18);
 	}
 
+	/// What Home Assistant sends for each control, read by the parser of the commands.
+	#[test]
+	fn every_command_entity_speaks_the_control_parser() {
+		let publisher = publisher_with_features(&Feature::ALL);
+		let caps = CameraCapabilitiesView {
+			has_ptz: true,
+			status_led: crate::discovery::Presence::Present,
+			ir_leds: crate::discovery::Presence::Present,
+			..Default::default()
+		};
+		let presets = [(1, "Home".to_string()), (2, "Home".to_string())];
+		let mut sent = Vec::new();
+		for (_, payload) in
+			publisher.compute_payloads("cam1", None, None, caps, &all_flags_on(), &presets)
+		{
+			let entity: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+			let Some(topic) = entity["command_topic"].as_str() else {
+				continue;
+			};
+			let mut payloads: Vec<&str> = ["payload_on", "payload_off", "payload_press"]
+				.iter()
+				.filter_map(|key| entity[*key].as_str())
+				.collect();
+			let options = entity["options"].as_array().into_iter().flatten();
+			payloads.extend(options.map(|option| option.as_str().unwrap()));
+			if payloads.is_empty() {
+				// The default of Home Assistant for a button.
+				payloads.push("PRESS");
+			}
+			for payload in payloads {
+				let cmd = crate::parse_control_message("bairelay", topic, payload.as_bytes());
+				let name = entity["name"].as_str().unwrap();
+				sent.push(format!("{name}: {:?}", cmd.unwrap().unwrap()));
+			}
+		}
+		assert_eq!(
+			sent,
+			[
+				r#"Floodlight: Floodlight { camera: "cam1", state: true }"#,
+				r#"Floodlight: Floodlight { camera: "cam1", state: false }"#,
+				r#"Floodlight Tasks: FloodlightTasks { camera: "cam1", state: true }"#,
+				r#"Floodlight Tasks: FloodlightTasks { camera: "cam1", state: false }"#,
+				r#"LED: Led { camera: "cam1", state: true }"#,
+				r#"LED: Led { camera: "cam1", state: false }"#,
+				r#"IR: Ir { camera: "cam1", mode: On }"#,
+				r#"IR: Ir { camera: "cam1", mode: Off }"#,
+				r#"IR: Ir { camera: "cam1", mode: Auto }"#,
+				r#"Reboot: Reboot { camera: "cam1" }"#,
+				r#"Pan left: Ptz { camera: "cam1", direction: Left, amount: 32.0 }"#,
+				r#"Pan right: Ptz { camera: "cam1", direction: Right, amount: 32.0 }"#,
+				r#"Pan up: Ptz { camera: "cam1", direction: Up, amount: 32.0 }"#,
+				r#"Pan down: Ptz { camera: "cam1", direction: Down, amount: 32.0 }"#,
+				r#"Preset: PtzPreset { camera: "cam1", preset: "Home" }"#,
+				r#"Siren: Siren { camera: "cam1", state: true }"#,
+				r#"PIR: Pir { camera: "cam1", state: true }"#,
+				r#"PIR: Pir { camera: "cam1", state: false }"#,
+			]
+		);
+	}
+
 	#[test]
 	fn compute_without_ptz_drops_four_pt_buttons() {
 		let publisher = publisher_with_features(&Feature::ALL);
