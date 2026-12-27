@@ -1,101 +1,30 @@
 use super::{AlarmUpdate, BcCamera, Error, Result, classify_alarm_events};
 use crate::bc::{model::*, xml::*};
-use std::time::Instant;
-use tokio::sync::mpsc::{Receiver, channel, error::TryRecvError};
+use tokio::sync::mpsc::{Receiver, channel};
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
 
-/// A motion transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a push says about motion. Of several events in one push the greatest counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MotionStatus {
-	/// Sent when motion is first detected
-	Start(Instant),
-	/// Sent when motion stops
-	Stop(Instant),
 	/// Sent when an Alarm about something other than motion was received
-	NoChange(Instant),
-}
-
-enum UpdateRx {
-	Alarm(Receiver<Result<AlarmUpdate>>),
-	#[cfg(any(test, feature = "test-util"))]
-	Motion(Receiver<Result<MotionStatus>>),
-}
-
-fn latest_motion(results: &[MotionStatus]) -> Option<MotionStatus> {
-	results
-		.iter()
-		.rev()
-		.find(|m| !matches!(m, MotionStatus::NoChange(_)))
-		.or(results.last())
-		.copied()
-}
-
-impl UpdateRx {
-	fn try_recv(&mut self) -> std::result::Result<Result<AlarmUpdate>, TryRecvError> {
-		match self {
-			UpdateRx::Alarm(rx) => rx.try_recv(),
-			#[cfg(any(test, feature = "test-util"))]
-			UpdateRx::Motion(rx) => rx.try_recv().map(|m| m.map(AlarmUpdate::from)),
-		}
-	}
-
-	async fn recv(&mut self) -> Option<Result<AlarmUpdate>> {
-		match self {
-			UpdateRx::Alarm(rx) => rx.recv().await,
-			#[cfg(any(test, feature = "test-util"))]
-			UpdateRx::Motion(rx) => rx.recv().await.map(|m| m.map(AlarmUpdate::from)),
-		}
-	}
+	NoChange,
+	/// Sent when motion stops
+	Stop,
+	/// Sent when motion is first detected
+	Start,
 }
 
 /// The camera's motion and alarm feed. Dropping it ends the subscription.
 pub struct MotionData {
-	handle: JoinSet<Result<()>>,
-	cancel: CancellationToken,
-	rx: UpdateRx,
-	/// Held because `Handle::current()` panics when `Drop` runs on a thread without a runtime.
-	rt_handle: tokio::runtime::Handle,
+	rx: Receiver<Result<AlarmUpdate>>,
+	/// Aborts the listener task on drop.
+	_task: JoinSet<Result<()>>,
 }
 
 impl MotionData {
-	fn from_parts(handle: JoinSet<Result<()>>, cancel: CancellationToken, rx: UpdateRx) -> Self {
-		Self {
-			handle,
-			cancel,
-			rx,
-			rt_handle: tokio::runtime::Handle::current(),
-		}
-	}
-
-	/// Drains the buffered updates. Only `motion` survives: AI objects and doorbell presses need
-	/// [`Self::next_alarm_update`].
-	pub fn consume_motion_events(&mut self) -> Result<Vec<MotionStatus>> {
-		let mut results: Vec<MotionStatus> = vec![];
-		loop {
-			match self.rx.try_recv() {
-				Ok(update) => results.push(update?.motion),
-				Err(TryRecvError::Empty) => break,
-				Err(e) => return Err(Error::from(e)),
-			}
-		}
-		Ok(results)
-	}
-
-	/// Waits for the next update. Buffered ones are coalesced to the most recent Start/Stop, or to
-	/// `NoChange` when there is none.
-	pub async fn next_motion(&mut self) -> Result<MotionStatus> {
-		let motions = self.consume_motion_events()?;
-		if let Some(change) = latest_motion(&motions) {
-			Ok(change)
-		} else {
-			Ok(self.next_alarm_update().await?.motion)
-		}
-	}
-
 	/// Waits for the next full update. Nothing is coalesced, so no doorbell press is lost.
 	pub async fn next_alarm_update(&mut self) -> Result<AlarmUpdate> {
 		self.rx
@@ -154,77 +83,43 @@ impl BcCamera {
 
 		let mut set = JoinSet::new();
 		let channel_id = self.channel_id;
-		let cancel = CancellationToken::new();
-		let thread_cancel = cancel.clone();
 		set.spawn(async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					let mut sub = connection.subscribe_to_id(MSG_ID_MOTION).await?;
+			let mut sub = connection.subscribe_to_id(MSG_ID_MOTION).await?;
 
-					loop {
-						tokio::task::yield_now().await;
-						let msg = sub.recv().await;
-						let update = msg.map(|motion_msg| match motion_msg.body {
-							BcBody::ModernMsg(ModernMsg {
-								payload:
-									Some(BcPayloads::BcXml(BcXml {
-										alarm_event_list: Some(alarm_event_list),
-										..
-									})),
+			loop {
+				tokio::task::yield_now().await;
+				let msg = sub.recv().await;
+				let update = msg.map(|motion_msg| match motion_msg.body {
+					BcBody::ModernMsg(ModernMsg {
+						payload:
+							Some(BcPayloads::BcXml(BcXml {
+								alarm_event_list: Some(alarm_event_list),
 								..
-							}) => classify_alarm_events(
-								&alarm_event_list.alarm_events,
-								channel_id,
-								tokio::time::Instant::now().into_std(),
-							),
-							_ => AlarmUpdate::no_change(tokio::time::Instant::now().into_std()),
-						});
+							})),
+						..
+					}) => classify_alarm_events(&alarm_event_list.alarm_events, channel_id),
+					_ => AlarmUpdate::no_change(),
+				});
 
-						if tx.send(update).await.is_err() {
-							break;
-						}
-					}
-					Ok(())
-				} => v,
+				if tx.send(update).await.is_err() {
+					break;
+				}
 			}
+			Ok(())
 		});
 
-		Ok(MotionData::from_parts(set, cancel, UpdateRx::Alarm(rx)))
+		Ok(MotionData { rx, _task: set })
 	}
 }
 
 impl MotionData {
 	/// A `MotionData` fed by `rx`, without a camera.
 	#[cfg(any(test, feature = "test-util"))]
-	pub fn test_new(rx: tokio::sync::mpsc::Receiver<Result<MotionStatus>>) -> Self {
-		Self::from_parts(
-			JoinSet::new(),
-			CancellationToken::new(),
-			UpdateRx::Motion(rx),
-		)
-	}
-
-	/// Like [`Self::test_new`], fed full [`AlarmUpdate`]s.
-	#[cfg(any(test, feature = "test-util"))]
-	pub fn test_new_alarm(rx: tokio::sync::mpsc::Receiver<Result<AlarmUpdate>>) -> Self {
-		Self::from_parts(
-			JoinSet::new(),
-			CancellationToken::new(),
-			UpdateRx::Alarm(rx),
-		)
-	}
-}
-
-impl Drop for MotionData {
-	fn drop(&mut self) {
-		log::trace!("Drop MotionData");
-		self.cancel.cancel();
-		let mut handle = std::mem::take(&mut self.handle);
-		self.rt_handle.spawn(async move {
-			while handle.join_next().await.is_some() {}
-			log::trace!("Dropped MotionData");
-		});
+	pub fn test_new(rx: Receiver<Result<AlarmUpdate>>) -> Self {
+		Self {
+			rx,
+			_task: JoinSet::new(),
+		}
 	}
 }
 
@@ -268,95 +163,6 @@ mod tests {
 		cam.test_abilities_reported().await;
 		let err = cam.listen_on_motion().await.err().expect("should fail");
 		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn next_motion_coalesces_to_last_change_over_trailing_no_change() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(8);
-		let mut md = MotionData::test_new(rx);
-		let start = Instant::now();
-		tx.send(Ok(MotionStatus::Start(start))).await.unwrap();
-		tx.send(Ok(MotionStatus::NoChange(Instant::now())))
-			.await
-			.unwrap();
-		let got = tokio::time::timeout(Duration::from_secs(2), md.next_motion())
-			.await
-			.expect("no timeout")
-			.expect("ok");
-		assert_eq!(got, MotionStatus::Start(start));
-	}
-
-	#[tokio::test]
-	async fn next_motion_all_no_change_reports_no_change() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(8);
-		let mut md = MotionData::test_new(rx);
-		tx.send(Ok(MotionStatus::NoChange(Instant::now())))
-			.await
-			.unwrap();
-		tx.send(Ok(MotionStatus::NoChange(Instant::now())))
-			.await
-			.unwrap();
-		let got = tokio::time::timeout(Duration::from_secs(2), md.next_motion())
-			.await
-			.expect("no timeout")
-			.expect("ok");
-		assert!(matches!(got, MotionStatus::NoChange(_)));
-	}
-
-	#[tokio::test]
-	async fn consume_motion_events_propagates_err() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		tx.send(Err(Error::Other("boom"))).await.unwrap();
-		tokio::task::yield_now().await;
-		assert!(md.consume_motion_events().is_err());
-	}
-
-	#[tokio::test]
-	async fn next_motion_consumes_buffered_event() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		let t = Instant::now();
-		tx.send(Ok(MotionStatus::Start(t))).await.unwrap();
-		tokio::task::yield_now().await;
-		let status = tokio::time::timeout(Duration::from_millis(200), md.next_motion())
-			.await
-			.expect("did not hang")
-			.expect("ok");
-		assert!(matches!(status, MotionStatus::Start(_)));
-	}
-
-	#[tokio::test]
-	async fn next_motion_awaits_fresh_event() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		let h = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-			tx.send(Ok(MotionStatus::Stop(Instant::now())))
-				.await
-				.unwrap();
-		});
-		let status = tokio::time::timeout(Duration::from_millis(500), md.next_motion())
-			.await
-			.expect("did not hang")
-			.expect("ok");
-		assert!(matches!(status, MotionStatus::Stop(_)));
-		h.await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn next_motion_returns_err_when_channel_closed() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		drop(tx);
-		let err = tokio::time::timeout(Duration::from_millis(200), md.next_motion())
-			.await
-			.expect("did not hang")
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::DroppedConnectionTry(_) | Error::Other(_)
-		));
 	}
 
 	fn push_alarm(
@@ -424,13 +230,6 @@ mod tests {
 		(md, injector, cam)
 	}
 
-	async fn next_motion_within(md: &mut MotionData) -> MotionStatus {
-		tokio::time::timeout(Duration::from_millis(500), md.next_motion())
-			.await
-			.expect("did not hang")
-			.expect("ok")
-	}
-
 	async fn next_alarm_update_within(md: &mut MotionData) -> AlarmUpdate {
 		tokio::time::timeout(Duration::from_millis(500), md.next_alarm_update())
 			.await
@@ -442,10 +241,10 @@ mod tests {
 	async fn listen_on_motion_inner_task_emits_start_on_motion_frame() {
 		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm(&injector, 0, "MD", None).await.unwrap();
-		assert!(matches!(
-			next_motion_within(&mut md).await,
-			MotionStatus::Start(_)
-		));
+		assert_eq!(
+			next_alarm_update_within(&mut md).await.motion,
+			MotionStatus::Start
+		);
 	}
 
 	#[tokio::test]
@@ -454,10 +253,10 @@ mod tests {
 		push_alarm(&injector, 0, "none", Some("none"))
 			.await
 			.unwrap();
-		assert!(matches!(
-			next_motion_within(&mut md).await,
-			MotionStatus::Stop(_)
-		));
+		assert_eq!(
+			next_alarm_update_within(&mut md).await.motion,
+			MotionStatus::Stop
+		);
 	}
 
 	#[tokio::test]
@@ -466,30 +265,30 @@ mod tests {
 		push_alarm(&injector, 0, "none", Some("person"))
 			.await
 			.unwrap();
-		assert!(matches!(
-			next_motion_within(&mut md).await,
-			MotionStatus::Start(_)
-		));
+		assert_eq!(
+			next_alarm_update_within(&mut md).await.motion,
+			MotionStatus::Start
+		);
 	}
 
 	#[tokio::test]
 	async fn listen_on_motion_inner_task_returns_nochange_on_empty_xml() {
 		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm_xml(&injector, BcXml::default()).await.unwrap();
-		assert!(matches!(
-			next_motion_within(&mut md).await,
-			MotionStatus::NoChange(_)
-		));
+		assert_eq!(
+			next_alarm_update_within(&mut md).await.motion,
+			MotionStatus::NoChange
+		);
 	}
 
 	#[tokio::test]
 	async fn listen_on_motion_inner_task_skips_other_channel_ids() {
 		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm(&injector, 7, "MD", None).await.unwrap();
-		assert!(matches!(
-			next_motion_within(&mut md).await,
-			MotionStatus::NoChange(_)
-		));
+		assert_eq!(
+			next_alarm_update_within(&mut md).await.motion,
+			MotionStatus::NoChange
+		);
 	}
 
 	#[tokio::test]
@@ -499,7 +298,7 @@ mod tests {
 			.await
 			.unwrap();
 		let update = next_alarm_update_within(&mut md).await;
-		assert!(matches!(update.motion, MotionStatus::Start(_)));
+		assert_eq!(update.motion, MotionStatus::Start);
 		assert_eq!(
 			update.objects,
 			Some(AiObjects {
@@ -518,7 +317,7 @@ mod tests {
 		let update = next_alarm_update_within(&mut md).await;
 		assert_eq!(update.visitor, Some(true));
 		assert!(!update.doorbell_press, "the caller owns the press edge");
-		assert!(matches!(update.motion, MotionStatus::NoChange(_)));
+		assert_eq!(update.motion, MotionStatus::NoChange);
 		assert_eq!(update.objects, None);
 	}
 
@@ -562,29 +361,22 @@ mod tests {
 		let update = next_alarm_update_within(&mut md).await;
 		let expected = AlarmUpdate {
 			visitor: Some(false),
-			..AlarmUpdate::no_change(update_instant(&update))
+			..AlarmUpdate::no_change()
 		};
 		assert_eq!(update, expected);
-	}
-
-	fn update_instant(update: &AlarmUpdate) -> Instant {
-		match update.motion {
-			MotionStatus::Start(t) | MotionStatus::Stop(t) | MotionStatus::NoChange(t) => t,
-		}
 	}
 
 	#[tokio::test]
 	async fn next_alarm_update_delivers_each_update_in_order() {
 		let (tx, rx) = channel::<Result<AlarmUpdate>>(4);
-		let mut md = MotionData::test_new_alarm(rx);
-		let at = Instant::now();
+		let mut md = MotionData::test_new(rx);
 		let press = AlarmUpdate {
 			visitor: Some(true),
 			doorbell_press: true,
-			..AlarmUpdate::no_change(at)
+			..AlarmUpdate::no_change()
 		};
 		let start = AlarmUpdate {
-			motion: MotionStatus::Start(at),
+			motion: MotionStatus::Start,
 			objects: Some(AiObjects {
 				face: true,
 				..Default::default()
@@ -599,32 +391,9 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn next_motion_reads_motion_from_full_updates() {
-		let (tx, rx) = channel::<Result<AlarmUpdate>>(4);
-		let mut md = MotionData::test_new_alarm(rx);
-		let at = Instant::now();
-		tx.send(Ok(AlarmUpdate::from(MotionStatus::Stop(at))))
-			.await
-			.unwrap();
-		assert_eq!(next_motion_within(&mut md).await, MotionStatus::Stop(at));
-	}
-
-	#[tokio::test]
-	async fn next_alarm_update_wraps_motion_only_test_feed() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		let at = Instant::now();
-		tx.send(Ok(MotionStatus::Start(at))).await.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await,
-			AlarmUpdate::from(MotionStatus::Start(at))
-		);
-	}
-
-	#[tokio::test]
 	async fn next_alarm_update_propagates_err_and_close() {
 		let (tx, rx) = channel::<Result<AlarmUpdate>>(4);
-		let mut md = MotionData::test_new_alarm(rx);
+		let mut md = MotionData::test_new(rx);
 		tx.send(Err(Error::Other("boom"))).await.unwrap();
 		drop(tx);
 		for expected in ["boom", "Motion dropped"] {
@@ -636,21 +405,5 @@ mod tests {
 				"expected Other({expected:?})"
 			);
 		}
-	}
-
-	#[tokio::test]
-	async fn next_motion_returns_other_when_sender_dropped_after_drain() {
-		let (tx, rx) = channel::<Result<MotionStatus>>(4);
-		let mut md = MotionData::test_new(rx);
-		// Close only after `next_motion` has passed the buffered drain and waits in `recv`.
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(20)).await;
-			drop(tx);
-		});
-		let err = tokio::time::timeout(Duration::from_millis(200), md.next_motion())
-			.await
-			.expect("did not hang")
-			.expect_err("should fail");
-		assert!(matches!(err, Error::Other("Motion dropped")));
 	}
 }

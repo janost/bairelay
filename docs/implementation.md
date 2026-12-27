@@ -20,7 +20,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 | `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |
 | `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated every 30 s during the session. Cache result. |
 | `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. `bairelay battery` and `query/battery` retry the `400` of a waking Argus through `camera_tasks::battery_info_with_retry`, which works as `snapshot_with_retry` below. A mains camera answers `400` too, so they take 12 s to fail there. |
-| `listen_on_motion()`                  | Returns `MotionData`. `next_motion()` coalesces to the latest `MotionStatus`; `next_alarm_update()` yields every `AlarmUpdate` (motion, AI objects, doorbell press) in order. cmd 33 classification is `classify_alarm` in `bc_protocol/alarm.rs`. |
+| `listen_on_motion()`                  | Returns `MotionData`. `next_alarm_update()` yields every `AlarmUpdate` (motion, AI objects, doorbell press) in order. cmd 33 classification is `classify_alarm` in `bc_protocol/alarm.rs`. |
 | `listen_on_floodlight()`             | Returns `mpsc::Receiver<FloodlightStatusList>`.           |
 | `is_floodlight_tasks_enabled()`      | Polls schedule state — distinct from on/off.              |
 | `get_pirstate()`                      | Returns `RfAlarmCfg`. One-shot query, NOT a stream.       |
@@ -114,7 +114,7 @@ Behaviour per state:
 
 ### Alarm push classification (cmd 33)
 
-`bc_protocol/alarm.rs::classify_alarm` turns one `<AlarmEvent>` (`status` + `AItype`, both comma lists, lower-cased and trimmed, empty tokens dropped) into an `AlarmUpdate { motion, objects, visitor, doorbell_press }`. `classify_alarm_events` applies it to every event of a push for the listener's channel and combines the results: `Start` wins over `Stop` and `Stop` over `NoChange`, `objects` is the union of the `Some` sets, `visitor` is true when one event has it. `MotionData::next_alarm_update()` yields every update in order, `next_motion()` coalesces to the latest motion state.
+`bc_protocol/alarm.rs::classify_alarm` turns one `<AlarmEvent>` (`status` + `AItype`, both comma lists, lower-cased and trimmed, empty tokens dropped) into an `AlarmUpdate { motion, objects, visitor, doorbell_press }`. `classify_alarm_events` applies it to every event of a push for the listener's channel and combines the results: `Start` wins over `Stop` and `Stop` over `NoChange`, `objects` is the union of the `Some` sets, `visitor` is true when one event has it. `MotionData::next_alarm_update()` yields every update in order.
 
 - `status` token `visitor` is a held state: after one button press the doorbell repeats it in every push for roughly 15 s (`MD,visitor` → `MD,visitor` → `visitor` → `none`). The classifier reports it per push as `visitor: Some(bool)` and leaves `doorbell_press` false; `visitor: None` (no event for the channel) leaves the state unchanged.
 - A press is the rising edge of `visitor`: `alarm.rs::VisitorEdge`, owned by `camera_tasks::motion_listener`, sets `doorbell_press` on a push holding `visitor` after one without it. Each subscribe starts with no visitor, so the first `visitor` push a new subscription sees is a press, unless a webhook press was published less than `[webhook] motion_wake_hold_secs` earlier.

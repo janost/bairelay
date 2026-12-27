@@ -333,7 +333,6 @@ mod tests {
 	use crate::bc_protocol::{MotionStatus, classify_alarm_events};
 	use HttpRequestError::*;
 	use proptest::prelude::*;
-	use std::time::Instant;
 
 	fn post(body: &str) -> Vec<u8> {
 		format!(
@@ -845,8 +844,8 @@ mod tests {
 	#[test]
 	fn alarm_xml_feeds_the_classifier() {
 		let events = alarm_events_from_xml(ALARM_LIST).expect("parses");
-		let update = classify_alarm_events(&events, 0, Instant::now());
-		assert!(matches!(update.motion, MotionStatus::Start(_)));
+		let update = classify_alarm_events(&events, 0);
+		assert_eq!(update.motion, MotionStatus::Start);
 		assert_eq!(update.visitor, Some(true));
 		assert!(update.objects.expect("objects").person);
 	}

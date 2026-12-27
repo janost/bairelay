@@ -548,11 +548,7 @@ async fn dispatch(
 			let Some(stream) = shared.alarms.get(handle.name()) else {
 				return;
 			};
-			let update = classify_alarm_events(
-				&events,
-				handle.config().channel_id,
-				tokio::time::Instant::now().into_std(),
-			);
+			let update = classify_alarm_events(&events, handle.config().channel_id);
 			let mut stream = stream.lock().await;
 			// The edge sees every forwarded alarm, so a visitor state
 			// that clears during a session doesn't swallow the next press.
@@ -564,7 +560,7 @@ async fn dispatch(
 				return;
 			}
 			// Hold first: a broker that hangs until DISPATCH_TIMEOUT must not cost the wake.
-			if matches!(update.motion, MotionStatus::Start(_)) {
+			if update.motion == MotionStatus::Start {
 				motion_hold(
 					Arc::clone(&handle),
 					shared.mqtt.as_ref(),
@@ -1239,7 +1235,7 @@ mod tests {
 		let press = AlarmUpdate {
 			visitor: Some(true),
 			doorbell_press: true,
-			..AlarmUpdate::no_change(std::time::Instant::now())
+			..AlarmUpdate::no_change()
 		};
 		tokio::time::sleep(Duration::from_secs(3)).await;
 		report_alarm_update(

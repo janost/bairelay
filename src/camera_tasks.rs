@@ -201,9 +201,9 @@ impl EventWakeHold {
 
 	fn apply(&mut self, update: &AlarmUpdate) {
 		match update.motion {
-			MotionStatus::Start(_) => self.motion_start(),
-			MotionStatus::Stop(_) => self.motion_stop(),
-			MotionStatus::NoChange(_) => {}
+			MotionStatus::Start => self.motion_start(),
+			MotionStatus::Stop => self.motion_stop(),
+			MotionStatus::NoChange => {}
 		}
 		if update.doorbell_press {
 			self.doorbell_press();
@@ -277,7 +277,7 @@ pub(crate) async fn report_alarm_update(
 	update: &AlarmUpdate,
 ) {
 	match update.motion {
-		MotionStatus::Start(_) => {
+		MotionStatus::Start => {
 			report_motion(
 				camera_name,
 				publisher,
@@ -287,7 +287,7 @@ pub(crate) async fn report_alarm_update(
 			)
 			.await;
 		}
-		MotionStatus::Stop(_) => {
+		MotionStatus::Stop => {
 			report_motion(
 				camera_name,
 				publisher,
@@ -297,7 +297,7 @@ pub(crate) async fn report_alarm_update(
 			)
 			.await;
 		}
-		MotionStatus::NoChange(_) => {}
+		MotionStatus::NoChange => {}
 	}
 	if let Some(objects) = update.objects {
 		tracing::debug!(camera = %camera_name, ?objects, "AI objects");
@@ -387,7 +387,6 @@ pub async fn motion_listener(
 				_ = tokio::time::sleep_until(release_deadline), if release_at.is_some() => {
 					wake_hold.release();
 				}
-				// `next_motion()` would coalesce a buffered Start behind a press.
 				result = motion_data.next_alarm_update() => {
 					let update = match result {
 						Ok(update) => visitor_edge.apply(update),
@@ -1195,11 +1194,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_publishes_motion_on_start_event() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 
 		let fake = FakeCameraBuilder::new()
@@ -1225,9 +1220,7 @@ mod tests {
 		));
 
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
 
@@ -1809,11 +1802,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_publishes_motion_off_on_stop_event() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream(motion_data)
@@ -1838,17 +1827,10 @@ mod tests {
 		));
 
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
-		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Stop(
-				std::time::Instant::now(),
-			)))
-			.await
-			.unwrap();
+		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
 
 		let saw_off = await_publish_matching(&mock, Duration::from_secs(2), |(t, p, _)| {
 			t == "bairelay/cam1/status/motion" && p == b"off"
@@ -1862,11 +1844,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_holds_wake_lock_through_hold_down() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream(motion_data)
@@ -1893,20 +1871,13 @@ mod tests {
 		));
 
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		assert_eq!(wl.count(), 1, "Start must acquire the wake lock");
 
-		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Stop(
-				std::time::Instant::now(),
-			)))
-			.await
-			.unwrap();
+		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(100)).await;
 		assert_eq!(
 			wl.count(),
@@ -1927,11 +1898,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_start_during_hold_down_cancels_release() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream(motion_data)
@@ -1957,23 +1924,14 @@ mod tests {
 		));
 
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
 		tokio::time::sleep(Duration::from_millis(50)).await;
-		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Stop(
-				std::time::Instant::now(),
-			)))
-			.await
-			.unwrap();
+		motion_tx.send(Ok(MotionStatus::Stop.into())).await.unwrap();
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
 
@@ -1990,11 +1948,7 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_ignores_nochange_and_continues() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream(motion_data)
@@ -2019,17 +1973,11 @@ mod tests {
 		));
 
 		motion_tx
-			.send(Ok(
-				bairelay_neolink_core::bc_protocol::MotionStatus::NoChange(
-					std::time::Instant::now(),
-				),
-			))
+			.send(Ok(MotionStatus::NoChange.into()))
 			.await
 			.unwrap();
 		motion_tx
-			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
-				std::time::Instant::now(),
-			)))
+			.send(Ok(MotionStatus::Start.into()))
 			.await
 			.unwrap();
 
@@ -2044,12 +1992,8 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-	async fn motion_listener_breaks_inner_loop_on_next_motion_error() {
-		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
-			bairelay_neolink_core::bc_protocol::Error,
-		>;
-		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(8);
+	async fn motion_listener_breaks_inner_loop_on_a_stream_error() {
+		let (motion_tx, motion_rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 		let motion_data = bairelay_neolink_core::bc_protocol::MotionData::test_new(motion_rx);
 		let fake = FakeCameraBuilder::new()
 			.with_motion_stream(motion_data)
@@ -2076,7 +2020,7 @@ mod tests {
 		// Cancel before the 1 s retry: the fake panics on a second `listen_on_motion`.
 		motion_tx
 			.send(Err(bairelay_neolink_core::bc_protocol::Error::Other(
-				"scripted next_motion failure",
+				"scripted stream failure",
 			)))
 			.await
 			.unwrap();
@@ -2140,7 +2084,7 @@ mod tests {
 				let (tx, rx) = tokio::sync::mpsc::channel::<AlarmItem>(8);
 				txs.push(tx);
 				builder = builder.with_motion_stream(
-					bairelay_neolink_core::bc_protocol::MotionData::test_new_alarm(rx),
+					bairelay_neolink_core::bc_protocol::MotionData::test_new(rx),
 				);
 			}
 			let fake = builder.build();
@@ -2237,18 +2181,6 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(1)).await;
 	}
 
-	fn now_start() -> MotionStatus {
-		MotionStatus::Start(std::time::Instant::now())
-	}
-
-	fn now_stop() -> MotionStatus {
-		MotionStatus::Stop(std::time::Instant::now())
-	}
-
-	fn no_change() -> MotionStatus {
-		MotionStatus::NoChange(std::time::Instant::now())
-	}
-
 	fn objects(list: &[AiObject]) -> Option<AiObjects> {
 		Some(list.iter().copied().collect())
 	}
@@ -2279,21 +2211,21 @@ mod tests {
 		assert_eq!(rig.ai_rows(), all_off);
 		assert_eq!(rig.cache.ai_objects(), objects(&[]));
 
-		rig.send(no_change(), objects(&[AiObject::Person]), false)
+		rig.send(MotionStatus::NoChange, objects(&[AiObject::Person]), false)
 			.await;
 		assert_eq!(rig.ai_rows()[5..], pairs(&[("person", "on")])[..]);
 		assert_eq!(rig.cache.ai_objects(), objects(&[AiObject::Person]));
 
 		rig.send(
-			no_change(),
+			MotionStatus::NoChange,
 			objects(&[AiObject::Person, AiObject::Vehicle]),
 			false,
 		)
 		.await;
 		assert_eq!(rig.ai_rows()[6..], pairs(&[("vehicle", "on")])[..]);
 
-		rig.send(no_change(), None, false).await;
-		rig.send(no_change(), objects(&[]), false).await;
+		rig.send(MotionStatus::NoChange, None, false).await;
+		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
 		assert_eq!(
 			rig.ai_rows()[7..],
 			pairs(&[("person", "off"), ("vehicle", "off")])[..]
@@ -2357,12 +2289,12 @@ mod tests {
 		let reset = pairs(&[("person", "off"), ("vehicle", "off"), ("animal", "off")]);
 		assert_eq!(rig.ai_rows(), reset, "start reset skips face/package");
 
-		rig.send(no_change(), objects(&[]), false).await;
+		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
 		assert_eq!(rig.ai_rows(), reset, "an unchanged set publishes nothing");
 
-		rig.send(no_change(), objects(&[AiObject::Face]), false)
+		rig.send(MotionStatus::NoChange, objects(&[AiObject::Face]), false)
 			.await;
-		rig.send(no_change(), objects(&[]), false).await;
+		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
 		assert_eq!(
 			rig.ai_rows()[3..],
 			pairs(&[("face", "on"), ("face", "off")])[..]
@@ -2377,11 +2309,11 @@ mod tests {
 			CameraCapabilities::default(),
 			empty_cache(),
 		);
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 		assert_eq!(rig.wake_lock.count(), 1);
 		let almost = MOTION_START_TIMEOUT - Duration::from_secs(1);
 		tokio::time::sleep(almost).await;
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 		tokio::time::sleep(almost).await;
 		assert_eq!(
 			rig.wake_lock.count(),
@@ -2433,12 +2365,12 @@ mod tests {
 		let caps = ai_caps(Presence::Absent, Presence::Unknown);
 		let rig = AlarmRig::spawn_with_caps(Duration::from_secs(30), caps);
 
-		rig.send(no_change(), objects(&[]), false).await;
+		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
 		assert!(rig.ai_rows().is_empty(), "no off for retracted topics");
 
-		rig.send(no_change(), objects(&[AiObject::Vehicle]), false)
+		rig.send(MotionStatus::NoChange, objects(&[AiObject::Vehicle]), false)
 			.await;
-		rig.send(no_change(), objects(&[]), false).await;
+		rig.send(MotionStatus::NoChange, objects(&[]), false).await;
 		assert_eq!(
 			rig.ai_rows(),
 			pairs(&[("vehicle", "on"), ("vehicle", "off")])
@@ -2450,7 +2382,7 @@ mod tests {
 	async fn motion_listener_doorbell_press_publishes_and_holds_wake_lock() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		assert_eq!(rig.rows("doorbell"), vec![("press".to_string(), false)]);
 		assert!(rig.rows("motion").is_empty());
 		assert_eq!(rig.wake_lock.count(), 1, "press must acquire the wake lock");
@@ -2466,12 +2398,12 @@ mod tests {
 	async fn motion_listener_doorbell_press_never_shortens_active_motion() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), None, false).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::Start, None, false).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		tokio::time::sleep(Duration::from_secs(45)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "motion still active");
 
-		rig.send(now_stop(), None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
 		tokio::time::sleep(Duration::from_secs(29)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "post-motion hold");
 		tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2501,12 +2433,8 @@ mod tests {
 		let mut presses = vec![];
 		for (index, (status, ai_type)) in pushes.into_iter().enumerate() {
 			let before = rig.rows("doorbell").len();
-			rig.queue_update(classify_alarm(
-				status,
-				Some(ai_type),
-				std::time::Instant::now(),
-			))
-			.await;
+			rig.queue_update(classify_alarm(status, Some(ai_type)))
+				.await;
 			settle().await;
 			if rig.rows("doorbell").len() > before {
 				presses.push(index + 1);
@@ -2529,12 +2457,12 @@ mod tests {
 			empty_cache(),
 			2,
 		);
-		rig.send(no_change(), None, true).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		assert_eq!(rig.rows("doorbell").len(), 1, "held: one press");
 		rig.fail_stream().await;
 		tokio::time::sleep(crate::status_cache::DOORBELL_PRESS_DEDUPE_WINDOW).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		assert_eq!(
 			rig.rows("doorbell").len(),
 			2,
@@ -2549,11 +2477,11 @@ mod tests {
 		assert!(cache.claim_doorbell_press(tokio::time::Instant::now()));
 		tokio::time::sleep(Duration::from_secs(15)).await;
 		let rig = AlarmRig::spawn_held(Duration::from_secs(30), cache, Duration::from_secs(30));
-		rig.send(no_change(), None, true).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		assert!(rig.rows("doorbell").is_empty(), "the held visitor state");
-		rig.send(no_change(), None, false).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, false).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 		assert_eq!(rig.rows("doorbell"), vec![("press".to_string(), false)]);
 		rig.stop().await;
 	}
@@ -2571,7 +2499,7 @@ mod tests {
 				1,
 				window,
 			);
-			rig.send(no_change(), None, true).await;
+			rig.send(MotionStatus::NoChange, None, true).await;
 			assert_eq!(rig.rows("doorbell").len(), 1, "{window:?}");
 			rig.stop().await;
 		}
@@ -2581,10 +2509,10 @@ mod tests {
 	async fn motion_listener_doorbell_press_extends_post_motion_hold() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), None, false).await;
-		rig.send(now_stop(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
 		tokio::time::sleep(Duration::from_secs(20)).await;
-		rig.send(no_change(), None, true).await;
+		rig.send(MotionStatus::NoChange, None, true).await;
 
 		tokio::time::sleep(Duration::from_secs(15)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "press re-armed the hold");
@@ -2609,10 +2537,10 @@ mod tests {
 	async fn motion_listener_publishes_motion_on_once_for_consecutive_starts() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), objects(&[]), false).await;
-		rig.send(now_start(), objects(&[AiObject::Person]), false)
+		rig.send(MotionStatus::Start, objects(&[]), false).await;
+		rig.send(MotionStatus::Start, objects(&[AiObject::Person]), false)
 			.await;
-		rig.send(now_start(), objects(&[AiObject::Person]), false)
+		rig.send(MotionStatus::Start, objects(&[AiObject::Person]), false)
 			.await;
 
 		assert_eq!(rig.rows("motion"), vec![("on".to_string(), true)]);
@@ -2624,10 +2552,10 @@ mod tests {
 	async fn motion_listener_publishes_each_motion_transition() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), None, false).await;
-		rig.send(now_stop(), None, false).await;
-		rig.send(now_stop(), None, false).await;
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 
 		let on = ("on".to_string(), true);
 		let off = ("off".to_string(), true);
@@ -2640,15 +2568,15 @@ mod tests {
 	async fn motion_listener_repeated_start_keeps_wake_hold() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), None, false).await;
-		rig.send(now_stop(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
 		tokio::time::sleep(Duration::from_secs(20)).await;
-		rig.send(now_start(), None, false).await;
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 		tokio::time::sleep(MOTION_START_TIMEOUT - Duration::from_secs(10)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "motion active again");
 
-		rig.send(now_stop(), None, false).await;
+		rig.send(MotionStatus::Stop, None, false).await;
 		tokio::time::sleep(Duration::from_secs(29)).await;
 		assert_eq!(rig.wake_lock.count(), 1, "post-motion hold");
 		tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2664,9 +2592,9 @@ mod tests {
 	async fn motion_listener_republishes_start_over_cached_off() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 		rig.cache.set_motion(false);
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 
 		let on = ("on".to_string(), true);
 		assert_eq!(rig.rows("motion"), vec![on.clone(), on]);
@@ -2683,9 +2611,9 @@ mod tests {
 			2,
 		);
 
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 		rig.fail_stream().await;
-		rig.send(now_start(), None, false).await;
+		rig.send(MotionStatus::Start, None, false).await;
 
 		let on = ("on".to_string(), true);
 		assert_eq!(rig.rows("motion"), vec![on.clone(), on]);
@@ -2696,8 +2624,8 @@ mod tests {
 	async fn motion_listener_handles_start_buffered_ahead_of_press() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
-		rig.queue(now_start(), None, false).await;
-		rig.queue(no_change(), None, true).await;
+		rig.queue(MotionStatus::Start, None, false).await;
+		rig.queue(MotionStatus::NoChange, None, true).await;
 		settle().await;
 
 		assert_eq!(rig.rows("motion"), vec![("on".to_string(), true)]);
@@ -2967,9 +2895,8 @@ mod tests {
 			)))
 			.unwrap();
 			txs.push(tx);
-			builder = builder.with_motion_stream(
-				bairelay_neolink_core::bc_protocol::MotionData::test_new_alarm(rx),
-			);
+			builder = builder
+				.with_motion_stream(bairelay_neolink_core::bc_protocol::MotionData::test_new(rx));
 		}
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 		let cancel = CancellationToken::new();

@@ -2498,7 +2498,7 @@ mod tests {
 
 		// The closed floodlight channel ends its listener.
 		type MotionItem = std::result::Result<
-			bairelay_neolink_core::bc_protocol::MotionStatus,
+			bairelay_neolink_core::bc_protocol::AlarmUpdate,
 			bairelay_neolink_core::bc_protocol::Error,
 		>;
 		let (_motion_tx, motion_rx) = tokio::sync::mpsc::channel::<MotionItem>(1);
