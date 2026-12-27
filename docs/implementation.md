@@ -498,7 +498,7 @@ Every test in the core crate completes in under 1 second of wall time.
 
 ### Plain + TLS run as parallel listeners
 
-When `certificate` is set, `main.rs` spawns two `RtspServer::serve` tasks — one with `tls = None` on `bind_port`, one with `tls = Some(...)` on `tls_bind_port` (default 8555). Plain stays running unless the operator explicitly opts into TLS-only by setting `bind_port = 0`. Neolink replaces plain with TLS on the same port; bairelay does not — drop-in users get plain on 8554 plus TLS on 8555.
+When `certificate` is set, `main.rs` spawns two `RtspServer::serve_with_listener` tasks — one with `tls = None` on `bind_port`, one with `tls = Some(...)` on `tls_bind_port` (default 8555). Plain stays running unless the operator explicitly opts into TLS-only by setting `bind_port = 0`. Neolink replaces plain with TLS on the same port; bairelay does not — drop-in users get plain on 8554 plus TLS on 8555.
 
 ### MQTT broker TLS (`[mqtt] tls`, `ca`, `client_auth`)
 
@@ -517,7 +517,7 @@ When `certificate` is set, `main.rs` spawns two `RtspServer::serve` tasks — on
 Two paths produce the same PKI shape:
 
 - `tests/scripts/gen-test-certs.sh` produces self-signed CA + server leaf (SAN: `localhost`, `127.0.0.1`, `::1`, `host.docker.internal`) + client leaf, all valid 10 years. Output `tests/test-certs/` is gitignored. Used by `tests/scripts/manual-verify.sh --tls`.
-- `crates/rtsp/tests/tls_handshake.rs` uses `rcgen` to mint ephemeral CA + leaves in-memory. `cargo test` is hermetic — no openssl or filesystem state required.
+- `crates/rtsp/tests/common/mod.rs` uses `rcgen` to mint ephemeral CA + leaves in-memory. `cargo test` is hermetic — no openssl or filesystem state required.
 
 ### `client_auth = "require"` rejection timing
 

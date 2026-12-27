@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -700,51 +700,27 @@ async fn fake_provider_replays_real_fixtures_if_present() {
 	}
 }
 
-/// Retries on a new port: another process can take this one before the server binds it.
 async fn spawn_server_with_provider(
 	provider: Arc<dyn StreamProvider>,
 	users: Vec<UserCred>,
 ) -> (SocketAddr, CancellationToken) {
-	const MAX_ATTEMPTS: u32 = 5;
-	const READY_POLLS: u32 = 10;
-	const READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-	for attempt in 0..MAX_ATTEMPTS {
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		drop(listener);
-
-		let config = ServerConfig {
-			bind: addr,
-			realm: "bairelay-test".to_string(),
-			users: users.clone(),
-			tls: None,
-			max_connections: None,
-		};
-		let cancel = CancellationToken::new();
-		let cancel_for_server = cancel.clone();
-		let provider_for_server = Arc::clone(&provider);
-		let server_task = tokio::spawn(async move {
-			let _ = RtspServer::serve(config, provider_for_server, cancel_for_server).await;
-		});
-
-		let mut ready = false;
-		for _ in 0..READY_POLLS {
-			tokio::time::sleep(READY_POLL_INTERVAL).await;
-			if TcpStream::connect(addr).await.is_ok() {
-				ready = true;
-				break;
-			}
-		}
-		if ready {
-			return (addr, cancel);
-		}
-
-		cancel.cancel();
-		let _ = server_task.await;
-		eprintln!("spawn_server_with_provider: attempt {attempt} could not reach {addr}, retrying");
-	}
-	panic!("spawn_server_with_provider failed after {MAX_ATTEMPTS} attempts");
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let bind = listener.local_addr().unwrap();
+	let config = ServerConfig {
+		bind,
+		realm: "bairelay-test".to_string(),
+		users,
+		tls: None,
+		max_connections: None,
+	};
+	let cancel = CancellationToken::new();
+	tokio::spawn(RtspServer::serve_with_listener(
+		listener,
+		config,
+		provider,
+		cancel.clone(),
+	));
+	(bind, cancel)
 }
 
 #[derive(Debug)]

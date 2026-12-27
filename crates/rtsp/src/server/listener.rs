@@ -46,15 +46,6 @@ pub struct ServerConfig {
 pub struct RtspServer;
 
 impl RtspServer {
-	pub async fn serve(
-		config: ServerConfig,
-		provider: Arc<dyn StreamProvider>,
-		cancel: CancellationToken,
-	) -> std::io::Result<()> {
-		let listener = TcpListener::bind(config.bind).await?;
-		Self::serve_with_listener(listener, config, provider, cancel).await
-	}
-
 	/// Takes a bound listener, so that a port in use stops the daemon at startup.
 	#[expect(
 		clippy::disallowed_methods,

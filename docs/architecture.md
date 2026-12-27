@@ -69,7 +69,7 @@ Pure-Rust RTSP server:
 - 30 s slow-loris timer on every connection without a session. Each request renews it, also OPTIONS without a login, so the cap per address is what keeps one client from holding every slot.
 - `max_connections` semaphore (default unlimited at the crate boundary, `Some(256)` set by the binary) caps concurrent client handlers; more clients wait in the OS backlog. One address holds at most 64 connections, the next one is closed before the TLS handshake. A reached limit is logged at most once a minute.
 - `Content-Length` capped at the request buffer maximum (64 KiB) with `checked_add` arithmetic.
-- `RtspServer::serve_with_listener` accepts a pre-bound `TcpListener` so `main.rs` binds synchronously at startup; `serve` is the thin wrapper that binds + delegates.
+- `RtspServer::serve_with_listener` takes a bound `TcpListener`, so a port in use stops the daemon at startup.
 - `StreamProvider` trait — the binary implements via `CameraProvider`.
 - Multi-track SETUP with per-SSRC RTP counters, at most one video and one audio track per session and two sessions per connection. A repeated SETUP before PLAY replaces the track, after PLAY it gets 455. Every check comes before the UDP ports are taken, so a refused SETUP costs none. RTCP Sender Reports are intentionally suppressed (mpv/ffmpeg re-anchor on every SR receipt — see `docs/implementation.md` § RTCP).
 - Per-session coordinator (`session_task::run`) spawns parallel `video_dispatch_loop` + `audio_dispatch_loop`. Each holds its own `broadcast::Receiver`, so video FU bursts can't queue audio behind them; the TCP-interleaved write mutex holds at one `$-framed` packet at a time.

@@ -1598,10 +1598,15 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn digest_login_needs_the_current_fresh_nonce() {
+	#[tokio::test(start_paused = true)]
+	async fn digest_login_needs_the_password_and_the_current_fresh_nonce() {
 		let uri = "rtsp://x/cam1/main";
-		for (case, status) in [("current", 200), ("other", 401), ("expired", 401)] {
+		for (case, password, status, stale) in [
+			("current", "pw", 200, false),
+			("wrong password", "wrong", 401, false),
+			("other", "pw", 401, true),
+			("expired", "pw", 401, true),
+		] {
 			let (state, mut client) =
 				make_state_with_users(MockProv::with_cameras(&["cam1"]), alice());
 			let current = state.current_nonce.lock().await.value.clone();
@@ -1615,7 +1620,7 @@ mod tests {
 			let response = crate::rtsp::auth::digest_response(
 				"alice",
 				"test-realm",
-				"pw",
+				password,
 				"DESCRIBE",
 				uri,
 				&nonce,
@@ -1629,8 +1634,8 @@ mod tests {
 			dispatch_request(&state, req.as_bytes()).await.unwrap();
 			let (head, _) = read_response(&mut client).await;
 			assert_eq!(status_of(&head), status, "{case}");
-			if status == 401 {
-				assert!(head.contains("stale=true"), "{case}: {head}");
+			assert_eq!(head.contains("stale=true"), stale, "{case}: {head}");
+			if stale {
 				let fresh = state.current_nonce.lock().await.value.clone();
 				assert_ne!(fresh, current, "{case}");
 				assert!(head.contains(&fresh), "{case}: {head}");
