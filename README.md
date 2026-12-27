@@ -436,7 +436,7 @@ bairelay -c /etc/bairelay/config.toml check-config
 bairelay -c /etc/bairelay/config.toml check-config --json   # CI-friendly
 ```
 
-The MQTT topic surface (status / control / query) is documented in `docs/architecture.md` and follows Neolink's shape closely; existing automations move over by changing only the `topic_prefix`.
+[MQTT topics](docs/architecture.md#mqtt-topics) lists every topic with its payload and reply. They follow Neolink's shape closely; existing automations move over by changing only the `topic_prefix`.
 
 ---
 

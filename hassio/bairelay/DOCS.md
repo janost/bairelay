@@ -75,6 +75,10 @@ The `name` field is the only required key for a `[[cameras]]` override — the m
 
 With `[[users]]` in the config, put the login into the address: `rtsp://user:password@<host>:8554/<camera>`. With a `certificate`, the same paths are at `rtsps://<host>:8555/<camera>`.
 
+## MQTT topics
+
+For automations that do not go through the Home Assistant entities, [MQTT topics](https://github.com/janost/bairelay/blob/main/docs/architecture.md#mqtt-topics) lists every topic with its payload and reply.
+
 ## Troubleshooting
 
 ### Cameras don't appear in Home Assistant

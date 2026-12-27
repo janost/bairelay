@@ -1,8 +1,9 @@
 use bairelay::cli::Cli;
 use bairelay::hassio::merge::merge;
 use bairelay::hassio::options::{MqttServiceFlags, build_base_config};
+use bairelay_mqtt::parse_control_message;
 use clap::Parser;
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 /// File, line and text of each fenced block in `lang` that the operator docs hold.
 fn blocks(lang: &str) -> Vec<(String, String)> {
@@ -94,4 +95,41 @@ fn command_examples_parse() {
 		}
 	}
 	assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn mqtt_topics_are_all_listed_and_take_the_listed_payloads() {
+	let source = include_str!("../crates/mqtt/src/topics.rs");
+	let in_code = source.split('"').skip(1).step_by(2);
+	let in_code = in_code.filter(|text| text.starts_with("{prefix}/"));
+	let in_code: BTreeSet<_> = in_code
+		.map(|text| {
+			text.replace("{prefix}", "<topic_prefix>")
+				.replace("{cam}", "<camera>")
+				.replace("{}", "<object>")
+		})
+		.collect();
+
+	let doc = include_str!("../docs/architecture.md");
+	let (_, section) = doc.split_once("\n### MQTT topics\n").unwrap();
+	let (section, _) = section.split_once("\n### ").unwrap();
+	let mut listed = BTreeSet::new();
+	for row in section.lines().filter(|line| line.starts_with("| `")) {
+		let cells: Vec<_> = row.split('|').map(str::trim).collect();
+		let mut topic = cells[1].trim_matches('`').to_string();
+		if !topic.starts_with('<') {
+			topic.insert_str(0, "<topic_prefix>/<camera>/");
+		}
+		if topic.contains("/control/") || topic.contains("/query/") {
+			let topic = topic
+				.replace("<topic_prefix>", "p")
+				.replace("<camera>", "cam");
+			for payload in cells[2].split('`').skip(1).step_by(2) {
+				let cmd = parse_control_message("p", &topic, payload.as_bytes());
+				assert!(matches!(cmd, Ok(Some(_))), "{topic} {payload}: {cmd:?}");
+			}
+		}
+		assert!(listed.insert(topic), "listed twice: {row}");
+	}
+	assert_eq!(listed, in_code);
 }

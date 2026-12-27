@@ -80,7 +80,7 @@ MQTT bridge:
 
 - `SharedMqttClient` wrapping `rumqttc::AsyncClient`.
 - Status / control / query topic helpers.
-- Home Assistant MQTT discovery payloads (light, camera, binary_sensor, switch, select, button, sensor).
+- Home Assistant MQTT discovery payloads (light, camera, binary_sensor, switch, select, button, sensor, event).
 - `test_support::mock_client()` returning a `MockHandle` capture sink for unit tests.
 
 ### `crates/wake-server/` — `bairelay_wake_server`
@@ -191,6 +191,61 @@ TalkConfig ◀── [cameras.talk_config] │ TalkAbility (5 s) │ Reolink def
 - **Entry points.** `bairelay talk` runs through the one-shot runner with an op deadline of clip length + 30 s. It probes the camera every 5 s during the playback, as the service does, because a UDP session ends after 10 s without data from the camera. MQTT `control/talk` runs in its own task, only with `talk_dir` set: the WAV loads before the wake lock is taken, so a bad path never wakes a battery camera. The wake lock is held for the clip, the 30 s margin and the wait for the connect, which ends 30 s (15 s on mains) after the message came in. Clips are capped at 60 s. Resample and encode run on a blocking thread.
 - **Resolver tiers.** `[cameras.talk_config]` wins. Otherwise the first entry of each `TalkAbility` list, when all three are non-empty and the entry passes the `[cameras.talk_config]` rules (a camera reply we cannot encode falls through). Otherwise FDX / followVideoStream / adpcm / 16000 Hz / 16 bit / 1024 / mono. With the table set, the `TalkAbility` query and the `two_way_audio` ability check are skipped. Without it, a camera whose ability report lacks `two_way_audio` is refused; an unreported ability map lets the query run.
 - **One talk per camera.** A second `control/talk` on a camera that is playing gets `error: busy`; letting it through would make the camera reply 422 and the core's retry would stop the first clip.
+
+### MQTT topics
+
+Topics without a `<...>` in front start with `<topic_prefix>/<camera>/`; the default prefix is `bairelay`. `tests/docs_match_the_code.rs` compares both tables with the code.
+
+bairelay publishes:
+
+| Topic | Payload | Retained | Meaning |
+|---|---|---|---|
+| `<topic_prefix>/status` | `online`, `offline` | yes | bairelay itself; `offline` is the Last Will |
+| `<topic_prefix>/<camera>/status` | `connected`, `disconnected` | yes | a battery camera that sleeps is `disconnected` |
+| `status/motion` | `on`, `off`, `unknown` | yes | `unknown` from the start of bairelay to the first motion event |
+| `status/ai/<object>` | `on`, `off` | yes | `<object>` is `person`, `vehicle`, `animal`, `face` or `package` |
+| `status/doorbell` | `press` | no | one message per press |
+| `status/battery_level` | `0` to `100` | yes | percent |
+| `status/battery` | XML | no | answer to `query/battery` |
+| `status/preview` | base64 JPEG | yes | the last picture; an old one has the caption `SLEEPING` or `CONNECTING` |
+| `status/floodlight` | `{"state":"on"}`, `{"state":"off"}` | yes | |
+| `status/floodlight_tasks` | `on`, `off` | yes | the schedule |
+| `status/pir` | `on`, `off`; XML after `query/pir` | yes; the XML no | the setting, not the detection |
+| `status/ir` | `on`, `off`, `auto` | yes | the mode of the IR LEDs |
+| `status/led` | `on`, `off` | yes | the status LED |
+| `status/ptz/preset` | name of the preset | yes | the last one that bairelay moved to; empty when it does not know |
+| `status/talk` | `playing`, `done`, `error: <code>` | no | codes: `disabled`, `not_found`, `not_a_file`, `outside_talk_dir`, `decode`, `timeout`, `busy`, `camera` |
+
+`enable_motion` (also for `status/ai` and `status/doorbell`), `enable_battery`, `enable_preview`, `enable_floodlight` and `enable_pir` in `[cameras.mqtt]` decide whether bairelay reads these states; the last two are off by default. A query gets its answer in any case.
+
+With `[mqtt.discovery]`, bairelay also publishes a retained config per Home Assistant entity on `<discovery topic>/<component>/<topic_prefix>_<camera>_<entity>/config`; [testing.md](testing.md#ha-mqtt-discovery) lists the entities.
+
+bairelay takes these commands:
+
+| Topic | Payload | Effect |
+|---|---|---|
+| `control/floodlight` | `on`, `off` | `on` lasts 30 s |
+| `control/floodlight_tasks` | `on`, `off` | the schedule |
+| `control/led` | `on`, `off` | the status LED |
+| `control/ir` | `on`, `off`, `auto` | the mode of the IR LEDs |
+| `control/pir` | `on`, `off` | the PIR detection |
+| `control/reboot` | any | |
+| `control/ptz` | `up`, `down`, `left`, `right`, `left 64` | moves for the number divided by 32, in seconds: 32 without a number, at most 10 s |
+| `control/ptz/preset` | `Front door`, `2` | moves to a preset by its name, else by its id |
+| `control/ptz/assign` | `2 Front door` | saves the current position as a preset with this id and name |
+| `control/zoom` | `0`, `2.5` | the zoom level; `1` is position 1000 of the camera |
+| `control/siren` | `on`, `off` | sounds once; `off` does nothing |
+| `control/wakeup` | `1` to `1440` | keeps the camera awake for so many minutes after it has connected |
+| `control/talk` | `/srv/chime.wav` | plays a WAV file of the bairelay host, only from `talk_dir` |
+| `query/battery` | any | publishes `status/battery` |
+| `query/preview` | any | publishes `status/preview` |
+| `query/pir` | any | publishes `status/pir` |
+| `query/ptz/preset` | any | reads the list of presets again and updates the Home Assistant select |
+
+- `true` and `1` count as `on`, `false` and `0` as `off`.
+- Every command gets the reply `OK` or `FAIL` on its own topic, not retained. `FAIL` stands for a payload that the command does not take, for an error of the camera, and for a camera that does not connect in time. `control/led`, `control/ir` and `control/pir` read the value back, up to 10 s, and also get `FAIL` when the camera reports another one.
+- A command wakes a sleeping camera and waits up to 30 s for it, 15 s on mains, `control/wakeup` 2 minutes.
+- Retained commands are ignored with a warning, because the broker sends them again at each connect.
 
 ### Watchdog
 

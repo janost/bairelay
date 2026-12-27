@@ -274,18 +274,16 @@ Update intervals (`battery_update`, `preview_update`, `floodlight_update`) must 
 
 ## Control commands
 
-Match neolink's wire behaviour exactly:
+[MQTT topics](architecture.md#mqtt-topics) lists the topics, payloads and replies. These are the reasons behind them:
 
-- **PTZ.** Send the move command with speed = 32.0 (the CLI's `ptz control <amount> <dir> [speed]` may override it), sleep `amount / speed` seconds (clamped to 0–10 s), then **always** send `Direction::Stop`. Without the stop, the camera keeps moving forever. CLI and MQTT share `crate::ptz::ptz_move`.
-- **Zoom.** MQTT payload and CLI argument are a float (e.g. `1.5`). Both call `zoom_to(crate::ptz::zoom_position(level))`: `level * 1000`, rounded, negative to 0.
+- **PTZ.** `crate::ptz::ptz_move`, shared by CLI and MQTT, **always** sends `Direction::Stop` after a move. Without it the camera keeps moving forever.
 - **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0. So a command that comes before the first preset list asks the camera for it, and gets `FAIL` when the camera does not answer. The camera never tells which preset it is at, so `status/ptz/preset` holds the one of the last move. It is emptied when the list is read for the first time, and when a new list no longer has that preset with its id. An emptying at every connect, or at every new list, would blank the preset of the command that woke the camera.
-- **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; `"off"` gets `"OK"` and does not wake the camera.
-- **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token. The reply comes at the connect or at the timeout, not at the end of the hold.
-- **Reply convention.** Every control and query command is answered with `"OK"` or `"FAIL"` (non-retained) on its own topic. Enables HA automations to confirm command success. `control/led`, `control/ir` and `control/pir` read the value back, up to 10 s, and get `FAIL` when the camera reports another one. `parse_control_message` skips both words, so a reply never comes back as a command. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.
+- **Siren.** The camera has no command for `off`, so `off` gets `OK` without a wake.
+- **Wakeup.** The wake lock starts the connection, and the minutes count from the connect, so a slow wake does not shorten them. The reply comes at the connect or at the timeout, not at the end of the hold.
+- **Reply on the topic of the command.** HA automations can confirm a command with it. `parse_control_message` skips `OK` and `FAIL`, so a reply never comes back as a command.
 - **Retained commands are ignored.** The broker replays a retained message on every subscribe, so a retained `control/reboot` or `control/siren` would fire on every start and reconnect. `mqtt_loop::RetainedFilter` drops every retained control/query publish and warns once per topic and connection; clear it with `mosquitto_pub -r -n -t <topic>`. The broker passes that empty message on as a live one; the filter takes it as the clearing and not as a command.
 - **Refused subscriptions.** A broker with access rules can accept the login and refuse a SUBSCRIBE. The loop then warns once per connection and names the topics to allow.
-- **Talk.** Payload is an absolute host path to a 16-bit PCM WAV. Refused with `disabled` unless top-level `talk_dir` is set. The path must lie under `talk_dir` by name with no `..` (`outside_talk_dir`, checked before any filesystem access); a path under it that does not canonicalise, or canonicalises outside it via a symlink, is `not_found`, so an MQTT client learns nothing about files outside `talk_dir`. Status goes to `status/talk` (non-retained): `playing`, then `done` or `error: <code>` with code `disabled`, `not_found`, `not_a_file`, `outside_talk_dir`, `decode`, `timeout`, `busy` or `camera` — never the path or OS error text.
-- **Query responses.** `query/battery` and `query/pir` serialise the full struct to XML via `quick_xml::se::to_writer` and publish to `status/battery` and `status/pir` respectively (non-retained).
+- **Talk.** The payload names a file on the host, so any client of the broker could make bairelay open it. That is why the command needs `talk_dir`. The path must lie under it by name with no `..` (`outside_talk_dir`, checked before any filesystem access); a path under it that does not canonicalise, or canonicalises outside it via a symlink, is `not_found`, so an MQTT client learns nothing about files outside `talk_dir`. `status/talk` carries only the code, never the path or OS error text.
 
 ---
 

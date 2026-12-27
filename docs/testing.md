@@ -387,8 +387,10 @@ Per camera, bairelay publishes a single HA device named after the camera (unders
 | IR         | `select`                          | IR LEDs (`ledState` ability); `status/ir`    |
 | Reboot     | `button`                          |                                              |
 | PT         | 4 × `button`                      | Only when camera reports PTZ support         |
+| PtPreset   | `select`                          | Once the camera has told its presets; `status/ptz/preset` |
 | Battery    | `sensor`                          | HA long-term-statistics fields               |
 | Siren      | `button`                          |                                              |
+| PIR        | `switch`                          | Only with `enable_pir = true`; `status/pir`  |
 | AI         | `binary_sensor` × 3 (5 on doorbells) | person / vehicle / animal; face / package need a doorbell; `status/ai/<object>`; `unique_id` suffix `_ai_<object>` |
 | Doorbell   | `event`                           | `device_class: doorbell`, event type `press`; `status/doorbell`; suffix `_doorbell` |
 
