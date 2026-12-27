@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 //! Runs the real binary, without a camera.
 
 use assert_cmd::Command;
@@ -47,18 +49,21 @@ fn snapshot_json_without_output_exits_2() {
 		.stdout(predicate::str::contains("requires --output"));
 }
 
+fn camera_at(address: std::net::SocketAddr) -> tempfile::NamedTempFile {
+	let config = tempfile::NamedTempFile::new().unwrap();
+	let camera = format!(
+		"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{address}'"
+	);
+	std::fs::write(config.path(), camera).unwrap();
+	config
+}
+
 #[test]
 fn a_refused_connect_exits_4() {
 	// Bound without listening: it refuses, and nobody else gets the port.
 	let refusing = tokio::net::TcpSocket::new_v4().unwrap();
 	refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-	let dir = tempfile::tempdir().unwrap();
-	let config = dir.path().join("config.toml");
-	let camera = format!(
-		"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{}'",
-		refusing.local_addr().unwrap()
-	);
-	std::fs::write(&config, camera).unwrap();
+	let config = camera_at(refusing.local_addr().unwrap());
 	for command in [
 		&["battery", "cam0"][..],
 		&["snapshot", "cam0", "--use-stream-raw"],
@@ -66,12 +71,37 @@ fn a_refused_connect_exits_4() {
 		Command::cargo_bin("bairelay")
 			.unwrap()
 			.arg("-c")
-			.arg(&config)
+			.arg(config.path())
 			.args(command)
 			.assert()
 			.code(4)
 			.stderr(predicate::str::contains("connect failed"));
 	}
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_ends_a_running_command_with_130() {
+	let silent_camera = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let config = camera_at(silent_camera.local_addr().unwrap());
+	let mut bairelay = std::process::Command::new(env!("CARGO_BIN_EXE_bairelay"))
+		.arg("-c")
+		.arg(config.path())
+		.args(["battery", "cam0"])
+		.stderr(std::process::Stdio::null())
+		.spawn()
+		.unwrap();
+	let connect = silent_camera.accept();
+	let _connection = tokio::time::timeout(std::time::Duration::from_secs(30), connect)
+		.await
+		.expect("bairelay connects")
+		.unwrap();
+	let kill = std::process::Command::new("kill")
+		.args(["-TERM", &bairelay.id().to_string()])
+		.status()
+		.unwrap();
+	assert!(kill.success());
+	assert_eq!(bairelay.wait().unwrap().code(), Some(130));
 }
 
 #[test]
