@@ -2,6 +2,7 @@ use super::{AlarmUpdate, BcCamera, Error, Result, classify_alarm_events};
 use crate::bc::{model::*, xml::*};
 use tokio::sync::mpsc::{Receiver, channel};
 use tokio::task::JoinSet;
+use tracing::Instrument;
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
@@ -83,7 +84,7 @@ impl BcCamera {
 
 		let mut set = JoinSet::new();
 		let channel_id = self.channel_id;
-		set.spawn(async move {
+		let listen = async move {
 			let mut sub = connection.subscribe_to_id(MSG_ID_MOTION).await?;
 
 			loop {
@@ -106,7 +107,8 @@ impl BcCamera {
 				}
 			}
 			Ok(())
-		});
+		};
+		set.spawn(listen.in_current_span());
 
 		Ok(MotionData { rx, _task: set })
 	}

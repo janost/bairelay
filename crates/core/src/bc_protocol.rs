@@ -99,8 +99,6 @@ pub struct BcCamera {
 /// Options used to construct a camera
 #[derive(Debug)]
 pub struct BcCameraOpt {
-	/// Name, mostly used for message logs
-	pub name: String,
 	/// Channel the camera is on 0 unless using a NVR
 	pub channel_id: u8,
 	/// IPs of the camera
@@ -277,36 +275,34 @@ async fn attempt_tcp(
 	socket: SocketAddr,
 	connect_limit: Duration,
 ) -> Search {
-	let name = &options.name;
-	info!("{name}: Trying TCP discovery at {socket}");
+	info!("Trying TCP discovery at {socket}");
 	match discovery
 		.check_tcp(socket, options.channel_id, connect_limit)
 		.await
 	{
 		Ok(()) => {
-			info!("{name}: TCP discovery success at {socket}");
+			info!("TCP discovery success at {socket}");
 			Ok(CameraLocation::Tcp(socket))
 		}
 		Err(e) => {
-			debug!("{name}: no camera at {socket}: {e}");
+			debug!("no camera at {socket}: {e}");
 			Err(vec![format!("{socket}: {e}")])
 		}
 	}
 }
 
 async fn attempt(
-	name: &str,
 	uid: &str,
 	path: SessionPath,
 	method: impl Future<Output = Result<DiscoveryResult>>,
 ) -> Search {
 	let way = path.as_str();
-	info!("{name}: Trying {way} discovery");
+	info!("Trying {way} discovery");
 	match method.await {
 		Ok(result) => {
 			// Info logs end up in bug reports, so they show only the tail of the UID.
 			info!(
-				"{name}: {way} discovery success {} at {}",
+				"{way} discovery success {} at {}",
 				UidTail(uid),
 				result.get_addr()
 			);
@@ -318,25 +314,24 @@ async fn attempt(
 
 /// Registers with Reolink's servers, then asks for the camera in every allowed way at once.
 async fn through_servers(
-	name: &str,
 	uid: &str,
 	flags: resolution::DiscoveryFlags,
 	reg_factory: &RegFactory,
 ) -> Search {
-	let (disc, registered) = register_with_retry(name, uid, reg_factory)
+	let (disc, registered) = register_with_retry(uid, reg_factory)
 		.await
 		.map_err(|why| vec![format!("Reolink's servers: {why}")])?;
 	let mut ways = vec![];
 	if flags.remote {
 		let method = disc.remote(uid, &registered);
-		ways.push(attempt(name, uid, SessionPath::Remote, method).boxed());
+		ways.push(attempt(uid, SessionPath::Remote, method).boxed());
 	}
 	if flags.map {
 		let method = disc.map(&registered);
 		ways.push(
 			async {
 				sleep(Duration::from_millis(250)).await;
-				attempt(name, uid, SessionPath::Map, method).await
+				attempt(uid, SessionPath::Map, method).await
 			}
 			.boxed(),
 		);
@@ -346,7 +341,7 @@ async fn through_servers(
 		ways.push(
 			async {
 				sleep(Duration::from_millis(500)).await;
-				attempt(name, uid, SessionPath::Relay, method).await
+				attempt(uid, SessionPath::Relay, method).await
 			}
 			.boxed(),
 		);
@@ -356,7 +351,6 @@ async fn through_servers(
 
 /// Reolink updates a registration only when someone tries to connect, so the first rounds can fail.
 async fn register_with_retry(
-	name: &str,
 	uid: &str,
 	reg_factory: &RegFactory,
 ) -> std::result::Result<(Arc<dyn CameraDiscoverer>, RegisterResult), String> {
@@ -374,7 +368,7 @@ async fn register_with_retry(
 		let pause = 1 << retry;
 		retry += 1;
 		info!(
-			"{name}: discovery attempt {retry}/{} failed ({why}); retrying in {pause}s",
+			"discovery attempt {retry}/{} failed ({why}); retrying in {pause}s",
 			REGISTRATION_RETRIES + 1
 		);
 		sleep(Duration::from_secs(pause)).await;
@@ -404,7 +398,6 @@ impl BcCamera {
 		discovery: std::sync::Arc<dyn CameraDiscoverer>,
 		reg_factory: RegFactory,
 	) -> Result<CameraLocation> {
-		let name = &options.name;
 		let mut failures = vec![];
 		let connect_limit = match options.protocol {
 			// A sleeping camera may not answer at all, and only the search by uid wakes it.
@@ -426,16 +419,16 @@ impl BcCamera {
 		if let (Some(uid), ConnectionProtocol::Udp | ConnectionProtocol::TcpUdp) =
 			(&options.uid, options.protocol)
 		{
-			debug!("{name}: UDP discovery for UID {uid}");
+			debug!("UDP discovery for UID {uid}");
 			let flags = resolution::discovery_flags_for(options.discovery);
 			let mut ways = vec![];
 			if flags.local {
 				let sockets = pick_udp_sockets(&options.addrs, options.port);
 				let method = discovery.local(uid, Some(sockets));
-				ways.push(attempt(name, uid, SessionPath::Local, method).boxed());
+				ways.push(attempt(uid, SessionPath::Local, method).boxed());
 			}
 			if flags.remote || flags.map || flags.relay {
-				ways.push(through_servers(name, uid, flags, &reg_factory).boxed());
+				ways.push(through_servers(uid, flags, &reg_factory).boxed());
 			}
 			match first_found(ways).await {
 				Ok(location) => {
@@ -872,7 +865,6 @@ mod find_camera_tests {
 
 	fn opts(protocol: ConnectionProtocol, discovery: DiscoveryMethods) -> BcCameraOpt {
 		BcCameraOpt {
-			name: "cam".into(),
 			channel_id: 0,
 			addrs: vec!["192.0.2.1".parse().unwrap()],
 			uid: Some("UID".into()),
@@ -1194,31 +1186,8 @@ mod bccamera_opt_tests {
 	}
 
 	#[test]
-	fn bccamera_opt_constructs_and_debug_prints() {
-		let opt = BcCameraOpt {
-			name: "cam0".to_string(),
-			channel_id: 0,
-			addrs: vec!["127.0.0.1".parse().unwrap()],
-			uid: Some("UID".to_string()),
-			port: Some(9000),
-			protocol: ConnectionProtocol::Tcp,
-			discovery: resolution::DiscoveryMethods::Local,
-			prefer_tcp: false,
-			credentials: Credentials::new("admin".to_string(), None::<String>),
-			cloud_account: None,
-			cloud_password: None,
-			cloud_mfa_trust_token: None,
-			cloud_refresh_token: None,
-			debug: false,
-		};
-		let dbg = format!("{opt:?}");
-		assert!(dbg.contains("cam0"));
-	}
-
-	#[test]
 	fn bccamera_opt_debug_does_not_leak_password() {
 		let opt = BcCameraOpt {
-			name: "cam0".to_string(),
 			channel_id: 0,
 			addrs: vec!["127.0.0.1".parse().unwrap()],
 			uid: Some("UID".to_string()),

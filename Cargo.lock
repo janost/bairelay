@@ -325,6 +325,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tracing",
  "x25519-dalek",
 ]
 

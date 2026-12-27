@@ -117,6 +117,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - camera: a battery camera that was not reachable in the first 30 s after a start, for example after a power cut, is tried until it has connected once, also with `power = "battery"` or `idle_disconnect = true`; it used to be parked, unknown to Home Assistant, until somebody opened its stream
 - camera: a session of a battery camera lasts at least one `idle_disconnect_timeout_secs`; when the viewer or the startup wake had given up while the camera was connecting, it ended before battery level and preview were read
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
+- log: the lines about login, connection and stream name their camera as `camera{name=front}`; with several cameras, about forty of them could not be told apart
+- log: a lost connection is logged with its cause, and the keepalive warnings carry the last error
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - a watchdog disconnect request can no longer kill the next session
 - dead stream sources are replaced and their RTSP sessions closed; pruned readers are awaited

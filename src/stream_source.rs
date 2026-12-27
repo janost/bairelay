@@ -8,6 +8,7 @@ use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use bairelay_rtsp::buffer::{LastFrameBuffer, VideoBurst};
 use bairelay_rtsp::codec::VideoCodec;
@@ -310,9 +311,10 @@ impl StreamSource {
 			start_video_timeout,
 			stall,
 		};
-		let task = tokio::spawn(async move {
-			reader_task(reader_args).await;
-		});
+		// No parent: the viewer that opens the stream would be named on its lines to the end.
+		let span =
+			tracing::error_span!(parent: None, "camera", name = %camera_name, stream = ?kind);
+		let task = tokio::spawn(reader_task(reader_args).instrument(span));
 		parts.into_source(task)
 	}
 
@@ -839,10 +841,11 @@ async fn reader_task(args: ReaderTaskArgs) {
 	// Own task, so that a panic in the translator still reaches `stop_video` below.
 	let translator_camera = camera_name.clone();
 	let translator_kind = core_kind;
-	let translator_handle = tokio::spawn(async move {
+	let translate = async move {
 		let mut source = StreamDataSource(stream_data);
 		drive_translator_loop(translator, &mut source).await;
-	});
+	};
+	let translator_handle = tokio::spawn(translate.in_current_span());
 	match translator_handle.await {
 		Ok(()) => {}
 		Err(e) if e.is_panic() => {

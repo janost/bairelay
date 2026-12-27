@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use bairelay_neolink_core::bc_protocol::{BcCamera, CameraDriver};
 use bairelay_rtsp::provider::StreamError;
@@ -740,6 +741,12 @@ impl CameraHandle {
 					tokio::time::timeout(Self::KEEPALIVE_PROBE_TIMEOUT, camera.keepalive_probe()).await
 				} => raw,
 			};
+			let error = match &raw {
+				Ok(Ok(_)) => None,
+				Ok(Err(e)) => Some(e.to_string()),
+				Err(_) => Some("no answer in time".to_string()),
+			}
+			.map(tracing::field::display);
 			let outcome = classify_keepalive_tick(raw);
 			let (next, should_break) = advance_keepalive_counter(
 				consecutive_failures,
@@ -751,16 +758,18 @@ impl CameraHandle {
 				tracing::debug!(
 					camera = %self.config.name,
 					failures = consecutive_failures,
+					error,
 					"Keepalive probe failed",
 				);
 			}
 			if outcome == KeepaliveTickOutcome::Dead {
-				tracing::warn!(camera = %self.config.name, "Keepalive: connection lost, disconnecting");
+				tracing::warn!(camera = %self.config.name, error, "Keepalive: connection lost, disconnecting");
 				return SessionEnd::Lost;
 			}
 			if should_break {
 				tracing::warn!(
 					camera = %self.config.name,
+					error,
 					"Keepalive failed {} times, disconnecting",
 					Self::KEEPALIVE_MAX_FAILURES,
 				);
@@ -845,11 +854,12 @@ impl CameraHandle {
 
 		let mut tasks = self.spawn_session_tasks(&driver, &session).await;
 		if let Some(Err(_)) = support {
-			tasks.spawn(Arc::clone(self).repeat_support(
+			let repeat = Arc::clone(self).repeat_support(
 				Arc::clone(&driver),
 				device_type.map(str::to_string),
 				session.clone(),
-			));
+			);
+			tasks.spawn(repeat.in_current_span());
 		}
 		drop(setup_hold);
 
@@ -1019,13 +1029,14 @@ impl CameraHandle {
 
 		// Spawned: its round trips must not hold up the tasks below.
 		if self.webhook_token.is_some() && self.webhook_target.is_some() {
-			tasks.spawn(Arc::clone(self).arm_webhook(Arc::clone(driver), session_cancel.clone()));
+			let webhook = Arc::clone(self).arm_webhook(Arc::clone(driver), session_cancel.clone());
+			tasks.spawn(webhook.in_current_span());
 		}
 
 		if let Some(ref mqtt) = self.mqtt_client {
 			let caps = self.capabilities().unwrap_or_default();
 			if self.config.mqtt.enable_motion {
-				tasks.spawn(camera_tasks::motion_listener(
+				let motion = camera_tasks::motion_listener(
 					self.config.name.clone(),
 					Arc::clone(driver),
 					mqtt.clone(),
@@ -1036,7 +1047,8 @@ impl CameraHandle {
 					self.status_cache(),
 					caps,
 					self.held_press_window(),
-				));
+				);
+				tasks.spawn(motion.in_current_span());
 			}
 			// The verdict holds until restart, unless the camera is known to run on battery.
 			let known_battery = self.power() == Power::Battery;
@@ -1044,7 +1056,7 @@ impl CameraHandle {
 				&& (known_battery || !self.battery_unsupported())
 				&& self.power() != Power::Mains
 			{
-				tasks.spawn(camera_tasks::battery_poller(
+				let battery = camera_tasks::battery_poller(
 					self.config.name.clone(),
 					Arc::clone(driver),
 					mqtt.clone(),
@@ -1053,10 +1065,11 @@ impl CameraHandle {
 					session_cancel.clone(),
 					self.status_cache(),
 					(!known_battery).then(|| Arc::clone(&self.battery_unsupported)),
-				));
+				);
+				tasks.spawn(battery.in_current_span());
 			}
 			if self.config.mqtt.enable_floodlight {
-				tasks.spawn(camera_tasks::floodlight_poller(
+				let floodlight_tasks = camera_tasks::floodlight_poller(
 					self.config.name.clone(),
 					Arc::clone(driver),
 					mqtt.clone(),
@@ -1064,30 +1077,33 @@ impl CameraHandle {
 					self.config.mqtt.floodlight_update,
 					session_cancel.clone(),
 					self.status_cache(),
-				));
-				tasks.spawn(camera_tasks::floodlight_listener(
+				);
+				tasks.spawn(floodlight_tasks.in_current_span());
+				let floodlight = camera_tasks::floodlight_listener(
 					self.config.name.clone(),
 					Arc::clone(driver),
 					mqtt.clone(),
 					self.topic_prefix.clone(),
 					session_cancel.clone(),
 					self.status_cache(),
-				));
+				);
+				tasks.spawn(floodlight.in_current_span());
 			}
 			if self.config.mqtt.enable_pir {
-				tasks.spawn(camera_tasks::publish_pir_state(
+				let pir = camera_tasks::publish_pir_state(
 					self.config.name.clone(),
 					Arc::clone(driver),
 					mqtt.clone(),
 					self.topic_prefix.clone(),
 					self.status_cache(),
 					session_cancel.clone(),
-				));
+				);
+				tasks.spawn(pir.in_current_span());
 			}
 			// Spawned, so that a silent camera does not hold up the grace-period task.
-			tasks.spawn(
-				Arc::clone(self).ask_known_hardware(Arc::clone(driver), session_cancel.clone()),
-			);
+			let hardware =
+				Arc::clone(self).ask_known_hardware(Arc::clone(driver), session_cancel.clone());
+			tasks.spawn(hardware.in_current_span());
 		}
 
 		if self.idle_disconnect() {
@@ -1246,7 +1262,7 @@ impl CameraHandle {
 		// For the camera's lifetime, not the session's: the caption must change while it sleeps.
 		let preview_task = if let Some(ref mqtt) = self.mqtt_client {
 			if self.config.mqtt.enable_preview {
-				Some(tokio::spawn(camera_tasks::preview_poller(
+				let preview = camera_tasks::preview_poller(
 					self.config.name.clone(),
 					Arc::clone(self),
 					mqtt.clone(),
@@ -1255,7 +1271,8 @@ impl CameraHandle {
 					self.preview_state_rx(),
 					self.config.pause.preview_overlay,
 					self.cancel.clone(),
-				)))
+				);
+				Some(tokio::spawn(preview.in_current_span()))
 			} else {
 				None
 			}
@@ -1630,7 +1647,11 @@ mod tests {
 		use bairelay_neolink_core::bc::xml::LinkType;
 		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
-		for (dead_link, intervals) in [(false, 9), (true, 0)] {
+		for (dead_link, intervals, why) in [
+			(false, 9, "error=Other error: no answer"),
+			(true, 0, "error=Dropped connection"),
+		] {
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 			let probes = std::sync::atomic::AtomicU32::new(0);
 			let fake = FakeCameraBuilder::new()
 				.with_linktype(move || match probes.fetch_add(1, Ordering::Relaxed) {
@@ -1650,6 +1671,7 @@ mod tests {
 				started.elapsed(),
 				intervals * CameraHandle::KEEPALIVE_INTERVAL
 			);
+			assert!(logs.text().contains(why), "{}", logs.text());
 		}
 	}
 

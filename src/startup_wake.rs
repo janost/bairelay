@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
 use crate::camera::CameraHandle;
@@ -32,7 +33,8 @@ pub async fn warm_last_frame_buffers(
 		let handle = Arc::clone(handle);
 		let name = name.clone();
 		let cancel_task = cancel.clone();
-		set.spawn(async move {
+		let span = crate::orchestrator::camera_span(&name);
+		let wake = async move {
 			// The drop at the end of the task starts the normal grace period.
 			let _guard = handle.wake_lock().acquire();
 			tokio::select! {
@@ -56,7 +58,8 @@ pub async fn warm_last_frame_buffers(
 					}
 				},
 			}
-		});
+		};
+		set.spawn(wake.instrument(span));
 	}
 
 	while set.join_next().await.is_some() {}

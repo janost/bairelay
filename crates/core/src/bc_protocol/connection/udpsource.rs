@@ -34,6 +34,7 @@ use tokio_util::{
 	codec::{Decoder, Encoder, Framed},
 	udp::UdpFramed,
 };
+use tracing::Instrument;
 
 const MTU: usize = 1350;
 const UDPDATA_HEADER_SIZE: usize = 20;
@@ -426,7 +427,7 @@ impl UdpPayloadInner {
 		let send_cancel = cancel.clone();
 		let mut socket_in_rx = ReceiverStream::new(socket_in_rx);
 		let socket = inner.inner.get_ref().clone();
-		set.spawn(async move {
+		let datagrams = async move {
 			let mut last_send_error: Option<Instant> = None;
 			let result = tokio::select! {
 				_ = send_cancel.cancelled() => Result::Ok(()),
@@ -475,7 +476,8 @@ impl UdpPayloadInner {
 			};
 			send_cancel.cancel();
 			result
-		});
+		};
+		set.spawn(datagrams.in_current_span());
 
 		let ack_cancel = cancel.clone();
 		let mut ack_interval = interval(Duration::from_millis(10)); // Offical Client does ack every 10ms
@@ -680,7 +682,7 @@ impl UdpPayloadSource {
 
 		let thread_cancel_token = cancel_token.clone();
 		let mut set = JoinSet::new();
-		set.spawn(async move {
+		let session = async move {
 			tokio::select! {
 				v = async {
 					loop {
@@ -707,7 +709,8 @@ impl UdpPayloadSource {
 				} => v,
 				_ = thread_cancel_token.cancelled() => Ok(()),
 			}
-		});
+		};
+		set.spawn(session.in_current_span());
 
 		UdpPayloadSource {
 			inner_stream: Box::pin(ReceiverStream::new(inner_stream)),

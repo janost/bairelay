@@ -5,12 +5,14 @@ use futures::stream::{Stream, StreamExt};
 use log::*;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::{Arc, Once};
 use tokio::sync::mpsc::{Sender, channel, error::TrySendError};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use tokio::{sync::RwLock, task::JoinSet};
+use tracing::Instrument;
 
 type MsgHandler = dyn Fn(&Bc) -> Option<Bc> + Send + Sync;
 
@@ -47,7 +49,7 @@ impl BcConnection {
 		let mut rx_thread = JoinSet::<Result<()>>::new();
 		let thread_poll_commander = poll_commander.clone();
 		let thread_cancel = cancel.clone();
-		rx_thread.spawn(async move {
+		let read = async move {
 			tokio::select! {
 				_ = thread_cancel.cancelled() => {
 					Result::Ok(())
@@ -64,10 +66,13 @@ impl BcConnection {
 					Result::Ok(())
 				} => v
 			}
-		});
+		};
+		rx_thread.spawn(read.in_current_span());
 
+		let lost = Arc::new(Once::new());
+		let write_lost = Arc::clone(&lost);
 		let thread_cancel = cancel.clone();
-		rx_thread.spawn(async move {
+		let write = async move {
 			tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = async {
@@ -76,20 +81,26 @@ impl BcConnection {
 						sink.send(packet?).await?;
 					}
 					Ok(())
-				} => v
+				} => {
+					log_lost(&write_lost, &thread_cancel, &v);
+					v
+				}
 			}
-		});
+		};
+		rx_thread.spawn(write.in_current_span());
 
 		let thread_cancel = cancel.clone();
-		rx_thread.spawn(async move {
+		let route = async move {
 			tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = poller.run() => {
 					trace!("Polling has ended");
+					log_lost(&lost, &thread_cancel, &v);
 					v
 				}
 			}
-		});
+		};
+		rx_thread.spawn(route.in_current_span());
 
 		Ok(BcConnection {
 			sink: sinker,
@@ -171,6 +182,15 @@ impl Drop for BcConnection {
 			while locked_threads.join_next().await.is_some() {}
 			log::trace!("Dropped BcConnection");
 		});
+	}
+}
+
+/// Logs why the connection ended: only the first reason, and none after we closed it ourselves.
+fn log_lost(logged: &Once, cancel: &CancellationToken, ended: &Result<()>) {
+	if let Err(e) = ended
+		&& !cancel.is_cancelled()
+	{
+		logged.call_once(|| warn!("Connection to the camera lost: {e}"));
 	}
 }
 
@@ -379,15 +399,33 @@ mod tests {
 		)
 	}
 
-	#[tokio::test]
-	async fn clean_eof_fails_subscribers() {
-		let (conn, tx) = conn().await;
-		let mut sub = conn.subscribe(5, 1).await.unwrap();
-		drop(tx);
-		let got = tokio::time::timeout(Duration::from_secs(2), sub.recv())
-			.await
-			.expect("subscriber must not hang on EOF");
-		assert!(matches!(got, Err(Error::DroppedConnection)), "{got:?}");
+	#[test]
+	fn clean_eof_fails_subscribers_and_is_logged_once() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let session = async {
+			let (lost, tx) = conn().await;
+			let mut sub = lost.subscribe(5, 1).await.unwrap();
+			drop(tx);
+			let got = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+				.await
+				.expect("subscriber must not hang on EOF");
+			assert!(matches!(got, Err(Error::DroppedConnection)), "{got:?}");
+
+			// `select!` picks at random between our cancel and the end of the poller.
+			for _ in 0..20 {
+				let (closed, _tx) = conn().await;
+				closed.shutdown().await.unwrap();
+			}
+		};
+		let ((), logs) = crate::test_logs::capture(|| runtime.block_on(session));
+		let lost: Vec<_> = logs.lines().filter(|l| l.starts_with("WARN")).collect();
+		assert_eq!(
+			lost,
+			["WARN Connection to the camera lost: Dropped connection"]
+		);
 	}
 
 	#[tokio::test]

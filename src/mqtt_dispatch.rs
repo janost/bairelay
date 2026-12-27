@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
+use tracing::Instrument;
 
 use bairelay_mqtt::control::{ControlCommand, IrMode, PtzDirection};
 use bairelay_mqtt::{SharedMqttClient, StatusPublisher, topics};
@@ -15,6 +16,7 @@ use crate::camera::CameraHandle;
 use crate::camera_tasks::{
 	LedWrite, battery_info_with_retry, publish_after_led_write, snapshot_with_retry,
 };
+use crate::orchestrator::camera_span;
 
 /// Per camera.
 const QUEUE_LEN: usize = 32;
@@ -46,11 +48,12 @@ impl CommandQueues {
 			queues.insert(name.clone(), tx);
 			let (cameras, mqtt, prefix) =
 				(Arc::clone(&cameras), mqtt.clone(), topic_prefix.clone());
-			workers.spawn(async move {
+			let worker = async move {
 				while let Some((arrived, cmd)) = rx.recv().await {
 					dispatch_control(cmd, arrived, &cameras, &mqtt, &prefix).await;
 				}
-			});
+			};
+			workers.spawn(worker.instrument(camera_span(name)));
 		}
 		Self {
 			cameras,
@@ -68,9 +71,11 @@ impl CommandQueues {
 		let queue = self.queues.get(cmd.camera_name());
 		let Some(queue) = queue.filter(|_| waits_for_its_turn(&cmd)) else {
 			let (cameras, prefix) = (Arc::clone(&self.cameras), self.topic_prefix.clone());
-			tokio::spawn(async move {
+			let span = camera_span(cmd.camera_name());
+			let run = async move {
 				dispatch_control(cmd, arrived, &cameras, &mqtt, &prefix).await;
-			});
+			};
+			tokio::spawn(run.instrument(span));
 			return;
 		};
 		if let Err(e) = queue.try_send((arrived, cmd)) {

@@ -5,6 +5,7 @@ use rtsp_types::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::provider::{StreamProvider, SubscriptionHandle};
 use crate::rtsp::auth::{Nonce, UserCred};
@@ -671,6 +672,7 @@ async fn handle_setup(
 	{
 		let cancel = CancellationToken::new();
 		let has_audio = sdp_params.audio.is_some();
+		let span = tracing::error_span!("stream", camera = %resolved.camera);
 		let entry = SessionEntry::new(
 			cancel.clone(),
 			last_frame,
@@ -683,7 +685,7 @@ async fn handle_setup(
 		let play = Arc::clone(&entry.play);
 		state.sessions.insert(session_id.clone(), entry);
 		// The loop sends nothing until PLAY and sees the tracks that a later SETUP adds.
-		tokio::spawn(crate::server::session_task::run(
+		let session_task = crate::server::session_task::run(
 			frames,
 			tracks,
 			Arc::clone(&state.sessions),
@@ -691,7 +693,8 @@ async fn handle_setup(
 			play,
 			cancel,
 			state.closing.clone(),
-		));
+		);
+		tokio::spawn(session_task.instrument(span));
 	} else {
 		state.sessions.set_track(&session_id, track);
 	}

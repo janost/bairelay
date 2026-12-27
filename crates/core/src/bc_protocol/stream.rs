@@ -7,6 +7,7 @@ use futures::stream::StreamExt;
 use tokio::sync::mpsc::{Receiver, channel};
 use tokio::task::{self, JoinHandle};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
@@ -124,7 +125,7 @@ impl BcCamera {
 		let (tx, rx) = channel(buffer_size);
 		let channel_id = self.channel_id;
 
-		let handle = task::spawn(async move {
+		let streaming = async move {
 			let mut sub_video = connection.subscribe(MSG_ID_VIDEO, msg_num).await?;
 
 			// E1 and Swann cameras: main 0, sub 1, no extern. A B800: always 0.
@@ -268,7 +269,8 @@ impl BcCamera {
 			}
 
 			stream_result
-		});
+		};
+		let handle = task::spawn(streaming.in_current_span());
 
 		Ok(StreamData {
 			handle: Some(handle),

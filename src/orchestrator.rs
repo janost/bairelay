@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::bcmedia_dump::BcMediaDumpConfig;
 use crate::camera::CameraHandle;
@@ -130,23 +131,31 @@ impl Orchestrator {
 	/// Returns only after shutdown is requested: an early exit 0 would defeat `Restart=on-failure`.
 	pub async fn run(&self) {
 		let mut set = tokio::task::JoinSet::new();
+		let mut names = HashMap::new();
 
 		for (name, camera) in self.cameras.iter() {
 			let cam = Arc::clone(camera);
-			let name = name.clone();
-			set.spawn(async move {
-				tracing::info!(camera = %name, "Starting camera task");
+			let task = async move {
+				tracing::info!(camera = %cam.name(), "Starting camera task");
 				cam.run().await;
-			});
+			};
+			let task = set.spawn(task.instrument(camera_span(name)));
+			names.insert(task.id(), name);
 		}
 
 		while let Some(result) = set.join_next().await {
 			if let Err(e) = result {
-				tracing::error!("Camera task panicked: {}", e);
+				tracing::error!(camera = %names[&e.id()], "Camera task panicked: {e}");
 			}
 		}
 		self.cancel.cancelled().await;
 	}
+}
+
+/// Names the camera on the log lines of the library below it. An info span would be off with a
+/// `warn` filter.
+pub(crate) fn camera_span(name: &str) -> tracing::Span {
+	tracing::error_span!("camera", name = %name)
 }
 
 #[cfg(test)]
@@ -231,6 +240,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_returns_when_cancel_fires_with_unroutable_cameras() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		// Loopback port 1 refuses at once.
 		let mut cfg = two_camera_config();
 		for cam in &mut cfg.cameras {
@@ -247,5 +257,9 @@ mod tests {
 		tokio::time::timeout(std::time::Duration::from_secs(10), both)
 			.await
 			.expect("run() returns after the cancel");
+		let text = logs.text();
+		for name in ["alpha", "beta"] {
+			assert!(text.contains(&format!("camera{{name={name}}}")), "{text}");
+		}
 	}
 }

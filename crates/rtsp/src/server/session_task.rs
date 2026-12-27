@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::buffer::VideoBurst;
 use crate::provider::Frame;
@@ -84,16 +85,14 @@ pub async fn run(
 		let session_tracks = Arc::clone(&session_tracks);
 		let play = Arc::clone(&play);
 		let cancel = cancel.clone();
-		joinset.spawn(async move {
-			video_dispatch_loop(frames, replay, session_tracks, play, cancel).await;
-		});
+		let video = video_dispatch_loop(frames, replay, session_tracks, play, cancel);
+		joinset.spawn(video.in_current_span());
 	}
 	{
 		let session_tracks = Arc::clone(&session_tracks);
 		let cancel = cancel.clone();
-		joinset.spawn(async move {
-			audio_dispatch_loop(audio_frames, session_tracks, play, cancel).await;
-		});
+		let audio = audio_dispatch_loop(audio_frames, session_tracks, play, cancel);
+		joinset.spawn(audio.in_current_span());
 	}
 
 	// `cancel` is checked first, because it ends the loops too.

@@ -31,6 +31,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::udp::UdpFramed;
+use tracing::Instrument;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RegisterResult {
@@ -130,7 +131,7 @@ impl Discoverer {
 		let thread_subscriber = subsribers.clone();
 		let thread_handlers = handlers.clone();
 		let thread_cancel = cancel.clone();
-		set.spawn(async move {
+		let receive = async move {
 			tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = async {
@@ -198,7 +199,8 @@ impl Discoverer {
 					}
 				}=> v,
 			}
-		});
+		};
+		set.spawn(receive.in_current_span());
 
 		Ok(Discoverer {
 			accepting: Default::default(),
@@ -337,12 +339,13 @@ impl Discoverer {
 			}
 		};
 		send_once().await;
-		tokio::spawn(async move {
+		let resend = async move {
 			for _ in 0..4 {
 				sleep(RESEND_WAIT).await;
 				send_once().await;
 			}
-		});
+		};
+		tokio::spawn(resend.in_current_span());
 	}
 
 	async fn client_initiated_direct(

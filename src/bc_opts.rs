@@ -137,7 +137,6 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	};
 
 	BcCameraOpt {
-		name: cfg.name.clone(),
 		channel_id: cfg.channel_id,
 		addrs,
 		uid: cfg.uid.clone(),
@@ -222,7 +221,6 @@ mod tests {
 		let cfg = sample_cfg();
 		let opts = build_bc_opts(&cfg, Power::Unknown);
 
-		assert_eq!(opts.name, "driveway");
 		assert_eq!(opts.channel_id, 0);
 		assert_eq!(opts.uid.as_deref(), Some("9527000TESTCAM00"));
 		assert_eq!(opts.port, Some(9000));
