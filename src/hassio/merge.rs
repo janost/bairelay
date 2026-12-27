@@ -16,6 +16,14 @@ pub fn merge(mut base: Table, overlay: &str) -> Result<(Table, Config), String> 
 	if let Some(mqtt) = overlay.get_mut("mqtt").and_then(Value::as_table_mut) {
 		rename(mqtt, "server", "broker_addr");
 		drop_empty(mqtt, "broker_addr");
+		// The port and the login from Supervisor belong to its own broker.
+		if let Some(base) = base.get_mut("mqtt").and_then(Value::as_table_mut)
+			&& let Some(addr) = mqtt.get("broker_addr")
+			&& base.get("broker_addr") != Some(addr)
+		{
+			base.remove("port");
+			base.remove("credentials");
+		}
 	}
 	for camera in cameras_mut(&mut overlay) {
 		rename(camera, "pass", "password");
@@ -95,7 +103,8 @@ mod tests {
 		let service = MqttServiceFlags {
 			host: broker.then(|| "core-mosquitto".into()),
 			port: Some(8883),
-			..Default::default()
+			username: Some("addons".into()),
+			password: Some("pw".into()),
 		};
 		let base = build_base_config(&serde_json::from_str(&form).unwrap(), &service);
 		merge(base, overlay).map(|(table, _)| table)
@@ -111,31 +120,37 @@ mod tests {
 				true,
 				"[]",
 				"",
-				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ncredentials = ['addons', 'pw']\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
 			),
 			(
 				true,
 				"[]",
 				"[mqtt]\nport = 1883\ntopic_prefix = 'bairelay'",
-				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ntopic_prefix = 'bairelay'\ndiscovery.topic = 'homeassistant'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ncredentials = ['addons', 'pw']\ntopic_prefix = 'bairelay'\ndiscovery.topic = 'homeassistant'",
 			),
 			(
 				true,
 				"[]",
 				"[mqtt.discovery]\ntopic = 'ha'",
-				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'ha'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ncredentials = ['addons', 'pw']\ntopic_prefix = 'neolink'\ndiscovery.topic = 'ha'",
 			),
 			(
 				true,
 				"[]",
 				"[mqtt]\nserver = 'b'\ndiscovery.features = []",
-				"cameras = []\n[mqtt]\nbroker_addr = 'b'\nport = 8883\ntopic_prefix = 'neolink'\ndiscovery = { topic = 'homeassistant', features = [] }",
+				"cameras = []\n[mqtt]\nbroker_addr = 'b'\ntopic_prefix = 'neolink'\ndiscovery = { topic = 'homeassistant', features = [] }",
 			),
 			(
 				true,
 				"[]",
 				"[mqtt]\nbroker_addr = ''\nport = 1883",
-				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 1883\ncredentials = ['addons', 'pw']\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
+			),
+			(
+				true,
+				"[]",
+				"[mqtt]\nbroker_addr = 'core-mosquitto'\ntls = true",
+				"cameras = []\n[mqtt]\nbroker_addr = 'core-mosquitto'\nport = 8883\ncredentials = ['addons', 'pw']\ntls = true\ntopic_prefix = 'neolink'\ndiscovery.topic = 'homeassistant'",
 			),
 			// No broker from Supervisor.
 			(false, "[]", "", "cameras = []"),

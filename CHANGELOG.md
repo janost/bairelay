@@ -62,6 +62,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - hassio: the app starts with a `discovery = "cloud"` camera in `config.toml`, and without any camera; both were refused
 - hassio: each key in `config.toml` overrides the options form, also when it equals the default, such as `topic_prefix = "bairelay"` or `port = 1883`; single keys under `[mqtt]` and `[mqtt.discovery]` no longer stop the app with a missing `broker_addr`
 - hassio: with a broker from `config.toml` and none in Home Assistant, the topic prefix of the form counts and Home Assistant discovery is on, as documented; `features = []` under `[mqtt.discovery]` turns the entities off
+- hassio: a `broker_addr` in `config.toml` that is not Home Assistant's own broker no longer gets the port and the login of that one; the app sent its password to the other broker. If you name the Mosquitto broker app by its IP address there, add `credentials`, and `port` if it is not 1883
 - hassio: a camera without a user name gets `admin`; the app wrote a config that bairelay refused
 - hassio: the password of the broker no longer stands on a command line, where any account of the host could read it, and `effective.toml`, which holds all passwords, can be read only by its owner
 - hassio: a broker without a login works; bairelay logged in as the user `null`
