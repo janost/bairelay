@@ -1868,4 +1868,131 @@ mod tests {
 		assert_eq!(status_of(&head), 461);
 		assert!(provider.requested.lock().unwrap().is_empty());
 	}
+
+	use proptest::collection::vec;
+	use proptest::prelude::*;
+	use proptest::sample::{Index, select};
+
+	fn joined(parts: Vec<&'static str>, by: &'static str) -> impl Strategy<Value = String> {
+		vec(select(parts), 0..7).prop_map(move |p| p.join(by))
+	}
+
+	/// A request, RTCP over TCP or line ends. In one of four, one byte is replaced.
+	fn client_message() -> impl Strategy<Value = Vec<u8>> {
+		let method = select(vec!["OPTIONS", "DESCRIBE", "SETUP", "PLAY", "ANNOUNCE"]);
+		let uri = select(vec![
+			"rtsp://host/",
+			"rtsp://[::1]:8554/cam1/SUB",
+			"rtsps://host/cam1/main/trackID=0/",
+			"rtsp://host//trackID=4294967296",
+			"rtsp://host/cam1?a=/b/",
+			"*",
+		]);
+		let digest = joined(
+			vec![
+				r#"username="alice""#,
+				r#"realm="r1, r2""#,
+				r#"nonce="n""#,
+				r#"uri="rtsp://host/cam1""#,
+				"qop=auth",
+				r#"""#,
+				"=",
+			],
+			", ",
+		);
+		let authorization = prop_oneof![
+			digest.prop_map(|d| format!("Authorization: Digest {d}\r\n")),
+			"Authorization: Basic [A-Za-z0-9+/=]{0,12}\r\n",
+			Just(String::new()),
+		];
+		let profile = select(vec!["RTP/AVP", "RTP/AVP/UDP", "RTP/AVP/TCP", "RAW"]);
+		let transport = joined(
+			vec![
+				"unicast",
+				"interleaved=0-1",
+				"interleaved=-",
+				"client_port=5000-5001",
+				"client_port=70000-1",
+				",RTP/AVP/TCP",
+				"",
+			],
+			";",
+		);
+		let transport = (profile, transport).prop_map(|(p, rest)| format!("{p};{rest}"));
+		let length = prop_oneof![
+			6 => Just(None),
+			1 => select(vec!["", "0", "-1", "65536", "18446744073709551615"]).prop_map(Some),
+		];
+		let body = prop_oneof![2 => Just(vec![]), 1 => vec(any::<u8>(), 0..40)];
+		let request = (method, uri, authorization, transport, length, body).prop_map(
+			|(method, uri, authorization, transport, length, body)| {
+				let length = length.map_or(body.len().to_string(), str::to_string);
+				let head = format!(
+					"{method} {uri} RTSP/1.0\r\nCSeq: 1\r\n{authorization}Transport: {transport}\r\nSession: a;timeout=60\r\nContent-Length: {length}\r\n\r\n"
+				);
+				[head.as_bytes(), &body].concat()
+			},
+		);
+		let rtcp =
+			(any::<u8>(), 0..3u16, vec(any::<u8>(), 0..40)).prop_map(|(channel, skew, data)| {
+				let length = (data.len() as u16 + skew).to_be_bytes();
+				[&[b'$', channel], &length[..], &data].concat()
+			});
+		let message = prop_oneof![6 => request, 2 => rtcp, 1 => Just(b"\r\n".to_vec())];
+		let damage = prop::option::weighted(0.25, (any::<Index>(), any::<u8>()));
+		(message, damage).prop_map(|(mut message, damage)| {
+			if let Some((at, byte)) = damage {
+				let at = at.index(message.len());
+				message[at] = byte;
+			}
+			message
+		})
+	}
+
+	/// Up to the first error, which closes the connection.
+	fn consume(pieces: &[&[u8]]) -> Vec<Result<Inbound, String>> {
+		let mut buf = Vec::new();
+		let mut out = Vec::new();
+		for piece in pieces {
+			buf.extend_from_slice(piece);
+			while let Some(next) = try_consume(&mut buf).transpose() {
+				let closed = next.is_err();
+				out.push(next);
+				if closed {
+					return out;
+				}
+			}
+		}
+		out
+	}
+
+	proptest! {
+		#[test]
+		fn any_client_data_is_parsed_the_same_in_any_pieces(
+			messages in vec(client_message(), 1..6),
+			cuts in vec(any::<Index>(), 0..8),
+		) {
+			let bytes = messages.concat();
+			let mut cuts: Vec<_> = cuts.iter().map(|c| c.index(bytes.len())).collect();
+			cuts.extend([0, bytes.len()]);
+			cuts.sort_unstable();
+			let pieces: Vec<_> = cuts.windows(2).map(|c| &bytes[c[0]..c[1]]).collect();
+			let inbound = consume(&pieces);
+			prop_assert_eq!(&inbound, &consume(&[&bytes]));
+
+			for message in inbound {
+				let Ok(Inbound::Request(request)) = message else { continue };
+				let Ok(parsed) = crate::rtsp::message::parse_request(&request) else { continue };
+				let path = crate::url::uri_path(&parsed.uri);
+				let _ = crate::url::resolve(crate::url::split_track(path).0);
+				if let Some(login) = parsed.authorization {
+					let _ = crate::rtsp::auth::parse_digest_params(&login);
+					let _ = crate::rtsp::auth::verify_basic(&login, &alice());
+				}
+				if let Some(transport) = parsed.transport {
+					let _ = crate::rtsp::transport::parse(&transport, false);
+				}
+			}
+		}
+	}
 }

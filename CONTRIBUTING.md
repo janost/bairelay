@@ -116,7 +116,7 @@ Live-verify is the load-bearing one for any change touching the RTSP path, MQTT 
 
 ## Fuzzing
 
-`fuzz/` is a detached cargo project (libfuzzer-sys, nightly-only). Its targets (listed in `fuzz/README.md`) cover the parsers + state machines facing untrusted bytes. Day-to-day:
+`fuzz/` is a detached cargo project (libfuzzer-sys, nightly-only). Its targets are listed in `fuzz/README.md`. The RTSP request parsers and the media stream reader have no target: property tests cover them in each `cargo test`. Day-to-day:
 
 ```bash
 scripts/fuzz.sh                    # all targets, 10s each
@@ -124,7 +124,7 @@ scripts/fuzz.sh aac_parse_adts     # one target only
 FUZZ_TIME=600 scripts/fuzz.sh      # longer window
 ```
 
-Setup (rustup nightly + `cargo install cargo-fuzz`) and direct `cargo fuzz` invocations are in `fuzz/README.md`. New parsers / state machines should land with a fuzz target; new bug fixes against fuzz crashes should land with the reproducer pinned as a regression test.
+Setup (rustup nightly + `cargo install cargo-fuzz`) and direct `cargo fuzz` invocations are in `fuzz/README.md`. New parsers / state machines for untrusted bytes should land with a fuzz target or a property test; new bug fixes against fuzz crashes should land with the reproducer pinned as a regression test.
 
 ## Where to read next
 

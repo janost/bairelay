@@ -358,7 +358,7 @@ fn bcmedia_adpcm(buf: &[u8]) -> IResult<&[u8], BcMediaAdpcm> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::Error;
 	use crate::bcmedia::model::*;
 	use bytes::BytesMut;
@@ -522,7 +522,7 @@ mod tests {
 	use proptest::prelude::*;
 
 	/// A frame whose size fits its data; `skew` makes it announce more.
-	fn frame() -> impl Strategy<Value = Vec<u8>> {
+	pub(crate) fn frame() -> impl Strategy<Value = Vec<u8>> {
 		use proptest::collection::vec;
 		use proptest::sample::select;
 

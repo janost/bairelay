@@ -27,7 +27,7 @@ cargo tarpaulin
 
 Current baseline is **~88 %**. See `docs/implementation.md` § Coverage policy for per-file targets and documented gaps.
 
-A separate `cargo-fuzz` harness lives in `fuzz/`, excluded from the workspace so `cargo test` never compiles it (libfuzzer-sys is nightly-only). Its targets (listed in `fuzz/README.md`) cover the parsers + state machines facing untrusted bytes — the wake-server UDP entry point, BcUdp / Bc / BcXml deserialization, ADTS audio headers, ADPCM audio blocks, the NAL split-and-decode hot path, and the per-packet `UdpFlowState` send/recv decision table. Day-to-day:
+A separate `cargo-fuzz` harness lives in `fuzz/`, excluded from the workspace so `cargo test` never compiles it (libfuzzer-sys is nightly-only). Its targets (listed in `fuzz/README.md`) cover the wake-server UDP entry point, BcUdp / Bc / BcXml deserialization, the webhook request and its body, ADTS audio headers, ADPCM audio blocks, the NAL split-and-decode hot path, and the per-packet `UdpFlowState` send/recv decision table. Property tests with `proptest` run in each `cargo test`; two parsers have only those: the RTSP request with its URL, `Authorization` and `Transport` (`crates/rtsp/src/server/connection.rs`), and the BcMedia stream with its search for the next frame (`crates/core/src/bcmedia/codex.rs`). Day-to-day:
 
 ```
 scripts/fuzz.sh                       # all targets, 10s each

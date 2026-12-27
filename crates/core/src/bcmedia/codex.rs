@@ -136,4 +136,41 @@ mod tests {
 			.expect("some");
 		assert!(matches!(out, BcMedia::Iframe(_)));
 	}
+
+	use crate::bcmedia::de::tests::frame;
+	use proptest::collection::vec;
+	use proptest::prelude::*;
+	use proptest::sample::Index;
+
+	fn decode_all(pieces: &[&[u8]]) -> Vec<BcMedia> {
+		let mut buf = BytesMut::new();
+		let mut out = Vec::new();
+		for piece in pieces {
+			buf.extend_from_slice(piece);
+			while let Some(media) = BcMediaCodex.decode(&mut buf).expect("never an error") {
+				out.push(media);
+			}
+		}
+		out
+	}
+
+	proptest! {
+		#[test]
+		fn any_stream_decodes_the_same_in_any_pieces(
+			frames in vec(frame(), 1..6),
+			damage in prop::option::of((any::<Index>(), any::<u8>())),
+			cuts in vec(any::<Index>(), 0..8),
+		) {
+			let mut bytes = frames.concat();
+			if let Some((at, byte)) = damage {
+				let at = at.index(bytes.len());
+				bytes[at] = byte;
+			}
+			let mut cuts: Vec<_> = cuts.iter().map(|c| c.index(bytes.len())).collect();
+			cuts.extend([0, bytes.len()]);
+			cuts.sort_unstable();
+			let pieces: Vec<_> = cuts.windows(2).map(|c| &bytes[c[0]..c[1]]).collect();
+			prop_assert_eq!(decode_all(&pieces), decode_all(&[&bytes]));
+		}
+	}
 }

@@ -553,7 +553,7 @@ The workspace ships thousands of tests across the four crates plus the binary. T
 
 - **Unit tests** (most of the count) — pure-logic decision tables, parser round-trips, decision-table classification.
 - **Integration tests** under each crate's `tests/` — RTSP end-to-end, TLS handshake, MQTT control parsing, BcMedia replay against captured fixtures, wake-server UDP loopback.
-- **Property tests** via `proptest` — fuzz BcMedia / NAL whitelist / AAC ADTS / ADPCM block parsers with arbitrary byte input. Contract: never panic, never hang.
+- **Property tests** via `proptest` — fuzz RTSP request / BcMedia / NAL whitelist / AAC ADTS / ADPCM block parsers with generated input. Contract: never panic, never hang.
 - **Defensive regression tests** for every category of malformed input we've seen (oversize Content-Length, MQTT topic injection, RTSP URI traversal, auth header pathologies, cross-UID confusion).
 
 ### Benchmarks
