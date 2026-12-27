@@ -114,6 +114,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: with a `battery_update` or `floodlight_update` above 5 s the first poll comes 5 s after the connect, and up to three more follow until the camera answers; a battery camera went back to sleep before a long interval had passed, so its level never appeared
 - camera: an end of motion without motion no longer restarts `motion_wake_hold_secs`; it kept a doorbell awake for longer than set after a press
 - mqtt: the PIR state, the LED state and the PTZ presets are asked again during the session until the camera has answered once; one refused request used to leave them unknown until the next connect, and Home Assistant without the preset list
+- camera: a battery camera that was not reachable in the first 30 s after a start, for example after a power cut, is tried until it has connected once, also with `power = "battery"` or `idle_disconnect = true`; it used to be parked, unknown to Home Assistant, until somebody opened its stream
+- camera: a session of a battery camera lasts at least one `idle_disconnect_timeout_secs`; when the viewer or the startup wake had given up while the camera was connecting, it ended before battery level and preview were read
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - a watchdog disconnect request can no longer kill the next session

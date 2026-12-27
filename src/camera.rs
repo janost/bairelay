@@ -156,6 +156,8 @@ pub struct CameraHandle {
 	/// The camera has refused `battery_info` too often. Kept until restart, so that a wake does not
 	/// probe again.
 	battery_unsupported: Arc<AtomicBool>,
+	/// One session of this process has reached `Connected`. Before that the loop never parks.
+	was_connected: AtomicBool,
 	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
 	detected_power: Mutex<Power>,
 	stall_budget: Arc<StallBudget>,
@@ -230,6 +232,7 @@ impl CameraHandle {
 			preview_state_rx,
 			status_cache: Arc::new(StatusCache::default()),
 			battery_unsupported: Arc::new(AtomicBool::new(false)),
+			was_connected: AtomicBool::new(false),
 			detected_power: Mutex::new(Power::Unknown),
 			stall_budget: Arc::new(StallBudget::default()),
 			talk_lock: tokio::sync::Mutex::new(()),
@@ -787,6 +790,9 @@ impl CameraHandle {
 		concrete: Option<Arc<BcCamera>>,
 		device_type: Option<&str>,
 	) -> SessionEnd {
+		// The grace period starts when the session tasks run, also if whoever woke the camera has given
+		// up while it was connecting.
+		let setup_hold = self.wake_lock.acquire();
 		// Before `Connected`, so that the watchdog always finds a session to cancel.
 		let session = self.begin_session();
 		// First: the power source decides the defaults of the streams that start once `Connected`.
@@ -815,6 +821,7 @@ impl CameraHandle {
 			*self.camera_ip.write_recover() = Some(ip);
 		}
 		self.set_state(CameraState::Connected);
+		self.was_connected.store(true, Ordering::Release);
 		self.set_preview_state(PreviewState::Live);
 		self.log_connected(
 			evidence,
@@ -844,6 +851,7 @@ impl CameraHandle {
 				session.clone(),
 			));
 		}
+		drop(setup_hold);
 
 		let end = self.keepalive_loop(&*driver, &session).await;
 
@@ -1262,9 +1270,10 @@ impl CameraHandle {
 				break;
 			}
 
-			// Before the first detection an unset `idle_disconnect` is off, so a battery camera
-			// connects once at startup and parks from then on.
-			if self.idle_disconnect() && self.wake_lock.is_idle() {
+			// The startup wake gives up after 30 s. After a power cut the camera may come later, and
+			// until its first session nothing is known about it.
+			let was_connected = self.was_connected.load(Ordering::Acquire);
+			if was_connected && self.idle_disconnect() && self.wake_lock.is_idle() {
 				self.set_preview_state(PreviewState::Sleeping);
 				tracing::info!(camera = %self.config.name, "Idle disconnect enabled, waiting for wake lock...");
 				tokio::select! {
@@ -1753,35 +1762,63 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn run_parks_until_the_wake_lock_is_taken() {
+		use crate::config::PowerSource::{Battery, Mains};
 		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 
-		let mut config = minimal_camera_config("cam-park");
-		config.idle_disconnect = Some(true);
-		config.address = Some("127.0.0.1:1".to_string());
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-		// `Sleeping` is also the initial state.
-		handle.set_preview_state(PreviewState::Live);
-		let mut preview = handle.preview_state_rx();
-		let run = tokio::spawn({
-			let handle = Arc::clone(&handle);
-			async move { handle.run().await }
-		});
+		for (name, power, reached_before, parks) in [
+			("battery camera that sleeps", Some(Battery), true, true),
+			(
+				"battery camera that no attempt has reached yet",
+				Some(Battery),
+				false,
+				false,
+			),
+			(
+				"mains camera that is not reachable",
+				Some(Mains),
+				false,
+				false,
+			),
+			("mains camera with a dropped link", Some(Mains), true, false),
+			("power unknown", None, true, false),
+		] {
+			let mut config = minimal_camera_config("cam-park");
+			config.address = Some("127.0.0.1:1".to_string());
+			config.power = power;
+			let cancel = CancellationToken::new();
+			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			if reached_before {
+				let camera = FakeCameraBuilder::new()
+					.with_support(|| Err(Error::Other("refused")))
+					.with_linktype(|| Err(Error::DroppedConnection))
+					.build();
+				handle.run_connected_session_for_test(camera, None).await;
+			}
+			let startup_wake = handle.wake_lock().acquire();
+			let mut preview = handle.preview_state_rx();
+			let run = tokio::spawn({
+				let handle = Arc::clone(&handle);
+				async move { handle.run().await }
+			});
+			tokio::time::sleep(Duration::from_secs(30)).await;
+			drop(startup_wake);
 
-		tokio::time::sleep(Duration::from_secs(600)).await;
-		assert_eq!(*preview.borrow_and_update(), PreviewState::Sleeping);
-		assert_eq!(handle.state(), CameraState::Disconnected);
+			tokio::time::sleep(Duration::from_secs(600)).await;
+			let parked = *preview.borrow_and_update() == PreviewState::Sleeping;
+			assert_eq!(parked, parks, "{name}");
 
-		let _lock = handle.wake_lock().acquire();
-		tokio::time::timeout(
-			Duration::from_secs(5),
-			preview.wait_for(|s| *s == PreviewState::Connecting),
-		)
-		.await
-		.expect("a wake lock must start a connect")
-		.unwrap();
-		cancel.cancel();
-		run.await.unwrap();
+			let _lock = handle.wake_lock().acquire();
+			tokio::time::timeout(
+				Duration::from_secs(5),
+				preview.wait_for(|s| *s == PreviewState::Connecting),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("{name}: a wake lock must start a connect"))
+			.unwrap();
+			cancel.cancel();
+			run.await.unwrap();
+		}
 	}
 
 	#[tokio::test]
@@ -2307,6 +2344,9 @@ mod tests {
 				CameraHandle::new(config, CancellationToken::new(), Some(mqtt))
 					.with_discovery_publisher(discovery),
 			);
+			// Whoever woke the camera gave up more than a grace period before it answered.
+			drop(handle.wake_lock().acquire());
+			tokio::time::sleep(Duration::from_secs(60)).await;
 
 			let started = tokio::time::Instant::now();
 			let asked = Arc::new([const { AtomicU32::new(0) }; 5]);

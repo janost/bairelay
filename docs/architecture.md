@@ -174,7 +174,7 @@ Cancelling the global token shuts down everything. Each camera has a child token
 
 ### Wake lock + grace period
 
-`WakeLockCounter` (`src/wake_lock.rs`) is one `watch` channel with the number of guards and the time of the last release. A parked camera connects once the number is above zero, and the grace-period task ends the session once it has been zero for `idle_disconnect_timeout_secs` in one stretch.
+`WakeLockCounter` (`src/wake_lock.rs`) is one `watch` channel with the number of guards and the time of the last release. A parked camera connects once the number is above zero, and the grace-period task ends the session once it has been zero for `idle_disconnect_timeout_secs` in one stretch. The setup of a session holds a guard too, so a session lasts at least one grace period, also when whoever woke the camera gave up while it was connecting.
 
 The watchdog also monitors wake-lock state and can force-disconnect via `request_disconnect()`, which cancels the camera's live session token (a child of the camera token). Between sessions it is a no-op, so a request that lands during teardown can't end the next session.
 
@@ -218,7 +218,7 @@ Defaults for unset fields follow it, resolved through `CameraConfig::effective_*
 | battery poller and HA battery entity | yes | no (entity retracted) | yes |
 | UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
 
-Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
+Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: when the camera was not reachable during the startup wake, it goes on trying on the connect ladder, or on the login ladder after a refused login. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
 
 ### RTSP session lifecycle (battery camera)
 
