@@ -226,6 +226,10 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
    sound_track = "mono"
    ```
 
+8. **Camera names have no spaces.** The name is part of the RTSP path and the MQTT topics, so rename for example `storage shed` to `storage_shed`; `[A-Za-z0-9_-]` is allowed.
+
+9. **`enable_floodlight` is off by default.** In Neolink it is on. Set `enable_floodlight = true` under `[cameras.mqtt]` for each camera that has a floodlight.
+
 ### From-scratch config
 
 Minimum viable config for a single camera with MQTT + RTSP:

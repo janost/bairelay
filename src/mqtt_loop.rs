@@ -51,7 +51,8 @@ pub fn build_broker_config(config: &Config) -> anyhow::Result<Option<bairelay_mq
 		None => (None, None),
 	};
 	Ok(Some(bairelay_mqtt::MqttConfig {
-		broker_addr: mqtt_config.broker_addr.clone(),
+		// TLS checks the certificate against the bare address.
+		broker_addr: mqtt_config.broker_addr.trim_matches(['[', ']']).into(),
 		port: mqtt_config.port,
 		credentials: mqtt_config.credentials.clone(),
 		ca,
@@ -397,7 +398,7 @@ mod tests {
 	fn mqtt_cfg(ca: Option<String>, client_auth: Option<(String, String)>) -> Config {
 		Config {
 			mqtt: Some(MqttServerConfig {
-				broker_addr: "mqtt.example.com".into(),
+				broker_addr: "[2001:db8::1]".into(),
 				port: 8883,
 				credentials: Some(("u".into(), "p".into())),
 				tls: None,
@@ -415,7 +416,7 @@ mod tests {
 		let b = build_broker_config(&mqtt_cfg(None, None))
 			.unwrap()
 			.expect("Some");
-		assert_eq!(b.broker_addr, "mqtt.example.com");
+		assert_eq!(b.broker_addr, "2001:db8::1");
 		assert_eq!(b.port, 8883);
 		assert_eq!(b.credentials.as_ref().unwrap().0, "u");
 		assert_eq!(b.credentials.as_ref().unwrap().1, "p");

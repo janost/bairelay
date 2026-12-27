@@ -1,7 +1,7 @@
 use bairelay_mqtt::discovery::Feature;
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -17,23 +17,47 @@ pub enum TlsClientAuth {
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum StreamConfig {
+	#[serde(alias = "None")]
 	None,
 	#[default]
-	#[serde(alias = "both")]
+	#[serde(alias = "All", alias = "both", alias = "Both")]
 	All,
+	#[serde(
+		alias = "Main",
+		alias = "mainStream",
+		alias = "mainstream",
+		alias = "MainStream"
+	)]
 	Main,
+	#[serde(
+		alias = "Sub",
+		alias = "subStream",
+		alias = "substream",
+		alias = "SubStream"
+	)]
 	Sub,
+	#[serde(
+		alias = "Extern",
+		alias = "externStream",
+		alias = "externstream",
+		alias = "ExternStream"
+	)]
 	Extern,
 }
 
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DiscoveryMethod {
+	#[serde(alias = "Local")]
 	Local,
+	#[serde(alias = "Remote")]
 	Remote,
+	#[serde(alias = "Map")]
 	Map,
 	#[default]
+	#[serde(alias = "Relay")]
 	Relay,
+	#[serde(alias = "Cellular")]
 	Cellular,
 	/// Account ("cloud") camera — bound to a Reolink account and reachable only
 	/// via the sigV3 login. Requires top-level `cloud_account`/`cloud_password`.
@@ -43,9 +67,12 @@ pub enum DiscoveryMethod {
 #[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum MaxEncryption {
+	#[serde(alias = "None")]
 	None,
 	#[default]
+	#[serde(alias = "Aes", alias = "AES")]
 	Aes,
+	#[serde(alias = "BcEncrypt", alias = "BCEncrypt")]
 	BcEncrypt,
 }
 
@@ -1188,8 +1215,22 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		return Err("tls_client_auth requires certificate to be set".to_string());
 	}
 
-	// A slash would move every child topic.
 	if let Some(ref mqtt) = config.mqtt {
+		let addr = &mqtt.broker_addr;
+		let wanted =
+			"mqtt.broker_addr must be only a host name or an IP address; the port goes into `port`";
+		// The system resolver takes a zone, as in `fe80::1%eth0`.
+		let has_zone = addr
+			.split_once('%')
+			.is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok());
+		match crate::bc_opts::parse_address(addr) {
+			_ if has_zone => {}
+			Ok(a) if a.port.is_none() && addr.trim() == addr => {}
+			Ok(_) => return Err(wanted.to_string()),
+			Err(e) => return Err(format!("{wanted}: {e}")),
+		}
+
+		// A slash would move every child topic.
 		if mqtt.topic_prefix.is_empty() {
 			return Err("mqtt.topic_prefix must not be empty".to_string());
 		}
@@ -1272,7 +1313,9 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			));
 		}
 		if cam.discovery == DiscoveryMethod::Cloud
-			&& (config.cloud_account.is_none() || config.cloud_password.is_none())
+			&& [&config.cloud_account, &config.cloud_password]
+				.iter()
+				.any(|v| v.as_deref().unwrap_or_default().is_empty())
 		{
 			return Err(format!(
 				"Camera '{}': discovery = \"cloud\" requires top-level \
@@ -1292,6 +1335,15 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			&& let Err(e) = crate::bc_opts::parse_address(addr)
 		{
 			return Err(format!("Camera '{}': invalid address: {e}", cam.name));
+		}
+
+		if let Some(uid) = &cam.uid
+			&& (uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_alphanumeric()))
+		{
+			return Err(format!(
+				"Camera '{}': uid must consist of ASCII letters and digits only, without spaces",
+				cam.name
+			));
 		}
 
 		if cam.address.is_none() && cam.uid.is_none() {
@@ -1385,7 +1437,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		if let Some(adv) = &wh.webhook_advertise
 			&& let Err(e) = parse_webhook_advertise(adv)
 		{
-			return Err(format!("[webhook]: invalid webhook_advertise '{adv}': {e}"));
+			return Err(format!("[webhook]: invalid webhook_advertise: {e}"));
 		}
 	}
 	if let Some(cam) = config.cameras.iter().find(|c| c.webhook)
@@ -1405,8 +1457,13 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 	for camera in &config.cameras {
 		for pu in &camera.permitted_users {
 			if !user_names.contains(pu.as_str()) {
+				let hint = if pu == "anyone" {
+					"; remove permitted_users to let every [[users]] entry in"
+				} else {
+					""
+				};
 				return Err(format!(
-					"camera '{}' permitted_users references unknown user '{}'",
+					"camera '{}' permitted_users references unknown user '{}'{hint}",
 					camera.name, pu
 				));
 			}
@@ -1530,7 +1587,7 @@ mod tests {
 			),
 			(
 				"stream = \"48151623\"",
-				"line 4, column 10: expected one of `none`, `all`",
+				"line 4, column 10: expected one of `None`, `none`",
 			),
 		] {
 			let src = format!("[[cameras]]\nname = \"front\"\nusername = \"admin\"\n{line}\n");
@@ -1601,6 +1658,11 @@ mod tests {
 				"permitted_users references unknown user 'ghost'",
 			),
 			(
+				"[[users]]\nname = 'alice'\npass = 'p'",
+				"permitted_users = ['anyone']",
+				"remove permitted_users to let every [[users]] entry in",
+			),
+			(
 				"",
 				"[[cameras]]\nname = 'cam1'\nusername = 'a'\npassword = 'p'\nuid = 'U'",
 				"Duplicate camera name: 'cam1'",
@@ -1610,6 +1672,18 @@ mod tests {
 				"discovery = 'cloud'",
 				"requires a uid",
 			),
+			(
+				"cloud_account = ''\ncloud_password = 's'",
+				"uid = 'U'\ndiscovery = 'cloud'",
+				"cloud_account and cloud_password",
+			),
+			(
+				"cloud_account = 'o'\ncloud_password = ''",
+				"uid = 'U'\ndiscovery = 'cloud'",
+				"cloud_account and cloud_password",
+			),
+			("", "uid = ''", "Camera 'cam1': uid must"),
+			("", "uid = '9527000TESTCAM00 '", "Camera 'cam1': uid must"),
 			("", "mqtt.battery_update = 499", "battery_update"),
 			("", "mqtt.preview_update = 499", "preview_update"),
 			("", "mqtt.floodlight_update = 499", "floodlight_update"),
@@ -1641,6 +1715,18 @@ mod tests {
 				"",
 				"[webhook]: motion_wake_hold_secs",
 			),
+			(
+				"[mqtt]\nbroker_addr = '192.168.1.10:1883'",
+				"",
+				"the port goes into `port`",
+			),
+			(
+				"[mqtt]\nbroker_addr = 'mqtt://192.168.1.10'",
+				"",
+				"mqtt.broker_addr",
+			),
+			("[mqtt]\nbroker_addr = 'b '", "", "mqtt.broker_addr"),
+			("[mqtt]\nbroker_addr = ''", "", "mqtt.broker_addr"),
 			(
 				"[mqtt]\nbroker_addr = 'b'\ntopic_prefix = ''",
 				"",
@@ -1878,6 +1964,9 @@ mod tests {
 				"webhook = true",
 			),
 			("[wake_server]\nmiddleman_port = 9\nregister_port = 9", ""),
+			("[mqtt]\nbroker_addr = '::1'", ""),
+			("[mqtt]\nbroker_addr = '[::1]'", ""),
+			("[mqtt]\nbroker_addr = 'fe80::1%eth0'", ""),
 		]
 		.map(|(root, camera)| (root, format!("{CAM1}{camera}")));
 		let whole_camera = [
@@ -2022,6 +2111,37 @@ preview_overlay = false
 		for (neolink, ours) in [
 			("pass = 'p'", "password = 'p'"),
 			("stream = 'both'", "stream = 'all'"),
+			("stream = 'Both'", "stream = 'all'"),
+			("stream = 'All'", "stream = 'all'"),
+			("stream = 'None'", "stream = 'none'"),
+			("stream = 'Main'", "stream = 'main'"),
+			("stream = 'mainStream'", "stream = 'main'"),
+			("stream = 'mainstream'", "stream = 'main'"),
+			("stream = 'MainStream'", "stream = 'main'"),
+			("stream = 'Sub'", "stream = 'sub'"),
+			("stream = 'subStream'", "stream = 'sub'"),
+			("stream = 'substream'", "stream = 'sub'"),
+			("stream = 'SubStream'", "stream = 'sub'"),
+			("stream = 'Extern'", "stream = 'extern'"),
+			("stream = 'externStream'", "stream = 'extern'"),
+			("stream = 'externstream'", "stream = 'extern'"),
+			("stream = 'ExternStream'", "stream = 'extern'"),
+			("discovery = 'Local'", "discovery = 'local'"),
+			("discovery = 'Remote'", "discovery = 'remote'"),
+			("discovery = 'Map'", "discovery = 'map'"),
+			("discovery = 'Relay'", "discovery = 'relay'"),
+			("discovery = 'Cellular'", "discovery = 'cellular'"),
+			("max_encryption = 'None'", "max_encryption = 'none'"),
+			("max_encryption = 'Aes'", "max_encryption = 'aes'"),
+			("max_encryption = 'AES'", "max_encryption = 'aes'"),
+			(
+				"max_encryption = 'BcEncrypt'",
+				"max_encryption = 'bcencrypt'",
+			),
+			(
+				"max_encryption = 'BCEncrypt'",
+				"max_encryption = 'bcencrypt'",
+			),
 			("idle = true", "idle_disconnect = true"),
 			("idle_disc = true", "idle_disconnect = true"),
 			("channel = 1", "channel_id = 1"),
@@ -2081,10 +2201,12 @@ preview_overlay = false
 			"[::]:8780",
 			"224.0.0.1:8780",
 			"[ff02::1]:8780",
+			"http://admin:s3cret@192.0.2.1:8780",
 		] {
 			let root = format!("[webhook]\nenable = true\nwebhook_advertise = '{bad}'");
 			let err = check(&root, CAM1).expect_err(bad);
 			assert!(err.contains("webhook_advertise"), "{bad:?}: {err}");
+			assert!(!err.contains("s3cret"), "{err}");
 		}
 	}
 

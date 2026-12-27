@@ -380,6 +380,8 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 - Password: required (`None` rejected).
 - `bind_port = 0` rejected without a `certificate`.
 - `bind`, `push_listener_addr`, `webhook_addr`: an IP address, IPv6 with or without brackets. Two TCP listeners that the mode runs need different ports, unless each has an address of its own.
+- `address`, `mqtt.broker_addr`, `webhook_advertise`: a host whose last label is a number must be an IP address. `broker_addr` has no port and no scheme.
+- `uid`: ASCII letters and digits only.
 - Update intervals (`battery_update`, `preview_update`, `floodlight_update`): ≥ 500 ms.
 - `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps`, `[cameras.mqtt] preview_update`: unset follows the effective power source (architecture.md, "Power source"). `stream_latency_ms` at most 5000.
 - `power`: `auto` (default), `battery` or `mains`.

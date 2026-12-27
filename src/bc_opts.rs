@@ -37,6 +37,10 @@ pub fn parse_address(raw: &str) -> Result<ParsedAddress, String> {
 	if s.is_empty() {
 		return Err("address is empty".into());
 	}
+	// The errors below quote `s`, which could be a URL with a password.
+	if s.contains('@') {
+		return Err("expected only a host and a port, without a login".into());
+	}
 	if let Some(rest) = s.strip_prefix('[') {
 		let (inner, tail) = rest
 			.split_once(']')
@@ -82,6 +86,11 @@ pub fn parse_address(raw: &str) -> Result<ParsedAddress, String> {
 	}
 	if !valid_hostname(host) {
 		return Err(format!("invalid host '{host}'"));
+	}
+	// The system resolver reads `192.168.1` as 192.168.0.1.
+	let last_label = host.trim_end_matches('.').rsplit('.').next();
+	if last_label.is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+		return Err(format!("'{host}' is not a valid IPv4 address"));
 	}
 	Ok(ParsedAddress {
 		host: AddressHost::Name(host.to_string()),
@@ -327,6 +336,8 @@ mod tests {
 				name("cam1.example.com"),
 				Some(9001),
 			),
+			("7.cam.4k", name("7.cam.4k"), None),
+			("cam1.example.com.", name("cam1.example.com."), None),
 			("::1", ip("::1"), None),
 			("[::1]", ip("::1"), None),
 			("[::1]:9000", ip("::1"), Some(9000)),
@@ -352,8 +363,17 @@ mod tests {
 			"bad host",
 			"cam1/x",
 			"fe80::1%eth0",
+			"192.168.1.300",
+			"192.168.1.300:9000",
+			"192.168.1.187.9000",
+			"192.168.1.187.",
+			"192.168.1",
+			"1234",
+			"admin:s3cret@cam1",
+			"rtsp://admin:s3cret@cam1",
 		] {
-			assert!(parse_address(bad).is_err(), "{bad} should be rejected");
+			let err = parse_address(bad).expect_err(bad);
+			assert!(!err.contains("s3cret"), "{err}");
 		}
 	}
 

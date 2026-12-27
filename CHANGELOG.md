@@ -195,6 +195,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - config: `check-config` loads the RTSPS certificate and `tls_client_ca` too; `bairelay mqtt` no longer reads them, so a bad one stops only the modes that serve RTSP
 - config: `bairelay mqtt` without an `[mqtt]` section stops with an error; it held the cameras and had no output. `mqtt-rtsp` says in the log that only RTSP is served
 - config: `[push_listener]` and `[webhook]` stay off with a warning when MQTT does not run; each event kept the camera awake for more than a minute and nobody was told
+- config: `check-config` and the start refuse values that can never work: a `broker_addr` with a port or a scheme, an address such as `192.168.1.300` or `192.168.1` (which was read as 192.168.0.1), a cloud camera with an empty `cloud_account` or `cloud_password`, and a `uid` that is empty or has a character other than a letter or digit
+- config: the Neolink spellings of `stream`, `discovery` and `max_encryption` load, such as `mainStream`, `Relay` and `BCEncrypt`; `permitted_users = ["anyone"]` gets an error that says what to do
 - config: a warning when `tls_client_auth = "require"` is set while the plain RTSP port serves the same cameras without a login
 - config: a private key that is pasted into `certificate`, which takes a path, is no longer written to the log
 - config: an empty camera `password` is refused at start, unless `max_encryption = "none"` or the camera is a cloud camera; such a login failed every time, without naming the reason
