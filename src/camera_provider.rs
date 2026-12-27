@@ -7,7 +7,7 @@ use bairelay_rtsp::url::StreamKind;
 use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
 use crate::config::StreamConfig;
-use crate::wake_lock::WakeLockGuard;
+use crate::wake_lock::{Linger, WakeLockGuard};
 
 pub struct CameraProvider {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -53,7 +53,7 @@ impl StreamProvider for CameraProvider {
 		}
 
 		// Lives in the returned handle until the client disconnects.
-		let guard: WakeLockGuard = handle.wake_lock().acquire();
+		let guard: WakeLockGuard = handle.wake_lock().acquire(Linger::Viewer);
 
 		let source = handle.stream_source(kind).await?;
 		// Held to the end, so that the prune sweep sees the source in use during the waits.
@@ -156,7 +156,8 @@ mod tests {
 			assert_eq!(sub.sdp_params.audio.is_some(), audio_served, "{row}");
 			assert_eq!(handle.wake_lock().count(), 1, "{row}");
 			drop(sub);
-			assert_eq!(handle.wake_lock().count(), 0, "{row}");
+			let sleeps = tokio::time::Instant::now() + Duration::from_secs(45);
+			assert_eq!(handle.wake_lock().idle_deadline(), Some(sleeps), "{row}");
 
 			// A SETUP after the DESCRIBE, or the next viewer.
 			let started = tokio::time::Instant::now();
@@ -229,14 +230,14 @@ mod tests {
 			.subscribe("cam", StreamKind::Main, Some("bob"))
 			.await;
 		assert!(matches!(bob.err(), Some(StreamError::AccessDenied)));
-		assert!(handle.wake_lock().idle_since().is_none());
+		assert!(handle.wake_lock().idle_deadline().is_none());
 
 		let alice = provider
 			.subscribe("cam", StreamKind::Main, Some("alice"))
 			.await;
 		let alice = alice.err().unwrap().to_string();
 		assert!(alice.contains("does not serve"), "{alice}");
-		assert!(handle.wake_lock().idle_since().is_none());
+		assert!(handle.wake_lock().idle_deadline().is_none());
 	}
 
 	#[tokio::test]

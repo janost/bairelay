@@ -10,6 +10,7 @@ use tracing::Instrument;
 
 use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
+use crate::wake_lock::Linger;
 
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -34,8 +35,7 @@ pub async fn warm_last_frame_buffers(
 		let cancel_task = cancel.clone();
 		let span = crate::orchestrator::camera_span(&name);
 		let wake = async move {
-			// The drop at the end of the task starts the normal grace period.
-			let _guard = handle.wake_lock().acquire();
+			let _guard = handle.wake_lock().acquire(Linger::Viewer);
 			tokio::select! {
 				_ = cancel_task.cancelled() => {
 					tracing::debug!(camera = %name, "startup wake cancelled");
@@ -191,7 +191,8 @@ mod tests {
 		assert_eq!(handle.wake_lock().count(), 1);
 		handle.set_driver_for_test(driver());
 		assert_eq!(warm.await.unwrap(), PER_CAMERA_TIMEOUT.as_secs());
-		assert_eq!(handle.wake_lock().count(), 0);
+		let sleeps = tokio::time::Instant::now() + Duration::from_secs(45);
+		assert_eq!(handle.wake_lock().idle_deadline(), Some(sleeps));
 	}
 
 	#[tokio::test(start_paused = true)]

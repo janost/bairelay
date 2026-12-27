@@ -25,7 +25,7 @@ use crate::stream_source::{
 	MutexPoisonRecover as _, RwLockPoisonRecover as _, SourceTuning, StallBudget, StallGuard,
 	StreamSource,
 };
-use crate::wake_lock::WakeLockCounter;
+use crate::wake_lock::{Linger, WakeLockCounter};
 use crate::webhook_listener::WebhookTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,11 +187,12 @@ impl CameraHandle {
 		let webhook_token = config
 			.webhook
 			.then(bairelay_neolink_core::ha_webhook::random_hex_token);
+		let viewer_linger = crate::config::resolve_idle_disconnect_timeout(&config);
 		Self {
 			config,
 			cloud,
 			cancel: parent_cancel.child_token(),
-			wake_lock: WakeLockCounter::new(),
+			wake_lock: WakeLockCounter::new(viewer_linger),
 			state: watch::Sender::new(CameraState::Disconnected),
 			bc_camera: std::sync::RwLock::new(None),
 			bc_camera_concrete: std::sync::RwLock::new(None),
@@ -797,7 +798,7 @@ impl CameraHandle {
 	) -> SessionEnd {
 		// The grace period starts when the session tasks run, also if whoever woke the camera has given
 		// up while it was connecting.
-		let setup_hold = self.wake_lock.acquire();
+		let setup_hold = self.wake_lock.acquire(Linger::Command);
 		// Before `Connected`, so that the watchdog always finds a session to cancel.
 		let session = self.begin_session();
 		// First: the power source decides the defaults of the streams that start once `Connected`.
@@ -806,8 +807,7 @@ impl CameraHandle {
 			tracing::warn!(
 				camera = %self.config.name,
 				error = %e,
-				"Support request failed, asking again every {} s; power = \"battery\" or power = \"mains\" avoids the wait for the power source",
-				Self::SUPPORT_RETRY.as_secs(),
+				"Support request failed, asking again; power = \"battery\" or power = \"mains\" avoids the wait for the power source",
 			);
 		}
 		let evidence = match &support {
@@ -924,15 +924,18 @@ impl CameraHandle {
 		device_type: Option<String>,
 		session: CancellationToken,
 	) {
+		let mut timer = camera_tasks::PollTimer::new(Self::SUPPORT_RETRY);
 		let support = loop {
-			if !crate::run_support::sleep_or_cancel(Self::SUPPORT_RETRY, &session).await {
-				return;
+			tokio::select! {
+				_ = session.cancelled() => return,
+				_ = timer.tick() => {}
 			}
 			match self.fetch_support(&*driver, &session).await {
 				None => return,
 				Some(Ok(support)) => break support,
 				Some(Err(e)) => {
 					tracing::debug!(camera = %self.config.name, error = %e, "Support request failed again");
+					timer.polled(false);
 				}
 			}
 		};
@@ -1147,8 +1150,7 @@ impl CameraHandle {
 	}
 
 	async fn watch_grace_period(self: Arc<Self>, session: CancellationToken) {
-		let grace = crate::config::resolve_idle_disconnect_timeout(&self.config);
-		let gp = GracePeriod::new(self.wake_lock.clone(), grace);
+		let gp = GracePeriod::new(self.wake_lock.clone());
 		grace_period_watch(gp, session, self.config.name.clone()).await;
 	}
 
@@ -1529,9 +1531,9 @@ mod tests {
 
 	#[tokio::test]
 	async fn grace_period_watch_exits_on_session_cancel() {
-		let lock = WakeLockCounter::new();
-		let _held = lock.acquire();
-		let gp = GracePeriod::new(lock.clone(), Duration::from_secs(45));
+		let lock = WakeLockCounter::new(Duration::from_secs(45));
+		let _held = lock.acquire(Linger::Viewer);
+		let gp = GracePeriod::new(lock.clone());
 		let session_cancel = CancellationToken::new();
 		let watch = tokio::spawn(grace_period_watch(gp, session_cancel.clone(), "cam".into()));
 		session_cancel.cancel();
@@ -1559,7 +1561,7 @@ mod tests {
 			config.power = power;
 			let handle = CameraHandle::new(config, CancellationToken::new(), None);
 			handle.set_state_for_test(state);
-			let _lock = in_use.then(|| handle.wake_lock().acquire());
+			let _lock = in_use.then(|| handle.wake_lock().acquire(Linger::Viewer));
 			let got = handle.cached_preview_state();
 			assert_eq!(got, want, "{power:?} {state:?} in use {in_use}");
 		}
@@ -1815,7 +1817,7 @@ mod tests {
 					.build();
 				handle.run_connected_session_for_test(camera, None).await;
 			}
-			let startup_wake = handle.wake_lock().acquire();
+			let startup_wake = handle.wake_lock().acquire(Linger::Viewer);
 			let mut state = handle.state.subscribe();
 			let run = tokio::spawn({
 				let handle = Arc::clone(&handle);
@@ -1830,7 +1832,7 @@ mod tests {
 			assert_eq!(!state.has_changed().unwrap(), parks, "{name}");
 
 			if parks {
-				let _lock = handle.wake_lock().acquire();
+				let _lock = handle.wake_lock().acquire(Linger::Viewer);
 				tokio::time::timeout(
 					Duration::from_secs(5),
 					state.wait_for(CameraState::is_connecting),
@@ -2501,7 +2503,7 @@ mod tests {
 			ready_after: Duration::ZERO,
 			link_drops: false,
 			asked: [1, 1, 1, 1, 1],
-			session: Some(Duration::from_secs(45)),
+			session: Some(Duration::from_secs(15)),
 		};
 		let rows = [
 			Row {
@@ -2529,7 +2531,7 @@ mod tests {
 				name: "power unknown, never an answer",
 				battery: None,
 				ready_after: Duration::MAX,
-				asked: [camera_tasks::BATTERY_MAX_UNSUPPORTED, 4, 12, 12, 12],
+				asked: [camera_tasks::BATTERY_MAX_UNSUPPORTED, 4, 13, 13, 13],
 				session: None,
 				..base
 			},
@@ -2556,7 +2558,7 @@ mod tests {
 					.with_discovery_publisher(discovery),
 			);
 			// Whoever woke the camera gave up more than a grace period before it answered.
-			drop(handle.wake_lock().acquire());
+			drop(handle.wake_lock().acquire(Linger::Viewer));
 			tokio::time::sleep(Duration::from_secs(60)).await;
 
 			let started = tokio::time::Instant::now();
@@ -2681,8 +2683,10 @@ mod tests {
 		};
 		let rows = [
 			Row {
-				name: "battery camera that slept before",
+				name: "battery camera that slept before and refuses for 5 s",
 				known: Power::Battery,
+				failures: 2,
+				asked: 3,
 				..base
 			},
 			Row {
@@ -2701,8 +2705,7 @@ mod tests {
 				name: "mains camera with a dropped link",
 				battery: 0,
 				link_drops: true,
-				power: Power::Unknown,
-				asked: 1,
+				power: Power::Mains,
 				..base
 			},
 			Row {
@@ -2710,7 +2713,7 @@ mod tests {
 				failures: usize::MAX,
 				ended: false,
 				power: Power::Unknown,
-				asked: 20,
+				asked: 24,
 				..base
 			},
 			base,
@@ -3029,7 +3032,7 @@ mod tests {
 			let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt));
 			let handle = Arc::new(handle);
 			handle.status_cache().set_floodlight(true);
-			let _lock = lock_held.then(|| handle.wake_lock().acquire());
+			let _lock = lock_held.then(|| handle.wake_lock().acquire(Linger::Viewer));
 			let session = tokio::time::timeout(
 				Duration::from_secs(120),
 				handle.run_connected_session_for_test(fake, None),
@@ -3038,6 +3041,77 @@ mod tests {
 			let light = mock.on("bairelay/cam-idle/status/floodlight");
 			let off = (br#"{"state":"off"}"#.to_vec(), true);
 			assert_eq!(light, vec![off; ends.into()], "wake lock held: {lock_held}");
+		}
+	}
+
+	/// In seconds from the use to the end of the session, 2 of them for the connect.
+	#[tokio::test(start_paused = true)]
+	async fn each_use_keeps_a_battery_camera_awake_for_its_own_time() {
+		use crate::config::test_helpers::minimal_camera_config;
+		use crate::mqtt_dispatch::{Request, dispatch_control};
+		use crate::wake_events::{push_edge, spawn_wake_hold};
+		use bairelay_mqtt::control::ControlCommand;
+		use bairelay_neolink_core::bc::xml::{BatteryInfo, LinkType, Support};
+		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+
+		const EVENT_HOLD: Duration = Duration::from_secs(30);
+		for (name, awake) in [
+			("battery query", 17),
+			("LED command", 17),
+			("PIR push", 35),
+			("doorbell press", 35),
+			("viewer for 60 s", 105),
+		] {
+			let mut config = minimal_camera_config("cam");
+			config.power = Some(crate::config::PowerSource::Battery);
+			config.mqtt.enable_motion = false;
+			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+			let cancel = CancellationToken::new();
+			let handle = CameraHandle::new(config, cancel.clone(), Some(mqtt.clone()));
+			let handle = Arc::new(handle);
+			let used = tokio::time::Instant::now();
+			let command = match name {
+				"battery query" => Some(ControlCommand::QueryBattery),
+				"LED command" => Some(ControlCommand::Led { state: true }),
+				"PIR push" => {
+					push_edge(Arc::clone(&handle), Some(&mqtt), "p", EVENT_HOLD, &cancel);
+					None
+				}
+				"doorbell press" => {
+					spawn_wake_hold(Arc::clone(&handle), EVENT_HOLD, &cancel);
+					None
+				}
+				_ => {
+					let guard = handle.wake_lock().acquire(Linger::Viewer);
+					tokio::spawn(async move {
+						tokio::time::sleep(Duration::from_secs(60)).await;
+						drop(guard);
+					});
+					None
+				}
+			};
+			if let Some(cmd) = command {
+				let camera = "cam".to_string();
+				let cameras = HashMap::from([(camera.clone(), Arc::clone(&handle))]);
+				let request = Request {
+					camera,
+					topic: "p/cam/command".to_string(),
+					cmd,
+					arrived: used,
+				};
+				tokio::spawn(async move {
+					dispatch_control(request, &cameras, &mqtt, "p").await;
+				});
+			}
+			handle.wake_lock().wait_for_acquire().await;
+			tokio::time::sleep(Duration::from_secs(2)).await;
+			let fake = FakeCameraBuilder::new()
+				.with_support(|| Ok(Support::default()))
+				.with_battery_info(|| Ok(BatteryInfo::default()))
+				.with_linktype(|| Ok(LinkType::default()))
+				.build();
+			handle.run_connected_session_for_test(fake, None).await;
+			assert_eq!(used.elapsed().as_secs(), awake, "{name}");
 		}
 	}
 

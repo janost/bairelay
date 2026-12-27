@@ -182,13 +182,13 @@ Bairelay's config is **a deliberate near-superset of Neolink's** so existing con
 
 2. **Power source decides the defaults.** Bairelay detects battery vs mains per camera (or takes `power = "battery" | "mains"`) and sets `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps` and `[cameras.mqtt] preview_update` from it when they are unset. Wired cameras can stay in the config; an explicit value always wins.
 
-3. **`[cameras.pause]` semantics simplified.** Neolink had `on_motion`, `on_client`, `on_disconnect`, `motion_timeout`, and `mode` knobs. Bairelay treats the battery lifecycle as a single concern: the camera is woken on demand (RTSP client connect, MQTT command, motion push) and sleeps after a grace period when nothing holds a wake lock. The old fields are still **accepted with a startup warning** so you don't have to edit configs urgently — they simply have no effect. The replacement knobs are:
+3. **`[cameras.pause]` semantics simplified.** Neolink had `on_motion`, `on_client`, `on_disconnect`, `motion_timeout`, and `mode` knobs. Bairelay treats the battery lifecycle as a single concern: the camera is woken on demand (RTSP client connect, MQTT command, motion push) and sleeps some seconds after its last use. The old fields are still **accepted with a startup warning** so you don't have to edit configs urgently — they simply have no effect. The replacement knobs are:
 
    ```toml
    [[cameras]]
    name = "driveway"
    idle_disconnect = true                   # default for detected battery cams
-   idle_disconnect_timeout_secs = 45        # grace before sleep (default 45 s)
+   idle_disconnect_timeout_secs = 45        # awake after the last viewer (default 45 s)
    ```
 
    `pause.timeout` is still honoured as a soft alias for `idle_disconnect_timeout_secs` if you'd rather not edit.
@@ -272,7 +272,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 - **`bind_port = 8554`** — RTSP standard. Plain RTSP. If you set `certificate`, TLS RTSP gets a parallel listener on `tls_bind_port = 8555`.
 - **`power = "auto"`** — detect battery vs mains from the camera's Support XML at connect; the `Connected` log line shows the result (`power`, `power_from`, `support_battery`). Set `battery` or `mains` when detection reports `unknown`. Before the first detection a camera counts as unknown, so a battery camera is connected once (the startup wake), detected, and parks from the next session on.
 - **`idle_disconnect`** — on for battery cams, so they sleep; off for mains. With it off, bairelay holds the Baichuan session open and a battery camera never enters its low-power state. After a start bairelay first connects every camera once: while a battery camera cannot be reached it tries again after 2 to 60 s, and after a refused login after 5 to 30 min, which wakes the camera each time.
-- **`idle_disconnect_timeout_secs = 45`** — grace period after the last RTSP client disconnects before the camera is allowed to sleep. Lower means faster sleep but more wake-up latency on the next connect; higher is the opposite. 30–60 s is the practical band.
+- **`idle_disconnect_timeout_secs = 45`** — how long the camera stays awake after the last RTSP client disconnects. Lower means faster sleep but more wake-up latency on the next connect; higher is the opposite. 30–60 s is the practical band. Other uses need less: 15 s after an MQTT command, a query or a talk clip, and 5 s after motion, a push, a webhook or `control/wakeup`, once their own hold has ended. A value below that shortens these too.
 - **`stream_latency_ms`** — how long the pacers buffer before a stream starts playing, and so the latency bairelay adds. Battery cams send video in bursts with ~1.1 s gaps and need 1500; mains cams stream steadily and default to 200. `0` turns pacing off; at most 5000. Audio uses the same value capped at 500 ms.
 - **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains: instead, a stream with no video for 30 s is ended so clients reconnect to a fresh one, at most 3 times a minute per camera.
 - **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.

@@ -24,7 +24,7 @@ use crate::capabilities::Presence;
 use crate::preview_state::PreviewState;
 use crate::status_cache::{SentPreview, StatusCache};
 use crate::stream_source::MutexPoisonRecover as _;
-use crate::wake_lock::{WakeLockCounter, WakeLockGuard};
+use crate::wake_lock::{Linger, WakeLockCounter, WakeLockGuard};
 
 fn mqtt_ai_object(object: CoreAiObject) -> AiObject {
 	match object {
@@ -136,7 +136,7 @@ impl EventWakeHold {
 
 	fn acquire(&mut self) {
 		if self.guard.is_none() {
-			self.guard = Some(self.wake_lock.acquire());
+			self.guard = Some(self.wake_lock.acquire(Linger::Event));
 		}
 	}
 
@@ -382,20 +382,20 @@ pub async fn motion_listener(
 	}
 }
 
-/// Often enough for a battery camera that refuses for its first seconds and may sleep again before
-/// one long interval has passed.
+/// Often enough for a battery camera that refuses for its first seconds: its session can be over
+/// after 15 s.
 const EARLY_POLL: Duration = Duration::from_secs(5);
 const EARLY_POLLS: u32 = 4;
 
 /// Up to [`EARLY_POLLS`] polls [`EARLY_POLL`] apart until the first answer, then one per `interval`.
-struct PollTimer {
+pub(crate) struct PollTimer {
 	interval: Duration,
 	early_polls: u32,
 	ticker: tokio::time::Interval,
 }
 
 impl PollTimer {
-	fn new(interval: Duration) -> Self {
+	pub(crate) fn new(interval: Duration) -> Self {
 		Self {
 			interval,
 			early_polls: EARLY_POLLS,
@@ -411,12 +411,12 @@ impl PollTimer {
 		ticker
 	}
 
-	async fn tick(&mut self) {
+	pub(crate) async fn tick(&mut self) {
 		self.ticker.tick().await;
 	}
 
 	/// The interval counts from the first answer, which a waking camera gives after up to 12 s.
-	fn polled(&mut self, answered: bool) {
+	pub(crate) fn polled(&mut self, answered: bool) {
 		if self.early_polls == 0 {
 			return;
 		}
@@ -745,7 +745,7 @@ pub async fn publish_pir_state(
 	let _ = publisher.publish_pir(enabled).await;
 }
 
-/// Asks at once, then after 5, 10, 20 s ... and at last every 10 min. `None` when `cancel` fires or
+/// Asks at once, 5, 10, 20, 40 s ... later and at last every 10 min. `None` when `cancel` fires or
 /// the ability report of the login rules the request out.
 pub(crate) async fn ask_until_answered<T, Fut>(
 	camera: &str,
@@ -756,7 +756,7 @@ pub(crate) async fn ask_until_answered<T, Fut>(
 where
 	Fut: std::future::Future<Output = Result<T, CoreError>>,
 {
-	let mut backoff = ReconnectBackoff::new(Duration::from_secs(5), Duration::from_secs(600));
+	let started = tokio::time::Instant::now();
 	loop {
 		let reply = cancellable(cancel, Duration::from_secs(10), request()).await?;
 		match reply.unwrap_or_else(|e| Err(e.into())) {
@@ -768,7 +768,10 @@ where
 				}
 			}
 		}
-		if !backoff.sleep_with_cancel(cancel).await {
+		let pause = started
+			.elapsed()
+			.clamp(EARLY_POLL, Duration::from_secs(600));
+		if !crate::run_support::sleep_or_cancel(pause, cancel).await {
 			return None;
 		}
 	}
@@ -1610,7 +1613,7 @@ mod tests {
 				old.clone()
 			};
 			published_in_a_minute("asleep", &[&first]).await;
-			let wake = handle.wake_lock().acquire();
+			let wake = handle.wake_lock().acquire(Linger::Viewer);
 			let waking = captioned(&old, Connecting);
 			published_in_a_minute("waking", &Vec::from_iter(&waking)).await;
 			handle.set_driver_for_test(fake);
@@ -1652,7 +1655,6 @@ mod tests {
 			pictures: Vec<u64>,
 		}
 		let every = |step, from, to| (from..=to).step_by(step);
-		// 75 s is one motion event.
 		let base = || Row {
 			name: "battery, connected",
 			power: Some(Battery),
@@ -1831,7 +1833,7 @@ mod tests {
 			}
 			let fake = builder.build();
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let wake_lock = WakeLockCounter::new();
+			let wake_lock = WakeLockCounter::new(Duration::from_secs(45));
 			let cancel = CancellationToken::new();
 			let task = tokio::spawn(motion_listener(
 				"cam1".to_string(),
@@ -2119,6 +2121,7 @@ mod tests {
 	async fn motion_listener_doorbell_press_publishes_and_holds_wake_lock() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
 
+		let pressed = tokio::time::Instant::now();
 		rig.send(MotionStatus::NoChange, None, true).await;
 		assert_eq!(rig.rows("doorbell"), vec![("press".to_string(), false)]);
 		assert!(rig.rows("motion").is_empty());
@@ -2130,8 +2133,8 @@ mod tests {
 		assert_eq!(rig.wake_lock.count(), 1, "held through the hold window");
 		tokio::time::sleep(Duration::from_secs(2)).await;
 		assert_eq!(
-			rig.wake_lock.count(),
-			0,
+			rig.wake_lock.idle_deadline(),
+			Some(pressed + Duration::from_secs(35)),
 			"a Stop without motion does not extend the hold"
 		);
 		rig.stop().await;
@@ -2372,7 +2375,7 @@ mod tests {
 			fake,
 			mqtt,
 			"bairelay".to_string(),
-			crate::wake_lock::WakeLockCounter::new(),
+			crate::wake_lock::WakeLockCounter::new(Duration::from_secs(45)),
 			cancel.clone(),
 			Duration::from_secs(30),
 			empty_cache(),
@@ -2399,7 +2402,7 @@ mod tests {
 				.build(),
 			mqtt,
 			"bairelay".to_string(),
-			WakeLockCounter::new(),
+			WakeLockCounter::new(Duration::from_secs(45)),
 			cancel.clone(),
 			Duration::from_secs(30),
 			empty_cache(),
@@ -2439,7 +2442,7 @@ mod tests {
 				fake,
 				mqtt,
 				"bairelay".to_string(),
-				WakeLockCounter::new(),
+				WakeLockCounter::new(Duration::from_secs(45)),
 				CancellationToken::new(),
 				Duration::from_secs(30),
 				empty_cache(),
@@ -2473,7 +2476,7 @@ mod tests {
 			builder.build(),
 			mqtt,
 			"bairelay".to_string(),
-			WakeLockCounter::new(),
+			WakeLockCounter::new(Duration::from_secs(45)),
 			cancel.clone(),
 			Duration::from_secs(30),
 			empty_cache(),

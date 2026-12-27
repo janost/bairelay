@@ -33,19 +33,18 @@ impl Watchdog {
 						cam.prune_idle_stream_sources_at(tokio::time::Instant::now().into_std(), self.prune_grace)
 							.await;
 
-						// Safety net for a failed `GracePeriod` task. Without the grace it would
-						// race a `control/wakeup`.
-						if cam.idle_disconnect() && cam.state().is_connected() {
-							let grace = crate::config::resolve_idle_disconnect_timeout(cam.config());
-							if let Some(idle_since) = cam.wake_lock().idle_since()
-								&& idle_since.elapsed() >= grace {
-									tracing::warn!(
-										camera = %name,
-										idle_secs = idle_since.elapsed().as_secs(),
-										"Watchdog: idle camera connected past grace, requesting disconnect"
-									);
-									cam.request_disconnect();
-								}
+						// Safety net for a failed `GracePeriod` task.
+						if cam.idle_disconnect()
+							&& cam.state().is_connected()
+							&& let Some(deadline) = cam.wake_lock().idle_deadline()
+							&& deadline <= tokio::time::Instant::now()
+						{
+							tracing::warn!(
+								camera = %name,
+								overdue_secs = deadline.elapsed().as_secs(),
+								"Watchdog: idle camera connected past grace, requesting disconnect"
+							);
+							cam.request_disconnect();
 						}
 					}
 				}
@@ -58,6 +57,7 @@ impl Watchdog {
 mod tests {
 	use super::*;
 	use crate::config::test_helpers::minimal_camera_config;
+	use crate::wake_lock::Linger;
 
 	#[tokio::test(start_paused = true)]
 	async fn watchdog_prunes_idle_sources_and_disconnects_only_an_idle_camera() {
@@ -82,8 +82,8 @@ mod tests {
 			);
 			let session = cam.begin_session_for_test();
 			// The watchdog leaves a lock alone that was never taken.
-			drop(cam.wake_lock().acquire());
-			let _lock = lock_held.then(|| cam.wake_lock().acquire());
+			drop(cam.wake_lock().acquire(Linger::Viewer));
+			let _lock = lock_held.then(|| cam.wake_lock().acquire(Linger::Viewer));
 
 			let wd = Watchdog::new(Duration::from_secs(1), Duration::ZERO, cancel.clone());
 			let cameras = Arc::new(HashMap::from([("cam".to_string(), Arc::clone(&cam))]));

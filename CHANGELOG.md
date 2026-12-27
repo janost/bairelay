@@ -145,13 +145,14 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### Camera lifecycle fixes
 
-- camera: a failed Support request is repeated every 30 s during the session; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
+- camera: a failed Support request is repeated during the session, after 5, 10, 15 and 20 s and then every 30 s; one failure used to keep a battery camera awake and its Home Assistant entities missing until the link dropped
 - motion: a motion subscription that the camera never answers is tried again after 10 s, with a warning; motion and doorbell presses used to stay silent for the whole session
 - mqtt: with a `battery_update` or `floodlight_update` above 5 s the first poll comes 5 s after the connect, and up to three more follow until the camera answers; a battery camera went back to sleep before a long interval had passed, so its level never appeared
 - camera: an end of motion without motion no longer restarts `motion_wake_hold_secs`; it kept a doorbell awake for longer than set after a press
 - mqtt: the PIR state, the LED state and the PTZ presets are asked again during the session until the camera has answered once; one refused request used to leave them unknown until the next connect, and Home Assistant without the preset list
 - camera: a battery camera that was not reachable in the first 30 s after a start, for example after a power cut, is tried until it has connected once, also with `power = "battery"` or `idle_disconnect = true`; it used to be parked, unknown to Home Assistant, until somebody opened its stream
-- camera: a session of a battery camera lasts at least one `idle_disconnect_timeout_secs`; when the viewer or the startup wake had given up while the camera was connecting, it ended before battery level and preview were read
+- battery: a camera stays awake for 15 s after an MQTT command, a query or a talk clip and for 5 s after motion, a push, a webhook or `control/wakeup` (once their own hold has ended), no longer for `idle_disconnect_timeout_secs`, which now counts for viewers and the startup wake only. A battery query costs 17 s awake instead of 47 s, a PIR push 35 s instead of 75 s. A floodlight switched on by hand burns for 30 s, so it can show as off before it is
+- camera: a session of a battery camera lasts at least 15 s; when the viewer or the startup wake had given up while the camera was connecting, it ended before battery level and preview were read
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
 - log: the lines about login, connection and stream name their camera as `camera{name=front}`; with several cameras, about forty of them could not be told apart
 - log: a lost connection is logged with its cause, and the keepalive warnings carry the last error

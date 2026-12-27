@@ -10,6 +10,7 @@ use bairelay_mqtt::{SharedMqttClient, StatusPublisher};
 
 use crate::camera::CameraHandle;
 use crate::status_cache::WakeSource;
+use crate::wake_lock::Linger;
 
 /// A broker that hangs must not hold up the shutdown.
 const FALLBACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -84,7 +85,7 @@ fn spawn_motion_hold(
 	let prefix = topic_prefix.to_string();
 	let cancel = cancel.clone();
 	tokio::spawn(async move {
-		let _guard = handle.wake_lock().acquire();
+		let _guard = handle.wake_lock().acquire(Linger::Event);
 		let cache = handle.status_cache();
 		let publisher = mqtt
 			.as_ref()
@@ -134,7 +135,7 @@ pub(crate) fn spawn_wake_hold(
 ) {
 	let cancel = cancel.clone();
 	tokio::spawn(async move {
-		let _guard = handle.wake_lock().acquire();
+		let _guard = handle.wake_lock().acquire(Linger::Event);
 		crate::run_support::sleep_or_cancel(hold, &cancel).await;
 	});
 }

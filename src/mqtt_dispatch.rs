@@ -19,6 +19,7 @@ use crate::camera_tasks::{
 use crate::orchestrator::camera_span;
 use crate::preview_state::PreviewState;
 use crate::status_cache::SentPreview;
+use crate::wake_lock::Linger;
 
 /// Per camera.
 const QUEUE_LEN: usize = 32;
@@ -136,7 +137,7 @@ pub async fn dispatch_control(
 
 	if let ControlCommand::Wakeup { minutes } = cmd {
 		tracing::info!(camera = %camera_name, minutes, "Wakeup requested");
-		let _guard = cam.wake_lock().acquire();
+		let _guard = cam.wake_lock().acquire(Linger::Event);
 		let connected = cam
 			.wait_connected(arrived + WAKEUP_CONNECT_WAIT)
 			.await
@@ -170,13 +171,13 @@ pub async fn dispatch_control(
 	let deadline = connect_deadline(cam, arrived);
 	// Wakes a sleeping camera and keeps it awake until the dispatch ends.
 	let _guard = if cam.state().is_connected() {
-		Some(cam.wake_lock().acquire())
+		Some(cam.wake_lock().acquire(Linger::Command))
 	} else if Instant::now() < deadline {
 		tracing::info!(
 			camera = %camera_name,
 			"Camera not connected; waking and waiting before dispatch"
 		);
-		Some(cam.wake_lock().acquire())
+		Some(cam.wake_lock().acquire(Linger::Command))
 	} else {
 		// Its time ran out in the queue: too old to wake the camera for.
 		None
@@ -450,7 +451,7 @@ async fn run_talk(
 		.ok_or(TalkError::Disabled)?;
 	let _talking = cam.talk_lock().try_lock().map_err(|_| TalkError::Busy)?;
 	let clip = crate::talk::load_clip(std::path::Path::new(path), Some(talk_dir)).await?;
-	let _guard = cam.wake_lock().acquire();
+	let _guard = cam.wake_lock().acquire(Linger::Command);
 	let bc = cam
 		.wait_connected(connect_deadline(cam, arrived))
 		.await
@@ -646,7 +647,8 @@ mod tests {
 				assert_eq!(mock.on(topic), [(reply.to_vec(), false)], "{row}");
 				let want = usize::from(connects_after.is_some());
 				assert_eq!(asked.load(Ordering::Relaxed), want, "{row}");
-				assert_eq!(cam.wake_lock().count(), 0, "{row}");
+				let sleeps = Instant::now() + Duration::from_secs(15);
+				assert_eq!(cam.wake_lock().idle_deadline(), Some(sleeps), "{row}");
 			}
 		}
 	}
@@ -660,7 +662,7 @@ mod tests {
 		dispatch_control(request, &cameras, &mqtt, "bairelay").await;
 		let fail = [(b"FAIL".to_vec(), false)];
 		assert_eq!(mock.on("bairelay/cam/control/pir"), fail);
-		assert!(cameras["cam"].wake_lock().idle_since().is_none());
+		assert!(cameras["cam"].wake_lock().idle_deadline().is_none());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -680,7 +682,8 @@ mod tests {
 			tokio::time::sleep_until(end - Duration::from_secs(1)).await;
 			assert_eq!(cam.wake_lock().count(), 1, "{reply}");
 			tokio::time::sleep_until(end + Duration::from_secs(1)).await;
-			assert_eq!(cam.wake_lock().count(), 0, "{reply}");
+			let sleeps = end + Duration::from_secs(5);
+			assert_eq!(cam.wake_lock().idle_deadline(), Some(sleeps), "{reply}");
 			assert_eq!(mock.on(topic), [(reply.as_bytes().to_vec(), false)]);
 		}
 	}
@@ -764,7 +767,7 @@ mod tests {
 			mock.on("bairelay/cam-talk/control/talk"),
 			[(b"OK".to_vec(), false)]
 		);
-		assert!(cameras["cam-talk"].wake_lock().idle_since().is_some());
+		assert!(cameras["cam-talk"].wake_lock().idle_deadline().is_some());
 	}
 
 	#[tokio::test]
@@ -787,7 +790,12 @@ mod tests {
 			mock.on("bairelay/cam-talk-dir/status/talk"),
 			[(b"error: outside_talk_dir".to_vec(), false)]
 		);
-		assert!(cameras["cam-talk-dir"].wake_lock().idle_since().is_none());
+		assert!(
+			cameras["cam-talk-dir"]
+				.wake_lock()
+				.idle_deadline()
+				.is_none()
+		);
 	}
 
 	#[tokio::test]
@@ -805,7 +813,12 @@ mod tests {
 			mock.on("bairelay/cam-talk-busy/status/talk"),
 			[(b"error: busy".to_vec(), false)]
 		);
-		assert!(cameras["cam-talk-busy"].wake_lock().idle_since().is_none());
+		assert!(
+			cameras["cam-talk-busy"]
+				.wake_lock()
+				.idle_deadline()
+				.is_none()
+		);
 	}
 
 	#[tokio::test]
@@ -829,7 +842,12 @@ mod tests {
 			mock.on("bairelay/cam-talk-off/control/talk"),
 			[(b"FAIL".to_vec(), false)]
 		);
-		assert!(cameras["cam-talk-off"].wake_lock().idle_since().is_none());
+		assert!(
+			cameras["cam-talk-off"]
+				.wake_lock()
+				.idle_deadline()
+				.is_none()
+		);
 	}
 
 	#[tokio::test]
@@ -1210,7 +1228,7 @@ mod tests {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		send(siren, "off", &asleep, &mqtt).await;
 		assert_eq!(mock.on(siren), ok);
-		assert!(asleep["cam-siren"].wake_lock().idle_since().is_none());
+		assert!(asleep["cam-siren"].wake_lock().idle_deadline().is_none());
 	}
 
 	#[tokio::test]

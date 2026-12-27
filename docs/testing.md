@@ -383,7 +383,7 @@ Per camera, bairelay publishes a single HA device named after the camera (unders
 
 Status LED, IR, PIR, Floodlight Tasks and Reboot have the entity category `config`, Battery has `diagnostic`. HA leaves both out of the generated dashboards and out of actions on a whole area.
 
-PT buttons are gated on live capability detection via `BcCamera::get_support()` — no model-class guessing. If `get_support()` fails at connect (transient protocol error, mid-wake), bairelay asks again every 30 s and publishes the entities as soon as the camera answers.
+PT buttons are gated on live capability detection via `BcCamera::get_support()` — no model-class guessing. If `get_support()` fails at connect (transient protocol error, mid-wake), bairelay asks again after 5, 10, 15 and 20 s, then every 30 s, and publishes the entities as soon as the camera answers.
 
 ### Verifying entries directly
 

@@ -18,7 +18,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 | `login_with_maxenc(MaxEncryption)`    | MD5 challenge-response auth.                              |
 | `logout()`                            | Concrete-only (not on `CameraDriver`). Waits up to 1 s for the answer, because closing the connection drops what is still queued. |
 | `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |
-| `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated every 30 s during the session. Cache result. |
+| `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated during the session, first after 5 s. Cache result. |
 | `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. `bairelay battery` and `query/battery` retry the `400` of a waking Argus through `camera_tasks::battery_info_with_retry`, which works as `snapshot_with_retry` below. A mains camera answers `400` too, so they take 12 s to fail there. |
 | `listen_on_motion()`                  | Returns `MotionData`. `next_alarm_update()` yields every `AlarmUpdate` (motion, AI objects, doorbell press) in order. cmd 33 classification is `classify_alarm` in `bc_protocol/alarm.rs`. |
 | `listen_on_floodlight()`             | Returns `mpsc::Receiver<FloodlightStatusList>`.           |
@@ -155,9 +155,9 @@ Reolink cameras autonomously track DST in a Bc message *separate* from `<SystemG
 
 ## Wake lock and grace period
 
-The number of guards and the time of the last release change in one step of one `watch` channel (`src/wake_lock.rs`), and a waiter reads the current state, so it can neither miss a held lock nor act on an acquire of an earlier session. The watchdog also waits out the grace period after the last release, because the count alone would race a `control/wakeup` that arrives at that moment.
+The number of guards and the deadline change in one step of one `watch` channel (`src/wake_lock.rs`), and a waiter reads the current state, so it can neither miss a held lock nor act on an acquire of an earlier session. The watchdog also waits for the deadline, because the count alone would race a `control/wakeup` that arrives at that moment.
 
-Default grace is 45 s, configurable via `idle_disconnect_timeout_secs`. It may be shorter than `stream_prune_grace_secs`: the end of a session stops all its streams.
+How long a camera stays up after each use is in `docs/architecture.md`, Wake lock. `idle_disconnect_timeout_secs` may be shorter than `stream_prune_grace_secs`: the end of a session stops all its streams.
 
 ---
 
@@ -259,7 +259,7 @@ The battery and the floodlight-schedule poller ask after 5 s, or after their int
 
 PIR state (`get_pirstate()`) is a configuration query, **not** a live sensor — it changes only when explicitly set via `control/pir`. Publish once on connect, re-publish after control commands. Do NOT poll periodically.
 
-The PIR state, the LED state and the PTZ presets are asked at connect and, after a refusal or a timeout, again after 5, 10, 20 s and so on, at most every 10 min, until the camera has answered once (`camera_tasks::ask_until_answered`). A `MissingAbility` ends it. Discovery goes out before the presets are known; a changed list publishes it again.
+The PIR state, the LED state and the PTZ presets are asked at connect and, after a refusal or a timeout, again 5, 10, 20, 40 s and so on after the first time, at last every 10 min, until the camera has answered once (`camera_tasks::ask_until_answered`). A `MissingAbility` ends it. Discovery goes out before the presets are known; a changed list publishes it again.
 
 Floodlight has two aspects on separate topics:
 
@@ -394,7 +394,7 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 
 `PauseConfig` accepts `on_motion` / `on_client` / `on_disconnect` / `motion_timeout` / `mode` as `Option<_>` for drop-in compat. They warn at startup and have no effect.
 
-`pause.timeout` is a soft alias for `idle_disconnect_timeout_secs` (camera-level). Precedence: explicit `idle_disconnect_timeout_secs` wins; otherwise `pause.timeout` (with warn); otherwise default 45 s. Resolution happens once at session entry via `config::resolve_idle_disconnect_timeout`.
+`pause.timeout` is a soft alias for `idle_disconnect_timeout_secs` (camera-level). Precedence: explicit `idle_disconnect_timeout_secs` wins; otherwise `pause.timeout` (with warn); otherwise default 45 s. `CameraHandle` resolves it once via `config::resolve_idle_disconnect_timeout`.
 
 `#[serde(deny_unknown_fields)]` on all config structs makes typos and truly-unknown keys fail at startup.
 

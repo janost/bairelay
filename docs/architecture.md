@@ -167,14 +167,22 @@ global CancellationToken
             ├── PIR, LED and preset readers (until the first answer, re-publish on set)
             ├── preview poller (camera-lifetime — see Last-frame buffer)
             ├── webhook arming (one-shot on connect, `webhook = true` only)
-            └── grace period (countdown after last wake-lock release)
+            └── grace period (until the wake lock is free and its deadline has passed)
 ```
 
 Cancelling the global token shuts down everything. Each camera has a child token. Each connected session has a session token that cancels pollers and listeners on disconnect.
 
 ### Wake lock + grace period
 
-`WakeLockCounter` (`src/wake_lock.rs`) is one `watch` channel with the number of guards and the time of the last release. A parked camera connects once the number is above zero, and the grace-period task ends the session once it has been zero for `idle_disconnect_timeout_secs` in one stretch. The setup of a session holds a guard too, so a session lasts at least one grace period, also when whoever woke the camera gave up while it was connecting.
+`WakeLockCounter` (`src/wake_lock.rs`) is one `watch` channel with the number of guards and a deadline. A parked camera connects once the number is above zero, and the grace-period task ends the session once it is zero and the deadline has passed. Each guard names its use (`Linger`), and its release moves the deadline to that many seconds later, never to an earlier time:
+
+| use | awake after it |
+|---|---|
+| RTSP viewer, startup wake | `idle_disconnect_timeout_secs` (45 s) |
+| MQTT command, query, talk, setup of a session | 15 s |
+| motion, push, webhook, `control/wakeup` | 5 s after their own hold |
+
+A shorter `idle_disconnect_timeout_secs` limits all of them. A viewer who left 10 s ago keeps the rest of the 45 s when a command comes in between. The setup of a session holds a guard, so a session lasts at least 15 s, also when whoever woke the camera gave up while it was connecting.
 
 The watchdog also monitors wake-lock state and can force-disconnect via `request_disconnect()`, which cancels the camera's live session token (a child of the camera token). Between sessions it is a no-op, so a request that lands during teardown can't end the next session.
 
@@ -252,7 +260,7 @@ bairelay takes these commands:
 A tokio task that runs every 30 seconds. For each camera:
 
 1. If there are stream sources with no subscribers older than `stream_prune_grace_secs` (default 30), drop them. Sources whose reader has exited are dropped on the same sweep. The sweep holds the per-camera create lock until each dropped reader has finished its `stop_video`, so a new SETUP can't overlap it with `start_video`.
-2. If the effective `idle_disconnect` is on (see [Power source](#power-source)), the camera is connected and the last wake lock was released at least `idle_disconnect_timeout_secs` ago, call `request_disconnect()` to cancel the session. Normally the grace-period task has done that before.
+2. If the effective `idle_disconnect` is on (see [Power source](#power-source)), the camera is connected and the wake lock is free with its deadline passed, call `request_disconnect()` to cancel the session. Normally the grace-period task has done that before.
 
 A source whose reader exits (`start_video` failed or timed out, the stream ended, the translator panicked) is marked dead. `CameraHandle::stream_source` replaces a dead entry instead of returning it, and because `StreamSource` keeps only a weak broadcast sender, the channel closes with the reader, its RTSP sessions end and their connections close, so players reconnect instead of hanging.
 
@@ -260,7 +268,7 @@ The watchdog is a safety net, not the primary lifecycle mechanism.
 
 ### Power source
 
-Each camera has an effective power source: the per-camera `power` setting (`battery` / `mains`), else what the camera reported, else `Unknown`. `run_connected_session` fetches `<Support>` before it sets `Connected` and reads the channel item's `battery` field: `> 0` is battery, `0` is mains, and a missing field falls back to any login ability name containing "battery" (`src/power.rs`). A failed request detects nothing; the session repeats it every 30 s until the camera answers, then publishes the HA entities and, on battery, starts the grace period. The result lives on `CameraHandle` for the process lifetime; a later session that detects nothing keeps it. The `Connected` log line carries `power`, `power_from` (`configured` / `detected`), the Support `battery` value or why detection found nothing, the login device type and the session path (TCP or the UDP discovery method).
+Each camera has an effective power source: the per-camera `power` setting (`battery` / `mains`), else what the camera reported, else `Unknown`. `run_connected_session` fetches `<Support>` before it sets `Connected` and reads the channel item's `battery` field: `> 0` is battery, `0` is mains, and a missing field falls back to any login ability name containing "battery" (`src/power.rs`). A failed request detects nothing; the session repeats it after 5, 10, 15 and 20 s and then every 30 s until the camera answers, then publishes the HA entities and, on battery, starts the grace period. The result lives on `CameraHandle` for the process lifetime; a later session that detects nothing keeps it. The `Connected` log line carries `power`, `power_from` (`configured` / `detected`), the Support `battery` value or why detection found nothing, the login device type and the session path (TCP or the UDP discovery method).
 
 Defaults for unset fields follow it, resolved through `CameraConfig::effective_*` / `CameraHandle::power`:
 
@@ -288,7 +296,7 @@ RTSP client connects
 RTSP client disconnects
   → stop Baichuan video stream
   → release wake lock
-  → grace period starts
+  → grace period starts (45 s)
   → no new clients: camera disconnects and sleeps
 ```
 
