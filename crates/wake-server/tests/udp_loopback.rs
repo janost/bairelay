@@ -1,12 +1,16 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bairelay_neolink_core::bcudp::xml::{C2mQ, IpPort, M2cQr, UdpXml};
+use bairelay_wake_server::WakeServerError;
 use bairelay_wake_server::config::RuntimeConfig;
 use bairelay_wake_server::packet::{decode_discovery, encode_discovery};
+use bairelay_wake_server::registry::CameraRegistry;
 use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -15,14 +19,49 @@ const CAM: &str = "9527000TESTCAM01";
 /// `CAM` as Argus firmware reports it, with the 4-char firmware suffix.
 const CAM_LONG: &str = "9527000TESTCAM010123";
 
-fn runtime(mid: SocketAddr, reg: SocketAddr) -> RuntimeConfig {
-	RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid.port(),
-		register_port: reg.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
+/// Runs until the test ends.
+struct TestServer {
+	mid: SocketAddr,
+	reg: SocketAddr,
+	registry: Arc<CameraRegistry>,
+	cancel: CancellationToken,
+	handle: JoinHandle<Result<(), WakeServerError>>,
+}
+
+impl TestServer {
+	async fn start() -> Self {
+		Self::start_on(LOOPBACK).await
+	}
+
+	async fn start_on(bind: IpAddr) -> Self {
+		let middleman = UdpSocket::bind((bind, 0)).await.unwrap();
+		let register = UdpSocket::bind((bind, 0)).await.unwrap();
+		let mid = SocketAddr::new(LOOPBACK, middleman.local_addr().unwrap().port());
+		let reg = SocketAddr::new(LOOPBACK, register.local_addr().unwrap().port());
+		let config = RuntimeConfig {
+			bind,
+			middleman_port: mid.port(),
+			register_port: reg.port(),
+			heartbeat_ms: 20000,
+			stale_after_ms: 80000,
+			allowed_uids: vec![CAM.into()],
+		};
+		let registry = bairelay_wake_server::make_registry();
+		let cancel = CancellationToken::new();
+		let handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
+			config,
+			registry.clone(),
+			middleman,
+			register,
+			cancel.clone(),
+		));
+		Self {
+			mid,
+			reg,
+			registry,
+			cancel,
+			handle,
+		}
 	}
 }
 
@@ -74,29 +113,7 @@ async fn recv_one(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
 
 #[tokio::test]
 async fn middleman_replies_to_c2m_q_with_register_addr() {
-	let cancel = CancellationToken::new();
-
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let middleman_addr = middleman.local_addr().unwrap();
-	let register_addr = register.local_addr().unwrap();
-
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: middleman_addr.port(),
-		register_port: register_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
-
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let q = encode_discovery(
@@ -107,7 +124,7 @@ async fn middleman_replies_to_c2m_q_with_register_addr() {
 		}),
 	)
 	.unwrap();
-	client.send_to(&q, middleman_addr).await.unwrap();
+	client.send_to(&q, server.mid).await.unwrap();
 
 	let (reply, _src) = recv_one(&client).await;
 	let (tid, payload) = decode_discovery(&reply).unwrap();
@@ -118,13 +135,10 @@ async fn middleman_replies_to_c2m_q_with_register_addr() {
 			..
 		}) => {
 			assert_eq!(ip, "127.0.0.1");
-			assert_eq!(port, register_addr.port());
+			assert_eq!(port, server.reg.port());
 		}
 		other => panic!("expected M2cQr with reg.port = register port, got {other:?}"),
 	}
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 use bairelay_neolink_core::bcudp::xml::{
@@ -133,26 +147,7 @@ use bairelay_neolink_core::bcudp::xml::{
 
 #[tokio::test]
 async fn heartbeat_records_and_replies() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let hb = encode_discovery(
@@ -164,7 +159,7 @@ async fn heartbeat_records_and_replies() {
 		}),
 	)
 	.unwrap();
-	cam.send_to(&hb, reg_addr).await.unwrap();
+	cam.send_to(&hb, server.reg).await.unwrap();
 
 	let (reply, _) = recv_one(&cam).await;
 	let (tid, payload) = decode_discovery(&reply).unwrap();
@@ -175,37 +170,15 @@ async fn heartbeat_records_and_replies() {
 		}
 		other => panic!("expected R2dHbr, got {other:?}"),
 	}
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 #[tokio::test]
 async fn d2r_disc_is_acked_with_matching_sid() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let pkt = encode_discovery(0xfeed, UdpXml::D2rDisc(D2rDisc { sid: 12345 })).unwrap();
-	cam.send_to(&pkt, reg_addr).await.unwrap();
+	cam.send_to(&pkt, server.reg).await.unwrap();
 
 	let (r, _) = recv_one(&cam).await;
 	let (tid, payload) = decode_discovery(&r).unwrap();
@@ -214,33 +187,11 @@ async fn d2r_disc_is_acked_with_matching_sid() {
 		UdpXml::R2dDcr(R2dDcr { sid: 12345, rsp: 0 }) => {}
 		other => panic!("expected R2dDcr{{sid=12345, rsp=0}}, got {other:?}"),
 	}
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn stale_uid_reads_as_unknown() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 1000,
-		stale_after_ms: 2000,
-		allowed_uids: vec![CAM.into()],
-	};
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	// No `needrsp`: under paused time nothing can wait for the reply.
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -253,13 +204,13 @@ async fn stale_uid_reads_as_unknown() {
 		}),
 	)
 	.unwrap();
-	cam.send_to(&hb, reg_addr).await.unwrap();
+	cam.send_to(&hb, server.reg).await.unwrap();
 	// Let the register loop record the heartbeat before time moves past the TTL.
 	for _ in 0..20 {
 		tokio::task::yield_now().await;
 	}
 
-	tokio::time::advance(Duration::from_secs(10)).await;
+	tokio::time::advance(Duration::from_secs(81)).await;
 
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let c2r = encode_discovery(
@@ -272,7 +223,7 @@ async fn stale_uid_reads_as_unknown() {
 			},
 			relay: IpPort {
 				ip: "127.0.0.1".into(),
-				port: reg_addr.port(),
+				port: server.reg.port(),
 			},
 			cid: 1,
 			debug: false,
@@ -282,7 +233,7 @@ async fn stale_uid_reads_as_unknown() {
 		}),
 	)
 	.unwrap();
-	client.send_to(&c2r, reg_addr).await.unwrap();
+	client.send_to(&c2r, server.reg).await.unwrap();
 
 	// Under paused virtual time, `tokio::time::timeout` auto-advances and
 	// fires before real UDP I/O completes. Use a yield-driven poll instead.
@@ -309,27 +260,12 @@ async fn stale_uid_reads_as_unknown() {
 		tokio::task::yield_now().await;
 	}
 	assert!(!wake_seen, "stale entry should not produce a wake burst");
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 /// Each socket then gets a request: its answer proves that the packets before it were handled.
 #[tokio::test]
 async fn packets_without_an_answer_get_none_and_stop_nothing() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let registry = bairelay_wake_server::make_registry();
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		runtime(mid_addr, reg_addr),
-		registry.clone(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let c2m_q = |tid| {
 		let q = C2mQ {
@@ -369,7 +305,7 @@ async fn packets_without_an_answer_get_none_and_stop_nothing() {
 		("C2D_HB", encode(unhandled)),
 	];
 	let disconnect = encode_discovery(2, UdpXml::D2rDisc(D2rDisc { sid: 1 })).unwrap();
-	for (to, request) in [(mid_addr, c2m_q(2)), (reg_addr, disconnect)] {
+	for (to, request) in [(server.mid, c2m_q(2)), (server.reg, disconnect)] {
 		for (name, packet) in &rows {
 			let peer = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 			peer.send_to(packet, to).await.unwrap();
@@ -378,38 +314,16 @@ async fn packets_without_an_answer_get_none_and_stop_nothing() {
 			assert_eq!(tid, 2, "{name} to {to}");
 		}
 	}
-	assert_eq!(registry.len(), 1, "the heartbeat counts");
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
+	assert_eq!(server.registry.len(), 1, "the heartbeat counts");
 }
 
 #[tokio::test]
 async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 	// Camera and client share one source IP: the lookup must go by UID, never by address.
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: mid_addr.port(),
-		register_port: reg_addr.port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	cam.send_to(&heartbeat(0x1, CAM_LONG), reg_addr)
+	cam.send_to(&heartbeat(0x1, CAM_LONG), server.reg)
 		.await
 		.unwrap();
 	let _ = recv_one(&cam).await; // drain R2D_HB_R
@@ -418,7 +332,7 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	for uid in ["9527000TESTCAMBB", ""] {
 		client
-			.send_to(&wake_request(0xbeef, uid, reg_addr.port()), reg_addr)
+			.send_to(&wake_request(0xbeef, uid, server.reg.port()), server.reg)
 			.await
 			.unwrap();
 		let (r, _) = recv_one(&client).await;
@@ -440,9 +354,6 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 		res.is_err(),
 		"camera must not get a wake burst for an unrelated UID query"
 	);
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 /// Another `ac`, or none, makes the camera ask `D2M_Q` again, and it never registers.
@@ -450,18 +361,7 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 	use bairelay_neolink_core::bcudp::xml::{D2mQ, D2rR};
 
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let mid_addr = middleman.local_addr().unwrap();
-	let reg_addr = register.local_addr().unwrap();
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		runtime(mid_addr, reg_addr),
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let d2r_r = |tid, token| {
 		let r = D2rR {
@@ -471,10 +371,10 @@ async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 		encode_discovery(tid, UdpXml::D2rR(r)).unwrap()
 	};
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	cam.send_to(&d2r_r(1, 0), reg_addr).await.unwrap();
+	cam.send_to(&d2r_r(1, 0), server.reg).await.unwrap();
 	// Its answer shows that the packet before it was handled.
 	let disc = encode_discovery(2, UdpXml::D2rDisc(D2rDisc { sid: 1 })).unwrap();
-	cam.send_to(&disc, reg_addr).await.unwrap();
+	cam.send_to(&disc, server.reg).await.unwrap();
 	let (tid, _) = decode_discovery(&recv_one(&cam).await.0).unwrap();
 	assert_eq!(tid, 2, "no reply before D2M_Q");
 
@@ -482,17 +382,17 @@ async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 		uid: CAM_LONG.into(),
 		revision: None,
 	};
-	cam.send_to(&encode_discovery(3, UdpXml::D2mQ(q)).unwrap(), mid_addr)
+	cam.send_to(&encode_discovery(3, UdpXml::D2mQ(q)).unwrap(), server.mid)
 		.await
 		.unwrap();
 	let (_, reply) = decode_discovery(&recv_one(&cam).await.0).unwrap();
 	let UdpXml::M2dQr(issued) = reply else {
 		panic!("expected M2dQr, got {reply:?}");
 	};
-	assert_eq!(issued.reg.port, reg_addr.port());
+	assert_eq!(issued.reg.port, server.reg.port());
 
 	for (tid, token) in [(4, issued.token.wrapping_add(1)), (5, issued.token)] {
-		cam.send_to(&d2r_r(tid, token), reg_addr).await.unwrap();
+		cam.send_to(&d2r_r(tid, token), server.reg).await.unwrap();
 	}
 	let (tid, reply) = decode_discovery(&recv_one(&cam).await.0).unwrap();
 	assert_eq!(tid, 5, "no reply to a wrong token");
@@ -500,33 +400,13 @@ async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 		matches!(&reply, UdpXml::R2dRr(r) if r.rsp == -4 && r.ac == issued.ac),
 		"{reply:?}"
 	);
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 #[tokio::test]
 async fn cancel_returns_promptly() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let cfg = RuntimeConfig {
-		bind: LOOPBACK,
-		middleman_port: middleman.local_addr().unwrap().port(),
-		register_port: register.local_addr().unwrap().port(),
-		heartbeat_ms: 20000,
-		stale_after_ms: 80000,
-		allowed_uids: vec![CAM.into()],
-	};
-	let handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		cfg,
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
-	cancel.cancel();
-	let res = tokio::time::timeout(Duration::from_millis(500), handle).await;
+	let server = TestServer::start().await;
+	server.cancel.cancel();
+	let res = tokio::time::timeout(Duration::from_millis(500), server.handle).await;
 	let join = res.expect("did not exit within 500 ms");
 	let inner = join.expect("task panicked");
 	inner.expect("inner Result should be Ok");
@@ -537,21 +417,7 @@ async fn cancel_returns_promptly() {
 async fn only_configured_uids_are_served_and_each_has_one_entry() {
 	use bairelay_neolink_core::bcudp::xml::D2mQ;
 
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let (mid_addr, reg_addr) = (
-		middleman.local_addr().unwrap(),
-		register.local_addr().unwrap(),
-	);
-	let registry = bairelay_wake_server::make_registry();
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		runtime(mid_addr, reg_addr),
-		registry.clone(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	let foreign = "9527000OTHERCAM00123";
 	let c2m_q = |uid: &str| {
@@ -573,7 +439,7 @@ async fn only_configured_uids_are_served_and_each_has_one_entry() {
 		(3, d2m_q(CAM_LONG)),
 	] {
 		let q = encode_discovery(tid, q).unwrap();
-		forger.send_to(&q, mid_addr).await.unwrap();
+		forger.send_to(&q, server.mid).await.unwrap();
 	}
 	let (r, _) = recv_one(&forger).await;
 	assert_eq!(decode_discovery(&r).unwrap().0, 3, "foreign query answered");
@@ -581,7 +447,7 @@ async fn only_configured_uids_are_served_and_each_has_one_entry() {
 	let suffixed = ["AAAA", "BBBB"].map(|suffix| format!("{CAM}{suffix}"));
 	for (tid, uid) in [(4, foreign), (5, &suffixed[0]), (6, &suffixed[1])] {
 		forger
-			.send_to(&heartbeat(tid, uid), reg_addr)
+			.send_to(&heartbeat(tid, uid), server.reg)
 			.await
 			.unwrap();
 	}
@@ -593,12 +459,13 @@ async fn only_configured_uids_are_served_and_each_has_one_entry() {
 	);
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	cam.send_to(&heartbeat(7, CAM_LONG), reg_addr)
+	cam.send_to(&heartbeat(7, CAM_LONG), server.reg)
 		.await
 		.unwrap();
 	let _ = recv_one(&cam).await;
-	assert_eq!(registry.len(), 1);
-	let entry = registry
+	assert_eq!(server.registry.len(), 1);
+	let entry = server
+		.registry
 		.lookup_fresh(CAM, std::time::Instant::now(), Duration::from_secs(80))
 		.expect("the camera is registered");
 	assert_eq!(
@@ -606,27 +473,11 @@ async fn only_configured_uids_are_served_and_each_has_one_entry() {
 		cam.local_addr().unwrap(),
 		"the last sender wins"
 	);
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_wake_requests_share_one_burst() {
-	let cancel = CancellationToken::new();
-	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	let (mid_addr, reg_addr) = (
-		middleman.local_addr().unwrap(),
-		register.local_addr().unwrap(),
-	);
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		runtime(mid_addr, reg_addr),
-		bairelay_wake_server::make_registry(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start().await;
 
 	// Under paused time `timeout` fires before real UDP I/O completes,
 	// so poll with yields instead of `recv_one`.
@@ -643,7 +494,7 @@ async fn concurrent_wake_requests_share_one_burst() {
 	}
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	cam.send_to(&heartbeat(1, CAM_LONG), reg_addr)
+	cam.send_to(&heartbeat(1, CAM_LONG), server.reg)
 		.await
 		.unwrap();
 	assert!(matches!(try_recv_all(&cam).await[..], [UdpXml::R2dHbr(_)]));
@@ -651,7 +502,7 @@ async fn concurrent_wake_requests_share_one_burst() {
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	for tid in [2, 3, 4] {
 		client
-			.send_to(&wake_request(tid, CAM, reg_addr.port()), reg_addr)
+			.send_to(&wake_request(tid, CAM, server.reg.port()), server.reg)
 			.await
 			.unwrap();
 	}
@@ -702,47 +553,30 @@ async fn concurrent_wake_requests_share_one_burst() {
 			("127.0.0.1", 12345),
 			"the sender's IP, not the claimed one"
 		);
-		assert_eq!(relay.port, reg_addr.port());
+		assert_eq!(relay.port, server.reg.port());
 	}
 
 	// The first burst is over, so the next request starts another.
 	client
-		.send_to(&wake_request(5, CAM, reg_addr.port()), reg_addr)
+		.send_to(&wake_request(5, CAM, server.reg.port()), server.reg)
 		.await
 		.unwrap();
 	assert_eq!(try_recv_all(&client).await.len(), 2);
 	assert_eq!(try_recv_all(&cam).await.len(), 1);
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 /// An IPv4 peer of a `::` socket reads as `::ffff:127.0.0.1`.
 #[tokio::test]
 async fn a_dual_stack_socket_names_ipv4_addresses_to_ipv4_peers() {
-	let cancel = CancellationToken::new();
-	let any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-	let middleman = UdpSocket::bind((any, 0)).await.unwrap();
-	let register = UdpSocket::bind((any, 0)).await.unwrap();
-	let mid_addr = SocketAddr::new(LOOPBACK, middleman.local_addr().unwrap().port());
-	let reg_addr = SocketAddr::new(LOOPBACK, register.local_addr().unwrap().port());
-	let registry = bairelay_wake_server::make_registry();
-	let server_handle = tokio::spawn(bairelay_wake_server::run_with_sockets(
-		RuntimeConfig {
-			bind: any,
-			..runtime(mid_addr, reg_addr)
-		},
-		registry.clone(),
-		middleman,
-		register,
-		cancel.clone(),
-	));
+	let server = TestServer::start_on(Ipv6Addr::UNSPECIFIED.into()).await;
 
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
-	cam.send_to(&heartbeat(1, CAM), reg_addr).await.unwrap();
+	cam.send_to(&heartbeat(1, CAM), server.reg).await.unwrap();
 	let _ = recv_one(&cam).await;
 	let now = std::time::Instant::now();
-	let by_ip = registry.lookup_by_ip(LOOPBACK, now, Duration::from_secs(80));
+	let by_ip = server
+		.registry
+		.lookup_by_ip(LOOPBACK, now, Duration::from_secs(80));
 	assert_eq!(by_ip, [CAM]);
 
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -751,10 +585,10 @@ async fn a_dual_stack_socket_names_ipv4_addresses_to_ipv4_peers() {
 		os: "MAC".into(),
 	};
 	let q = encode_discovery(2, UdpXml::C2mQ(q)).unwrap();
-	client.send_to(&q, mid_addr).await.unwrap();
+	client.send_to(&q, server.mid).await.unwrap();
 	let (_, query) = decode_discovery(&recv_one(&client).await.0).unwrap();
 	client
-		.send_to(&wake_request(3, CAM, reg_addr.port()), reg_addr)
+		.send_to(&wake_request(3, CAM, server.reg.port()), server.reg)
 		.await
 		.unwrap();
 	let (_, connect) = decode_discovery(&recv_one(&client).await.0).unwrap();
@@ -779,7 +613,4 @@ async fn a_dual_stack_socket_names_ipv4_addresses_to_ipv4_peers() {
 	] {
 		assert_eq!(place.unwrap().ip, "127.0.0.1", "{name}");
 	}
-
-	cancel.cancel();
-	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
