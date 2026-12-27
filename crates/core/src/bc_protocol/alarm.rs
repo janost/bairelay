@@ -178,13 +178,31 @@ pub fn classify_alarm(status: &str, ai_type: Option<&str>, at: Instant) -> Alarm
 	}
 }
 
-/// Classify the first event for `channel_id`; without one nothing changes.
+/// Combine the events for `channel_id`: what is active in one of them is active. Without an event
+/// nothing changes.
 pub fn classify_alarm_events(events: &[AlarmEvent], channel_id: u8, at: Instant) -> AlarmUpdate {
 	events
 		.iter()
-		.find(|e| e.channel_id == channel_id)
+		.filter(|e| e.channel_id == channel_id)
 		.map(|e| classify_alarm(&e.status, e.ai_type.as_deref(), at))
-		.unwrap_or_else(|| AlarmUpdate::no_change(at))
+		.fold(AlarmUpdate::no_change(at), |a, b| AlarmUpdate {
+			motion: match (a.motion, b.motion) {
+				(start @ MotionStatus::Start(_), _) | (_, start @ MotionStatus::Start(_)) => start,
+				(stop @ MotionStatus::Stop(_), _) | (_, stop @ MotionStatus::Stop(_)) => stop,
+				(no_change, _) => no_change,
+			},
+			objects: match (a.objects, b.objects) {
+				(Some(a), Some(b)) => Some(
+					AiObject::ALL
+						.into_iter()
+						.filter(|o| a.contains(*o) || b.contains(*o))
+						.collect(),
+				),
+				(a, b) => a.or(b),
+			},
+			visitor: a.visitor.max(b.visitor),
+			doorbell_press: false,
+		})
 }
 
 /// Turns the `visitor` state, which a doorbell holds for seconds, into presses: a push with
@@ -441,21 +459,36 @@ mod tests {
 	}
 
 	#[test]
-	fn classify_alarm_events_uses_first_matching_channel() {
+	fn classify_alarm_events_combines_the_events_of_the_channel() {
 		let at = Instant::now();
-		let events = [
-			event(3, "MD", Some("people")),
-			event(0, "visitor", None),
-			event(0, "MD", None),
+		let cases = [
+			(
+				event(0, "visitor", None),
+				event(0, "MD", None),
+				"visitor,MD",
+				None,
+			),
+			(
+				event(0, "none", None),
+				event(0, "none", Some("people")),
+				"none",
+				Some("people"),
+			),
+			(event(0, "none", None), event(0, "dn", None), "none", None),
+			(
+				event(0, "MD", Some("people")),
+				event(0, "MD", Some("vehicle")),
+				"MD",
+				Some("people,vehicle"),
+			),
 		];
-		assert_eq!(
-			classify_alarm_events(&events, 0, at),
-			classify_alarm("visitor", None, at)
-		);
-		assert_eq!(
-			classify_alarm_events(&events, 3, at),
-			classify_alarm("MD", Some("people"), at)
-		);
+		for (a, b, status, ai_type) in cases {
+			let expected = classify_alarm(status, ai_type, at);
+			let mut events = [event(3, "MD,visitor", Some("face")), a, b];
+			assert_eq!(classify_alarm_events(&events, 0, at), expected);
+			events.reverse();
+			assert_eq!(classify_alarm_events(&events, 0, at), expected);
+		}
 	}
 
 	#[test]
