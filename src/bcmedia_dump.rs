@@ -351,7 +351,7 @@ mod tests {
 
 	#[test]
 	fn meta_sidecar_roundtrips_via_serde_json() {
-		let tmp = tempdir();
+		let tmp = tempfile::tempdir().expect("tempdir");
 		let path = tmp.path().join("cam-main.meta.json");
 		write_meta_sidecar(&path, "living-room", RtspStreamKind::Main).expect("write meta");
 
@@ -375,7 +375,7 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_create_fails_on_unwritable_path() {
-		let tmp = tempdir();
+		let tmp = tempfile::tempdir().expect("tempdir");
 		let blocker = tmp.path().join("blocker");
 		std::fs::write(&blocker, b"not a directory").expect("write blocker");
 		let config = BcMediaDumpConfig::new(blocker);
@@ -390,7 +390,7 @@ mod tests {
 		let res = dump_frame(&mut cursor, &sample_iframe(), &mut scratch);
 		assert!(res.is_ok(), "in-memory write succeeds");
 
-		let tmp = tempdir();
+		let tmp = tempfile::tempdir().expect("tempdir");
 		let path = tmp.path().join("single.bcmedia");
 		{
 			let file = File::create(&path).expect("create tempfile");
@@ -477,7 +477,7 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_create_writes_meta_sidecar_and_opens_file() {
-		let tmp = tempdir();
+		let tmp = tempfile::tempdir().expect("tempdir");
 		let cfg = BcMediaDumpConfig::new(tmp.path());
 		let dumper = FrameDumper::create(&cfg, "cam-c", RtspStreamKind::Extern)
 			.expect("create succeeds on empty dir");
@@ -551,31 +551,5 @@ mod tests {
 		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
 		let ts = ts + std::time::Duration::from_millis(500);
 		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
-	}
-
-	struct TempDir {
-		path: PathBuf,
-	}
-
-	impl TempDir {
-		fn path(&self) -> &Path {
-			&self.path
-		}
-	}
-
-	impl Drop for TempDir {
-		fn drop(&mut self) {
-			let _ = std::fs::remove_dir_all(&self.path);
-		}
-	}
-
-	fn tempdir() -> TempDir {
-		use std::sync::atomic::{AtomicU64, Ordering};
-		static COUNTER: AtomicU64 = AtomicU64::new(0);
-		let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-		let pid = std::process::id();
-		let root = std::env::temp_dir().join(format!("bairelay-bcmedia-dump-{pid}-{n}"));
-		std::fs::create_dir_all(&root).expect("create tempdir");
-		TempDir { path: root }
 	}
 }

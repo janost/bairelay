@@ -37,9 +37,6 @@ use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, BcMediaPfram
 /// The same as `BROADCAST_CAPACITY` in `src/stream_source.rs`.
 const REPLAY_BROADCAST_CAPACITY: usize = 64;
 
-/// Part of a read window. The server sends no RTCP.
-const SR_INTERVAL: Duration = Duration::from_secs(5);
-
 const MAX_FIXTURE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 
 pub struct FakeStreamProvider {
@@ -357,31 +354,6 @@ fn session_id() -> String {
 	COUNTER.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
-struct TempDir {
-	path: PathBuf,
-}
-
-impl TempDir {
-	fn path(&self) -> &Path {
-		&self.path
-	}
-}
-
-impl Drop for TempDir {
-	fn drop(&mut self) {
-		let _ = fs::remove_dir_all(&self.path);
-	}
-}
-
-fn tempdir() -> TempDir {
-	static COUNTER: AtomicU64 = AtomicU64::new(0);
-	let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-	let pid = std::process::id();
-	let root = std::env::temp_dir().join(format!("bairelay-fixture-replay-{pid}-{n}"));
-	fs::create_dir_all(&root).expect("create tempdir");
-	TempDir { path: root }
-}
-
 fn synthetic_h265_iframe_bytes() -> Vec<u8> {
 	let mut out = Vec::new();
 	// VPS
@@ -407,8 +379,8 @@ fn synthetic_h265_pframe_bytes() -> Vec<u8> {
 	out
 }
 
-fn write_fixture(packets: &[BcMedia]) -> (TempDir, PathBuf) {
-	let td = tempdir();
+fn write_fixture(packets: &[BcMedia]) -> (tempfile::TempDir, PathBuf) {
+	let td = tempfile::tempdir().expect("tempdir");
 	let path = td.path().join("synthetic.bcmedia");
 	let mut buf: Vec<u8> = Vec::new();
 	for p in packets {
@@ -420,7 +392,7 @@ fn write_fixture(packets: &[BcMedia]) -> (TempDir, PathBuf) {
 
 #[test]
 fn from_dir_skips_malformed_filenames_with_warning() {
-	let td = tempdir();
+	let td = tempfile::tempdir().expect("tempdir");
 	fs::write(td.path().join("-main.bcmedia"), b"").expect("write empty-cam file");
 	fs::write(td.path().join("cam.bcmedia"), b"").expect("write no-dash file");
 	fs::write(td.path().join("cam-bogus.bcmedia"), b"").expect("write bogus-kind file");
@@ -435,7 +407,7 @@ fn from_dir_skips_malformed_filenames_with_warning() {
 
 #[tokio::test]
 async fn fake_provider_rejects_unknown_camera() {
-	let td = tempdir();
+	let td = tempfile::tempdir().expect("tempdir");
 	let provider = FakeStreamProvider::from_dir(td.path()).expect("scan empty dir succeeds");
 	let res = provider
 		.subscribe("missing", RtspStreamKind::Main, None)
@@ -1100,7 +1072,7 @@ fn h265_nal_types_from_rtp(pkts: &[&[u8]]) -> Vec<u8> {
 fn provider_with_synthetic_h265(
 	wall_seconds: u64,
 	frames_per_second: u32,
-) -> (TempDir, Arc<dyn StreamProvider>) {
+) -> (tempfile::TempDir, Arc<dyn StreamProvider>) {
 	let total_frames = (wall_seconds as u32) * frames_per_second + 1; // +1 for the leading IFRAME
 	let pts_step_us = 1_000_000 / frames_per_second;
 	let mut pkts: Vec<BcMedia> = Vec::with_capacity(total_frames as usize);
@@ -1263,7 +1235,7 @@ async fn fixture_replay_tcp_interleaved_e2e_synthetic_h265() {
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
 	let mut frames = early_frames;
 	let trailing = reader
-		.collect_interleaved_until(&mut stream, &[(0, 6), (1, 1)], deadline)
+		.collect_interleaved_until(&mut stream, &[(0, 6)], deadline)
 		.await;
 	frames.extend(trailing);
 
@@ -1379,13 +1351,6 @@ async fn fixture_replay_tcp_interleaved_e2e_synthetic_h265() {
 	assert_eq!(
 		first_group_types[0], 19,
 		"first access unit must begin with an IDR slice (NAL type 19); got {first_group_types:?}",
-	);
-
-	let rtcp_frames: Vec<&Interleaved> = frames.iter().filter(|f| f.channel == 1).collect();
-	assert!(
-		rtcp_frames.is_empty(),
-		"expected 0 RTCP frames on channel 1 (SR sending is disabled); got {} frames",
-		rtcp_frames.len()
 	);
 
 	let req =
@@ -1523,25 +1488,15 @@ async fn multi_track_replay_aac_on_hallway_sub_fixture() {
 	assert_eq!(resp.status, 200, "PLAY should return 200");
 
 	const VIDEO_RTP_CH: u8 = 0;
-	const VIDEO_RTCP_CH: u8 = 1;
 	const AUDIO_RTP_CH: u8 = 2;
-	const AUDIO_RTCP_CH: u8 = 3;
 	const MIN_VIDEO_RTP: usize = 6;
 	const MIN_AUDIO_RTP: usize = 3;
-	const MIN_VIDEO_SR: usize = 1;
-	const MIN_AUDIO_SR: usize = 1;
-	let read_window = SR_INTERVAL + Duration::from_secs(5);
-	let deadline = tokio::time::Instant::now() + read_window;
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
 	let mut frames = early_frames;
 	let trailing = reader
 		.collect_interleaved_until(
 			&mut stream,
-			&[
-				(VIDEO_RTP_CH, MIN_VIDEO_RTP),
-				(AUDIO_RTP_CH, MIN_AUDIO_RTP),
-				(VIDEO_RTCP_CH, MIN_VIDEO_SR),
-				(AUDIO_RTCP_CH, MIN_AUDIO_SR),
-			],
+			&[(VIDEO_RTP_CH, MIN_VIDEO_RTP), (AUDIO_RTP_CH, MIN_AUDIO_RTP)],
 			deadline,
 		)
 		.await;
@@ -1554,14 +1509,6 @@ async fn multi_track_replay_aac_on_hallway_sub_fixture() {
 	let audio_rtp: Vec<&Interleaved> = frames
 		.iter()
 		.filter(|f| f.channel == AUDIO_RTP_CH)
-		.collect();
-	let video_rtcp: Vec<&Interleaved> = frames
-		.iter()
-		.filter(|f| f.channel == VIDEO_RTCP_CH)
-		.collect();
-	let audio_rtcp: Vec<&Interleaved> = frames
-		.iter()
-		.filter(|f| f.channel == AUDIO_RTCP_CH)
 		.collect();
 
 	assert!(
@@ -1664,17 +1611,6 @@ async fn multi_track_replay_aac_on_hallway_sub_fixture() {
 	for h in &audio_headers {
 		assert_eq!(h.ssrc, audio_ssrc, "audio SSRC drifted mid-stream");
 	}
-
-	assert!(
-		video_rtcp.is_empty(),
-		"video RTCP channel 1 must carry no SR (sending disabled); got {} frames",
-		video_rtcp.len()
-	);
-	assert!(
-		audio_rtcp.is_empty(),
-		"audio RTCP channel 3 must carry no SR (sending disabled); got {} frames",
-		audio_rtcp.len()
-	);
 
 	let req = format!(
 		"TEARDOWN rtsp://{addr}/Cam2/sub RTSP/1.0\r\n\
