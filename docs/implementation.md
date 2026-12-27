@@ -305,9 +305,9 @@ The talk encoder (`encode_dvi4` in `crates/rtsp/src/transcode/adpcm.rs`, next to
 
 In addition to the whitelist, outbound `Frame::Video` strips VPS / SPS / PPS (H.265) and SPS / PPS (H.264) on every keyframe. SDP `sprop-vps` / `sprop-sps` / `sprop-pps` fmtp attributes already carry them out-of-band and every practical client consumes them during DESCRIBE / SETUP. The strip is load-bearing for HA + go2rtc: putting VPS + SPS + PPS + IDR at the same RTP timestamp would let HA's `ffmpeg:` re-publish aggregate the three small NALs into an HEVC Aggregation Packet (NAL type 48 per RFC 7798 §4.4.2); go2rtc's RTPDepay passes the AP through opaquely and its `/api/frame.jpeg` transcoder exits with status 183.
 
-### HE-AAC AOT branches
+### AAC object types
 
-`handle_aac` adds 1024 ticks for AAC-LC (AOT=2), 2048 for HE-AAC (AOT=5) and HE-AACv2 (AOT=29), drops + one-shot-warns for unsupported AOTs. The ADTS path can only yield AOT ∈ {1, 2, 3, 4} (2-bit profile field), so AOT=5 / AOT=29 branches are reachable only by direct `aac_samples_per_au` calls — kept defensively in case a non-ADTS carrier ever feeds `handle_aac`.
+`handle_aac` takes AAC-LC (AOT 2), 1024 samples per raw AAC frame, and drops every other type with one warning. The 2-bit profile field of ADTS cannot name HE-AAC (AOT 5 and 29): such a stream says AAC-LC at the rate of its core, which is also the RTP clock, so 1024 samples are right for it too.
 
 ---
 

@@ -278,6 +278,7 @@ mod tests {
 			for _ in 0..20 {
 				assert_eq!(d.decode_nibble(nibble), limit);
 			}
+			assert_eq!(d.step_index, 88);
 		}
 	}
 

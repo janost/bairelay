@@ -1336,9 +1336,6 @@ fn parameter_set_codec(nal: &[u8]) -> Option<VideoCodec> {
 }
 
 fn is_parameter_set_nal(nal: &[u8], codec: VideoCodec) -> bool {
-	if nal.is_empty() {
-		return false;
-	}
 	match codec {
 		VideoCodec::H264 => {
 			let ty = H264NalType::from_header_byte(nal[0]);
@@ -1352,9 +1349,6 @@ fn is_parameter_set_nal(nal: &[u8], codec: VideoCodec) -> bool {
 }
 
 fn is_slice_nal(nal: &[u8], codec: VideoCodec) -> bool {
-	if nal.is_empty() {
-		return false;
-	}
 	match codec {
 		VideoCodec::H264 => {
 			let ty = H264NalType::from_header_byte(nal[0]);
@@ -1385,9 +1379,6 @@ fn extract_iframe_parts(
 	let mut vps: Option<Vec<u8>> = None;
 
 	for nal in nals {
-		if nal.is_empty() {
-			continue;
-		}
 		match codec {
 			VideoCodec::H264 => {
 				let ty = H264NalType::from_header_byte(nal[0]);
@@ -1531,16 +1522,6 @@ fn dispatch_paced_video(
 	sent
 }
 
-/// `None` means drop the frame: a guessed step makes the RTP clock drift. ADTS can only name types
-/// 1 to 4, so HE-AAC (5 and 29) does not get here today.
-pub(crate) fn aac_samples_per_au(aot: u8) -> Option<u32> {
-	match aot {
-		2 => Some(1024),
-		5 | 29 => Some(2048),
-		_ => None,
-	}
-}
-
 fn handle_aac(
 	aac: &bairelay_neolink_core::bcmedia::model::BcMediaAac,
 	tx: &broadcast::Sender<Frame>,
@@ -1555,21 +1536,34 @@ fn handle_aac(
 	use bairelay_rtsp::provider::AudioPayload;
 	use bairelay_rtsp::sdp::AudioParams;
 
+	/// Audio Object Type of ADTS profile 1.
+	const AAC_LC: u8 = 2;
+	const AAC_LC_FRAME_SAMPLES: u32 = 1024;
+
 	let Some(header) = parse_adts(&aac.data) else {
 		tracing::debug!("ADTS header parse failed; dropping AAC packet");
 		return;
 	};
 
-	// The channel layout is inside the AAC body (a PCE), which nothing here can parse, and players
-	// would show 0 channels.
-	if header.channels == 0 {
+	// With 0 channels the layout is inside the AAC body (a PCE), which nothing here can parse.
+	if header.aot != AAC_LC || header.channels == 0 {
 		if state.aac_aot != Some(header.aot) {
 			tracing::warn!(
 				aot = header.aot,
-				"handle_aac: PCE-specified channel config (channels=0); dropping AAC packet"
+				channels = header.channels,
+				"unsupported AAC type or channel layout; dropping its packets"
 			);
 			state.aac_aot = Some(header.aot);
 		}
+		return;
+	}
+
+	// Some firmwares send bytes past `frame_length`.
+	let au_end = header.frame_length.min(aac.data.len());
+	let au_data = Bytes::copy_from_slice(&aac.data[header.header_len..au_end]);
+	if au_data.is_empty() {
+		// Presence stays as it is: a client that waits for audio would get none.
+		tracing::debug!("AAC packet with empty body; dropping");
 		return;
 	}
 
@@ -1579,77 +1573,34 @@ fn handle_aac(
 	// Read first, to keep the write lock off the hot path.
 	let needs_sdp_write = read_sdp().audio.is_none();
 	if needs_sdp_write {
-		if let Some(asc) =
-			build_audio_specific_config_hex(header.aot, header.sample_rate, header.channels)
-		{
-			let mut w = write_sdp();
-			if w.audio.is_none() {
-				w.audio = Some(AudioParams {
-					codec: AudioCodec::Aac,
-					sample_rate: header.sample_rate,
-					channels: header.channels,
-					asc_hex: Some(asc),
-				});
-			}
-		} else {
-			tracing::warn!(
-				sample_rate = header.sample_rate,
-				channels = header.channels,
-				"AAC sample_rate/channels unsupported for AudioSpecificConfig"
-			);
+		let mut w = write_sdp();
+		if w.audio.is_none() {
+			w.audio = Some(AudioParams {
+				codec: AudioCodec::Aac,
+				sample_rate: header.sample_rate,
+				channels: header.channels,
+				asc_hex: build_audio_specific_config_hex(
+					header.aot,
+					header.sample_rate,
+					header.channels,
+				),
+			});
 		}
 	}
 
-	let header_len = header.header_len;
-	if aac.data.len() < header_len || header.frame_length < header_len {
-		tracing::debug!(
-			frame_length = header.frame_length,
-			data_len = aac.data.len(),
-			"AAC frame_length/data too small for ADTS header; dropping"
-		);
-		return;
-	}
-	let payload = &aac.data[header_len..];
-	// Some firmwares send bytes past `frame_length`.
-	let au_bytes_len = header
-		.frame_length
-		.saturating_sub(header_len)
-		.min(payload.len());
-	if au_bytes_len == 0 {
-		// Presence stays as it is: a client that waits for audio would get none.
-		tracing::debug!("AAC packet with empty body; dropping");
-		return;
-	}
-	let au_data = bytes::Bytes::copy_from_slice(&payload[..au_bytes_len]);
-
-	let samples_per_au = match aac_samples_per_au(header.aot) {
-		Some(n) => n,
-		None => {
-			if state.aac_aot != Some(header.aot) {
-				tracing::warn!(
-					aot = header.aot,
-					"handle_aac: unsupported AudioObjectType; dropping AAC packet"
-				);
-				state.aac_aot = Some(header.aot);
-			}
-			return;
-		}
-	};
 	if state.aac_aot != Some(header.aot) {
 		tracing::debug!(
 			aot = header.aot,
 			sample_rate = header.sample_rate,
 			channels = header.channels,
-			samples_per_au,
 			aac_frames = header.aac_frames,
 			"AAC stream parameters"
 		);
 		state.aac_aot = Some(header.aot);
 	}
 	// One ADTS packet can hold up to 4 AAC frames, and the RTP time must cover all of them.
-	let pts_step = samples_per_au.saturating_mul(header.aac_frames as u32);
-
-	let pts = state.audio_pts(pts_step, header.sample_rate);
+	let samples = AAC_LC_FRAME_SAMPLES * u32::from(header.aac_frames);
+	let pts = state.audio_pts(samples, header.sample_rate);
 
 	// No sound over a frozen picture.
 	if *lock_recover(gap_state) == GapState::Bridging {
@@ -2368,9 +2319,10 @@ mod tests {
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// ADTS: AAC-LC, 16 kHz, mono, frame_length 16 (7-byte header, 9-byte body).
-		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
-		data.extend_from_slice(&[0xAA; 9]);
+		// ADTS: AAC-LC, 16 kHz, mono, two raw frames, frame_length 16 (7-byte header, 9-byte body),
+		// and two bytes behind it.
+		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFD];
+		data.extend_from_slice(&[0xAA; 9 + 2]);
 		let aac = BcMedia::Aac(BcMediaAac { data });
 
 		apply_bcmedia_packet(
@@ -2400,6 +2352,7 @@ mod tests {
 			other => panic!("expected AAC audio frame, got {other:?}"),
 		}
 
+		assert_eq!(state.audio_pts_next, 2 * 1024);
 		assert_eq!(*presence.read().unwrap(), AudioPresence::Present);
 	}
 
@@ -2492,6 +2445,7 @@ mod tests {
 			assert_eq!(state.audio_pts_next, 0, "{case}");
 			let presence = *args.audio_presence.read().unwrap();
 			assert_eq!(presence, AudioPresence::Unknown, "{case}");
+			assert!(args.sdp_params.read().unwrap().audio.is_none(), "{case}");
 		}
 	}
 
