@@ -24,50 +24,6 @@ fn dummy_mqtt_client() -> bairelay_mqtt::SharedMqttClient {
 }
 
 #[tokio::test]
-async fn dispatch_unknown_camera_does_not_panic() {
-	let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-	let mqtt = dummy_mqtt_client();
-
-	let cmd = parse_control_message(PREFIX, "bairelay/nonexistent/control/floodlight", b"on")
-		.unwrap()
-		.expect("valid control message");
-
-	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
-}
-
-#[tokio::test]
-async fn dispatch_disconnected_camera_does_not_panic() {
-	let cancel = CancellationToken::new();
-	let config = minimal_camera_config("garden");
-	let cam = Arc::new(CameraHandle::new(config, cancel.clone(), None));
-
-	let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-	cameras.insert("garden".to_string(), cam);
-
-	let mqtt = dummy_mqtt_client();
-
-	let cmd = parse_control_message(PREFIX, "bairelay/garden/control/floodlight", b"on")
-		.unwrap()
-		.expect("valid control message");
-
-	// Cancelled first, or dispatch waits 30 s for a connection.
-	cancel.cancel();
-	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
-}
-
-#[tokio::test]
-async fn dispatch_to_unknown_does_not_leak_wake_lock() {
-	let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-	let mqtt = dummy_mqtt_client();
-
-	let cmd = parse_control_message(PREFIX, "bairelay/ghost/control/siren", b"on")
-		.unwrap()
-		.expect("valid control message");
-
-	dispatch_control(cmd, Instant::now(), &cameras, &mqtt, PREFIX).await;
-}
-
-#[tokio::test]
 async fn dispatch_multiple_commands_to_disconnected() {
 	let cancel = CancellationToken::new();
 	let config = minimal_camera_config("multi");

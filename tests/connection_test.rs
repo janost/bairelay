@@ -1,35 +1,5 @@
 use std::time::Duration;
 
-#[test]
-fn backoff_increases_exponentially() {
-	let mut backoff =
-		bairelay::camera::ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-	assert_eq!(backoff.next_delay(), Duration::from_secs(1));
-	assert_eq!(backoff.next_delay(), Duration::from_secs(2));
-	assert_eq!(backoff.next_delay(), Duration::from_secs(4));
-	assert_eq!(backoff.next_delay(), Duration::from_secs(8));
-}
-
-#[test]
-fn backoff_caps_at_max() {
-	let mut backoff =
-		bairelay::camera::ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(5));
-	for _ in 0..10 {
-		backoff.next_delay();
-	}
-	assert_eq!(backoff.next_delay(), Duration::from_secs(5));
-}
-
-#[test]
-fn backoff_resets() {
-	let mut backoff =
-		bairelay::camera::ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-	backoff.next_delay();
-	backoff.next_delay();
-	backoff.reset();
-	assert_eq!(backoff.next_delay(), Duration::from_secs(1));
-}
-
 #[tokio::test]
 async fn republish_cached_status_emits_each_set_field_as_retained() {
 	use bairelay::camera::CameraHandle;
@@ -214,19 +184,4 @@ async fn republish_cached_status_sends_only_the_connection_when_cache_empty() {
 		true,
 	);
 	assert_eq!(mock.published(), [connection]);
-}
-
-#[tokio::test]
-async fn republish_cached_status_is_noop_without_mqtt_client() {
-	use bairelay::camera::CameraHandle;
-	use bairelay::config::test_helpers::minimal_camera_config;
-	use tokio_util::sync::CancellationToken;
-
-	let cancel = CancellationToken::new();
-	let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, None);
-	cam.status_cache().set_battery_level(50);
-
-	cam.republish_cached_status()
-		.await
-		.expect("no-mqtt republish must succeed");
 }

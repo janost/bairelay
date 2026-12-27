@@ -54,13 +54,10 @@ tests/
 ├── ha-token               # long-lived HA access token (ships with rig)
 ├── fixtures/              # captured BcMedia (gitignored)
 ├── cli_oneshot_test.rs    # CLI subprocess integration tests
-├── cli_test.rs            # CLI argument parsing
 ├── connection_test.rs     # MQTT connection scenarios
 ├── dispatch_test.rs       # control-command dispatch
 ├── docs_match_the_code.rs # config and command examples of the docs parse
 ├── fixture_replay.rs      # BcMedia fixture replay against real RtspServer
-├── integration_test.rs    # orchestrator + camera lifecycle
-├── orchestrator_test.rs   # per-camera task tree
 ├── sample_config_parses.rs
 └── tree_rules.rs          # rules about the source text
 ```
