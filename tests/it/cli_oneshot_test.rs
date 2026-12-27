@@ -99,6 +99,73 @@ fn an_empty_password_from_a_pipe_exits_2() {
 }
 
 #[cfg(unix)]
+fn send_sigterm(bairelay: &std::process::Child) {
+	let kill = std::process::Command::new("kill")
+		.args(["-TERM", &bairelay.id().to_string()])
+		.status()
+		.unwrap();
+	assert!(kill.success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupted_password_prompt_exits_130_and_turns_the_echo_on_again() {
+	use rustix::{pty, termios};
+
+	fn wait_until(mut done: impl FnMut() -> bool, what: &str) {
+		for _ in 0..1000 {
+			if done() {
+				return;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		panic!("not within 10 s: {what}");
+	}
+
+	let (_refusing, config) = refusing_camera();
+	for ctrl_c in [true, false] {
+		// Without CLOEXEC bairelay would hold its own keyboard open and outlive a failed test.
+		let flags = pty::OpenptFlags::RDWR | pty::OpenptFlags::NOCTTY | pty::OpenptFlags::CLOEXEC;
+		let keyboard = pty::openpt(flags).unwrap();
+		pty::unlockpt(&keyboard).unwrap();
+		let terminal = pty::ioctl_tiocgptpeer(&keyboard, flags).unwrap();
+		let echo = || {
+			let modes = termios::tcgetattr(&terminal).unwrap().local_modes;
+			modes.contains(termios::LocalModes::ECHO)
+		};
+		assert!(echo());
+
+		// The prompt opens /dev/tty, so the pseudo-terminal has to be the controlling one.
+		let mut bairelay = std::process::Command::new("setsid")
+			.args(["--ctty", env!("CARGO_BIN_EXE_bairelay"), "-c"])
+			.arg(config.path())
+			.args(["users", "cam0", "password", "bob"])
+			.stdin(terminal.try_clone().unwrap())
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.spawn()
+			.unwrap();
+		wait_until(|| !echo(), "the prompt");
+		if ctrl_c {
+			rustix::io::write(&keyboard, b"\x03").unwrap();
+		} else {
+			send_sigterm(&bairelay);
+		}
+
+		let mut status = None;
+		wait_until(
+			|| {
+				status = bairelay.try_wait().unwrap();
+				status.is_some()
+			},
+			"the exit",
+		);
+		assert_eq!(status.unwrap().code(), Some(130), "Ctrl+C: {ctrl_c}");
+		assert!(echo(), "Ctrl+C: {ctrl_c}");
+	}
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sigterm_ends_a_running_command_with_130() {
 	let silent_camera = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -115,10 +182,6 @@ async fn sigterm_ends_a_running_command_with_130() {
 		.await
 		.expect("bairelay connects")
 		.unwrap();
-	let kill = std::process::Command::new("kill")
-		.args(["-TERM", &bairelay.id().to_string()])
-		.status()
-		.unwrap();
-	assert!(kill.success());
+	send_sigterm(&bairelay);
 	assert_eq!(bairelay.wait().unwrap().code(), Some(130));
 }

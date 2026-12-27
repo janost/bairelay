@@ -96,6 +96,8 @@ rpassword = "8"
 # O_NONBLOCK for the talk WAV open, so a FIFO path cannot hang it.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Puts the terminal back when a signal ends the password prompt.
+rustix = { version = "1", features = ["termios"] }
 
 # Strip symbols from release builds via rustc itself, not a post-build
 # `strip` step. The cross-compile aarch64-musl release matrix cell can't
@@ -133,3 +135,6 @@ bairelay-mqtt = { workspace = true, features = ["test-util"] }
 # gap-detection unit tests.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
+# A pseudo-terminal for the test of the password prompt.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }

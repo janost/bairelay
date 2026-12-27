@@ -323,7 +323,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		}
 		let mut cmd = cli.command.clone();
 		// Prompt before connecting: the op timeout runs from connect.
-		crate::oneshot::password_source::resolve_command(&mut cmd)?;
+		crate::oneshot::password_source::resolve_command(&mut cmd, &cancel).await?;
 		runner::run(&config, &cam_cfg, &cli.command, cancel, move |cam| {
 			async move {
 				dispatch_oneshot(

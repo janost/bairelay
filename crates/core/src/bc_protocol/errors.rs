@@ -211,6 +211,8 @@ pub enum ErrorClass {
 	Connection,
 	/// The model or the user lacks the ability
 	Unsupported,
+	/// The caller named something that does not exist, or that exists already
+	Usage,
 	/// The camera refused the request, or one side did not understand the other
 	Protocol,
 }
@@ -250,11 +252,10 @@ impl Error {
 			| Error::CameraTerminate
 			| Error::Cloud(_) => ErrorClass::Connection,
 			Error::MissingAbility { .. } => ErrorClass::Unsupported,
+			Error::UserAlreadyExists { .. } | Error::UserNotFound { .. } => ErrorClass::Usage,
 			Error::UnintelligibleReply { .. }
 			| Error::CameraServiceUnavailable { .. }
 			| Error::UnknownTalkEncoding
-			| Error::UserAlreadyExists { .. }
-			| Error::UserNotFound { .. }
 			| Error::Encode(_)
 			| Error::SimultaneousSubscription { .. }
 			| Error::SimultaneousSubscriptionId { .. }

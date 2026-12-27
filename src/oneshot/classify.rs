@@ -26,6 +26,7 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 			return match core_err.class() {
 				ErrorClass::LoginRefused | ErrorClass::Connection => EXIT_CONNECTION,
 				ErrorClass::Unsupported => EXIT_UNSUPPORTED,
+				ErrorClass::Usage => EXIT_USAGE,
 				ErrorClass::Protocol => EXIT_PROTOCOL,
 			};
 		}
@@ -57,7 +58,7 @@ mod tests {
 			requested: "read",
 			actual: "none",
 		};
-		let rows: [(anyhow::Error, i32); 18] = [
+		let rows: [(anyhow::Error, i32); 20] = [
 			(UsageError::new("no --output").into(), EXIT_USAGE),
 			(InterruptedError::new().into(), EXIT_INTERRUPTED),
 			(
@@ -102,6 +103,20 @@ mod tests {
 				EXIT_PROTOCOL,
 			),
 			(no_ability.into(), EXIT_UNSUPPORTED),
+			(
+				CoreError::UserNotFound {
+					user_name: "bob".into(),
+				}
+				.into(),
+				EXIT_USAGE,
+			),
+			(
+				CoreError::UserAlreadyExists {
+					user_name: "bob".into(),
+				}
+				.into(),
+				EXIT_USAGE,
+			),
 			(anyhow::anyhow!("something weird"), EXIT_UNEXPECTED),
 		];
 		for (err, code) in rows {

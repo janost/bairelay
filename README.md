@@ -349,8 +349,8 @@ Every camera command takes the name of a `[[cameras]]` entry. The exit code tell
 |------|---------|
 | 0    | success |
 | 1    | any other error |
-| 2    | wrong use: a bad argument, an unknown camera, no config file |
-| 3    | the config does not parse or is not valid |
+| 2    | wrong use: a bad argument, an unknown camera, no config file, a camera user that does not exist or exists already |
+| 3    | the config does not parse, is not valid or lacks the cloud account that `cloud-authorise` needs |
 | 4    | no connection, or the login was refused |
 | 5    | the camera refused the request or sent something unreadable |
 | 6    | the camera or its account lacks the feature |

@@ -2,9 +2,10 @@
 //! from the terminal or from stdin.
 
 use anyhow::{Context, Result};
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
+use tokio_util::sync::CancellationToken;
 
-use crate::oneshot::errors::UsageError;
+use crate::oneshot::errors::{InterruptedError, UsageError};
 
 pub const PROMPT_ADD: &str = "New user password: ";
 pub const PROMPT_PASSWORD: &str = "New password: ";
@@ -17,7 +18,13 @@ pub fn resolve(provided: Option<String>, prompt: &str) -> Result<String> {
 		return Ok(p);
 	}
 	let raw = if std::io::stdin().is_terminal() {
-		rpassword::prompt_password(prompt).context("read password from terminal")?
+		match rpassword::prompt_password(prompt) {
+			// Ctrl+C, which rpassword reads as a character.
+			Err(e) if e.kind() == ErrorKind::Interrupted => {
+				return Err(InterruptedError::new().into());
+			}
+			read => read.context("read password from terminal")?,
+		}
 	} else {
 		let mut line = String::new();
 		std::io::stdin()
@@ -29,7 +36,10 @@ pub fn resolve(provided: Option<String>, prompt: &str) -> Result<String> {
 }
 
 /// Called before connecting: the prompt must not run against the operation timeout of a session.
-pub fn resolve_command(cmd: &mut crate::cli::Command) -> Result<()> {
+pub async fn resolve_command(
+	cmd: &mut crate::cli::Command,
+	cancel: &CancellationToken,
+) -> Result<()> {
 	use crate::cli::{Command, UserAction};
 	let (password, prompt) = match cmd {
 		Command::Users {
@@ -42,8 +52,22 @@ pub fn resolve_command(cmd: &mut crate::cli::Command) -> Result<()> {
 		} => (password, PROMPT_PASSWORD),
 		_ => return Ok(()),
 	};
-	*password = Some(resolve(password.take(), prompt)?);
-	Ok(())
+	let provided = password.take();
+	#[cfg(unix)]
+	let terminal = rustix::termios::tcgetattr(std::io::stdin());
+	// On a thread of its own, because a signal does not end the read.
+	let read = tokio::task::spawn_blocking(move || resolve(provided, prompt));
+	if let Some(read) = cancel.run_until_cancelled(read).await {
+		*password = Some(read??);
+		return Ok(());
+	}
+	// That thread still waits for input, so rpassword does not turn the echo on again.
+	#[cfg(unix)]
+	if let Ok(terminal) = terminal {
+		use rustix::termios::{OptionalActions, tcsetattr};
+		let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &terminal);
+	}
+	Err(InterruptedError::new().into())
 }
 
 pub(crate) fn finalize_read_password(raw: &str) -> Result<String> {
@@ -58,8 +82,8 @@ pub(crate) fn finalize_read_password(raw: &str) -> Result<String> {
 mod tests {
 	use super::*;
 
-	#[test]
-	fn resolve_command_validates_a_provided_password_and_skips_other_commands() {
+	#[tokio::test]
+	async fn resolve_command_validates_a_provided_password_and_skips_other_commands() {
 		use crate::cli::{Command, OneShotArgs, UserAction};
 		let users = |action| Command::Users {
 			common: OneShotArgs {
@@ -67,11 +91,12 @@ mod tests {
 			},
 			action: Some(action),
 		};
+		let cancel = CancellationToken::new();
 		let mut set = users(UserAction::Password {
 			name: "bob".into(),
 			password: Some("pw".into()),
 		});
-		resolve_command(&mut set).unwrap();
+		resolve_command(&mut set, &cancel).await.unwrap();
 		assert!(matches!(
 			set,
 			Command::Users {
@@ -83,9 +108,13 @@ mod tests {
 			name: "bob".into(),
 			password: Some(String::new()),
 		});
-		assert!(resolve_command(&mut empty).is_err());
-		resolve_command(&mut users(UserAction::List)).unwrap();
-		resolve_command(&mut Command::CheckConfig).unwrap();
+		assert!(resolve_command(&mut empty, &cancel).await.is_err());
+		resolve_command(&mut users(UserAction::List), &cancel)
+			.await
+			.unwrap();
+		resolve_command(&mut Command::CheckConfig, &cancel)
+			.await
+			.unwrap();
 	}
 
 	#[test]

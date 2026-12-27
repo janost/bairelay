@@ -2,7 +2,9 @@
 //! the connect path uses until they lapse.
 
 use crate::config::{CLOUD_AUTH_FILE, Config};
-use crate::oneshot::classify::{EXIT_CONNECTION, EXIT_OK, EXIT_USAGE};
+use crate::oneshot::classify::{
+	EXIT_CONFIG, EXIT_CONNECTION, EXIT_OK, EXIT_UNEXPECTED, EXIT_USAGE,
+};
 use bairelay_neolink_core::cloud::{self, CloudAuth};
 use std::io::Write;
 use std::path::Path;
@@ -50,7 +52,7 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 		(Some(a), Some(p)) if !a.is_empty() && !p.is_empty() => (a, p),
 		_ => {
 			eprintln!("cloud-authorise: set cloud_account and cloud_password in the config first");
-			return EXIT_USAGE;
+			return EXIT_CONFIG;
 		}
 	};
 
@@ -74,7 +76,7 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 	let path = config_path.with_file_name(CLOUD_AUTH_FILE);
 	if let Err(e) = write_auth(&path, &auth) {
 		eprintln!("cloud-authorise: could not write {}: {e}", path.display());
-		return EXIT_CONNECTION;
+		return EXIT_UNEXPECTED;
 	}
 	let now = time::OffsetDateTime::now_utc().unix_timestamp();
 	let days = ((auth.expiry_unix_s - now) / 86_400).max(0);
@@ -147,6 +149,6 @@ mod tests {
 	async fn run_rejects_missing_account_without_network() {
 		let cfg = Config::default();
 		let code = run(Path::new("/nonexistent/config.toml"), &cfg, "email").await;
-		assert_eq!(code, EXIT_USAGE);
+		assert_eq!(code, EXIT_CONFIG);
 	}
 }
