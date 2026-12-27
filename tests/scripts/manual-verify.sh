@@ -569,14 +569,25 @@ echo ""
 
 # ── MQTT regression: a query while a stream runs ────────────────────────
 
+battery_cameras() {
+	for CAM in $CAMERAS; do
+		if grep -q "Connected camera=$CAM power=battery " "$SERVER_LOG"; then
+			echo "$CAM"
+		fi
+	done
+}
+
+BATTERY_CAM=$(battery_cameras | head -1)
 if [ -n "${NO_MQTT:-}" ]; then
 	record SKIP "mqtt/query-battery" "NO_MQTT is set"
 elif [ -z "$MQTT_BROKER" ]; then
 	record SKIP "mqtt/query-battery" "no broker in $CONFIG"
 elif ! have mosquitto_pub || ! have mosquitto_sub; then
 	record SKIP "mqtt/query-battery" "mosquitto clients not installed"
+elif [ -z "$BATTERY_CAM" ]; then
+	record SKIP "mqtt/query-battery" "no battery camera connected"
 else
-	echo "=== MQTT regression: query/battery round-trip on $FIRST_CAM ==="
+	echo "=== MQTT regression: query/battery round-trip on $BATTERY_CAM ==="
 	# Proves that the MQTT bridge still answers while RTSP is running. Every
 	# battery camera answers this query; a mains camera refuses it.
 	MQTT_AUTH=()
@@ -588,14 +599,14 @@ else
 	ACK_LOG="$OUT_DIR/mqtt-ack.log"
 	"$TIMEOUT_BIN" --foreground -k 5s 15 mosquitto_sub -h "$MQTT_BROKER" -p "$MQTT_PORT" \
 		"${MQTT_AUTH[@]}" \
-		-t "$MQTT_PREFIX/$FIRST_CAM/status/battery" \
+		-t "$MQTT_PREFIX/$BATTERY_CAM/status/battery" \
 		> "$ACK_LOG" 2>&1 &
 	SUB_PID=$!
 	sleep 0.5
 
 	# Keep the camera awake during the round-trip with a brief ffprobe.
 	"$TIMEOUT_BIN" --foreground -k 5s 12 ffprobe -v error -rtsp_transport tcp \
-		"${FF_TLS_ARGS[@]}" -i "$FANOUT_URL" -show_streams \
+		"${FF_TLS_ARGS[@]}" -i "$RTSP_SCHEME://$RTSP_HOST:$EFFECTIVE_PORT/$BATTERY_CAM" -show_streams \
 		> "$OUT_DIR/mqtt-keepawake.log" 2>&1 &
 	KEEP_PID=$!
 	sleep 1.5
@@ -604,7 +615,7 @@ else
 	# topic alone.
 	mosquitto_pub -h "$MQTT_BROKER" -p "$MQTT_PORT" \
 		"${MQTT_AUTH[@]}" \
-		-t "$MQTT_PREFIX/$FIRST_CAM/query/battery" -m "" \
+		-t "$MQTT_PREFIX/$BATTERY_CAM/query/battery" -m "" \
 		> "$OUT_DIR/mqtt-pub.log" 2>&1
 	PUB_RC=$?
 
@@ -622,9 +633,9 @@ else
 	# means the MQTT bridge completed the round-trip.
 	if [ "$PUB_RC" -eq 0 ] && [ -s "$ACK_LOG" ]; then
 		BYTES=$(wc -c < "$ACK_LOG" | tr -d ' ')
-		record PASS "mqtt/query-battery/$FIRST_CAM" "response=${BYTES}B"
+		record PASS "mqtt/query-battery/$BATTERY_CAM" "response=${BYTES}B"
 	else
-		record FAIL "mqtt/query-battery/$FIRST_CAM" "pub_rc=$PUB_RC bytes=$(wc -c < "$ACK_LOG" 2>/dev/null || echo 0)"
+		record FAIL "mqtt/query-battery/$BATTERY_CAM" "pub_rc=$PUB_RC bytes=$(wc -c < "$ACK_LOG" 2>/dev/null || echo 0)"
 	fi
 	echo ""
 fi
@@ -734,12 +745,7 @@ fi
 # ── Battery sleep observation ───────────────────────────────────────────
 
 if [ -z "${SKIP_BATTERY_SLEEP:-}" ]; then
-	BATTERY_CAMERAS=""
-	for CAM in $CAMERAS; do
-		if grep -q "Connected camera=$CAM power=battery " "$SERVER_LOG"; then
-			BATTERY_CAMERAS="$BATTERY_CAMERAS $CAM"
-		fi
-	done
+	BATTERY_CAMERAS=$(battery_cameras)
 	if [ -z "$BATTERY_CAMERAS" ]; then
 		record SKIP "battery-sleep" "no battery camera connected"
 	else

@@ -441,7 +441,7 @@ For the main stream of each camera:
 Once per run:
 
 - `2× ffmpeg` fanout on the first camera (concurrent broadcast subscribers).
-- MQTT round-trip on the first camera (`query/battery` → `status/battery`), which needs a battery.
+- MQTT round-trip on the first battery camera (`query/battery` → `status/battery`), skipped without one.
 - Battery sleep + grace-period observation, one result per battery camera (skipped via `SKIP_BATTERY_SLEEP=1`).
 - Login on the first camera: bairelay starts again with a `[[users]]` entry, which wakes the cameras once more. `ffprobe` and `vlc` use the right password, `ffprobe` a wrong one that must get 401.
 
