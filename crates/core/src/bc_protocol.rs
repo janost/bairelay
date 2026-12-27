@@ -82,7 +82,6 @@ pub struct BcCamera {
 	connection: Arc<BcConnection>,
 	logged_in: AtomicBool,
 	message_num: AtomicU16,
-	// The logout message carries the password in plain text.
 	credentials: Credentials,
 	abilities: RwLock<HashMap<String, ReadKind>>,
 	/// `discovery = "cloud"`: log in with a cloud token, not the local password. `cloud_account` does

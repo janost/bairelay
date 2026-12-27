@@ -57,6 +57,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 ### Protocol fixes
 
+- the logout carries the camera password only in a session whose key is made from the password; before, whoever posed as the camera could pick a weak cipher and read it
 - UDP: ACKs report the measured receive rate in bytes/s (the field the camera's congestion control reads, see neolink #428); we sent ACK spacing in µs, which throttled high-bitrate streams on UID/P2P connections
 - UDP: reorder buffer can no longer deadlock when full; wrap-aware sequence handling; skip a gap stalled for 500 ms; 10 s timeout resets only on in-order progress
 - UDP: ACK truth table capped at 200 bytes; undecodable or foreign datagrams are dropped instead of ending the session; D2C_DISC only ends the session when it matches our cid/did

@@ -15,7 +15,7 @@ impl BcCamera {
 			let sub_logout = connection.subscribe(MSG_ID_LOGOUT, msg_num).await?;
 
 			let username = credentials.username.clone();
-			// Some models refuse a logout without the plaintext password.
+			// `BcCodex` removes it unless the session key comes from it.
 			let password = credentials.password.as_ref().cloned().unwrap_or_default();
 
 			let modern_logout = Bc::new_from_xml(

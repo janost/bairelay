@@ -10,6 +10,9 @@ pub(crate) struct BcCodex {
 	/// sigV3 only: `(msg_num, key, iv)` of the signed login. A `200` reply to that `msg_num` switches
 	/// the session to FullAes; any other reply to it clears this.
 	pending_session_aes: Option<(u16, [u8; 16], [u8; 16])>,
+	/// The session key is made from the password. Only then may the logout carry the password: the
+	/// other side picks the cipher, and can pick again.
+	password_keyed: bool,
 }
 
 impl BcCodex {
@@ -20,12 +23,14 @@ impl BcCodex {
 		Self {
 			context,
 			pending_session_aes: None,
+			password_keyed: false,
 		}
 	}
 	pub(crate) fn new(credentials: Credentials) -> Self {
 		Self {
 			context: BcContext::new(credentials),
 			pending_session_aes: None,
+			password_keyed: false,
 		}
 	}
 }
@@ -33,7 +38,7 @@ impl BcCodex {
 impl Encoder<Bc> for BcCodex {
 	type Error = Error;
 
-	fn encode(&mut self, item: Bc, dst: &mut BytesMut) -> Result<()> {
+	fn encode(&mut self, mut item: Bc, dst: &mut BytesMut) -> Result<()> {
 		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
 		let buf: Vec<u8> = Default::default();
 		// A sigV3 login has no prior encryption negotiation: it and its reply travel as BCEncrypt.
@@ -50,7 +55,20 @@ impl Encoder<Bc> for BcCodex {
 		};
 		if let Some(session_aes) = signed_login_aes {
 			self.context.set_encrypted(EncryptionProtocol::BCEncrypt);
+			self.password_keyed = false;
 			self.pending_session_aes = session_aes.map(|(k, iv)| (item.meta.msg_num, k, iv));
+		}
+		if !self.password_keyed
+			&& item.meta.msg_id == MSG_ID_LOGOUT
+			&& let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(BcXml {
+					login_user: Some(user),
+					..
+				})),
+				..
+			}) = &mut item.body
+		{
+			user.password.clear();
 		}
 		// `msg_num` wraps: a stale binary entry must not turn the XML reply to a new request into bytes.
 		self.context.binary_off(item.meta.msg_id, item.meta.msg_num);
@@ -104,6 +122,7 @@ impl Decoder for BcCodex {
 			if bc.meta.response_code == 200 {
 				self.context
 					.set_encrypted(EncryptionProtocol::full_aes_with_iv(key, iv));
+				self.password_keyed = false;
 			}
 			self.pending_session_aes = None;
 		}
@@ -139,6 +158,7 @@ impl Decoder for BcCodex {
 					return Err(Error::UnknownEncryption(encryption_protocol_byte));
 				}
 			}
+			self.password_keyed = matches!(encryption_protocol_byte, 0x02 | 0x12);
 		}
 
 		if let BcBody::ModernMsg(ModernMsg {
@@ -512,13 +532,85 @@ mod tests {
 		BytesMut::from(bytes.as_slice())
 	}
 
+	fn encryption_reply(response_code: u16) -> BytesMut {
+		let bytes = Bc::new_from_xml(
+			meta_login(response_code),
+			BcXml {
+				encryption: Some(Encryption {
+					nonce: "AB".to_string(),
+					..Default::default()
+				}),
+				..Default::default()
+			},
+		)
+		.serialize(vec![], &EncryptionProtocol::BCEncrypt)
+		.unwrap();
+		BytesMut::from(bytes.as_slice())
+	}
+
+	/// The password in the logout that the other side reads
+	fn logout_password(codex: &mut BcCodex) -> String {
+		let logout = Bc::new_from_xml(
+			BcMeta {
+				msg_id: MSG_ID_LOGOUT,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 0,
+				msg_num: 1,
+				class: 0x6414,
+			},
+			BcXml {
+				login_user: Some(LoginUser {
+					user_name: "admin".to_string(),
+					password: "secret".to_string(),
+					..Default::default()
+				}),
+				..Default::default()
+			},
+		);
+		let mut wire = BytesMut::new();
+		codex.encode(logout, &mut wire).expect("encode");
+		let peer = BcContext::new_with_encryption(codex.context.get_encrypted().clone());
+		match Bc::deserialize(&peer, &mut wire).expect("decode").body {
+			BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(BcXml {
+					login_user: Some(user),
+					..
+				})),
+				..
+			}) => {
+				assert_eq!(user.user_name, "admin");
+				user.password
+			}
+			other => panic!("no LoginUser in {other:?}"),
+		}
+	}
+
+	#[test]
+	fn logout_carries_the_password_only_under_a_key_made_from_it() {
+		for (replies, want) in [
+			(&[0xdd01][..], ""),
+			(&[0xdd02, 0xdd01], ""),
+			(&[0xdd02], "secret"),
+		] {
+			let mut codex = BcCodex::new(Credentials::new("admin", Some("secret")));
+			for code in replies {
+				codex.decode(&mut encryption_reply(*code)).expect("decode");
+			}
+			assert_eq!(logout_password(&mut codex), want, "after {replies:x?}");
+		}
+	}
+
 	#[test]
 	fn sigv3_encode_arms_pending_with_msg_num() {
 		let mut codex = BcCodex::new(empty_creds());
 		let (key, iv) = ([1u8; 16], [2u8; 16]);
 		let mut dst = BytesMut::new();
+		codex.decode(&mut encryption_reply(0xdd02)).expect("decode");
 		codex.encode(signed_login(42, key, iv), &mut dst).unwrap();
 		assert_eq!(codex.pending_session_aes, Some((42, key, iv)));
+		// A 200 that arrives before the login goes out is taken as its reply: BCEncrypt stays.
+		assert_eq!(logout_password(&mut codex), "");
 	}
 
 	#[test]
@@ -527,12 +619,15 @@ mod tests {
 		let (key, iv) = ([3u8; 16], [4u8; 16]);
 		let mut dst = BytesMut::new();
 		codex.encode(signed_login(42, key, iv), &mut dst).unwrap();
+		// Nothing stops the other side from sending this before its 200.
+		codex.decode(&mut encryption_reply(0xdd02)).expect("decode");
 		let _ = codex.decode(&mut login_reply(42, 200)).expect("decode");
 		assert!(matches!(
 			codex.context.get_encrypted(),
 			EncryptionProtocol::FullAes(_)
 		));
 		assert!(codex.pending_session_aes.is_none());
+		assert_eq!(logout_password(&mut codex), "");
 	}
 
 	#[test]

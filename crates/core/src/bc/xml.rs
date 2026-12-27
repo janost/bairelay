@@ -357,7 +357,8 @@ pub struct LoginUser {
 	/// Username to login as
 	#[serde(default, rename = "userName", skip_serializing_if = "String::is_empty")]
 	pub user_name: String,
-	/// Truncated MD5 in a login, plain text in the logout
+	/// Truncated MD5 in a login. The logout has the password itself, or nothing when the session key
+	/// does not come from it.
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub password: String,
 	/// Unknown always `1`
