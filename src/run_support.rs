@@ -290,6 +290,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 			return runner::run_with_op_timeout(
 				&config,
 				&cam_cfg,
+				&cli.command,
 				cancel,
 				op_timeout,
 				move |cam| {
@@ -315,7 +316,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		} = &cli.command
 		{
 			let out = out.clone();
-			return runner::run(&config, &cam_cfg, cancel, move |cam| {
+			return runner::run(&config, &cam_cfg, &cli.command, cancel, move |cam| {
 				async move { snapshot::via_stream(cam, out.as_deref()).await }.boxed()
 			})
 			.await;
@@ -323,7 +324,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		let mut cmd = cli.command.clone();
 		// Prompt before connecting: the op timeout runs from connect.
 		crate::oneshot::password_source::resolve_command(&mut cmd)?;
-		runner::run(&config, &cam_cfg, cancel, move |cam| {
+		runner::run(&config, &cam_cfg, &cli.command, cancel, move |cam| {
 			async move {
 				dispatch_oneshot(
 					cam as &dyn bairelay_neolink_core::bc_protocol::CameraDriver,

@@ -54,6 +54,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Talk WAV load     | 10 s     |
 | Talk playback     | clip length + 30 s |
 | Logout            | 1 s, inside `logout()` |
+| One-shot after Ctrl+C or SIGTERM | 1 s until the exit: at most 500 ms for a login in flight, or for the stop of a move or a talk, then the logout |
 
 ### Calls that spawn internal tasks
 
@@ -562,7 +563,7 @@ Per-file targets:
 Files at < 85 % with a documented reason:
 
 - `src/main.rs` — `#[tokio::main]` body, signal handlers, real socket binds. Fundamentally untestable at unit level.
-- `src/oneshot/runner.rs` — wraps `BcCamera::new + login_with_maxenc + logout + shutdown`. Real socket required.
+- `src/oneshot/runner.rs` — `BcCamera::new` and `login_with_maxenc` require a real socket. The session after them, with the stop and the logout, is tested.
 - `src/cli.rs` — `clap` derive macro output.
 - `crates/core/src/bc_protocol/connection/{discovery,udpsource}.rs` — UDP socket internals; the trait-level `CameraDiscoverer` fallback chain is fully covered, the per-method UDP frame parsing covered partially.
 
