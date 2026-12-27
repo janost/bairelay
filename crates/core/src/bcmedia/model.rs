@@ -2,9 +2,9 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum BcMedia {
 	/// Holds info on the stream
-	InfoV1(BcMediaInfoV1),
+	InfoV1(BcMediaInfo),
 	/// Holds info on the stream
-	InfoV2(BcMediaInfoV2),
+	InfoV2(BcMediaInfo),
 	/// Holds an IFrame either H264 or H265
 	Iframe(BcMediaIframe),
 	/// Holds a PFrame either H264 or H265
@@ -21,46 +21,11 @@ pub(super) fn padding(len: u32) -> u32 {
 }
 
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V1: u32 = 0x31303031;
-
-/// First message of a stream; describes the data that follows
-#[derive(Debug, Clone, PartialEq)]
-pub struct BcMediaInfoV1 {
-	/// Width of the video
-	pub video_width: u32,
-	/// Height of the video
-	pub video_height: u32,
-	/// Frames per second. On older cameras this seems to be an index of the FPS on a lookup table
-	pub fps: u8,
-	/// Start year of the stream
-	pub start_year: u8,
-	/// Start month of the stream
-	pub start_month: u8,
-	/// Start day of the stream
-	pub start_day: u8,
-	/// Start hour of the stream
-	pub start_hour: u8,
-	/// Start minute of the stream
-	pub start_min: u8,
-	/// Start seconds of the stream
-	pub start_seconds: u8,
-	/// End year of the video probably only useful for the recorded files on the SD card
-	pub end_year: u8,
-	/// End month of the video probably only useful for the recorded files on the SD card
-	pub end_month: u8,
-	/// End day of the video probably only useful for the recorded files on the SD card
-	pub end_day: u8,
-	/// End hour of the video probably only useful for the recorded files on the SD card
-	pub end_hour: u8,
-	/// End min of the video probably only useful for the recorded files on the SD card
-	pub end_min: u8,
-	/// End seconds of the video probably only useful for the recorded files on the SD card
-	pub end_seconds: u8,
-}
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V2: u32 = 0x32303031;
 
 /// First message of a stream; describes the data that follows
 #[derive(Debug, Clone, PartialEq)]
-pub struct BcMediaInfoV2 {
+pub struct BcMediaInfo {
 	/// Width of the video
 	pub video_width: u32,
 	/// Height of the video

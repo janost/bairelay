@@ -53,8 +53,8 @@ pub(super) fn is_bcmedia_magic(x: u32) -> bool {
 fn bcmedia(buf: &[u8]) -> IResult<&[u8], BcMedia> {
 	let (buf, magic) = le_u32(buf)?;
 	match magic {
-		MAGIC_HEADER_BCMEDIA_INFO_V1 => map(bcmedia_info_v1, BcMedia::InfoV1).parse(buf),
-		MAGIC_HEADER_BCMEDIA_INFO_V2 => map(bcmedia_info_v2, BcMedia::InfoV2).parse(buf),
+		MAGIC_HEADER_BCMEDIA_INFO_V1 => map(bcmedia_info, BcMedia::InfoV1).parse(buf),
+		MAGIC_HEADER_BCMEDIA_INFO_V2 => map(bcmedia_info, BcMedia::InfoV2).parse(buf),
 		MAGIC_HEADER_BCMEDIA_IFRAME..=MAGIC_HEADER_BCMEDIA_IFRAME_LAST => {
 			map(video_frame, |frame| {
 				let time = frame.additional_header.first_chunk();
@@ -83,9 +83,9 @@ fn bcmedia(buf: &[u8]) -> IResult<&[u8], BcMedia> {
 	}
 }
 
-fn bcmedia_info_v1(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV1> {
+fn bcmedia_info(buf: &[u8]) -> IResult<&[u8], BcMediaInfo> {
 	let (buf, _header_size) = context(
-		"Header size mismatch in BCMedia InfoV1",
+		"Header size mismatch in BCMedia Info",
 		verify(le_u32, |x| *x == 32),
 	)
 	.parse(buf)?;
@@ -109,53 +109,7 @@ fn bcmedia_info_v1(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV1> {
 
 	Ok((
 		buf,
-		BcMediaInfoV1 {
-			video_width,
-			video_height,
-			fps,
-			start_year,
-			start_month,
-			start_day,
-			start_hour,
-			start_min,
-			start_seconds,
-			end_year,
-			end_month,
-			end_day,
-			end_hour,
-			end_min,
-			end_seconds,
-		},
-	))
-}
-
-fn bcmedia_info_v2(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV2> {
-	let (buf, _header_size) = context(
-		"Failed to match headersize in BCMedia Info V2",
-		verify(le_u32, |x| *x == 32),
-	)
-	.parse(buf)?;
-	let (buf, video_width) = le_u32(buf)?;
-	let (buf, video_height) = le_u32(buf)?;
-	let (buf, _unknown) = le_u8(buf)?;
-	let (buf, fps) = le_u8(buf)?;
-	let (buf, start_year) = le_u8(buf)?;
-	let (buf, start_month) = le_u8(buf)?;
-	let (buf, start_day) = le_u8(buf)?;
-	let (buf, start_hour) = le_u8(buf)?;
-	let (buf, start_min) = le_u8(buf)?;
-	let (buf, start_seconds) = le_u8(buf)?;
-	let (buf, end_year) = le_u8(buf)?;
-	let (buf, end_month) = le_u8(buf)?;
-	let (buf, end_day) = le_u8(buf)?;
-	let (buf, end_hour) = le_u8(buf)?;
-	let (buf, end_min) = le_u8(buf)?;
-	let (buf, end_seconds) = le_u8(buf)?;
-	let (buf, _unknown_b) = le_u16(buf)?;
-
-	Ok((
-		buf,
-		BcMediaInfoV2 {
+		BcMediaInfo {
 			video_width,
 			video_height,
 			fps,
@@ -408,7 +362,7 @@ pub(crate) mod tests {
 		let e = BcMedia::deserialize(&mut buf);
 		assert!(matches!(
 			e,
-			Ok(BcMedia::InfoV1(BcMediaInfoV1 {
+			Ok(BcMedia::InfoV1(BcMediaInfo {
 				video_width: 2560,
 				video_height: 1440,
 				fps: 30,

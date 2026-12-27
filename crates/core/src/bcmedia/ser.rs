@@ -6,48 +6,8 @@ impl BcMedia {
 	/// Writes one frame, with its padding, and returns the buffer
 	pub fn serialize<B: BufMut>(&self, mut buf: B) -> Result<B, Error> {
 		match self {
-			BcMedia::InfoV1(info) => {
-				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_INFO_V1);
-				buf.put_u32_le(32);
-				buf.put_u32_le(info.video_width);
-				buf.put_u32_le(info.video_height);
-				buf.put_u8(0); // unknown. Known values 00/01
-				buf.put_u8(info.fps);
-				buf.put_u8(info.start_year);
-				buf.put_u8(info.start_month);
-				buf.put_u8(info.start_day);
-				buf.put_u8(info.start_hour);
-				buf.put_u8(info.start_min);
-				buf.put_u8(info.start_seconds);
-				buf.put_u8(info.end_year);
-				buf.put_u8(info.end_month);
-				buf.put_u8(info.end_day);
-				buf.put_u8(info.end_hour);
-				buf.put_u8(info.end_min);
-				buf.put_u8(info.end_seconds);
-				buf.put_u16_le(0);
-			}
-			BcMedia::InfoV2(info) => {
-				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_INFO_V2);
-				buf.put_u32_le(32);
-				buf.put_u32_le(info.video_width);
-				buf.put_u32_le(info.video_height);
-				buf.put_u8(0); // unknown. Known values 00/01
-				buf.put_u8(info.fps);
-				buf.put_u8(info.start_year);
-				buf.put_u8(info.start_month);
-				buf.put_u8(info.start_day);
-				buf.put_u8(info.start_hour);
-				buf.put_u8(info.start_min);
-				buf.put_u8(info.start_seconds);
-				buf.put_u8(info.end_year);
-				buf.put_u8(info.end_month);
-				buf.put_u8(info.end_day);
-				buf.put_u8(info.end_hour);
-				buf.put_u8(info.end_min);
-				buf.put_u8(info.end_seconds);
-				buf.put_u16_le(0);
-			}
+			BcMedia::InfoV1(info) => put_info(&mut buf, MAGIC_HEADER_BCMEDIA_INFO_V1, info),
+			BcMedia::InfoV2(info) => put_info(&mut buf, MAGIC_HEADER_BCMEDIA_INFO_V2, info),
 			BcMedia::Iframe(frame) => {
 				buf.put_u32_le(MAGIC_HEADER_BCMEDIA_IFRAME);
 				put_codec(&mut buf, frame.video_type);
@@ -93,6 +53,28 @@ impl BcMedia {
 		}
 		Ok(buf)
 	}
+}
+
+fn put_info(buf: &mut impl BufMut, magic: u32, info: &BcMediaInfo) {
+	buf.put_u32_le(magic);
+	buf.put_u32_le(32);
+	buf.put_u32_le(info.video_width);
+	buf.put_u32_le(info.video_height);
+	buf.put_u8(0); // unknown. Known values 00/01
+	buf.put_u8(info.fps);
+	buf.put_u8(info.start_year);
+	buf.put_u8(info.start_month);
+	buf.put_u8(info.start_day);
+	buf.put_u8(info.start_hour);
+	buf.put_u8(info.start_min);
+	buf.put_u8(info.start_seconds);
+	buf.put_u8(info.end_year);
+	buf.put_u8(info.end_month);
+	buf.put_u8(info.end_day);
+	buf.put_u8(info.end_hour);
+	buf.put_u8(info.end_min);
+	buf.put_u8(info.end_seconds);
+	buf.put_u16_le(0);
 }
 
 fn put_codec(buf: &mut impl BufMut, codec: VideoType) {

@@ -24,7 +24,7 @@ mod roundtrip_tests {
 	#[test]
 	fn frames_round_trip() {
 		let data = |len| (0..len).collect::<Vec<u8>>();
-		let info = BcMediaInfoV2 {
+		let info = BcMediaInfo {
 			video_width: 2560,
 			video_height: 1440,
 			fps: 30,
@@ -65,6 +65,7 @@ mod roundtrip_tests {
 				data: data(40),
 			}),
 			BcMedia::Aac(BcMediaAac { data: data(4) }),
+			BcMedia::InfoV1(info.clone()),
 			BcMedia::InfoV2(info),
 		] {
 			assert_eq!(roundtrip(&frame), frame);
