@@ -220,6 +220,8 @@ fn prescan_into_sdp(
 	let mut state = StreamTranslatorState::default();
 	// `Live`, because audio is dropped while bridging.
 	let gap_state = std::sync::Mutex::new(GapState::Live);
+	// A viewer waits for a keyframe that is not older than `last_frame`, so that keeps the first one.
+	let later_frames = Arc::new(LastFrameBuffer::new());
 
 	let mut buf = BytesMut::from(bytes);
 	loop {
@@ -230,7 +232,10 @@ fn prescan_into_sdp(
 					&scan_tx,
 					None,
 					None,
-					last_frame,
+					match last_frame.video_snapshot() {
+						None => last_frame,
+						Some(_) => &later_frames,
+					},
 					sdp_params,
 					audio_presence,
 					&mut state,
@@ -1099,18 +1104,23 @@ fn provider_with_synthetic_h265(
 	let total_frames = (wall_seconds as u32) * frames_per_second + 1; // +1 for the leading IFRAME
 	let pts_step_us = 1_000_000 / frames_per_second;
 	let mut pkts: Vec<BcMedia> = Vec::with_capacity(total_frames as usize);
-	pkts.push(BcMedia::Iframe(BcMediaIframe {
-		video_type: VideoType::H265,
-		microseconds: 0,
-		time: Some(1_700_000_000),
-		data: synthetic_h265_iframe_bytes(),
-	}));
-	for i in 1..total_frames {
-		pkts.push(BcMedia::Pframe(BcMediaPframe {
-			video_type: VideoType::H265,
-			microseconds: i * pts_step_us,
-			data: synthetic_h265_pframe_bytes(),
-		}));
+	for i in 0..total_frames {
+		let microseconds = i * pts_step_us;
+		// One per second: a viewer that sends PLAY after the first one waits for the next.
+		pkts.push(if i % frames_per_second == 0 {
+			BcMedia::Iframe(BcMediaIframe {
+				video_type: VideoType::H265,
+				microseconds,
+				time: Some(1_700_000_000),
+				data: synthetic_h265_iframe_bytes(),
+			})
+		} else {
+			BcMedia::Pframe(BcMediaPframe {
+				video_type: VideoType::H265,
+				microseconds,
+				data: synthetic_h265_pframe_bytes(),
+			})
+		});
 	}
 	let (td, path) = write_fixture(&pkts);
 	let mut provider = FakeStreamProvider::from_dir(Path::new("/nonexistent")).expect("build");
