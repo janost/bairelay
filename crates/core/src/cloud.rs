@@ -250,7 +250,8 @@ fn oauth_error(status: StatusCode, v: &Value) -> Error {
 			 device/IP (it fires from a new or datacenter IP even with two-step \
 			 verification off). Run `bairelay cloud-authorise -c <config>` once on \
 			 this host to clear it (it stores a reusable trust/refresh token so \
-			 later connects skip MFA); re-run it if the stored token has expired. \
+			 later connects skip MFA), then restart bairelay; re-run it if the \
+			 stored token has expired. \
 			 Or unbind the camera and use a local login. Server said: {}",
 			short(v)
 		);

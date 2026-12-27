@@ -907,12 +907,19 @@ pub fn parse_config(toml_str: &str) -> Result<Config, String> {
 /// Written by `cloud-authorise`, next to the config file.
 pub const CLOUD_AUTH_FILE: &str = "config-cloud-auth.json";
 
-/// A missing file is normal. An expired token, or one of another account, is ignored with a warning.
+/// A missing file is normal. Any other file that gives no valid token is ignored with a warning.
 pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 	let auth_path = config_path.with_file_name(CLOUD_AUTH_FILE);
 	let raw = match std::fs::read_to_string(&auth_path) {
 		Ok(s) => s,
-		Err(_) => return,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+		Err(e) => {
+			tracing::warn!(
+				"cannot read {}: {e}; it must be readable by the user bairelay runs as",
+				auth_path.display()
+			);
+			return;
+		}
 	};
 	let auth: bairelay_neolink_core::cloud::CloudAuth = match serde_json::from_str(&raw) {
 		Ok(a) => a,
@@ -934,7 +941,7 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 		.unwrap_or(0);
 	if !auth.is_valid(now) {
 		tracing::warn!(
-			"cloud credential in {} has expired/empty — run `cloud-authorise` to re-authorise this host",
+			"cloud credential in {} has expired/empty — run `cloud-authorise` to re-authorise this host, then restart bairelay",
 			auth_path.display()
 		);
 		return;
@@ -1780,14 +1787,23 @@ mod tests {
 	}
 
 	#[test]
-	fn apply_cloud_auth_missing_file_is_noop() {
-		let dir =
-			std::env::temp_dir().join(format!("bairelay-cfgauth-{}-none", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
-		let mut config = cloud_config("owner@example.com");
-		apply_cloud_auth(&mut config, &dir.join("config.toml"));
-		assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
-		let _ = std::fs::remove_dir_all(&dir);
+	fn apply_cloud_auth_names_a_file_it_cannot_read_but_not_a_missing_one() {
+		for (exists, warnings) in [(false, 0), (true, 1)] {
+			let dir = tempfile::tempdir().unwrap();
+			let auth_path = dir.path().join(CLOUD_AUTH_FILE);
+			if exists {
+				// A read error on every system, also for root.
+				std::fs::create_dir(&auth_path).unwrap();
+			}
+			let mut config = cloud_config("owner@example.com");
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			apply_cloud_auth(&mut config, &dir.path().join("config.toml"));
+			let out = logs.text();
+			assert_eq!(config.cameras[0].cloud_mfa_trust_token, None);
+			let unreadable = format!("cannot read {}", auth_path.display());
+			assert_eq!(out.matches(&unreadable).count(), warnings, "{out}");
+			assert_eq!(out.matches("WARN").count(), warnings, "{out}");
+		}
 	}
 
 	#[test]

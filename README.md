@@ -316,7 +316,7 @@ If the login errors out with `8208 "the extra identification is required"`, run 
 bairelay cloud-authorise
 ```
 
-This will prompt Reolink to send an authorisation code (emailed code by default; `--method totp` / `--method backup_code` also work) and afterwards will store a long-lived credential beside the config (`config-cloud-auth.json`) so the host connects headlessly afterwards.
+This will prompt Reolink to send an authorisation code (emailed code by default; `--method totp` / `--method backup_code` also work) and afterwards will store a long-lived credential beside the config (`config-cloud-auth.json`) so the host connects headlessly afterwards. Bairelay reads that file at start, so restart it.
 
 More details can be found in the documentation under [`docs/cloud-account.md`](docs/cloud-account.md).
 

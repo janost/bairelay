@@ -82,8 +82,8 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 	}
 	let days = ((auth.expiry_unix_s - now_unix()) / 86_400).max(0);
 	println!(
-		"Authorised. Trust token stored at {} (valid ~{days} days). Cloud cameras \
-		 on this host will now connect without prompting.",
+		"Authorised. Trust token stored at {} (valid ~{days} days). Restart \
+		 bairelay; cloud cameras on this host then connect without prompting.",
 		path.display()
 	);
 	EXIT_OK

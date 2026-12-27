@@ -62,13 +62,14 @@ The `cloud-authorise` command has been implemented to solve this. It is a **one-
 bairelay cloud-authorise
 ```
 
+If bairelay runs as a service with its own user, run the command as that user (`sudo -u <user> bairelay cloud-authorise -c <config>`): only the user who ran it can read the stored credential.
+
 It reads `cloud_account` / `cloud_password` from the config, asks Reolink to issue a challenge, prints a prompt, and waits for you to paste the code:
 
 ```text
 A verification code was emailed to you@example.com.
 Enter the code: 123456
-Authorised. Trust token stored at config-cloud-auth.json (valid ~30 days).
-Cloud cameras on this host will now connect without prompting.
+Authorised. Trust token stored at config-cloud-auth.json (valid ~30 days). Restart bairelay; cloud cameras on this host then connect without prompting.
 ```
 
 Choose the challenge method with `--method`:
@@ -81,7 +82,7 @@ Choose the challenge method with `--method`:
 
 ### What it stores
 
-The credential lands in **`config-cloud-auth.json`**, written next to your `config.toml` with `0600` permissions (owner-only — it holds account tokens, so treat it like a password). On every cloud connect bairelay loads this file automatically, matches it to `cloud_account`, checks it hasn't expired, and replays it to the token mint — there is no flag or config key to "turn it on". Reolink issues one or both of a **trust token** (~30 days, marks this host's IP trusted) and a **refresh token** (~90 days, refreshes the session without a fresh password login); bairelay uses whichever it gets. When the stored credential lapses the next connect fails with `8208` again and you need to re-run `cloud-authorise` (bairelay logs a warning naming the stale file).
+The credential lands in **`config-cloud-auth.json`**, written next to your `config.toml` with `0600` permissions (owner-only — it holds account tokens, so treat it like a password). When bairelay starts, it loads this file, matches it to `cloud_account`, checks it hasn't expired, and replays it to the token mint from then on. Restart bairelay after each `cloud-authorise`; there is no flag or config key to "turn it on". Reolink issues one or both of a **trust token** (~30 days, marks this host's IP trusted) and a **refresh token** (~90 days, refreshes the session without a fresh password login); bairelay uses whichever it gets. When the stored credential lapses the next connect fails with `8208` again and you need to re-run `cloud-authorise` and restart bairelay. A file that is stale or that bairelay cannot read gets a warning with its path at start.
 
 ### Per-host, per-network
 
