@@ -372,6 +372,17 @@ mod tests {
 			.expect("no hang")
 			.expect("talk ok without the ability");
 		let sent = script.finished().await;
+		let to_channel = Extension {
+			channel_id: Some(0),
+			..Default::default()
+		};
+		for req in [&sent[0], &sent[2]] {
+			assert_eq!((req.meta.stream_type, req.meta.class), (0, 0x6414));
+			let BcBody::ModernMsg(ModernMsg { extension, .. }) = &req.body else {
+				panic!("legacy message: {req:?}");
+			};
+			assert_eq!(extension.as_ref(), Some(&to_channel));
+		}
 		let BcBody::ModernMsg(ModernMsg {
 			extension:
 				Some(Extension {

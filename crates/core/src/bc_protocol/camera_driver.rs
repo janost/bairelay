@@ -333,6 +333,7 @@ mod tests {
 	use crate::bc::model::*;
 	use crate::bc::xml::*;
 	use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+	use Ext::*;
 	use Fails::*;
 
 	/// The error of a command
@@ -359,49 +360,93 @@ mod tests {
 		}
 	}
 
+	/// The extension of a request
+	#[derive(Clone, Copy, Debug)]
+	enum Ext {
+		Bare,
+		Channel,
+		/// The channel as `rfId`
+		Rf,
+		Admin,
+		/// The user and the areas to report
+		Areas,
+	}
+
+	impl Ext {
+		fn extension(self) -> Option<Extension> {
+			let mut ext = Extension::default();
+			match self {
+				Bare => return None,
+				Channel => ext.channel_id = Some(CHANNEL),
+				Rf => ext.rf_id = Some(CHANNEL),
+				Admin => ext.user_name = Some("admin".to_string()),
+				Areas => {
+					ext.user_name = Some("admin".to_string());
+					ext.token = Some(
+						"system, streaming, PTZ, IO, security, replay, disk,  network, alarm, \
+						 record, video, image"
+							.to_string(),
+					);
+				}
+			}
+			Some(ext)
+		}
+	}
+
+	/// The channel of the camera in these tests
+	const CHANNEL: u8 = 3;
+
+	type Request = (u32, Ext);
+
 	/// (name, reads before its request, its request, ability as the camera lists it, error when the
 	/// request gets a 500, error when the first reply lacks its block)
 	type Command = (
 		&'static str,
-		&'static [u32],
-		u32,
+		&'static [Request],
+		Request,
 		&'static str,
 		Fails,
 		Option<Fails>,
 	);
 
-	const PORTS: u32 = MSG_ID_GET_SERVICE_PORTS;
-	const SET_PORTS: u32 = MSG_ID_SET_SERVICE_PORTS;
-	const USERS: u32 = MSG_ID_GET_ABILITY_SUPPORT;
-	const SET_USERS: u32 = MSG_ID_UPDATE_USER_LIST;
-	const SET_TIME_READS: &[u32] = &[MSG_ID_GET_DST, MSG_ID_GET_GENERAL];
+	const PIR: Request = (MSG_ID_GET_PIR_ALARM, Rf);
+	const LIGHT_TASKS: Request = (MSG_ID_FLOODLIGHT_TASKS_READ, Channel);
+	const LED: Request = (MSG_ID_GET_LED_STATUS, Channel);
+	const SET_LED: Request = (MSG_ID_SET_LED_STATUS, Channel);
+	const PRESET: Request = (MSG_ID_PTZ_CONTROL_PRESET, Channel);
+	const HA_CFG: Request = (MSG_ID_GET_HA_CFG, Channel);
+	const PORTS: Request = (MSG_ID_GET_SERVICE_PORTS, Bare);
+	const SET_PORTS: Request = (MSG_ID_SET_SERVICE_PORTS, Bare);
+	const USERS: Request = (MSG_ID_GET_ABILITY_SUPPORT, Admin);
+	const SET_USERS: Request = (MSG_ID_UPDATE_USER_LIST, Bare);
+	const SET_TIME_READS: &[Request] = &[(MSG_ID_GET_DST, Bare), (MSG_ID_GET_GENERAL, Bare)];
 
 	#[rustfmt::skip]
 	const COMMANDS: &[Command] = &[
-		("listen_on_motion", &[], MSG_ID_MOTION_REQUEST, "motion_rw", Reply, None),
-		("battery_info", &[], MSG_ID_BATTERY_INFO, "", Code, Some(Reply)),
-		("get_pirstate", &[], MSG_ID_GET_PIR_ALARM, "rfAlarm_ro", Code, Some(Reply)),
-		("pir_set", &[MSG_ID_GET_PIR_ALARM], MSG_ID_START_PIR_ALARM, "rfAlarm_rw", Code, Some(Reply)),
-		("is_floodlight_tasks_enabled", &[], MSG_ID_FLOODLIGHT_TASKS_READ, "", Code, Some(Reply)),
-		("floodlight_tasks_enable", &[MSG_ID_FLOODLIGHT_TASKS_READ], MSG_ID_FLOODLIGHT_TASKS_WRITE, "", Code, Some(Reply)),
-		("set_floodlight_manual", &[], MSG_ID_FLOODLIGHT_MANUAL, "", Code, None),
-		("send_ptz", &[], MSG_ID_PTZ_CONTROL, "control_rw", Reply, None),
-		("get_ptz_preset", &[], MSG_ID_GET_PTZ_PRESET, "control_ro", Reply, Some(Reply)),
-		("set_ptz_preset", &[], MSG_ID_PTZ_CONTROL_PRESET, "control_rw", Reply, None),
-		("moveto_ptz_preset", &[], MSG_ID_PTZ_CONTROL_PRESET, "control_rw", Reply, None),
-		("zoom_to", &[MSG_ID_GET_ZOOM_FOCUS], MSG_ID_SET_ZOOM_FOCUS, "control_rw", Reply, Some(Reply)),
-		("get_snapshot", &[], MSG_ID_SNAP, "preview_ro", Code, Some(Reply)),
-		("get_ledstate", &[], MSG_ID_GET_LED_STATUS, "", Code, Some(Reply)),
-		("led_light_set", &[MSG_ID_GET_LED_STATUS], MSG_ID_SET_LED_STATUS, "", Code, Some(Reply)),
-		("irled_light_set", &[MSG_ID_GET_LED_STATUS], MSG_ID_SET_LED_STATUS, "", Code, Some(Reply)),
-		("reboot", &[], MSG_ID_REBOOT, "reboot_rw", Reply, None),
-		("siren", &[], MSG_ID_PLAY_AUDIO, "siren_rw", Code, None),
-		("talk_ability", &[], MSG_ID_TALKABILITY, "two_way_audio_ro", Reply, Some(Reply)),
-		("talk", &[], MSG_ID_TALKCONFIG, "", Reply, None),
-		("get_ha_cfg", &[], MSG_ID_GET_HA_CFG, "", Code, None),
-		("set_ha_cfg", &[MSG_ID_GET_HA_CFG], MSG_ID_SET_HA_CFG, "", Code, None),
-		("version", &[], MSG_ID_VERSION, "version_ro", Code, Some(Reply)),
-		("set_time", SET_TIME_READS, MSG_ID_SET_GENERAL, "general_rw", Reply, Some(Reply)),
+		("listen_on_motion", &[], (MSG_ID_MOTION_REQUEST, Bare), "motion_rw", Reply, None),
+		("battery_info", &[], (MSG_ID_BATTERY_INFO, Channel), "", Code, Some(Reply)),
+		("get_pirstate", &[], PIR, "rfAlarm_ro", Code, Some(Reply)),
+		("pir_set", &[PIR], (MSG_ID_START_PIR_ALARM, Rf), "rfAlarm_rw", Code, Some(Reply)),
+		("is_floodlight_tasks_enabled", &[], LIGHT_TASKS, "", Code, Some(Reply)),
+		("floodlight_tasks_enable", &[LIGHT_TASKS], (MSG_ID_FLOODLIGHT_TASKS_WRITE, Channel), "", Code, Some(Reply)),
+		("set_floodlight_manual", &[], (MSG_ID_FLOODLIGHT_MANUAL, Channel), "", Code, None),
+		("send_ptz", &[], (MSG_ID_PTZ_CONTROL, Channel), "control_rw", Reply, None),
+		("get_ptz_preset", &[], (MSG_ID_GET_PTZ_PRESET, Channel), "control_ro", Reply, Some(Reply)),
+		("set_ptz_preset", &[], PRESET, "control_rw", Reply, None),
+		("moveto_ptz_preset", &[], PRESET, "control_rw", Reply, None),
+		("zoom_to", &[(MSG_ID_GET_ZOOM_FOCUS, Channel)], (MSG_ID_SET_ZOOM_FOCUS, Channel), "control_rw", Reply, Some(Reply)),
+		("get_snapshot", &[], (MSG_ID_SNAP, Channel), "preview_ro", Code, Some(Reply)),
+		("get_ledstate", &[], LED, "", Code, Some(Reply)),
+		("led_light_set", &[LED], SET_LED, "", Code, Some(Reply)),
+		("irled_light_set", &[LED], SET_LED, "", Code, Some(Reply)),
+		("reboot", &[], (MSG_ID_REBOOT, Bare), "reboot_rw", Reply, None),
+		("siren", &[], (MSG_ID_PLAY_AUDIO, Channel), "siren_rw", Code, None),
+		("talk_ability", &[], (MSG_ID_TALKABILITY, Channel), "two_way_audio_ro", Reply, Some(Reply)),
+		("talk", &[], (MSG_ID_TALKCONFIG, Channel), "", Reply, None),
+		("get_ha_cfg", &[], HA_CFG, "", Code, None),
+		("set_ha_cfg", &[HA_CFG], (MSG_ID_SET_HA_CFG, Channel), "", Code, None),
+		("version", &[], (MSG_ID_VERSION, Bare), "version_ro", Code, Some(Reply)),
+		("set_time", SET_TIME_READS, (MSG_ID_SET_GENERAL, Bare), "general_rw", Reply, Some(Reply)),
 		("get_users", &[], USERS, "user_ro", Code, Some(Reply)),
 		("add_user", &[USERS], SET_USERS, "user_rw", Code, Some(Reply)),
 		("modify_user", &[USERS], SET_USERS, "user_rw", Code, Some(Reply)),
@@ -418,8 +463,9 @@ mod tests {
 		("set_rtsp", &[PORTS], SET_PORTS, "port_rw", Code, Some(Xml)),
 		("set_rtmp", &[PORTS], SET_PORTS, "port_rw", Code, Some(Xml)),
 		("set_onvif", &[PORTS], SET_PORTS, "port_rw", Code, Some(Xml)),
-		("get_support", &[], MSG_ID_GET_SUPPORT, "", Code, Some(Reply)),
-		("get_abilityinfo", &[], MSG_ID_ABILITY_INFO, "", Code, Some(Reply)),
+		("get_linktype", &[], (MSG_ID_PING, Bare), "", Code, Some(Reply)),
+		("get_support", &[], (MSG_ID_GET_SUPPORT, Bare), "", Code, Some(Reply)),
+		("get_abilityinfo", &[], (MSG_ID_ABILITY_INFO, Areas), "", Code, Some(Reply)),
 	];
 
 	async fn run(name: &str, cam: &dyn CameraDriver) -> Result<()> {
@@ -470,6 +516,7 @@ mod tests {
 			"set_rtsp" => cam.set_rtsp(Some(true), None).await,
 			"set_rtmp" => cam.set_rtmp(Some(true), None).await,
 			"set_onvif" => cam.set_onvif(Some(true), None).await,
+			"get_linktype" => cam.get_linktype().await.map(drop),
 			"get_support" => cam.get_support().await.map(drop),
 			"get_abilityinfo" => cam.get_abilityinfo().await.map(drop),
 			_ => panic!("no command {name}"),
@@ -503,16 +550,38 @@ mod tests {
 		}
 	}
 
-	/// Answers `reads` with [`state`] and `msg_id` with `reply`.
-	async fn camera(reads: &[u32], msg_id: u32, reply: fn(&Bc) -> Bc) -> BcCamera {
+	/// Answers `reads` with [`state`] and `last` with `reply`.
+	async fn camera(reads: &[Request], last: Request, reply: fn(&Bc) -> Bc) -> BcCamera {
 		let mut mock = MockConnection::new();
-		for read in reads {
-			mock = mock
-				.expect_msg(*read)
-				.reply_with(|req| reply_200_xml(req, state()));
+		for (read, ext) in reads.iter().copied() {
+			mock = mock.expect_msg(read).reply_with(move |req| {
+				assert_envelope(req, ext);
+				reply_200_xml(req, state())
+			});
 		}
-		BcCamera::from_mock_connection(mock.expect_msg(msg_id).reply_with(reply).build().await)
-			.await
+		let mock = mock.expect_msg(last.0).reply_with(move |req| {
+			assert_envelope(req, last.1);
+			reply(req)
+		});
+		let mut cam = BcCamera::from_mock_connection(mock.build().await).await;
+		cam.channel_id = CHANNEL;
+		cam
+	}
+
+	/// Checks what a request carries beside its XML. After a panic here the command gets no reply.
+	fn assert_envelope(req: &Bc, ext: Ext) {
+		let meta = BcMeta {
+			channel_id: CHANNEL,
+			stream_type: 0,
+			response_code: 0,
+			class: 0x6414,
+			..req.meta
+		};
+		assert_eq!(req.meta, meta);
+		let BcBody::ModernMsg(ModernMsg { extension, .. }) = &req.body else {
+			panic!("legacy message: {req:?}");
+		};
+		assert_eq!(*extension, ext.extension(), "message {}", req.meta.msg_id);
 	}
 
 	fn refuse(req: &Bc) -> Bc {
@@ -520,61 +589,61 @@ mod tests {
 	}
 
 	/// The reads of a command that must succeed: `set_time` goes on without the DST settings.
-	fn needed_reads(reads: &[u32]) -> impl Iterator<Item = (usize, u32)> {
+	fn needed_reads(reads: &[Request]) -> impl Iterator<Item = (usize, Request)> {
 		let reads = reads.iter().copied().enumerate();
-		reads.filter(|(_, read)| *read != MSG_ID_GET_DST)
+		reads.filter(|(_, (read, _))| *read != MSG_ID_GET_DST)
 	}
 
 	#[tokio::test]
 	async fn a_refused_request_fails_the_command() {
-		for &(name, reads, msg_id, _, refused, _) in COMMANDS {
+		for &(name, reads, request, _, refused, _) in COMMANDS {
 			for (n, read) in needed_reads(reads) {
 				let cam = camera(&reads[..n], read, refuse).await;
 				let err = run(name, &cam).await.expect_err(name);
-				assert!(Code.matches(&err, read), "{name} at {read}: {err:?}");
+				assert!(Code.matches(&err, read.0), "{name} at {read:?}: {err:?}");
 			}
-			let cam = camera(reads, msg_id, refuse).await;
+			let cam = camera(reads, request, refuse).await;
 			let err = run(name, &cam).await.expect_err(name);
-			assert!(refused.matches(&err, msg_id), "{name}: {err:?}");
+			assert!(refused.matches(&err, request.0), "{name}: {err:?}");
 		}
 	}
 
 	#[tokio::test]
 	async fn a_reply_without_its_block_fails_the_command() {
-		for &(name, reads, msg_id, _, _, without_block) in COMMANDS {
+		for &(name, reads, request, _, _, without_block) in COMMANDS {
 			let Some(fails) = without_block else {
 				continue;
 			};
-			let (n, read) = needed_reads(reads).next().unwrap_or((0, msg_id));
+			let (n, read) = needed_reads(reads).next().unwrap_or((0, request));
 			let empty = |req: &Bc| reply_200_xml(req, BcXml::default());
 			let cam = camera(&reads[..n], read, empty).await;
 			let err = run(name, &cam).await.expect_err(name);
-			assert!(fails.matches(&err, read), "{name}: {err:?}");
+			assert!(fails.matches(&err, read.0), "{name}: {err:?}");
 		}
 	}
 
 	#[tokio::test]
 	async fn a_command_needs_its_ability_and_no_other() {
-		for &(command, reads, msg_id, ability, refused, _) in COMMANDS {
+		for &(command, reads, request, ability, refused, _) in COMMANDS {
 			let (ability, access) = ability.rsplit_once('_').unwrap_or_default();
 
-			let cam = camera(reads, msg_id, refuse).await;
+			let cam = camera(reads, request, refuse).await;
 			cam.test_abilities_reported().await;
 			let err = run(command, &cam).await.expect_err(command);
 			let ok = match &err {
 				Error::MissingAbility { name, actual, .. } => name == ability && *actual == "none",
-				err => ability.is_empty() && refused.matches(err, msg_id),
+				err => ability.is_empty() && refused.matches(err, request.0),
 			};
 			assert!(ok, "{command} without an ability: {err:?}");
 
-			let cam = camera(reads, msg_id, refuse).await;
+			let cam = camera(reads, request, refuse).await;
 			cam.test_set_ability(ability, false).await;
 			let err = run(command, &cam).await.expect_err(command);
 			let ok = match &err {
 				Error::MissingAbility { name, actual, .. } => {
 					access == "rw" && name == ability && *actual == "read"
 				}
-				err => access != "rw" && refused.matches(err, msg_id),
+				err => access != "rw" && refused.matches(err, request.0),
 			};
 			assert!(ok, "{command} with read access: {err:?}");
 		}

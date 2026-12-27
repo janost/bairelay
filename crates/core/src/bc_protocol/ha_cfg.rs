@@ -119,14 +119,6 @@ mod tests {
 		}
 	}
 
-	fn assert_channel_extension(req: &Bc) {
-		let BcBody::ModernMsg(ModernMsg { extension, .. }) = &req.body else {
-			panic!("modern body expected");
-		};
-		let ext = extension.as_ref().expect("extension on request");
-		assert_eq!(ext.channel_id, Some(0));
-	}
-
 	#[tokio::test]
 	async fn without_the_block_ha_cfg_is_unsupported_and_never_written() {
 		let mock = MockConnection::new()
@@ -170,13 +162,9 @@ mod tests {
 			let sent = want.to_string();
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_GET_HA_CFG)
-				.reply_with(move |req| {
-					assert_channel_extension(req);
-					reply_200_block(req, stored)
-				})
+				.reply_with(move |req| reply_200_block(req, stored))
 				.expect_msg(MSG_ID_SET_HA_CFG)
 				.reply_with(move |req| {
-					assert_channel_extension(req);
 					assert_eq!(sent_block(req), sent);
 					reply_200_empty(req)
 				})
