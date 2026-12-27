@@ -19,17 +19,21 @@ struct RuntimeTrack {
 	counters: RtpCounters,
 }
 
-/// Stops only between packets: half a `$` frame would corrupt the next RTSP response.
+/// About 16 KB of video. Sound takes its turn after each write, and one write per packet costs
+/// several times the CPU.
+pub const PACKETS_PER_WRITE: usize = 12;
+
+/// Stops only between two writes: half a `$` frame would corrupt the next RTSP response.
 async fn send_all(
 	packets: &[Vec<u8>],
 	transport: &Arc<dyn Transport>,
 	cancel: &CancellationToken,
 ) -> io::Result<()> {
-	for pkt in packets {
+	for batch in packets.chunks(PACKETS_PER_WRITE) {
 		if cancel.is_cancelled() {
 			break;
 		}
-		transport.send_rtp(pkt).await?;
+		transport.send_packets(batch).await?;
 	}
 	Ok(())
 }
@@ -373,9 +377,9 @@ mod tests {
 	}
 	#[async_trait::async_trait]
 	impl Transport for Recorder {
-		async fn send_rtp(&self, p: &[u8]) -> std::io::Result<()> {
+		async fn send_packets(&self, packets: &[Vec<u8>]) -> std::io::Result<()> {
 			let _link = self.link.lock().await;
-			self.sent.lock().unwrap().push(p.to_vec());
+			self.sent.lock().unwrap().extend_from_slice(packets);
 			Ok(())
 		}
 	}
@@ -588,21 +592,25 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn send_all_stops_at_packet_boundary_once_cancelled() {
+	async fn a_cancel_stops_a_keyframe_after_the_write_in_progress() {
 		let rec = Arc::new(Recorder::default());
-		let transport: Arc<dyn Transport> = Arc::clone(&rec) as Arc<dyn Transport>;
+		let transport = Arc::clone(&rec) as Arc<dyn Transport>;
 		let cancel = CancellationToken::new();
-		cancel.cancel();
-		send_all(&[vec![0u8; 12]], &transport, &cancel)
-			.await
-			.unwrap();
-		assert!(rec.timestamps().is_empty());
+		let keyframe = vec![vec![0u8; 12]; 360];
+		let slow = rec.link.lock().await;
+		let stop = async {
+			cancel.cancel();
+			drop(slow);
+		};
+		let (sent, ()) = tokio::join!(send_all(&keyframe, &transport, &cancel), stop);
+		sent.unwrap();
+		assert_eq!(rec.timestamps().len(), PACKETS_PER_WRITE);
 	}
 
 	struct FailingTransport;
 	#[async_trait::async_trait]
 	impl Transport for FailingTransport {
-		async fn send_rtp(&self, _: &[u8]) -> std::io::Result<()> {
+		async fn send_packets(&self, _: &[Vec<u8>]) -> std::io::Result<()> {
 			Err(std::io::Error::other("boom"))
 		}
 	}

@@ -72,7 +72,7 @@ Pure-Rust RTSP server:
 - `RtspServer::serve_with_listener` takes a bound `TcpListener`, so a port in use stops the daemon at startup.
 - `StreamProvider` trait — the binary implements via `CameraProvider`.
 - Multi-track SETUP with per-SSRC RTP counters, at most one video and one audio track per session and two sessions per connection. A repeated SETUP before PLAY replaces the track, after PLAY it gets 455. Every check comes before the UDP ports are taken, so a refused SETUP costs none. RTCP Sender Reports are intentionally suppressed (mpv/ffmpeg re-anchor on every SR receipt — see `docs/implementation.md` § RTCP).
-- Per-session coordinator (`session_task::run`) spawns parallel `video_dispatch_loop` + `audio_dispatch_loop`. Each holds its own `broadcast::Receiver`, so video FU bursts can't queue audio behind them; the TCP-interleaved write mutex holds at one `$-framed` packet at a time.
+- Per-session coordinator (`session_task::run`) spawns parallel `video_dispatch_loop` + `audio_dispatch_loop`. Each holds its own `broadcast::Receiver`, so video FU bursts can't queue audio behind them; the TCP-interleaved write mutex is held for one batch of 12 `$`-framed packets (about 16 KB) at a time.
 
 ### `crates/mqtt/` — `bairelay_mqtt`
 

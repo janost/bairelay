@@ -11,7 +11,7 @@ use crate::server::udp_pool::{UdpPortLease, UdpPortPool};
 
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
-	async fn send_rtp(&self, packet: &[u8]) -> io::Result<()>;
+	async fn send_packets(&self, packets: &[Vec<u8>]) -> io::Result<()>;
 
 	/// Whether the player has sent RTCP outside the RTSP connection since the last call.
 	fn client_alive(&self) -> bool {
@@ -34,22 +34,6 @@ impl TcpInterleavedTransport {
 			channel_rtp,
 		}
 	}
-
-	async fn write_framed(&self, channel: u8, packet: &[u8]) -> io::Result<()> {
-		if packet.len() > u16::MAX as usize {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				"packet too large",
-			));
-		}
-		// Header and payload go out in one locked write: video and audio senders run in parallel,
-		// and `$` framing cannot recover from mixed bytes.
-		let mut frame = Vec::with_capacity(4 + packet.len());
-		frame.extend_from_slice(&[b'$', channel]);
-		frame.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-		frame.extend_from_slice(packet);
-		write_all_bounded(&self.writer, &frame).await
-	}
 }
 
 /// A client that stops reading would otherwise hold the session task and its wake lock forever.
@@ -71,8 +55,18 @@ pub(crate) async fn write_all_bounded(
 
 #[async_trait::async_trait]
 impl Transport for TcpInterleavedTransport {
-	async fn send_rtp(&self, packet: &[u8]) -> io::Result<()> {
-		self.write_framed(self.channel_rtp, packet).await
+	/// One locked write: video and audio senders run in parallel, and `$` framing cannot recover
+	/// from mixed bytes.
+	async fn send_packets(&self, packets: &[Vec<u8>]) -> io::Result<()> {
+		let mut frames = Vec::with_capacity(packets.iter().map(|p| 4 + p.len()).sum());
+		for packet in packets {
+			let len = u16::try_from(packet.len())
+				.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet too large"))?;
+			frames.extend_from_slice(&[b'$', self.channel_rtp]);
+			frames.extend_from_slice(&len.to_be_bytes());
+			frames.extend_from_slice(packet);
+		}
+		write_all_bounded(&self.writer, &frames).await
 	}
 }
 
@@ -95,11 +89,13 @@ pub struct UdpUnicastTransport {
 impl Transport for UdpUnicastTransport {
 	/// A packet that cannot be sent is lost like any other: the RTSP connection survives a short
 	/// gap in the network, and the keepalive sweep ends the session of a player that is gone.
-	async fn send_rtp(&self, packet: &[u8]) -> io::Result<()> {
-		if let Err(e) = self.rtp_sock.send_to(packet, self.client_rtp_addr).await
-			&& !self.send_failed.swap(true, Ordering::Relaxed)
-		{
-			tracing::warn!(client = %self.client_rtp_addr, error = %e, "cannot send video or sound over UDP");
+	async fn send_packets(&self, packets: &[Vec<u8>]) -> io::Result<()> {
+		for packet in packets {
+			if let Err(e) = self.rtp_sock.send_to(packet, self.client_rtp_addr).await
+				&& !self.send_failed.swap(true, Ordering::Relaxed)
+			{
+				tracing::warn!(client = %self.client_rtp_addr, error = %e, "cannot send video or sound over UDP");
+			}
 		}
 		Ok(())
 	}
@@ -171,7 +167,7 @@ pub(crate) fn noop_transport_for_tests() -> std::sync::Arc<dyn Transport> {
 	struct Noop;
 	#[async_trait::async_trait]
 	impl Transport for Noop {
-		async fn send_rtp(&self, _packet: &[u8]) -> io::Result<()> {
+		async fn send_packets(&self, _: &[Vec<u8>]) -> io::Result<()> {
 			Ok(())
 		}
 	}
@@ -188,24 +184,16 @@ mod tests {
 
 	#[tokio::test]
 	async fn tcp_interleaved_frames_packet_correctly() {
-		let (client, server) = tokio::io::duplex(4096);
-		let (mut client_read, _client_write) = tokio::io::split(client);
-		let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
-			Arc::new(Mutex::new(Box::new(server)));
+		let (mut client, server) = tokio::io::duplex(4096);
+		let transport = TcpInterleavedTransport::new(Arc::new(Mutex::new(Box::new(server))), 2);
+		let packets = [b"first".to_vec(), vec![0xab; 0x102]];
+		transport.send_packets(&packets).await.unwrap();
+		drop(transport);
 
-		let transport = TcpInterleavedTransport::new(Arc::clone(&writer), 0);
-		let payload = b"\x80\x60\x00\x01rtp-payload";
-		transport.send_rtp(payload).await.unwrap();
-
-		let mut header = [0u8; 4];
-		client_read.read_exact(&mut header).await.unwrap();
-		assert_eq!(header[0], 0x24);
-		assert_eq!(header[1], 0); // channel_rtp
-		let len = u16::from_be_bytes([header[2], header[3]]) as usize;
-		assert_eq!(len, payload.len());
-		let mut body = vec![0u8; len];
-		client_read.read_exact(&mut body).await.unwrap();
-		assert_eq!(&body, payload);
+		let mut sent = Vec::new();
+		client.read_to_end(&mut sent).await.unwrap();
+		let frames = [b"$\x02\x00\x05first$\x02\x01\x02".as_slice(), &packets[1]];
+		assert_eq!(sent, frames.concat());
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -216,7 +204,7 @@ mod tests {
 			Arc::new(Mutex::new(Box::new(server)));
 		let transport = TcpInterleavedTransport::new(Arc::clone(&writer), 0);
 		let started = tokio::time::Instant::now();
-		let err = transport.send_rtp(&[0u8; 100]).await.unwrap_err();
+		let err = transport.send_packets(&[vec![0u8; 100]]).await.unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 		assert!(started.elapsed() >= WRITE_TIMEOUT);
 	}
@@ -229,12 +217,13 @@ mod tests {
 		let transport = TcpInterleavedTransport::new(Arc::clone(&writer), 0);
 		// One byte over u16::MAX - framing header has 2-byte length field.
 		let too_big = vec![0u8; u16::MAX as usize + 1];
-		let err = transport.send_rtp(&too_big).await.unwrap_err();
+		let err = transport.send_packets(&[too_big]).await.unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 	}
 
 	#[tokio::test]
 	async fn udp_transport_sends_to_client_addr() {
+		const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 		let client_rtp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let client_rtp_addr = client_rtp_sock.local_addr().unwrap();
 
@@ -243,11 +232,15 @@ mod tests {
 			.await
 			.unwrap();
 
-		transport.send_rtp(b"rtp-data").await.unwrap();
+		let packets = [b"first".to_vec(), b"second".to_vec()];
+		transport.send_packets(&packets).await.unwrap();
 
-		let mut buf = [0u8; 64];
-		let (n, _) = client_rtp_sock.recv_from(&mut buf).await.unwrap();
-		assert_eq!(&buf[..n], b"rtp-data");
+		for packet in &packets {
+			let mut buf = [0u8; 64];
+			let received = tokio::time::timeout(LIMIT, client_rtp_sock.recv(&mut buf));
+			let n = received.await.expect("a packet is missing").unwrap();
+			assert_eq!(&buf[..n], packet);
+		}
 	}
 
 	#[tokio::test]
@@ -256,12 +249,13 @@ mod tests {
 		let no_port = SocketAddr::new(LOCAL.ip(), 0);
 		let transport = UdpUnicastTransport::bind(LOCAL, pool, no_port).await;
 		let transport = transport.unwrap();
-		let sent = transport.rtp_sock.send_to(b"rtp-data", no_port).await;
+		let packet = b"rtp-data".to_vec();
+		let sent = transport.rtp_sock.send_to(&packet, no_port).await;
 		assert!(
 			sent.is_err(),
 			"the test needs an address that cannot be sent to"
 		);
-		transport.send_rtp(b"rtp-data").await.unwrap();
+		transport.send_packets(&[packet]).await.unwrap();
 	}
 
 	#[tokio::test]
