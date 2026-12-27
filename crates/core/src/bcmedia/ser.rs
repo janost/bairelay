@@ -6,8 +6,6 @@ use cookie_factory::sequence::tuple;
 use cookie_factory::{combinator::*, r#gen};
 use std::io::Write;
 
-const PAD_SIZE: u32 = 8;
-
 impl BcMedia {
 	/// Writes one frame, with its padding, and returns the writer
 	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
@@ -15,10 +13,7 @@ impl BcMedia {
 			BcMedia::InfoV1(payload) => r#gen(bcmedia_info_v1(payload), buf)?,
 			BcMedia::InfoV2(payload) => r#gen(bcmedia_info_v2(payload), buf)?,
 			BcMedia::Iframe(payload) => {
-				let pad_size = match payload.data.len() as u32 % PAD_SIZE {
-					0 => 0,
-					n => PAD_SIZE - n,
-				};
+				let pad_size = padding(payload.data.len() as u32);
 				r#gen(
 					tuple((
 						bcmedia_iframe(payload),
@@ -29,10 +24,7 @@ impl BcMedia {
 				)?
 			}
 			BcMedia::Pframe(payload) => {
-				let pad_size = match payload.data.len() as u32 % PAD_SIZE {
-					0 => 0,
-					n => PAD_SIZE - n,
-				};
+				let pad_size = padding(payload.data.len() as u32);
 				r#gen(
 					tuple((
 						bcmedia_pframe(payload),
@@ -43,10 +35,7 @@ impl BcMedia {
 				)?
 			}
 			BcMedia::Aac(payload) => {
-				let pad_size = match payload.data.len() as u32 % PAD_SIZE {
-					0 => 0,
-					n => PAD_SIZE - n,
-				};
+				let pad_size = padding(payload.data.len() as u32);
 				r#gen(
 					tuple((
 						bcmedia_aac(payload),
@@ -58,10 +47,7 @@ impl BcMedia {
 			}
 			BcMedia::Adpcm(payload) => {
 				// The padding also counts the 4 byte sub-header (see `samples/adpcm_0.raw`).
-				let pad_size = match (payload.data.len() as u32 + 4) % PAD_SIZE {
-					0 => 0,
-					n => PAD_SIZE - n,
-				};
+				let pad_size = padding(payload.data.len() as u32 + 4);
 				r#gen(
 					tuple((
 						bcmedia_adpcm(payload),

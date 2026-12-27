@@ -1,30 +1,9 @@
 use super::model::*;
 use crate::Error;
 use bytes::{Buf, BytesMut};
-use nom::{
-	Err, Parser,
-	bytes::streaming::take,
-	combinator::*,
-	error::{ContextError, ErrorKind, ParseError, context},
-	number::streaming::*,
-};
+use nom::{Parser, bytes::streaming::take, combinator::*, error::context, number::streaming::*};
 
 type IResult<I, O, E = nom_language::error::VerboseError<I>> = Result<(I, O), nom::Err<E>>;
-
-/// For `match` arms that the `verify` before them already excludes.
-fn make_dispatch_error<I, E>(input: I, ctx: &'static str) -> nom::Err<E>
-where
-	I: Copy,
-	E: ContextError<I> + ParseError<I>,
-{
-	Err::Failure(E::add_context(
-		input,
-		ctx,
-		E::from_error_kind(input, ErrorKind::Switch),
-	))
-}
-
-const PAD_SIZE: u32 = 8;
 
 /// A 4K I-frame is a few MiB. Without the caps, a corrupt size field lets the read buffer grow
 /// toward 4 GiB.
@@ -72,41 +51,35 @@ pub(super) fn is_bcmedia_magic(x: u32) -> bool {
 }
 
 fn bcmedia(buf: &[u8]) -> IResult<&[u8], BcMedia> {
-	let (buf, magic) = context(
-		"Failed to match any known bcmedia",
-		verify(le_u32, |x| is_bcmedia_magic(*x)),
-	)
-	.parse(buf)?;
-
+	let (buf, magic) = le_u32(buf)?;
 	match magic {
-		MAGIC_HEADER_BCMEDIA_INFO_V1 => {
-			let (buf, payload) = bcmedia_info_v1(buf)?;
-			Ok((buf, BcMedia::InfoV1(payload)))
-		}
-		MAGIC_HEADER_BCMEDIA_INFO_V2 => {
-			let (buf, payload) = bcmedia_info_v2(buf)?;
-			Ok((buf, BcMedia::InfoV2(payload)))
-		}
+		MAGIC_HEADER_BCMEDIA_INFO_V1 => map(bcmedia_info_v1, BcMedia::InfoV1).parse(buf),
+		MAGIC_HEADER_BCMEDIA_INFO_V2 => map(bcmedia_info_v2, BcMedia::InfoV2).parse(buf),
 		MAGIC_HEADER_BCMEDIA_IFRAME..=MAGIC_HEADER_BCMEDIA_IFRAME_LAST => {
-			let (buf, payload) = bcmedia_iframe(buf)?;
-			Ok((buf, BcMedia::Iframe(payload)))
+			map(video_frame, |frame| {
+				let time = frame.additional_header.first_chunk();
+				BcMedia::Iframe(BcMediaIframe {
+					video_type: frame.video_type,
+					microseconds: frame.microseconds,
+					time: time.map(|t| u32::from_le_bytes(*t)),
+					data: frame.data.to_vec(),
+				})
+			})
+			.parse(buf)
 		}
 		MAGIC_HEADER_BCMEDIA_PFRAME..=MAGIC_HEADER_BCMEDIA_PFRAME_LAST => {
-			let (buf, payload) = bcmedia_pframe(buf)?;
-			Ok((buf, BcMedia::Pframe(payload)))
+			map(video_frame, |frame| {
+				BcMedia::Pframe(BcMediaPframe {
+					video_type: frame.video_type,
+					microseconds: frame.microseconds,
+					data: frame.data.to_vec(),
+				})
+			})
+			.parse(buf)
 		}
-		MAGIC_HEADER_BCMEDIA_AAC => {
-			let (buf, payload) = bcmedia_aac(buf)?;
-			Ok((buf, BcMedia::Aac(payload)))
-		}
-		MAGIC_HEADER_BCMEDIA_ADPCM => {
-			let (buf, payload) = bcmedia_adpcm(buf)?;
-			Ok((buf, BcMedia::Adpcm(payload)))
-		}
-		_ => Err(make_dispatch_error(
-			buf,
-			"BcMedia magic dispatch mismatch (verify and match diverged)",
-		)),
+		MAGIC_HEADER_BCMEDIA_AAC => map(bcmedia_aac, BcMedia::Aac).parse(buf),
+		MAGIC_HEADER_BCMEDIA_ADPCM => map(bcmedia_adpcm, BcMedia::Adpcm).parse(buf),
+		_ => context("Failed to match any known bcmedia", fail()).parse(buf),
 	}
 }
 
@@ -202,101 +175,35 @@ fn bcmedia_info_v2(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV2> {
 	))
 }
 
-fn take4(buf: &[u8]) -> IResult<&[u8], &str> {
-	map_res(nom::bytes::streaming::take(4usize), |r| {
-		std::str::from_utf8(r)
-	})
-	.parse(buf)
+struct VideoFrame<'a> {
+	video_type: VideoType,
+	microseconds: u32,
+	/// Starts with the time in a key frame
+	additional_header: &'a [u8],
+	data: &'a [u8],
 }
 
-fn bcmedia_iframe(buf: &[u8]) -> IResult<&[u8], BcMediaIframe> {
-	let (buf, video_type_str) = context(
-		"Video Type is unrecognised in IFrame",
-		verify(take4, |x| matches!(x, "H264" | "H265")),
-	)
-	.parse(buf)?;
+fn video_frame(buf: &[u8]) -> IResult<&[u8], VideoFrame<'_>> {
+	let (buf, codec) = take(4usize).parse(buf)?;
+	let video_type = match codec {
+		b"H264" => VideoType::H264,
+		b"H265" => VideoType::H265,
+		_ => return context("Video Type is unrecognised", fail()).parse(buf),
+	};
 	let (buf, (payload_size, additional_header_size)) = frame_sizes(buf)?;
 	let (buf, microseconds) = le_u32(buf)?;
 	let (buf, _unknown_b) = le_u32(buf)?;
-	let (buf, time) = if additional_header_size >= 4 {
-		let (buf, time_value) = le_u32(buf)?;
-		(buf, Some(time_value))
-	} else {
-		(buf, None)
-	};
-	let (buf, _unknown_remained) = if additional_header_size > 4 {
-		let remainder = additional_header_size - 4;
-		let (buf, unknown_remained) = take(remainder).parse(buf)?;
-		(buf, Some(unknown_remained))
-	} else {
-		(buf, None)
-	};
-
-	let (buf, data_slice) = take(payload_size).parse(buf)?;
-	let pad_size = match payload_size % PAD_SIZE {
-		0 => 0,
-		n => PAD_SIZE - n,
-	};
-	let (buf, _padding) = take(pad_size).parse(buf)?;
-	debug_assert_eq!(payload_size as usize, data_slice.len());
-
-	let video_type = match video_type_str {
-		"H264" => VideoType::H264,
-		"H265" => VideoType::H265,
-		_ => {
-			return Err(make_dispatch_error(
-				buf,
-				"BcMedia video_type_str mismatch (verify and match diverged)",
-			));
-		}
-	};
+	let (buf, additional_header) = take(additional_header_size).parse(buf)?;
+	let (buf, data) = take(payload_size).parse(buf)?;
+	let (buf, _padding) = take(padding(payload_size)).parse(buf)?;
 
 	Ok((
 		buf,
-		BcMediaIframe {
+		VideoFrame {
 			video_type,
 			microseconds,
-			time,
-			data: data_slice.to_vec(),
-		},
-	))
-}
-
-fn bcmedia_pframe(buf: &[u8]) -> IResult<&[u8], BcMediaPframe> {
-	let (buf, video_type_str) = context(
-		"Video Type is unrecognised in PFrame",
-		verify(take4, |x| matches!(x, "H264" | "H265")),
-	)
-	.parse(buf)?;
-	let (buf, (payload_size, additional_header_size)) = frame_sizes(buf)?;
-	let (buf, microseconds) = le_u32(buf)?;
-	let (buf, _unknown_b) = le_u32(buf)?;
-	let (buf, _additional_header) = take(additional_header_size).parse(buf)?;
-	let (buf, data_slice) = take(payload_size).parse(buf)?;
-	let pad_size = match payload_size % PAD_SIZE {
-		0 => 0,
-		n => PAD_SIZE - n,
-	};
-	let (buf, _padding) = take(pad_size).parse(buf)?;
-	debug_assert_eq!(payload_size as usize, data_slice.len());
-
-	let video_type = match video_type_str {
-		"H264" => VideoType::H264,
-		"H265" => VideoType::H265,
-		_ => {
-			return Err(make_dispatch_error(
-				buf,
-				"BcMedia video_type_str mismatch (verify and match diverged)",
-			));
-		}
-	};
-
-	Ok((
-		buf,
-		BcMediaPframe {
-			video_type,
-			microseconds,
-			data: data_slice.to_vec(),
+			additional_header,
+			data,
 		},
 	))
 }
@@ -310,11 +217,7 @@ fn bcmedia_aac(buf: &[u8]) -> IResult<&[u8], BcMediaAac> {
 	)
 	.parse(buf)?;
 	let (buf, data_slice) = take(payload_size).parse(buf)?;
-	let pad_size = match payload_size as u32 % PAD_SIZE {
-		0 => 0,
-		n => PAD_SIZE - n,
-	};
-	let (buf, _padding) = take(pad_size).parse(buf)?;
+	let (buf, _padding) = take(padding(payload_size.into())).parse(buf)?;
 
 	Ok((
 		buf,
@@ -343,11 +246,7 @@ fn bcmedia_adpcm(buf: &[u8]) -> IResult<&[u8], BcMediaAdpcm> {
 	let (buf, _half_block_size) = le_u16(buf)?;
 	let block_size = payload_size - SUB_HEADER_SIZE;
 	let (buf, data_slice) = take(block_size).parse(buf)?;
-	let pad_size = match payload_size as u32 % PAD_SIZE {
-		0 => 0,
-		n => PAD_SIZE - n,
-	};
-	let (buf, _padding) = take(pad_size).parse(buf)?;
+	let (buf, _padding) = take(padding(payload_size.into())).parse(buf)?;
 
 	Ok((
 		buf,
@@ -386,7 +285,7 @@ pub(crate) mod tests {
 	}
 
 	#[test]
-	fn camera_captures_decode() {
+	fn frames_decode() {
 		for (name, capture, frames) in [
 			(
 				"swann",
@@ -456,6 +355,16 @@ pub(crate) mod tests {
 				&["P H264 3557767112 45108"],
 			),
 			("ADPCM", samples!["adpcm_0"], &["ADPCM 244"; 2]),
+			(
+				"I-frame with an extra header of 2 bytes, not from a camera",
+				[
+					&video_header(MAGIC_HEADER_BCMEDIA_IFRAME, 8, 2)[..],
+					&[0xEE; 2],
+					&[1; 8],
+				]
+				.concat(),
+				&["I H264 0 None 8"],
+			),
 		] {
 			let mut buf = BytesMut::from(&capture[..]);
 			let mut got = vec![];

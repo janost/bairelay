@@ -14,6 +14,12 @@ pub enum BcMedia {
 	/// Holds ADPCM audio
 	Adpcm(BcMediaAdpcm),
 }
+
+/// The zero bytes that fill up the data of a frame to a multiple of 8
+pub(super) fn padding(len: u32) -> u32 {
+	len.next_multiple_of(8) - len
+}
+
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V1: u32 = 0x31303031;
 
 /// First message of a stream; describes the data that follows
