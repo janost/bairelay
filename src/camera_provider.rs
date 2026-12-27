@@ -1,13 +1,3 @@
-//! Adapter from the RTSP `StreamProvider` trait to the binary's
-//! `CameraHandle` + `StreamSource`.
-//!
-//! Sits between [`bairelay_rtsp`]'s server runtime (which only knows the
-//! `StreamProvider` trait) and the per-camera task tree owned by the
-//! orchestrator. Looks up the requested camera, enforces any per-camera
-//! ACL, acquires a wake lock for the session lifetime, and hands back a
-//! [`SubscriptionHandle`] populated with the live broadcast receiver,
-//! current SDP parameters, and the shared last-frame buffer.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -18,13 +8,7 @@ use crate::camera::CameraHandle;
 use crate::config::StreamConfig;
 use crate::wake_lock::WakeLockGuard;
 
-/// Return (should_await_audio, audio_bonus_window) based on the camera's
-/// current `AudioPresence`. `wait_audio = true` means subscribe must wait
-/// for `SdpParams.audio.is_some()` in addition to video before returning
-/// a subscription to the RTSP server. `bonus_window` is zero unless the
-/// state is `Unknown`, in which case the subscribe path grants a short
-/// additional deadline after video is ready to observe audio before
-/// committing to a video-only SDP response.
+/// `(wait for audio together with the video, extra time for audio after the video)`.
 pub(crate) fn classify_presence(
 	p: crate::audio_presence::AudioPresence,
 ) -> (bool, std::time::Duration) {
@@ -36,15 +20,11 @@ pub(crate) fn classify_presence(
 	}
 }
 
-/// Provider that adapts a camera registry into the RTSP `StreamProvider`
-/// trait.
 pub struct CameraProvider {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
 }
 
 impl CameraProvider {
-	/// Construct from the orchestrator's camera registry (typically
-	/// obtained via `Orchestrator::cameras_arc`).
 	pub fn new(cameras: Arc<HashMap<String, Arc<CameraHandle>>>) -> Self {
 		Self { cameras }
 	}
@@ -60,10 +40,7 @@ impl StreamProvider for CameraProvider {
 	) -> Result<SubscriptionHandle, StreamError> {
 		let handle = self.cameras.get(camera).ok_or(StreamError::UnknownCamera)?;
 
-		// Per-camera access control. An empty allowlist means "any
-		// authenticated user (or anonymous, when no auth is configured)
-		// is allowed". Task 24 will add validation that the listed names
-		// exist in the global `[[users]]` table.
+		// An empty list admits every user. Without RTSP users there is no name to check.
 		if let Some(user) = authenticated_user {
 			let permitted = &handle.config().permitted_users;
 			if !permitted.is_empty() && !permitted.iter().any(|u| u == user) {
@@ -86,23 +63,13 @@ impl StreamProvider for CameraProvider {
 			)));
 		}
 
-		// Acquire a wake lock for the session. The guard rides inside
-		// the returned `SubscriptionHandle` and is dropped by the RTSP
-		// session task when the client disconnects, releasing the
-		// reference and letting the grace-period watcher tear the
-		// camera down if no other consumers remain.
+		// Lives in the returned handle until the client disconnects.
 		let guard: WakeLockGuard = handle.wake_lock().acquire();
 
 		let source = handle.stream_source(kind).await?;
-		// How long to wait for the first video SDP parameters before
-		// answering 503: covers a cold battery wake plus the first
-		// keyframe, and is short for mains (`Power::timeouts`).
+		// Covers a cold battery wake and the first keyframe; short on mains power.
 		let sdp_ready_timeout = handle.power().timeouts().sdp_ready;
 
-		// Branch on the camera's observed audio presence. On timeout we
-		// surface Unavailable → 503, which is the appropriate user-visible
-		// signal that the camera never produced usable bitstream. See
-		// `classify_presence` for the policy; §3.3 of the 		// design doc spells out the rationale.
 		let presence = *handle
 			.audio_presence()
 			.read()
@@ -110,30 +77,20 @@ impl StreamProvider for CameraProvider {
 		let (wait_audio, bonus_window) = classify_presence(presence);
 
 		let sdp_params = if wait_audio {
-			// Present { codec }: wait for both video AND audio within
-			// the same budget.
 			source
 				.await_sdp_both_ready(sdp_ready_timeout)
 				.await
 				.map_err(|e| StreamError::Unavailable(e.to_string()))?
 		} else {
-			// Absent or Unknown: wait for video only. The `?` drops the
-			// returned snapshot — we re-read `sdp_params()` below so the
-			// Unknown bonus window's result is reflected.
 			source
 				.await_sdp_ready(sdp_ready_timeout)
 				.await
 				.map_err(|e| StreamError::Unavailable(e.to_string()))?;
 			if !bonus_window.is_zero() {
-				// Unknown: give audio a bounded bonus window to show up.
-				// Ignore the result — if audio didn't arrive, the final
-				// snapshot stays video-only. A bonus-window timeout is
-				// not a subscribe failure; the camera is already
-				// streaming video.
+				// No audio in that time is fine: the client then gets video only.
 				let _ = source.await_audio(bonus_window).await;
 			}
-			// Re-read: audio may have populated during the bonus window
-			// (reader task's CAS upgraded presence to Present).
+			// Read again: audio may have come during the extra time.
 			source.sdp_params()
 		};
 
@@ -153,9 +110,6 @@ impl StreamProvider for CameraProvider {
 mod tests {
 	use super::*;
 
-	/// Compile-time check that `CameraProvider` satisfies the
-	/// `StreamProvider` trait bound (which itself implies `Send + Sync +
-	/// 'static`).
 	#[test]
 	fn camera_provider_implements_stream_provider() {
 		fn assert_impl<T: StreamProvider>() {}
@@ -190,8 +144,6 @@ mod tests {
 	async fn camera_provider_subscribe_unknown_camera_rejects() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use tokio_util::sync::CancellationToken;
-		// Non-empty registry, but a subscribe for a different name must
-		// return UnknownCamera without touching anything else.
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("registered"),
@@ -213,9 +165,6 @@ mod tests {
 	async fn camera_provider_subscribe_rejects_user_not_in_acl() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use tokio_util::sync::CancellationToken;
-		// Camera with a non-empty permitted_users list. A request by a
-		// different authenticated user must return AccessDenied before
-		// we ever touch the wake lock or the stream source.
 		let cancel = CancellationToken::new();
 		let mut cfg = minimal_camera_config("locked");
 		cfg.permitted_users = vec!["alice".to_string()];

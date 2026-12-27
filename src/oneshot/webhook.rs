@@ -1,6 +1,4 @@
-//! `webhook` one-shot: read the camera's HTTP webhook configuration
-//! (`<HaCfg>`). Read-only; also the support probe, since only a
-//! successful read proves the firmware has the feature.
+//! Also the support probe: only a successful read proves that the firmware has `HaCfg`.
 
 use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::CameraDriver;

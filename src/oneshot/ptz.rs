@@ -3,7 +3,6 @@ use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction};
 
 use super::output::{Outcome, Preset};
 
-/// Move to a preset or, if `preset_id` is `None`, list the camera's presets.
 pub async fn preset(cam: &dyn CameraDriver, preset_id: Option<u8>) -> Result<Outcome> {
 	match preset_id {
 		Some(id) => {

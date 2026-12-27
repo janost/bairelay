@@ -1,7 +1,3 @@
-//! `talk` one-shot: play a WAV clip through the camera speaker. The
-//! clip is loaded by the caller before connecting; see
-//! [`crate::talk`] for the flow.
-
 use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 

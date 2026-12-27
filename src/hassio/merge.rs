@@ -1,21 +1,8 @@
-//! Deep-merge a HA-options-derived [`Config`] with a TOML overlay.
-
 use crate::config::{CameraConfig, Config, MqttServerConfig};
 
 pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
-	// `Config::cameras` and `CameraConfig::username` are non-default at the
-	// parser level (they're always supplied by users editing the regular
-	// `config.toml`), but the HA overlay describes only the deltas the
-	// operator wants on top of the form-driven base. Two common cases:
-	//
-	// - A cameras-free overlay (top-level settings only) — inject an empty
-	//   `cameras = []`.
-	// - A `[[cameras]]` entry that overrides one field but doesn't restate
-	//   `username` — inject `username = ""`. The merge logic preserves
-	//   the base's username when the overlay's is empty.
-	//
-	// Syntax errors carry a line and column from parsing the text; the
-	// edited table has no spans, so field errors name the key only.
+	// An overlay may leave out `cameras` and a camera's `username`, which `Config` requires: inject
+	// empty ones. The edited table has no spans, so field errors name only the key.
 	let mut table: toml::Table =
 		toml::from_str(toml_src).map_err(|e| format!("overlay parse error: {e}"))?;
 	table
@@ -33,8 +20,6 @@ pub fn parse_overlay(toml_src: &str) -> Result<Config, String> {
 		.map_err(|e| format!("overlay parse error: {e}"))
 }
 
-/// Overlay a single non-`name` field from `over` onto `entry`. The variant
-/// suffix picks the override rule appropriate for the field's type.
 macro_rules! overlay_field {
 	($base:expr, $over:expr, $defs:expr, $field:ident) => {
 		if $over.$field != $defs.$field {
@@ -58,9 +43,7 @@ macro_rules! overlay_field {
 	};
 }
 
-/// Merge `overlay` camera entries onto `base` by `name`. Existing entries
-/// merge field-by-field (overlay wins when it deviates from the
-/// per-field default); unmatched overlay entries are appended.
+/// Matches by `name`. An overlay value equal to the default counts as not set.
 pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec<CameraConfig> {
 	let defs = CameraConfig::default();
 	let mut out: Vec<CameraConfig> = base;
@@ -68,12 +51,10 @@ pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec
 	for over in overlay {
 		if let Some(idx) = out.iter().position(|b| b.name == over.name) {
 			let entry = &mut out[idx];
-			// Identity-ish fields (name is the merge key, never overridden).
 			overlay_field!(entry, over, address @opt);
 			overlay_field!(entry, over, uid @opt);
 			overlay_field!(entry, over, username @str_nonempty);
 			overlay_field!(entry, over, password @opt);
-			// Per-camera knobs.
 			overlay_field!(entry, over, defs, channel_id);
 			overlay_field!(entry, over, defs, stream);
 			overlay_field!(entry, over, defs, discovery);
@@ -86,16 +67,11 @@ pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec
 			overlay_field!(entry, over, talk_config @opt);
 			overlay_field!(entry, over, defs, enabled);
 			overlay_field!(entry, over, defs, webhook);
-			// Whole-struct override: relies on build_base_config leaving
-			// per-camera mqtt + pause at default. If HA options ever start
-			// populating these, switch to a field-level deep merge or this
-			// clobbers them.
+			// Replaced as a whole, so `build_base_config` must leave them at their defaults.
 			overlay_field!(entry, over, defs, mqtt);
 			overlay_field!(entry, over, defs, pause);
 			overlay_field!(entry, over, permitted_users @vec_nonempty);
-			// Neolink-compat fields (warned + ignored at startup; we keep
-			// overlay's intent visible so the warning fires on the merged
-			// config rather than disappearing into the overlay).
+			// Neolink keys: kept, so that the startup warning still fires.
 			overlay_field!(entry, over, debug @opt);
 			overlay_field!(entry, over, print_format @opt);
 			overlay_field!(entry, over, update_time @opt);
@@ -112,7 +88,6 @@ pub fn merge_cameras(base: Vec<CameraConfig>, overlay: Vec<CameraConfig>) -> Vec
 	out
 }
 
-/// Top-level merge: combines top-level fields + cameras into one [`Config`].
 pub fn merge(base: Config, overlay: Config) -> Config {
 	let cameras = merge_cameras(base.cameras.clone(), overlay.cameras.clone());
 	let mut merged = merge_top_level(base, overlay);
@@ -120,14 +95,7 @@ pub fn merge(base: Config, overlay: Config) -> Config {
 	merged
 }
 
-/// Field-merge two [`MqttServerConfig`]s. The four `Option` cases
-/// follow the natural "if-some-else-passthrough" rule; in the both-some
-/// case every overlay field that differs from the per-field serde
-/// default overrides base. This avoids the whole-struct swap that
-/// silently clobbered base's `topic_prefix` when the overlay only set
-/// (say) `ca = "/ssl/myca.pem"` — serde would fill `topic_prefix` with
-/// `"bairelay"` and the prior swap propagated that default over the
-/// HA-form's chosen prefix.
+/// Field by field: replacing the table would reset the form's `topic_prefix` to the default.
 fn merge_mqtt(
 	base: Option<MqttServerConfig>,
 	overlay: Option<MqttServerConfig>,
@@ -151,9 +119,7 @@ fn merge_mqtt(
 	}
 }
 
-/// Merge top-level fields from `overlay` into `base`. Overlay values
-/// that differ from the type's default win; defaults are passthrough.
-/// `cameras` is handled separately by [`merge_cameras`].
+/// An overlay value equal to the default counts as not set.
 pub fn merge_top_level(mut base: Config, overlay: Config) -> Config {
 	let defaults = Config::default();
 
@@ -231,8 +197,6 @@ mod tests {
 
 	#[test]
 	fn overlay_without_cameras_defaults_to_empty() {
-		// HA-app templates carry only top-level settings + commented examples.
-		// The required `cameras` field must be auto-supplied so they parse.
 		let src = r#"
 			bind = "0.0.0.0"
 			[wake_server]
@@ -245,9 +209,6 @@ mod tests {
 
 	#[test]
 	fn overlay_camera_without_username_parses() {
-		// An operator overrides one per-camera field (e.g. discovery) but
-		// doesn't restate `username`. The form base already supplied it;
-		// the overlay must parse + leave the base's value untouched.
 		let src = r#"
 			[[cameras]]
 			name = "Cam1"
@@ -256,7 +217,6 @@ mod tests {
 		let cfg = parse_overlay(src).expect("parse ok");
 		assert_eq!(cfg.cameras.len(), 1);
 		assert_eq!(cfg.cameras[0].name, "Cam1");
-		// Empty username is the injected sentinel; merge preserves base.
 		assert_eq!(cfg.cameras[0].username, "");
 	}
 
@@ -385,10 +345,6 @@ mod tests {
 		assert_eq!(merged[0].address.as_deref(), Some("ABC123"));
 	}
 
-	/// The form's `idle_disconnect = true` used to survive an overlay
-	/// `idle_disconnect = false`: the default-diff rule read `false` as
-	/// "not set". Both `Option` fields now take any value the overlay
-	/// sets, and an overlay that leaves them unset keeps the form's.
 	#[test]
 	fn overlay_false_overrides_form_idle_disconnect_true() {
 		let base = vec![CameraConfig {
@@ -465,10 +421,6 @@ mod tests {
 
 	#[test]
 	fn overlay_mqtt_block_preserves_base_topic_prefix() {
-		// Regression: an overlay [mqtt] block specifying only ca = "..."
-		// used to clobber the base's topic_prefix back to "bairelay" via
-		// whole-struct override. Field-merge: overlay-set fields override;
-		// overlay-default fields pass the base through.
 		use crate::config::MqttServerConfig;
 		let base = Config {
 			mqtt: Some(MqttServerConfig {
@@ -483,9 +435,7 @@ mod tests {
 			}),
 			..Config::default()
 		};
-		// broker_addr is a required serde field — operator must restate it
-		// when adding any [mqtt] overlay block. Same value as base here so
-		// the test isolates the topic_prefix preservation behaviour.
+		// `broker_addr` is required in every `[mqtt]` table.
 		let overlay_src = r#"
 			cameras = []
 
@@ -513,9 +463,6 @@ mod tests {
 
 	#[test]
 	fn overlay_mqtt_overlay_only_path_still_works() {
-		// When base has no mqtt at all (Supervisor MQTT integration absent
-		// and HA options form left it empty), overlay's [mqtt] is the sole
-		// source.
 		let base = Config {
 			mqtt: None,
 			..Config::default()

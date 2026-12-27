@@ -1,50 +1,5 @@
-//! HTTP listener for the camera's HaCfg webhook.
-//!
-//! A camera with `webhook = true` gets a random per-process token, and
-//! its armed HaCfg webhook POSTs JSON to `/hook/<token>` on this
-//! listener: a wake reason while it sleeps on battery, or a forwarded
-//! cmd 33 alarm on wired power. A request is accepted only on a known
-//! token from that camera's own IP, either the address bairelay last
-//! reached it on or its configured literal IP.
-//!
-//! - `wake` + `doorbell`: `status/doorbell` `press`, plus a wake-lock
-//!   hold so the connect loop reaches the camera while it is awake.
-//! - `wake` + `pir`: a motion edge, the same as a push-listener edge.
-//! - any other `wake`: a wake-lock hold.
-//! - `sleep`, `test`, or a well-formed body naming nothing known:
-//!   logged only.
-//! - a forwarded alarm: classified with a per-camera press edge that
-//!   sees every alarm. While the camera has a live session, whose own
-//!   cmd 33 stream is authoritative, nothing is published. Otherwise
-//!   motion, AI objects and presses are published as the session
-//!   publishes them; a motion start also takes the motion edge's hold
-//!   and fallback `off`, and a press a wake-lock hold.
-//!
-//! A `doorbell` or `pir` wake and a push-listener edge less than
-//! [`crate::status_cache::WAKE_DEDUPE_WINDOW`] apart are one wake: the
-//! first report takes the wake-lock hold (its own listener's length),
-//! and a PIR wake or push edge its motion `on`; the second adds
-//! neither. A `doorbell` wake still publishes its press. Any other
-//! `wake` stands apart: it takes its own hold, and a push edge beside
-//! it is a full motion edge.
-//!
-//! Presses from every source share one dedupe window
-//! ([`crate::status_cache::DOORBELL_PRESS_DEDUPE_WINDOW`]). A camera
-//! with `[cameras.mqtt] enable_motion = false` gets its wake-lock holds
-//! but no motion, AI or press publishes.
-//!
-//! A connection from a peer that is no opted-in camera's recorded or
-//! configured IP is closed at accept. Each other connection carries one
-//! request: at most [`MAX_CONNECTIONS`] are served at once,
-//! [`MAX_CONNECTIONS_PER_PEER`] of them from one peer IP; each has
-//! [`READ_DEADLINE`] to deliver its request,
-//! and gets one fixed response with `Connection: close`. A response
-//! never carries request data.
-//!
-//! Wake-lock holds last `[webhook] motion_wake_hold_secs`.
-//!
-//! [`WebhookTarget`] builds the URL each session arms its camera with
-//! (`camera_tasks::arm_webhook`).
+//! HTTP listener for a camera's HaCfg webhook: a wake reason while it sleeps, or every alarm on
+//! wired power. Takes a request only with the camera's token and from the camera's own IP.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -73,35 +28,21 @@ use crate::status_cache::WakeSource;
 use crate::stream_source::MutexPoisonRecover as _;
 use crate::wake_events::{claim_wake, event_mqtt, motion_edge, motion_hold, spawn_wake_hold};
 
-/// Most connections served at once; a connection over the cap is
-/// closed unserved.
 pub const MAX_CONNECTIONS: usize = 16;
-/// Most connections served at once from one peer IP, so one client
-/// can't hold every slot.
+/// Keeps one client from taking every slot.
 pub const MAX_CONNECTIONS_PER_PEER: usize = 4;
-/// Time a client has to deliver one whole request.
 pub const READ_DEADLINE: Duration = Duration::from_secs(10);
-/// Upper bound on writing the response and closing the socket.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Upper bound on acting on one accepted event.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
-/// Pause after a failed `accept`, so a persistent error (e.g. no free
-/// file descriptors) can't spin the loop.
+/// A lasting error, e.g. no free file descriptors, must not spin the loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
-/// Bytes read from the socket per call.
 const READ_CHUNK: usize = 4096;
-/// Request path prefix; the per-camera token
-/// ([`random_hex_token`](bairelay_neolink_core::ha_webhook::random_hex_token))
-/// follows it.
 pub(crate) const HOOK_PATH_PREFIX: &str = "/hook/";
 
-/// The request path a camera POSTs to: `/hook/<token>`.
 pub fn hook_path(token: &str) -> String {
 	format!("{HOOK_PATH_PREFIX}{token}")
 }
 
-/// Whether `path` is exactly a hook path: `/hook/` and a token of
-/// [`TOKEN_HEX_LEN`] lowercase hex digits.
 pub(crate) fn is_hook_path(path: &str) -> bool {
 	path.strip_prefix(HOOK_PATH_PREFIX).is_some_and(|token| {
 		token.len() == TOKEN_HEX_LEN
@@ -111,9 +52,6 @@ pub(crate) fn is_hook_path(path: &str) -> bool {
 	})
 }
 
-/// Where cameras reach the listener, resolved once from `[webhook]`:
-/// the `webhook_advertise` override when set, else the bind address;
-/// and how long one webhook event holds a camera's wake lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookTarget {
 	advertise: Option<WebhookAdvertise>,
@@ -123,8 +61,6 @@ pub struct WebhookTarget {
 }
 
 impl WebhookTarget {
-	/// Resolve the target from the `[webhook]` block and the top-level
-	/// `bind`, the same way `main.rs` resolves the listener's bind IP.
 	pub fn from_config(cfg: &WebhookConfig, top_level_bind: &str) -> anyhow::Result<Self> {
 		let bind_ip = crate::run_support::resolve_bind_ip(
 			"webhook_addr",
@@ -153,14 +89,10 @@ impl WebhookTarget {
 		})
 	}
 
-	/// `[webhook] motion_wake_hold_secs`: how long one webhook event
-	/// holds the camera's wake lock.
 	pub fn hold(&self) -> Duration {
 		self.hold
 	}
 
-	/// The URL a camera at `camera_ip` POSTs to with `token`:
-	/// `http://<host>:<port>/hook/<token>`, or why there is none.
 	pub fn url(&self, camera_ip: Option<IpAddr>, token: &str) -> Result<String, NoWebhookHost> {
 		let authority = match &self.advertise {
 			Some(advertise) => advertise.to_string(),
@@ -171,9 +103,8 @@ impl WebhookTarget {
 					None if !self.bind_ip.is_unspecified() => self.bind_ip,
 					None => return Err(NoWebhookHost::UnknownCamera),
 				};
-				// A failed route probe falls back to loopback (and stays
-				// cached), as does a loopback bind: no use to a camera
-				// elsewhere, and writing it would replace a working URL.
+				// Also the result of a failed route probe. Arming a camera elsewhere with it would
+				// replace a URL that works.
 				if host.is_loopback() && !camera_ip.is_some_and(|ip| ip.is_loopback()) {
 					return Err(NoWebhookHost::LoopbackOnly);
 				}
@@ -184,13 +115,9 @@ impl WebhookTarget {
 	}
 }
 
-/// Why [`WebhookTarget::url`] has no URL for a camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoWebhookHost {
-	/// The listener binds a wildcard and the camera's IP is unknown.
 	UnknownCamera,
-	/// The only host is loopback, which a camera off this host can't
-	/// reach.
 	LoopbackOnly,
 }
 
@@ -207,7 +134,6 @@ impl std::fmt::Display for NoWebhookHost {
 	}
 }
 
-/// The listener's answer to one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
 	Ok,
@@ -219,7 +145,6 @@ enum Status {
 }
 
 impl Status {
-	/// The whole fixed response for this status.
 	fn response(self) -> &'static str {
 		macro_rules! response {
 			($line:literal $(, $extra:literal)?) => {
@@ -252,7 +177,6 @@ impl From<HttpRequestError> for Status {
 	}
 }
 
-/// What an accepted request asks for.
 enum Action {
 	Wake(WakeReason),
 	Sleep,
@@ -262,9 +186,7 @@ enum Action {
 	Unrecognised,
 }
 
-/// Per-camera state of the forwarded-alarm stream: press detection and
-/// what it has published. AI objects diff against the status cache,
-/// which holds what the last session or alarm published.
+/// Per camera. AI objects are compared with the status cache instead, which sessions also write.
 struct AlarmStream {
 	edge: VisitorEdge,
 	report: AlarmReport,
@@ -282,13 +204,11 @@ impl Default for AlarmStream {
 	}
 }
 
-/// State every connection shares.
 struct Shared {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
 	alarms: HashMap<String, Mutex<AlarmStream>>,
 	mqtt: Option<SharedMqttClient>,
 	topic_prefix: String,
-	/// How long one event holds the camera's wake lock.
 	hold: Duration,
 }
 
@@ -313,8 +233,6 @@ impl Shared {
 		}
 	}
 
-	/// Whether `peer` is an opted-in camera's recorded or configured IP;
-	/// any other peer is closed at accept.
 	fn is_known_peer(&self, peer: IpAddr) -> bool {
 		let peer = peer.to_canonical();
 		self.cameras
@@ -322,7 +240,6 @@ impl Shared {
 			.any(|h| h.webhook_token().is_some() && is_camera_peer(h, peer))
 	}
 
-	/// The opted-in camera whose token is `token`.
 	fn camera_for_token(&self, token: &str) -> Option<&Arc<CameraHandle>> {
 		self.cameras.values().find(|h| {
 			h.webhook_token()
@@ -331,14 +248,11 @@ impl Shared {
 	}
 }
 
-/// Connection admission: at most [`MAX_CONNECTIONS`] in all and
-/// [`MAX_CONNECTIONS_PER_PEER`] per peer IP.
 struct Admission {
 	slots: Arc<Semaphore>,
 	per_peer: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
 }
 
-/// One admitted connection; dropping it frees its slots.
 struct Admitted {
 	_slot: OwnedSemaphorePermit,
 	peer: IpAddr,
@@ -353,10 +267,8 @@ impl Admission {
 		}
 	}
 
-	/// Admit a connection from `peer`, or `None` when a cap is reached.
-	/// The total slot is taken first and the per-peer count only grows
-	/// on admission, so a rejected peer never leaves a map entry; a slot
-	/// taken for a peer at its cap is freed on return.
+	/// Takes the total slot first and counts the peer only on admission, so a refused peer leaves
+	/// no map entry.
 	fn admit(&self, peer: IpAddr) -> Option<Admitted> {
 		let peer = peer.to_canonical();
 		let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
@@ -395,8 +307,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 	std::hint::black_box(diff) == 0
 }
 
-/// Whether `peer` is the camera: the address bairelay last reached it
-/// on, or its configured literal IP. Neither known matches nothing.
 fn is_camera_peer(handle: &CameraHandle, peer: IpAddr) -> bool {
 	[handle.camera_ip(), handle.configured_ip()]
 		.into_iter()
@@ -404,10 +314,6 @@ fn is_camera_peer(handle: &CameraHandle, peer: IpAddr) -> bool {
 		.any(|ip| ip.to_canonical() == peer)
 }
 
-/// Serve the webhook on an already-bound listener until `cancel` fires.
-/// The binary binds in `main.rs` so a bind error halts startup before
-/// any "started" log line. Cancel closes every open connection. `hold`
-/// is how long one event holds a camera's wake lock.
 pub async fn run_with_listener(
 	listener: TcpListener,
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -456,8 +362,7 @@ pub async fn run_with_listener(
 	}
 }
 
-/// Serve one connection from `peer`: read one request within
-/// [`READ_DEADLINE`], answer it, close, then act on an accepted event.
+/// Answers and closes before it acts on the event.
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 	mut sock: S,
 	peer: IpAddr,
@@ -495,9 +400,6 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 	}
 }
 
-/// Read until the bytes hold one complete request or a reason to
-/// reject it. The buffer stays within the parser's header and body
-/// limits plus one read; bytes after a complete request are ignored.
 async fn read_request<S: AsyncRead + Unpin>(sock: &mut S) -> Result<Vec<u8>, Status> {
 	let mut request = RequestBuf::default();
 	let mut chunk = [0u8; READ_CHUNK];
@@ -515,26 +417,19 @@ async fn read_request<S: AsyncRead + Unpin>(sock: &mut S) -> Result<Vec<u8>, Sta
 	}
 }
 
-/// The bytes of one request as they arrive.
 #[derive(Debug, Default)]
 struct RequestBuf {
 	buf: Vec<u8>,
-	/// The whole request's length, known once its header block parses;
-	/// the parser runs again only when that many bytes are buffered.
-	/// Before that it runs only when a read may have completed the
-	/// header block or the block reaches its limit.
+	/// The whole request's length, once its header block is parsed. Saves a parser run per read.
 	needed: Option<usize>,
-	/// Parser runs, for tests.
 	#[cfg(test)]
 	parses: usize,
 }
 
 impl RequestBuf {
-	/// Append `chunk`: `None` while more bytes are needed, else `Ok`
-	/// for a complete request or the status that rejects it.
+	/// `None` while more bytes are needed.
 	fn push(&mut self, chunk: &[u8]) -> Option<Result<(), Status>> {
-		// The new bytes, plus the three before them in case the blank
-		// line straddles two reads.
+		// Three bytes earlier, in case the blank line straddles two reads.
 		let fresh = self.buf.len().saturating_sub(HEADER_END.len() - 1);
 		self.buf.extend_from_slice(chunk);
 		let ready = match self.needed {
@@ -555,8 +450,7 @@ impl RequestBuf {
 		}
 		match parse_http_request(&self.buf) {
 			Ok(_) => Some(Ok(())),
-			// The parser rejects an oversize header block or body
-			// itself; this ceiling is the backstop.
+			// Backstop: the parser itself refuses an oversize header block or body.
 			Err(HttpRequestError::Incomplete { .. })
 				if self.buf.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES =>
 			{
@@ -571,8 +465,6 @@ impl RequestBuf {
 	}
 }
 
-/// Check one complete request against the method, the token, the
-/// camera's address and the body, in that order.
 fn route(
 	buf: &[u8],
 	peer_ip: IpAddr,
@@ -604,7 +496,6 @@ fn route(
 	Ok((Arc::clone(handle), action))
 }
 
-/// Act on one accepted event; see the module docs for the mapping.
 async fn dispatch(
 	handle: Arc<CameraHandle>,
 	action: Action,
@@ -640,8 +531,7 @@ async fn dispatch(
 			);
 		}
 		Action::Wake(WakeReason::Other(reason)) => {
-			// Names neither a press nor motion, so it takes no wake
-			// claim: a push edge beside it stays a full motion edge.
+			// Takes no wake claim, so a push edge beside it is still a full motion edge.
 			tracing::info!(camera = %handle.name(), reason = %reason, "Webhook: wake");
 			spawn_wake_hold(Arc::clone(&handle), hold, cancel);
 		}
@@ -664,15 +554,12 @@ async fn dispatch(
 			// that clears during a session doesn't swallow the next press.
 			let update = stream.edge.apply(update);
 			if handle.state().is_connected() {
-				// The session's own cmd 33 stream is authoritative, and
-				// motion is unknown again once it ends.
+				// The session reports alarms itself; motion is unknown again once it ends.
 				stream.report.motion_on = None;
 				tracing::debug!(camera = %handle.name(), "Webhook: alarm ignored; the live session reports alarms");
 				return;
 			}
-			// Hold before publishing: the edge is already committed, and a
-			// wedged broker running out DISPATCH_TIMEOUT mid-publish must
-			// not lose the wake.
+			// Hold first: a broker that hangs until DISPATCH_TIMEOUT must not cost the wake.
 			if matches!(update.motion, MotionStatus::Start(_)) {
 				motion_hold(
 					Arc::clone(&handle),
@@ -711,14 +598,12 @@ mod tests {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	use tokio::net::TcpStream;
 
-	/// Upper bound on any single client exchange in these tests.
 	const CLIENT_WAIT: Duration = Duration::from_secs(30);
 
 	const WAKE_DOORBELL: &str = r#"{"data":{"event":"wake","reason":"doorbell"}}"#;
 	const WAKE_PIR: &str = r#"{"data":{"event":"wake","reason":"pir"}}"#;
 	const WAKE_NETWORK: &str = r#"{"event":"wake","reason":"network"}"#;
 
-	/// Default wake hold in these tests.
 	const TEST_HOLD: Duration = Duration::from_secs(1);
 
 	struct Rig {
@@ -755,7 +640,6 @@ mod tests {
 		}
 	}
 
-	/// An opted-in `cam1` at 127.0.0.1.
 	fn webhook_camera() -> CameraConfig {
 		let mut cfg = minimal_camera_config("cam1");
 		cfg.address = Some("127.0.0.1:9000".into());
@@ -814,7 +698,6 @@ mod tests {
 		rig_with(webhook_camera()).await
 	}
 
-	/// Payloads published to `bairelay/cam1/<suffix>`, in order.
 	fn payloads(mock: &MockHandle, suffix: &str) -> Vec<Vec<u8>> {
 		let topic = format!("bairelay/cam1/{suffix}");
 		mock.published()
@@ -856,7 +739,6 @@ mod tests {
 			}
 		}
 
-		/// Serve `raw` from `peer` and return the whole response.
 		async fn send_from(&self, peer: IpAddr, raw: &[u8]) -> String {
 			let (mut client, server_end) = tokio::io::duplex(READ_CHUNK);
 			let serving = serve(server_end, peer, &self.shared, &self.cancel);
@@ -870,7 +752,6 @@ mod tests {
 			out
 		}
 
-		/// POST `body` to the camera's hook from the camera's address.
 		async fn post(&self, body: &str) -> u16 {
 			let token = self.handle.webhook_token().expect("opted in");
 			status(
@@ -888,7 +769,6 @@ mod tests {
 			self.payloads("status/doorbell").len()
 		}
 
-		/// A push-listener edge for the camera, with the test hold.
 		fn push(&self) -> bool {
 			crate::wake_events::push_edge(
 				Arc::clone(&self.handle),
@@ -916,7 +796,6 @@ mod tests {
 		.into_bytes()
 	}
 
-	/// Send `raw`, then read the whole response until the server closes.
 	async fn try_exchange(port: u16, raw: &[u8]) -> std::io::Result<String> {
 		tokio::time::timeout(CLIENT_WAIT, async {
 			let mut sock = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -959,8 +838,6 @@ mod tests {
 		format!(r#"{{"uid":"UID0","cmd":33,"xml":"{xml}"}}"#)
 	}
 
-	// ── Tokens ──
-
 	#[test]
 	fn hook_paths_carry_the_token() {
 		use bairelay_neolink_core::ha_webhook::random_hex_token;
@@ -968,8 +845,6 @@ mod tests {
 		assert_eq!(hook_path(&token), format!("/hook/{token}"));
 		assert!(is_hook_path(&hook_path(&token)));
 	}
-
-	// ── Webhook target ──
 
 	fn webhook_block(addr: Option<&str>, advertise: Option<&str>) -> WebhookConfig {
 		WebhookConfig {
@@ -1036,7 +911,6 @@ mod tests {
 		);
 	}
 
-	/// A loopback host is only given to a camera on loopback itself.
 	#[test]
 	fn target_url_never_gives_loopback_to_an_off_host_camera() {
 		for bind in ["127.0.0.1", "::1"] {
@@ -1119,8 +993,6 @@ mod tests {
 		assert_ne!(opted.webhook_token(), again.webhook_token());
 	}
 
-	// ── Mapping ──
-
 	#[tokio::test]
 	async fn doorbell_wake_publishes_press_and_holds_the_wake_lock() {
 		let rig = rig().await;
@@ -1143,7 +1015,6 @@ mod tests {
 			..Default::default()
 		})
 		.await;
-		// Each wake adds its own hold while the earlier ones last.
 		for (i, body) in [WAKE_DOORBELL, WAKE_PIR, WAKE_NETWORK]
 			.into_iter()
 			.enumerate()
@@ -1174,8 +1045,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn pir_wake_shares_newest_edge_wins_with_push_edges() {
-		// With hold H: webhook PIR A at t=0, a push edge P at t=H/2,
-		// webhook PIR B at t=H. Only B clears, at t=2H.
+		// PIR A at t=0, push edge at H/2, PIR B at H (hold H): only B clears, at 2H.
 		let local = Local::new(webhook_camera());
 		assert_eq!(local.post(WAKE_PIR).await, 200);
 		tokio::time::sleep(TEST_HOLD / 2).await;
@@ -1354,8 +1224,6 @@ mod tests {
 		);
 	}
 
-	// ── Doorbell press dedupe ──
-
 	#[tokio::test(start_paused = true)]
 	async fn doorbell_wake_then_session_visitor_is_one_press() {
 		use bairelay_neolink_core::bc_protocol::AlarmUpdate;
@@ -1402,8 +1270,6 @@ mod tests {
 		assert_eq!(local.post(WAKE_DOORBELL).await, 200);
 		assert_eq!(local.presses(), 2, "outside the window");
 	}
-
-	// ── One wake, two reports: push edge and webhook ──
 
 	/// Lets spawned holds and publishes run on paused time.
 	const SETTLE: Duration = Duration::from_millis(10);
@@ -1471,15 +1337,12 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn other_wakes_take_no_wake_claim() {
-		// A wake that names neither a press nor PIR says nothing about
-		// motion, so a push edge after it is a full motion edge.
 		let local = Local::new(webhook_camera());
 		assert_eq!(local.post(WAKE_NETWORK).await, 200);
 		assert!(local.push());
 		tokio::time::sleep(SETTLE).await;
 		assert_eq!(local.holds(), 2);
 		assert_eq!(local.motion(), [b"on".to_vec()]);
-		// And a push edge first leaves the other wake its own hold.
 		tokio::time::sleep(crate::status_cache::WAKE_DEDUPE_WINDOW).await;
 		assert!(local.push());
 		assert_eq!(local.post(WAKE_NETWORK).await, 200);
@@ -1500,8 +1363,6 @@ mod tests {
 		);
 		assert_eq!(local.holds(), 1);
 	}
-
-	// ── enable_motion ──
 
 	#[tokio::test(start_paused = true)]
 	async fn enable_motion_off_holds_wakes_but_publishes_nothing() {
@@ -1525,8 +1386,6 @@ mod tests {
 		);
 		assert_eq!(local.handle.wake_lock().count(), 0);
 	}
-
-	// ── Status codes ──
 
 	#[tokio::test]
 	async fn malformed_requests_get_400() {
@@ -1602,8 +1461,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A request that reaches routing from a peer other than the token's
-	/// camera (e.g. another opted-in camera) is refused.
 	#[tokio::test(start_paused = true)]
 	async fn a_peer_other_than_the_camera_gets_403() {
 		let mut cfg = webhook_camera();
@@ -1624,8 +1481,6 @@ mod tests {
 		assert_eq!(local.post(WAKE_DOORBELL).await, 403);
 	}
 
-	/// A peer that is no opted-in camera is closed at accept, long
-	/// before the read deadline a served connection gets.
 	#[tokio::test]
 	async fn a_stranger_is_closed_before_its_request_is_read() {
 		let mut cfg = webhook_camera();
@@ -1689,7 +1544,6 @@ mod tests {
 		assert_eq!(status(&resp), 200);
 	}
 
-	/// A reader that hands out the given chunks one read at a time.
 	struct Chunks(std::collections::VecDeque<Vec<u8>>);
 
 	impl AsyncRead for Chunks {
@@ -1715,7 +1569,6 @@ mod tests {
 		let envelope = r#"{"event":"sleep"}"#;
 		let body = format!("{envelope}{}", " ".repeat(MAX_BODY_BYTES - envelope.len()));
 		let head = format!("POST /hook/x HTTP/1.1\r\nContent-Length: {MAX_BODY_BYTES}\r\nX-Pad: ");
-		// Pad the header block to just under its limit.
 		let pad = MAX_HEADER_BYTES - 200 - head.len();
 		let mut request = format!("{head}{}\r\n\r\n", "a".repeat(pad)).into_bytes();
 		request.extend_from_slice(body.as_bytes());
@@ -1729,8 +1582,6 @@ mod tests {
 		assert_eq!(parsed.body.len(), MAX_BODY_BYTES);
 	}
 
-	/// A body dripped one byte per read is parsed again only once its
-	/// whole length is buffered.
 	#[test]
 	fn a_dripped_body_is_parsed_once_its_length_is_buffered() {
 		let raw = post_request(
@@ -1750,8 +1601,6 @@ mod tests {
 		assert_eq!(request.buf, raw);
 	}
 
-	/// A header block dripped one byte per read is parsed once its
-	/// blank line arrives, then once the body is whole.
 	#[test]
 	fn a_dripped_header_is_parsed_at_its_blank_line() {
 		let raw = post_request("/hook/x", WAKE_DOORBELL);
@@ -1765,8 +1614,6 @@ mod tests {
 		assert_eq!(request.buf, raw);
 	}
 
-	/// The blank line split across reads is still found, and a header
-	/// block that never ends is refused at the limit.
 	#[test]
 	fn the_header_end_is_found_across_reads_and_bounded() {
 		let raw = b"GET /hook/x HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -1837,8 +1684,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	// ── Limits and shutdown ──
-
 	#[tokio::test(start_paused = true)]
 	async fn a_slow_client_is_cut_off_at_the_read_deadline() {
 		let local = Local::new(webhook_camera());
@@ -1860,7 +1705,6 @@ mod tests {
 	}
 
 	impl Admission {
-		/// Per-peer counts, sorted, for assertions.
 		fn counts(&self) -> Vec<(IpAddr, usize)> {
 			let mut counts: Vec<_> = self
 				.per_peer
@@ -1882,7 +1726,6 @@ mod tests {
 			.collect();
 		let before = admission.counts();
 		assert_eq!(before.len(), 4);
-		// Rejected at the total cap: fresh peers leave no entry.
 		for n in 100..120 {
 			assert!(admission.admit(peer(n)).is_none());
 		}
@@ -1890,8 +1733,6 @@ mod tests {
 		drop(held);
 		assert!(admission.counts().is_empty(), "drops remove zero entries");
 
-		// Rejected at the per-peer cap: the count stays at the cap, and
-		// the slot it tried is freed again.
 		let same: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
 			.map(|_| admission.admit(peer(1)).unwrap())
 			.collect();
@@ -1903,7 +1744,6 @@ mod tests {
 			MAX_CONNECTIONS - MAX_CONNECTIONS_PER_PEER
 		);
 
-		// Each drop decrements; the last removes the entry.
 		let mut same = same;
 		drop(same.pop());
 		assert_eq!(

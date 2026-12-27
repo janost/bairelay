@@ -1,11 +1,5 @@
-//! Render a camera-state caption onto the MQTT preview JPEG.
-//!
-//! `Live` passes through. `Connecting` / `Sleeping` decode, draw the
-//! state label in white-with-black-outline near the bottom of the
-//! frame, and re-encode as JPEG. Any decode/encode failure falls back
-//! to the original input — the caller always gets a valid JPEG-ish
-//! blob back. Text size scales linearly with image height so the
-//! caption appears the same relative size at every camera resolution.
+//! Draws the camera state onto the MQTT preview JPEG. A frame that cannot be decoded or encoded
+//! passes unchanged.
 
 use std::io::Cursor;
 use std::sync::{Mutex, OnceLock};
@@ -26,8 +20,6 @@ fn font() -> &'static FontRef<'static> {
 	FONT.get_or_init(|| FontRef::try_from_slice(FONT_BYTES).expect("embedded DejaVuSans TTF valid"))
 }
 
-/// Render a caption for `state` onto `jpeg`. Returns `jpeg.clone()` for
-/// `PreviewState::Live` and on any decode/encode failure.
 pub fn render(jpeg: &Bytes, state: PreviewState) -> Bytes {
 	let Some(caption) = state.caption() else {
 		return jpeg.clone();
@@ -47,22 +39,16 @@ pub fn render(jpeg: &Bytes, state: PreviewState) -> Bytes {
 	Bytes::from(out)
 }
 
-/// Text height as a fraction of image height. Picked so the caption
-/// reads clearly at the smallest sub-stream resolutions (sub ~= 640x360)
-/// without dominating main-stream 1080p/4K frames. Always-relative →
-/// the caption looks the same size on any camera.
+/// Of the image height; readable on a 640x360 sub stream.
 const TEXT_HEIGHT_FRAC: f32 = 0.10;
 
-/// Outline thickness as a fraction of the text height. The larger the
-/// text, the thicker the outline — keeps contrast visually balanced
-/// across resolutions.
+/// Of the text height.
 const OUTLINE_FRAC: f32 = 0.06;
 
-/// Bottom padding as a fraction of image height.
+/// Of the image height.
 const BOTTOM_PADDING_FRAC: f32 = 0.02;
 
-/// Left padding as a fraction of image height (use height not width so
-/// aspect ratio doesn't skew the visual placement).
+/// Of the image height, not the width: the same distance as at the bottom.
 const LEFT_PADDING_FRAC: f32 = 0.02;
 
 fn draw_caption(img: DynamicImage, caption: &str) -> DynamicImage {
@@ -83,9 +69,7 @@ fn draw_caption(img: DynamicImage, caption: &str) -> DynamicImage {
 		let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
 		if let Some(outlined) = font.outline_glyph(glyph) {
 			let bounds = outlined.px_bounds();
-			// Collect this glyph's coverage map once (ab_glyph draw is
-			// a one-shot callback stream; we want to iterate pixels
-			// twice — outline pass, then fill pass).
+			// `draw` hands out each pixel once, but outline and fill both need it.
 			let bx = bounds.min.x as i32;
 			let by = bounds.min.y as i32;
 			let bw = (bounds.max.x - bounds.min.x).ceil() as usize;
@@ -103,11 +87,7 @@ fn draw_caption(img: DynamicImage, caption: &str) -> DynamicImage {
 				}
 			});
 
-			// Outline pass: for each pixel in the (glyph bbox +
-			// outline_r) neighbourhood, compute the max coverage in
-			// its radius-`outline_r` disc inside the coverage map; if
-			// above threshold, composite black. This gives a true
-			// rounded outline rather than a cross-pattern stamp.
+			// Outline: black wherever the glyph is within `outline_r`, which gives round corners.
 			let r2 = outline_r * outline_r;
 			for oy in -outline_r..(bh as i32 + outline_r) {
 				for ox in -outline_r..(bw as i32 + outline_r) {
@@ -146,8 +126,7 @@ fn draw_caption(img: DynamicImage, caption: &str) -> DynamicImage {
 				}
 			}
 
-			// Fill pass: white on top of the outline, using the
-			// original (undilated) coverage.
+			// Fill: white on top of the outline.
 			for gy in 0..bh {
 				for gx in 0..bw {
 					let v = cov[gy * bw + gx];
@@ -181,12 +160,7 @@ fn blend(bg: Rgba<u8>, fg: Rgba<u8>) -> Rgba<u8> {
 	])
 }
 
-/// Caches the most recent rendered overlay keyed by `(state, jpeg-hash)`
-/// so that repeated publishes of the same input don't re-encode.
-///
-/// Intended to be owned per-camera. A single instance shared across N
-/// cameras serialises all rendering on one Mutex and will thrash under
-/// simultaneous publishes.
+/// The last rendered frame. One per camera: cameras that share it evict each other's frame.
 pub struct OverlayCache {
 	inner: Mutex<Option<CacheEntry>>,
 }
@@ -204,13 +178,6 @@ impl OverlayCache {
 		}
 	}
 
-	/// Return the rendered overlay for `(jpeg, state)`, re-using the
-	/// cached render when the inputs match the last call.
-	///
-	/// A panic in another holder of the cache lock poisons the mutex;
-	/// the rendering pipeline doesn't observe partial state through the
-	/// guard, so recovering on poison loses no invariant — render the
-	/// frame fresh and overwrite the cache.
 	pub fn render(&self, jpeg: &Bytes, state: PreviewState) -> Bytes {
 		let input_hash = fast_hash(jpeg);
 		{
@@ -238,10 +205,7 @@ impl Default for OverlayCache {
 	}
 }
 
-/// Apply (or skip) the preview overlay in one place. Used by the
-/// periodic preview poller (with a long-lived cache) and the
-/// `QueryPreview` MQTT handler (`cache = None` for a one-shot render).
-/// Returning `Bytes` keeps both call sites at ref-count assignment cost.
+/// `cache` is `None` for a single render.
 pub fn rendered_preview(
 	jpeg: Bytes,
 	overlay_enabled: bool,
@@ -329,8 +293,6 @@ mod tests {
 
 	#[test]
 	fn overlay_cache_default_equals_new() {
-		// The `Default` impl forwards to `new()` — hit its line-coverage
-		// path so future edits to the wrapper surface as a test signal.
 		let a = OverlayCache::default();
 		let b = OverlayCache::new();
 		let src = sample_jpeg();
@@ -354,24 +316,13 @@ mod tests {
 			)
 			.unwrap();
 		let src = Bytes::from(out);
-		// Must return valid-looking JPEG bytes even though most glyph
-		// pixels fall outside the image.
 		let rendered = render(&src, PreviewState::Connecting);
 		assert!(rendered.starts_with(&[0xFF, 0xD8, 0xFF]));
 	}
 
 	#[test]
 	fn overlay_caption_with_space_character_handles_empty_glyph_bbox() {
-		// ASCII space has no outline (outline_glyph returns None); the
-		// caption-walker must still advance cursor_x without panicking.
-		// We patch the state's caption by building a state with a known
-		// layout and inserting a space-containing label via the
-		// renderer directly. The closest pure path we have is to call
-		// `render` with a state whose caption contains a space —
-		// PreviewState doesn't expose one, but we can assert the happy
-		// path under the normal labels still succeeds and the byte
-		// shape survives a second pass through the cache (exercises the
-		// cache hit path).
+		// No `PreviewState` caption has a space, so this only checks that a second render is the same.
 		let cache = OverlayCache::new();
 		let src = sample_jpeg();
 		let a = cache.render(&src, PreviewState::Connecting);

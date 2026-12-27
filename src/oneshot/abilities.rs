@@ -1,9 +1,3 @@
-//! `abilities` one-shot — print the camera's `abilityInfo` XML reply
-//! plus a flat parsed view. Read-only diagnostic; primary use is
-//! capturing ground-truth ability strings for the `MissingAbility`
-//! gate decisions that `populate_abilities` consumes (see
-//! `docs/implementation.md` § XML parsing brittleness).
-
 use anyhow::{Context, Result};
 use bairelay_neolink_core::bc::xml::{AbilityInfo, AbilityInfoToken};
 use bairelay_neolink_core::bc_protocol::CameraDriver;
@@ -24,18 +18,11 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 	})
 }
 
-/// Round-trip the parsed `AbilityInfo` back through `quick_xml::se` so
-/// the operator gets a stable on-disk form. The deserialiser tolerates
-/// missing fields (`#[serde(default)]` everywhere); the serialiser
-/// emits whatever we received, modulo field-order normalisation.
 fn serialise_xml(info: &AbilityInfo) -> Result<String> {
 	quick_xml::se::to_string(info).context("re-serialise abilityInfo as XML")
 }
 
-/// Walk the per-module tokens collecting every `(module, name, kind)`
-/// triple. `kind` is `"rw"` / `"ro"` per the abilityValue suffix —
-/// matches the gate `populate_abilities` builds against. Suffix-less
-/// entries are skipped silently (same as `populate_abilities`).
+/// An entry without an `_rw` or `_ro` suffix is skipped, as in `populate_abilities`.
 fn flatten(info: &AbilityInfo) -> Vec<AbilityEntry> {
 	const MODULES: &[&str] = &[
 		"system",
@@ -144,8 +131,6 @@ mod tests {
 				.iter()
 				.any(|e| e.module == "network" && e.name == "ping" && e.kind == "rw")
 		);
-		// Underscore-bearing ability names survive: rsplit_once keeps
-		// `two_way_audio` as the name and `rw` as the kind.
 		assert!(
 			entries
 				.iter()
@@ -159,9 +144,6 @@ mod tests {
 			.with_abilityinfo(|| {
 				Ok(AbilityInfo {
 					username: "x".into(),
-					// `naked` has no `_rw`/`_ro` suffix; `weird_xx` has a
-					// suffix but not one we recognise. Both must be
-					// skipped, matching `populate_abilities`.
 					system: Some(token(&["ok_rw", "naked", "weird_xx", ""])),
 					..Default::default()
 				})

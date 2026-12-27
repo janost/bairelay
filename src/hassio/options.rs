@@ -4,9 +4,7 @@ use serde::Deserialize;
 
 use crate::config::{CameraConfig, Config, MqttServerConfig};
 
-/// Flags supplied by the entrypoint shim from `bashio::services 'mqtt' '<field>'`.
-/// Each field is `None` when Supervisor's MQTT integration isn't installed —
-/// in that case the user's TOML overlay must carry the broker config.
+/// From `bashio::services 'mqtt'`; all `None` without Supervisor's MQTT integration.
 #[derive(Debug, Clone, Default)]
 pub struct MqttServiceFlags {
 	pub host: Option<String>,
@@ -53,25 +51,8 @@ fn default_log_level() -> String {
 	"info".into()
 }
 
-/// Map the Supervisor-provided HA options and MQTT service flags onto a
-/// bairelay [`Config`]. This is the minimal base; the operator's TOML
-/// overlay merges on top to fill in fields the HA options form doesn't
-/// expose (CA cert path for MQTT TLS, per-camera username/uid, discovery
-/// settings, etc.).
-///
-/// - `mqtt.host == None` leaves `cfg.mqtt = None` so the overlay can supply
-///   it. Set both `username` and `password` together to populate
-///   `credentials`; missing either leaves the broker unauthenticated.
-/// - `mqtt.ssl` is intentionally ignored here — the Supervisor-provided
-///   broker host (`core-mosquitto`) wouldn't match a public certificate,
-///   and its CA isn't surfaced by `bashio::services 'mqtt'`; MQTT TLS is
-///   configured in the overlay (`tls` / `ca` / `client_auth`). The field
-///   stays on [`MqttServiceFlags`] for forward-compat.
-/// - Each camera carries `address` + `uid` as separate optional fields,
-///   mirroring [`CameraConfig`]. Empty strings collapse to `None` so a
-///   blank form field doesn't masquerade as a configured value.
-/// - `username` defaults to `"admin"` (Reolink's stock account) when the
-///   field isn't supplied.
+/// `mqtt.ssl` is ignored: the certificate of `core-mosquitto` does not verify and Supervisor gives out
+/// no CA. TLS to the broker is set in the overlay.
 pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Config {
 	let mut cfg = Config::default();
 
@@ -88,11 +69,7 @@ pub fn build_base_config(opts: &HassioOptions, mqtt: &MqttServiceFlags) -> Confi
 			ca: None,
 			client_auth: None,
 			topic_prefix: opts.topic_prefix.clone(),
-			// HA MQTT discovery is the whole point of running bairelay as
-			// an HA app — auto-enable so entities show up without the
-			// operator hand-editing the overlay. Override by setting a
-			// different `[mqtt.discovery] topic` in the overlay, or
-			// remove the `[mqtt]` block entirely to run RTSP-only.
+			// Discovery is the reason to run the add-on, so it is on without an overlay.
 			discovery: Some(crate::config::MqttDiscoveryConfig {
 				topic: "homeassistant".into(),
 				features: bairelay_mqtt::discovery::Feature::ALL
@@ -209,7 +186,6 @@ mod tests {
 		assert_eq!(creds.0, "addons");
 		assert_eq!(creds.1, "pw");
 
-		// Round-trip through validate_config — catches future drift in required-field invariants for free.
 		crate::config::validate_config(&cfg).expect("base config validates");
 	}
 
@@ -235,9 +211,6 @@ mod tests {
 
 	#[test]
 	fn empty_address_and_uid_collapse_to_none() {
-		// HA forms submit empty strings rather than null when a field is
-		// left blank; we filter them so validate_config doesn't see
-		// Some("") (which it accepts but bairelay's connect path can't use).
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
 			log_level: "info".into(),
@@ -282,11 +255,6 @@ mod tests {
 
 	#[test]
 	fn ssl_flag_does_not_break_mqtt_propagation() {
-		// Supervisor may report ssl=true (HA broker on 8883). The minimal
-		// builder ignores it — TLS to MQTT requires a CA cert path the
-		// overlay TOML must supply (`[mqtt] ca = "..."`). This test pins
-		// that the base builder still produces a valid Config; the
-		// overlay step is where TLS materialises.
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
 			log_level: "info".into(),
@@ -308,11 +276,6 @@ mod tests {
 
 	#[test]
 	fn half_set_mqtt_credentials_yields_none() {
-		// Supervisor reports either both username+password or neither;
-		// a half-set tuple is meaningless to the broker. The builder
-		// collapses (Some, None) and (None, Some) to credentials: None
-		// so bairelay's MQTT client connects anonymously rather than
-		// with a malformed credential pair.
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
 			log_level: "info".into(),
@@ -347,12 +310,6 @@ mod tests {
 
 	#[test]
 	fn mqtt_port_zero_is_sentinel_for_unset() {
-		// Port 0 from the s6 entrypoint's bashio-fallback path means "no
-		// MQTT integration injected" — the builder should treat it as if
-		// `host` were also empty and produce cfg.mqtt = None.
-		// (Filter happens in cmd::run before build_base_config; this test
-		// pins the contract that the builder TREATS host=None the same
-		// regardless of port value.)
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
 			log_level: "info".into(),

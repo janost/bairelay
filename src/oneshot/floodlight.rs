@@ -5,24 +5,13 @@ use bairelay_neolink_core::bc_protocol::CameraDriver;
 
 use super::output::Outcome;
 
-// Matches the hold duration used by src/mqtt_dispatch.rs so the one-shot
-// CLI behaves the same as an MQTT floodlight toggle.
+// As in `mqtt_dispatch`.
 const FLOODLIGHT_HOLD_SECS: u16 = 30;
 
-// Bound the read path: `listen_on_floodlight` only returns events the
-// camera pushes, so if nothing changes we'd wait forever. Argus cameras
-// typically send an initial state on subscribe; if they don't, surface
-// that as "state unknown" rather than hanging.
-//
-// 5 s (was 3 s) — a battery camera fresh from sleep takes longer than
-// 3 s to push the first floodlight status, so the original timeout fired
-// on roughly half of operator-triggered `bairelay floodlight <cam>`
-// reads. The wider window keeps cold-start reads reliable; the case
-// where the camera genuinely never pushes (broken firmware) still
-// surfaces as the "state unknown" error, just two seconds later.
+// `listen_on_floodlight` only returns pushes, so without one a read would never end. A battery camera
+// fresh from sleep needs more than 3 s for its first push.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Toggle when `set` is `Some`, otherwise read the current state.
 pub async fn run(cam: &dyn CameraDriver, set: Option<bool>) -> Result<Outcome> {
 	if let Some(on) = set {
 		cam.set_floodlight_manual(on, FLOODLIGHT_HOLD_SECS)
@@ -121,8 +110,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn floodlight_timeout_surfaces_message() {
-		// Leave the sender alive but never send — relies on paused clock
-		// to fast-forward past READ_TIMEOUT without waiting real time.
 		let (_tx, rx) = mpsc::channel::<FloodlightStatusList>(1);
 		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
 		let start = Instant::now();

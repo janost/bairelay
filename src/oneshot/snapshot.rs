@@ -9,8 +9,7 @@ use bairelay_neolink_core::bcmedia::model::{BcMedia, VideoType};
 use super::errors::UsageError;
 use super::output::Outcome;
 
-// Bound for how long to wait on the stream for the first I-frame.
-// Matches neolink's `image --use-stream` default window.
+// As in neolink's `image --use-stream`.
 const FIRST_IFRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn run(
@@ -23,17 +22,11 @@ pub async fn run(
 	if use_stream {
 		capture_via_stream(cam, output_path).await
 	} else {
-		// Trait-object call so the snap path can be driven by a FakeCamera
-		// in tests.
 		capture_via_snap(cam as &dyn CameraDriver, output_path).await
 	}
 }
 
-/// Driver-only entry used by the `dispatch_oneshot` unit tests. Same
-/// contract as [`run`] but rejects `use_stream = true` up front — the
-/// stream path requires a concrete [`BcCamera`], which the trait-object
-/// harness doesn't supply. Production `run_oneshot` always has a
-/// `BcCamera` in hand and routes through [`run`].
+/// The stream path needs a concrete [`BcCamera`], so `--use-stream-raw` goes through [`run`] instead.
 pub async fn run_via_driver(
 	cam: &dyn CameraDriver,
 	output_path: Option<&Path>,
@@ -49,10 +42,7 @@ pub async fn run_via_driver(
 	capture_via_snap(cam, output_path).await
 }
 
-/// JSON mode mixes a status-line on stdout with the capture payload on
-/// stdout — refuse up front so the operator doesn't truncate the JPEG
-/// when piping. Returns `Ok(())` for every valid combination, a
-/// [`UsageError`] otherwise.
+/// The JSON status line would corrupt the image on stdout.
 pub(crate) fn check_json_output(mode_json: bool, output_path: Option<&Path>) -> Result<()> {
 	if mode_json && output_path.is_none() {
 		return Err(UsageError::new(
@@ -76,9 +66,6 @@ pub(crate) async fn capture_via_snap(
 	})
 }
 
-/// Start a video stream, grab the first I-frame's raw Annex-B NAL
-/// bytes, stop the stream, and write the bitstream out. No decode —
-/// users who need a JPEG pipe through `ffmpeg -i <file> -vframes 1`.
 async fn capture_via_stream(cam: &BcCamera, output_path: Option<&Path>) -> Result<Outcome> {
 	let mut stream = cam
 		.start_video(StreamKind::Main, 100, false)
@@ -89,10 +76,6 @@ async fn capture_via_stream(cam: &BcCamera, output_path: Option<&Path>) -> Resul
 	finish_stream_capture(result, output_path)
 }
 
-/// Bottom half of [`capture_via_stream`] — owns the I-frame→`Outcome`
-/// translation so tests can exercise every branch (`start_video` error,
-/// drain error, drain success for H.264 and H.265) without needing a
-/// concrete [`BcCamera`].
 pub(crate) fn finish_stream_capture(
 	drain_result: Result<bairelay_neolink_core::bcmedia::model::BcMediaIframe>,
 	output_path: Option<&Path>,
@@ -107,13 +90,7 @@ pub(crate) fn finish_stream_capture(
 	})
 }
 
-/// Pull packets off `stream` until we see the first I-frame or the
-/// overall deadline elapses. Extracted so tests can drive a scripted
-/// [`VideoStream`] without a live camera — production uses
-/// [`StreamData`]; tests use a `MockVideoStream`.
-///
-/// On error / timeout the caller is still responsible for sending
-/// `stop_video` — this helper only owns the pull loop.
+/// The caller sends `stop_video`, also after an error.
 pub(crate) async fn drain_first_iframe(
 	stream: &mut dyn VideoStream,
 	window: Duration,
@@ -144,7 +121,6 @@ pub(crate) async fn drain_first_iframe(
 	}
 }
 
-/// Label the format string for an I-frame's codec.
 pub(crate) fn iframe_format_label(
 	i: &bairelay_neolink_core::bcmedia::model::BcMediaIframe,
 ) -> &'static str {
@@ -154,20 +130,13 @@ pub(crate) fn iframe_format_label(
 	}
 }
 
-/// One step of the stream-capture loop body, pulled out as a pure
-/// decision function so the rich `match` tree can be unit-tested
-/// without a live `BcCamera` + `StreamData`. `None` encodes a
-/// `timeout()` elapse; `Some(inner)` carries the recv result.
 pub(crate) enum StreamStep {
-	/// Received an I-frame — break the outer loop with this payload.
 	Got(bairelay_neolink_core::bcmedia::model::BcMediaIframe),
-	/// Non-I-frame packet (audio / p-frame / parameter-set) — loop again.
 	Continue,
-	/// Inner parse / decode error from the stream.
+	/// Parse error inside the stream.
 	ReadError(bairelay_neolink_core::Error),
-	/// Outer mpsc dropped / cancelled error.
+	/// The channel is closed or cancelled.
 	ReceiveError(bairelay_neolink_core::Error),
-	/// `tokio::time::timeout` elapsed.
 	TimedOut,
 }
 
@@ -196,8 +165,6 @@ fn write_payload(
 	write_payload_to(&mut std::io::stdout(), data, output_path, label)
 }
 
-/// Testable inner form of [`write_payload`] — any `Write` sink can
-/// stand in for `stdout`, so the stdout branch is unit-testable.
 pub(crate) fn write_payload_to<W: Write>(
 	sink: &mut W,
 	data: &[u8],
@@ -225,23 +192,15 @@ mod tests {
 	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 	use bairelay_neolink_core::bcmedia::model::BcMediaIframe;
 
-	/// Scripted `VideoStream` implementation for `drain_first_iframe`
-	/// coverage. Feeds a fixed sequence of packets (or errors), then
-	/// blocks forever — mirroring a real camera's "no more frames yet"
-	/// idle state so the deadline path exercises correctly.
 	struct MockVideoStream {
 		steps: std::collections::VecDeque<MockStep>,
 		shutdown_called: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	}
 
 	enum MockStep {
-		/// Yield Ok(Ok(BcMedia)) immediately.
 		Frame(BcMedia),
-		/// Yield Ok(Err(..)) — camera-side parse error.
 		InnerErr(Error),
-		/// Yield Err(..) — outer mpsc error.
 		OuterErr(Error),
-		/// Block forever so the deadline timeout fires.
 		Hang,
 	}
 
@@ -296,7 +255,6 @@ mod tests {
 
 	#[test]
 	fn write_payload_to_sink_propagates_write_error() {
-		// A 0-capacity slice writer fails on any non-empty write.
 		struct FailingSink;
 		impl Write for FailingSink {
 			fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
@@ -407,7 +365,6 @@ mod tests {
 
 	#[test]
 	fn write_payload_to_unwritable_dir_errors() {
-		// Point at a path whose parent does not exist so the write fails.
 		let bad = std::path::PathBuf::from("/nonexistent/definitely-missing/x.bin");
 		let err = write_payload(b"data", Some(&bad), "jpeg").unwrap_err();
 		assert!(format!("{:#}", err).contains("failed to write"));
@@ -436,8 +393,6 @@ mod tests {
 		assert!(check_json_output(false, Some(&p)).is_ok());
 	}
 
-	// ---- classify_stream_step decision-table tests ----
-
 	fn iframe(vt: VideoType) -> bairelay_neolink_core::bcmedia::model::BcMediaIframe {
 		bairelay_neolink_core::bcmedia::model::BcMediaIframe {
 			video_type: vt,
@@ -458,8 +413,6 @@ mod tests {
 
 	#[test]
 	fn classify_stream_step_other_media_continues() {
-		// A non-Iframe BcMedia variant — use Pframe which has minimal
-		// fields.
 		use bairelay_neolink_core::bcmedia::model::BcMediaPframe;
 		let step = classify_stream_step(Some(Ok(Ok(BcMedia::Pframe(BcMediaPframe {
 			video_type: VideoType::H264,
@@ -494,8 +447,6 @@ mod tests {
 		assert_eq!(iframe_format_label(&iframe(VideoType::H265)), "h265");
 	}
 
-	// ---- run_via_driver tests ----
-
 	#[tokio::test]
 	async fn run_via_driver_snap_happy_path() {
 		let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -529,8 +480,6 @@ mod tests {
 		let err = run_via_driver(&*fake, None, true, false).await.unwrap_err();
 		assert!(format!("{:#}", err).contains("--json"));
 	}
-
-	// ---- drain_first_iframe scripted-stream tests ----
 
 	#[tokio::test]
 	async fn drain_returns_first_iframe_immediately() {
@@ -581,7 +530,6 @@ mod tests {
 	#[tokio::test]
 	async fn drain_times_out_when_stream_hangs() {
 		let mut stream = MockVideoStream::new(vec![MockStep::Hang]);
-		// Short window so the test completes fast.
 		let err = drain_first_iframe(&mut stream, Duration::from_millis(50))
 			.await
 			.expect_err("should time out");
@@ -590,7 +538,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn drain_times_out_with_no_frames_at_all() {
-		// Empty queue — pop_front yields None → Hang path (pending forever).
 		let mut stream = MockVideoStream::new(vec![]);
 		let err = drain_first_iframe(&mut stream, Duration::from_millis(50))
 			.await
@@ -600,8 +547,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn drain_times_out_when_window_zero() {
-		// Deadline already passed before first poll — loop immediately
-		// bails without touching the stream.
 		let mut stream =
 			MockVideoStream::new(vec![MockStep::Frame(BcMedia::Iframe(ifr(VideoType::H264)))]);
 		let err = drain_first_iframe(&mut stream, Duration::from_millis(0))
@@ -610,28 +555,15 @@ mod tests {
 		assert!(format!("{:#}", err).contains("no I-frame received"));
 	}
 
-	// ---- run() entry-point coverage ----
-
-	/// `run` with `use_stream: false` must dispatch to the snap path on
-	/// the concrete `BcCamera`. Drive a `BcCamera` via `MockConnection`
-	/// scripted with a multi-chunk SNAP reply (mirrors the snap.rs
-	/// happy-path test). Since the SNAP happy-path is covered in
-	/// `bc_protocol::snap::tests`, here we just confirm `run`'s
-	/// snap-vs-stream branch picks the right path. Use the `--json`
-	/// rejection path for a synchronous error that doesn't need a
-	/// camera at all.
 	#[tokio::test]
 	async fn run_rejects_json_without_path_before_touching_camera() {
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		// mode_json=true, output=None -> UsageError before any camera call.
 		let err = run(&cam, None, true, false).await.unwrap_err();
 		assert!(format!("{:#}", err).contains("--json"));
 	}
 
-	/// `run` with `use_stream: false` and a mocked SNAP reply — exercises
-	/// the dispatch arm that calls `capture_via_snap(cam as &dyn …)`.
 	#[tokio::test]
 	async fn run_snap_path_via_mock_connection() {
 		use bairelay_neolink_core::bc::model::*;
@@ -664,9 +596,7 @@ mod tests {
 			.await;
 		let injector = mock.injector();
 		let cam = BcCamera::from_mock_connection(mock).await;
-		// `get_snapshot` now gates on the `preview` ability — populate
-		// it before the call so we exercise the snap path, not the
-		// MissingAbility guard.
+		// `get_snapshot` needs the `preview` ability.
 		cam.test_set_ability("preview", false).await;
 
 		let injector_task = tokio::spawn(async move {
@@ -706,20 +636,12 @@ mod tests {
 		injector_task.await.ok();
 	}
 
-	/// `run` with `use_stream=true` (the `--use-stream-raw` path)
-	/// against a mock-connection BcCamera that lacks the "preview"
-	/// ability — drives through `capture_via_stream`, hits the
-	/// start_video Err arm (line 81-84), runs the unconditional
-	/// `stop_video` line 86, then propagates the error through
-	/// `finish_stream_capture`. Pins the use_stream branch of run().
 	#[tokio::test]
 	async fn run_use_stream_propagates_start_video_error() {
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		// Abilities reported, but no "preview" → start_video errors with
-		// MissingAbility, which bubbles through drain_first_iframe. (An
-		// empty ability map is "unknown" and lets the call through.)
+		// An empty ability map means "unknown" and lets the call through.
 		cam.test_set_ability("unrelated", false).await;
 		let err = run(&cam, None, false, true).await.expect_err("should fail");
 		assert!(format!("{:#}", err).contains("start_video failed"));

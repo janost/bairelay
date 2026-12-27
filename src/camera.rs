@@ -26,8 +26,6 @@ use crate::stream_source::{
 use crate::wake_lock::WakeLockCounter;
 use crate::webhook_listener::WebhookTarget;
 
-// ── Camera State ──────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraState {
 	Disconnected,
@@ -49,22 +47,8 @@ impl CameraState {
 	}
 }
 
-/// Fold the per-camera [`PreviewState`], the "any active source is
-/// currently in `Bridging`" signal, and the aggregator's own last
-/// write into the effective state the MQTT overlay should display
-///.
-///
-/// Rules:
-/// - [`PreviewState::Sleeping`] passes through unchanged (connect-loop
-///   owned — parked / post-grace-disconnect).
-/// - [`PreviewState::Live`] + any bridging source → `Connecting`
-///   (downgrade).
-/// - [`PreviewState::Live`] + no bridging → stays `Live`.
-/// - [`PreviewState::Connecting`]:
-///   - If `last_own_write == Some(Connecting)` AND no bridging → `Live`
-///     (our own downgrade; gap cleared).
-///   - Otherwise → `Connecting` (connect-loop owned, or still bridging;
-///     don't touch).
+/// `last_own_write` tells the aggregator's own downgrade from a `Connecting` that the connect loop
+/// wrote: only the first goes back to `Live` when the bridging ends.
 fn aggregate_preview_state(
 	current: PreviewState,
 	any_bridging: bool,
@@ -79,13 +63,7 @@ fn aggregate_preview_state(
 	}
 }
 
-/// Pick the PreviewState after `keepalive_loop` returns — the session
-/// is over, either because the camera is about to park (idle +
-/// idle_disconnect) or because the loop is about to reconnect.
-///
-/// Returns `Sleeping` only when the next iteration will actually park;
-/// otherwise `Connecting`, which avoids a brief SLEEPING flash between
-/// reconnect cycles on slow cameras.
+/// `Sleeping` only if the next iteration parks, so that a reconnect does not flash SLEEPING.
 fn post_keepalive_preview_state(idle_disconnect: bool, wake_lock_idle: bool) -> PreviewState {
 	if idle_disconnect && wake_lock_idle {
 		PreviewState::Sleeping
@@ -94,29 +72,14 @@ fn post_keepalive_preview_state(idle_disconnect: bool, wake_lock_idle: bool) -> 
 	}
 }
 
-/// Outcome of a single keepalive probe tick, folded into the counter
-/// update that `keepalive_loop` performs. Pure data — extracted so the
-/// decision table can be unit-tested without standing up a live
-/// `BcCamera` + `keepalive_probe()` round-trip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeepaliveTickOutcome {
-	/// Probe succeeded. Reset the failure counter.
 	Ok,
-	/// Probe failed or timed out. Caller should increment the counter
-	/// and compare against `MAX_FAILURES`.
 	Failed,
 	/// The connection itself is gone; retrying the probe can't help.
 	Dead,
 }
 
-/// Fold a `timeout(..., keepalive_probe()).await` outcome into a
-/// [`KeepaliveTickOutcome`].
-///
-/// `Ok(Ok(_))` is success. An error that means the connection is gone
-/// (dropped, shut down, camera or relay hung up, send channel closed)
-/// is [`KeepaliveTickOutcome::Dead`]; any other error or a timeout is a
-/// failure. The "camera is alive but doesn't speak link-type" case
-/// lives one layer down in [`CameraDriver::keepalive_probe`].
 pub(crate) fn classify_keepalive_tick<T>(
 	outcome: std::result::Result<
 		std::result::Result<T, bairelay_neolink_core::Error>,
@@ -138,13 +101,7 @@ pub(crate) fn classify_keepalive_tick<T>(
 	}
 }
 
-/// Update the running failure counter given a new tick outcome, and
-/// report whether the loop should break (consecutive failures reached
-/// `max_failures`, or the connection is dead).
-///
-/// Pure — consumed by `keepalive_loop` to keep its body small enough
-/// to audit. Not part of the `CameraHandle` impl so unit tests can
-/// construct scenarios with a single `u32`.
+/// Returns the new count of failures and whether the loop must stop.
 pub(crate) fn advance_keepalive_counter(
 	consecutive_failures: u32,
 	outcome: KeepaliveTickOutcome,
@@ -160,16 +117,12 @@ pub(crate) fn advance_keepalive_counter(
 	}
 }
 
-/// Why a connected session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionEnd {
 	/// The session token fired: shutdown, grace period or watchdog.
 	Requested,
-	/// Keepalive gave up on the connection.
 	Lost,
 }
-
-// ── CameraHandle ──────────────────────────────────────────────────────
 
 pub struct CameraHandle {
 	config: CameraConfig,
@@ -177,130 +130,50 @@ pub struct CameraHandle {
 	wake_lock: WakeLockCounter,
 	state: Arc<RwLock<CameraState>>,
 	bc_camera: std::sync::RwLock<Option<Arc<dyn CameraDriver>>>,
-	/// Concrete `BcCamera` handle kept in parallel with `bc_camera`.
-	/// `stream_source.rs` still needs the concrete type (out of Phase
-	/// 3B scope per design), so the trait-object stored above is
-	/// accompanied by the same `Arc<BcCamera>` for stream spawns.
+	/// The same camera as `bc_camera`: `StreamSource::start` needs the concrete type.
 	bc_camera_concrete: std::sync::RwLock<Option<Arc<BcCamera>>>,
 	mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
-	/// MQTT topic prefix (e.g. `"bairelay"` or `"neolink"`) propagated
-	/// from the config so every per-camera task publishes under the
-	/// same root. Holds the default `"bairelay"` when MQTT is disabled
-	/// — no task consults it in that case.
 	topic_prefix: String,
-	/// Cancel token of the live session, a child of `cancel`; `None`
-	/// between sessions. [`Self::request_disconnect`] cancels it, so a
-	/// request outside a session is a no-op and can't end the next one.
+	/// Child of `cancel`, `None` between sessions: a late request cannot end the next session.
 	session_cancel: Mutex<Option<CancellationToken>>,
 	stream_sources: std::sync::RwLock<HashMap<RtspStreamKind, Arc<StreamSource>>>,
-	/// Serialises the create-and-insert path in [`Self::stream_source`] so
-	/// two concurrent SETUPs for the same camera don't each spawn a
-	/// [`StreamSource`] (Reolink cameras respond badly to duplicate
-	/// `start_video` commands).
+	/// Held while a source starts or stops: cameras respond badly to overlapping `start_video`
+	/// commands.
 	stream_source_create_lock: tokio::sync::Mutex<()>,
-	/// Shared last-frame buffer (video burst + MQTT JPEG). Owned by the
-	/// camera handle so it persists across stream-source lifetimes; every
-	/// [`StreamSource`] spawned for this camera writes into this same
-	/// buffer, and the MQTT preview poller reads from it without triggering
-	/// a fresh camera snapshot (which would wake battery cameras every tick).
+	/// One for all streams of the camera. It outlives the sources.
 	last_frame_main: Arc<LastFrameBuffer>,
-	/// Opt-in fixture-capture configuration. Cloned (cheap `Arc` bump) into
-	/// every [`StreamSource`] so reader tasks can mirror raw `BcMedia`
-	/// packets to disk. `None` when the operator did not pass
-	/// `--dump-bcmedia` on the CLI.
 	bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
-	/// Per-camera audio presence. Starts `Unknown`; flipped by the
-	/// stream-source reader task on first observed audio packet and by
-	/// `startup_wake::warm_one` when its observation window expires.
-	/// Read by `CameraProvider::subscribe` to decide whether to wait for
-	/// audio SDP before returning a subscription.
 	audio_presence: Arc<RwLock<AudioPresence>>,
-	/// Cached camera capabilities (PTZ support, etc.), populated once
-	/// per successful connect via `BcCamera::get_support`. `None` until
-	/// the first connect completes or until the support query
-	/// fails-open to default. Read by the HA MQTT discovery publisher
-	/// to gate capability-dependent entities.
+	/// `None` until a `<Support>` reply has arrived.
 	capabilities: std::sync::RwLock<Option<CameraCapabilities>>,
-	/// Cached PTZ preset list `(id, name)` populated at connect from
-	/// `BcCamera::get_ptz_preset()`. Drives the `PtPreset` HA discovery
-	/// `select` entity and the dispatcher's name → id resolution for
-	/// the `control/ptz/preset` topic. Empty when get_ptz_preset
-	/// failed (e.g. fixed-mount camera that returns InvalidXml).
+	/// `(id, name)`. A failed query keeps the last list.
 	preset_cache: std::sync::RwLock<Vec<(u8, String)>>,
-	/// Optional HA MQTT discovery publisher. `None` when the config
-	/// has no `[mqtt.discovery]` table — in that case
-	/// [`Self::publish_discovery`] and [`Self::unpublish_discovery`]
-	/// are no-ops. Clone-cheap (`SharedMqttClient` is internally
-	/// refcounted).
+	/// `None` without `[mqtt.discovery]`.
 	discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
-	/// Per-camera preview-state broadcaster. Starts `Sleeping`; the
-	/// camera connect loop flips it to `Connecting` / `Live` as it
-	/// progresses. The MQTT preview publisher subscribes
-	/// via [`Self::preview_state_rx`] to overlay captions on the
-	/// cached JPEG. `watch::Sender` is not `Clone`, so it lives
-	/// behind an `Arc` to share across callers of
-	/// [`Self::set_preview_state`]. Written by the connect loop on
-	/// each lifecycle transition.
 	preview_state_tx: Arc<watch::Sender<PreviewState>>,
 	preview_state_rx: watch::Receiver<PreviewState>,
-	/// Per-camera cache of the most recently published MQTT status
-	/// values (battery, motion, floodlight, floodlight_tasks, pir).
-	/// Threaded into every status-publishing task so each successful
-	/// publish updates the cache; read by `republish_cached_status`
-	/// on every broker ConnAck so HA recovers full state even when
-	/// the broker has lost retained messages (no-persistence config,
-	/// HA-Mosquitto-add-on restart, etc.). See `src/status_cache.rs`.
+	/// Last published MQTT status values, sent again on every ConnAck.
 	status_cache: Arc<StatusCache>,
-	/// Set once the camera has refused `battery_info` enough times in a
-	/// row for `battery_poller` to conclude it has no battery hardware,
-	/// as a mains-powered model does. Sticky for the process lifetime:
-	/// `spawn_session_tasks` consults it so a reconnect doesn't restart
-	/// the poller and re-run the same futile probes on every wake.
+	/// The camera has refused `battery_info` too often. Kept until restart, so that a wake does not
+	/// probe again.
 	battery_unsupported: Arc<AtomicBool>,
-	/// Power source detected from the `<Support>` reply, kept across
-	/// sessions like `battery_unsupported`. Read through [`Self::power`],
-	/// which lets an explicit `power` setting win.
+	/// Kept across sessions. Read it through [`Self::power`], where the config wins.
 	detected_power: Mutex<Power>,
-	/// Media-stall restarts left for this camera's stream sources; see
-	/// [`StallBudget`].
 	stall_budget: Arc<StallBudget>,
-	/// Serialises `control/ir` / `control/led`. Both are read-modify-
-	/// write of one `<LedState>` on the camera, so overlapping commands
-	/// would otherwise undo each other's field.
+	/// `control/ir` and `control/led` both rewrite the camera's whole `<LedState>`.
 	led_write_lock: tokio::sync::Mutex<()>,
-	/// Held for the whole of a `control/talk`. A second talk on the
-	/// same camera would make it reply 422, and the core's retry would
-	/// stop the first clip, so it is refused instead (`try_lock`).
+	/// Only ever `try_lock`: the camera answers a second talk with 422, and the core's retry would
+	/// stop the first clip.
 	talk_lock: tokio::sync::Mutex<()>,
-	/// Bumped by every wake motion edge from this camera (a push or a
-	/// webhook PIR wake). An edge's hold window only clears `motion` if
-	/// no later edge has arrived, so back-to-back edges don't cut each
-	/// other short.
+	/// Counts wake edges: the hold of one edge clears `motion` only if no later edge has come.
 	push_seq: AtomicU64,
-	/// The camera's own IP from the last session that reached the camera
-	/// directly (TCP or local discovery). A session through remote, map
-	/// or relay discovery leaves it unchanged. `None` until the first
-	/// such session.
+	/// From the last session over TCP or local discovery; other sessions leave it alone.
 	camera_ip: std::sync::RwLock<Option<IpAddr>>,
-	/// The random path token the webhook listener accepts this camera's
-	/// POSTs on (`/hook/<token>`), generated once per process when the
-	/// camera has `webhook = true`; `None` otherwise.
+	/// The token in `/hook/<token>`, new in every process. `None` without `webhook = true`.
 	webhook_token: Option<String>,
-	/// Where this camera's webhook points: set by the orchestrator when
-	/// `[webhook]` is enabled. Arming runs only with both this and
-	/// [`Self::webhook_token`].
 	webhook_target: Option<WebhookTarget>,
-	/// What webhook arming remembers across this camera's sessions.
 	webhook_memo: camera_tasks::ArmMemo,
-	/// Global `Config::stream_prune_grace_secs` propagated by the
-	/// orchestrator at construction. Threaded through to
-	/// [`crate::config::resolve_idle_disconnect_timeout`] so the floor
-	/// guard can clamp `idle_disconnect_timeout_secs` if an operator
-	/// configures it shorter than the prune grace. Defaults to
-	/// [`Duration::ZERO`] in test constructors that don't go through
-	/// the orchestrator — the floor only fires when configured grace
-	/// is strictly less than this, so zero disables it for tests that
-	/// want short-grace timing.
+	/// `stream_prune_grace_secs`: the least that the idle disconnect may wait. Zero sets no limit.
 	prune_grace: Duration,
 }
 
@@ -313,14 +186,6 @@ impl CameraHandle {
 		Self::with_bcmedia_dump(config, parent_cancel, mqtt_client, None)
 	}
 
-	/// Constructor variant that lets callers attach a shared
-	/// [`BcMediaDumpConfig`]. Use [`CameraHandle::new`] for the common case;
-	/// the orchestrator calls this constructor directly when the operator
-	/// passed `--dump-bcmedia` on the CLI.
-	///
-	/// Uses the default MQTT topic prefix `"bairelay"`. To override (for
-	/// neolink-legacy migration, for example), use
-	/// [`CameraHandle::with_bcmedia_dump_and_prefix`].
 	pub fn with_bcmedia_dump(
 		config: CameraConfig,
 		parent_cancel: CancellationToken,
@@ -336,8 +201,6 @@ impl CameraHandle {
 		)
 	}
 
-	/// Full constructor that also takes the `mqtt.topic_prefix` config
-	/// value. All other constructors funnel through this one.
 	pub fn with_bcmedia_dump_and_prefix(
 		config: CameraConfig,
 		parent_cancel: CancellationToken,
@@ -385,30 +248,18 @@ impl CameraHandle {
 		}
 	}
 
-	/// Builder setter: where an opted-in camera's webhook points. The
-	/// orchestrator sets it on every camera when `[webhook]` is enabled.
 	#[must_use]
 	pub fn with_webhook_target(mut self, target: WebhookTarget) -> Self {
 		self.webhook_target = Some(target);
 		self
 	}
 
-	/// Builder setter: propagate the configured
-	/// `Config::stream_prune_grace_secs` so the floor enforcement in
-	/// [`crate::config::resolve_idle_disconnect_timeout`] has the right
-	/// reference value. Called by the orchestrator after construction.
 	#[must_use]
 	pub fn with_prune_grace(mut self, prune_grace: Duration) -> Self {
 		self.prune_grace = prune_grace;
 		self
 	}
 
-	/// Builder setter: attach an HA MQTT discovery publisher. Only
-	/// meaningful when the binary was built with `[mqtt.discovery]` in
-	/// its config. Consumes and returns `self` so callers can chain
-	/// this at construction time before wrapping in `Arc`. The
-	/// orchestrator is the sole production caller — see
-	/// `Orchestrator::with_bcmedia_dump`.
 	#[must_use]
 	pub fn with_discovery_publisher(
 		mut self,
@@ -418,56 +269,32 @@ impl CameraHandle {
 		self
 	}
 
-	/// Handle to the shared last-frame buffer for this camera's Main stream.
-	///
-	/// Safe to call at any time (before/after connect). Reads are cheap so
-	/// the MQTT preview poller can query this on a timer without incurring
-	/// a camera-side snapshot round-trip.
 	pub fn last_frame_main(&self) -> Arc<LastFrameBuffer> {
 		Arc::clone(&self.last_frame_main)
 	}
 
-	/// Shared handle on this camera's audio presence state. Writers call
-	/// `.write()`, subscribers call `.read()`.
 	pub fn audio_presence(&self) -> Arc<RwLock<AudioPresence>> {
 		Arc::clone(&self.audio_presence)
 	}
 
-	/// Current cached capabilities (PTZ support, etc.). Returns `None`
-	/// until the first successful connect populates the cache; callers
-	/// must treat `None` as "caps not yet known" and either defer
-	/// capability-gated work or fall back to defaults. Returning a
-	/// `Copy` by value keeps the lock guard off the call site.
 	pub fn capabilities(&self) -> Option<CameraCapabilities> {
 		*self.capabilities.read_recover()
 	}
 
-	/// Snapshot of the cached PTZ preset list. Empty when the camera
-	/// hasn't been queried yet, lacks PTZ support, or returned an
-	/// invalid PtzPreset XML. Cloned to drop the lock immediately.
 	pub fn preset_cache(&self) -> Vec<(u8, String)> {
 		self.preset_cache.read_recover().clone()
 	}
 
-	/// Test-only helper to install a synthetic preset list. Production
-	/// code populates this via `get_ptz_preset()` at connect.
 	#[doc(hidden)]
 	pub fn set_preset_cache_for_test(&self, presets: Vec<(u8, String)>) {
 		*self.preset_cache.write_recover() = presets;
 	}
 
-	/// Replace the cached preset list. Production callers are the
-	/// connect path (initial populate via `get_support` / `get_ptz_preset`)
-	/// and the `query/ptz/preset` MQTT handler (mid-session refresh
-	/// after `bairelay ptz assign` or an in-app rename).
 	pub fn replace_preset_cache(&self, presets: Vec<(u8, String)>) {
 		*self.preset_cache.write_recover() = presets;
 	}
 
-	/// Resolve a preset name to its numeric id via the cache. Returns
-	/// `None` when the name isn't in the list (cache empty / unknown
-	/// preset). Case-insensitive — HA's select normalises options but
-	/// firmwares vary in capitalisation across reboots.
+	/// Ignores case: some firmwares change it between reboots.
 	pub fn preset_id_for_name(&self, name: &str) -> Option<u8> {
 		let cache = self.preset_cache.read_recover();
 		cache
@@ -476,9 +303,6 @@ impl CameraHandle {
 			.map(|(id, _)| *id)
 	}
 
-	/// Inverse of [`Self::preset_id_for_name`]. Used by the dispatcher
-	/// to publish the preset name on `status/ptz_preset` after a
-	/// numeric-id move so HA's select reflects the new state.
 	pub fn preset_name_for_id(&self, preset_id: u8) -> Option<String> {
 		let cache = self.preset_cache.read_recover();
 		cache
@@ -487,33 +311,15 @@ impl CameraHandle {
 			.map(|(_, n)| n.clone())
 	}
 
-	/// Subscribe to this camera's preview-state feed. The returned
-	/// [`watch::Receiver`] yields the current [`PreviewState`] on
-	/// subscribe and every subsequent transition. Initial value is
-	/// [`PreviewState::Sleeping`] until the connect loop runs.
 	pub fn preview_state_rx(&self) -> watch::Receiver<PreviewState> {
 		self.preview_state_rx.clone()
 	}
 
-	/// Update the preview-state channel. Called by the connect loop
-	/// on each lifecycle transition. Send errors (no receivers) are
-	/// intentionally ignored — the overlay subscriber is optional.
 	pub(crate) fn set_preview_state(&self, s: PreviewState) {
 		let _ = self.preview_state_tx.send(s);
 	}
 
-	/// Publish retained HA discovery config payloads for this camera.
-	///
-	/// Early-returns `Ok(())` when either (a) no
-	/// [`bairelay_mqtt::DiscoveryPublisher`] is attached (operator did not opt in
-	/// via `[mqtt.discovery]`), or (b) the capability cache is still
-	/// `None` (first successful connect has not completed, or the
-	/// `get_support` call failed and the next reconnect will re-probe).
-	/// In both cases no MQTT traffic is generated.
-	///
-	/// Intended to be called post-first-connect and on every MQTT
-	/// `ConnAck`. Safe to call repeatedly — retained publishes are
-	/// idempotent and HA deduplicates by `unique_id`.
+	/// Does nothing without a publisher or before the capabilities are known. Safe to repeat.
 	pub async fn publish_discovery(&self) -> Result<(), bairelay_mqtt::MqttError> {
 		let Some(publisher) = self.discovery_publisher.as_ref() else {
 			return Ok(());
@@ -535,27 +341,15 @@ impl CameraHandle {
 			.await
 	}
 
-	/// Test-only helper: install a synthetic capability set without
-	/// going through the connect path. Exposed as `pub` (gated on
-	/// `#[doc(hidden)]`) so integration tests in `tests/*.rs` can
-	/// construct a camera with populated caps. Production code must
-	/// not call this.
 	#[doc(hidden)]
 	pub fn set_capabilities_for_test(&self, caps: CameraCapabilities) {
 		*self.capabilities.write_recover() = Some(caps);
 	}
 
-	/// Shared per-camera status cache. Each status-publishing task
-	/// (battery / motion / floodlight / floodlight_tasks / pir)
-	/// receives a clone of this Arc and writes the just-published
-	/// value after every successful publish. Read by
-	/// [`Self::republish_cached_status`] on every broker reconnect.
-	/// Lock held across an IR / LED read-modify-write + republish.
 	pub fn led_write_lock(&self) -> &tokio::sync::Mutex<()> {
 		&self.led_write_lock
 	}
 
-	/// One `control/talk` at a time on this camera; see the field.
 	pub fn talk_lock(&self) -> &tokio::sync::Mutex<()> {
 		&self.talk_lock
 	}
@@ -564,9 +358,6 @@ impl CameraHandle {
 		Arc::clone(&self.status_cache)
 	}
 
-	/// The camera's own IP from the last session that reached it
-	/// directly (TCP or local discovery); `None` until the first such
-	/// session.
 	pub fn camera_ip(&self) -> Option<IpAddr> {
 		*self.camera_ip.read_recover()
 	}
@@ -580,65 +371,52 @@ impl CameraHandle {
 		}
 	}
 
-	/// This camera's webhook path token; see the `webhook_token` field.
 	pub fn webhook_token(&self) -> Option<&str> {
 		self.webhook_token.as_deref()
 	}
 
-	/// How long after a published press a new session treats the
-	/// camera's `visitor` state as that press: `[webhook]
-	/// motion_wake_hold_secs` for an opted-in camera, whose webhook press
-	/// can come well before the session it wakes; `None` otherwise.
+	/// How long after a press a new session takes the camera's `visitor` state for the same press:
+	/// a webhook press can come well before the session that it wakes.
 	fn held_press_window(&self) -> Option<Duration> {
 		self.webhook_token.as_ref()?;
 		self.webhook_target.as_ref().map(WebhookTarget::hold)
 	}
 
-	/// Where this camera's webhook points, when `[webhook]` is enabled.
 	#[cfg(test)]
 	pub(crate) fn webhook_target(&self) -> Option<&WebhookTarget> {
 		self.webhook_target.as_ref()
 	}
 
-	/// Test helper: set the connection state directly.
 	#[cfg(test)]
 	pub(crate) fn set_state_for_test(&self, state: CameraState) {
 		self.set_state(state);
 	}
 
-	/// Test helper: record `ip` as the camera's own address.
 	#[cfg(test)]
 	pub(crate) fn set_camera_ip_for_test(&self, ip: IpAddr) {
 		*self.camera_ip.write_recover() = Some(ip);
 	}
 
-	/// Wake motion-edge counter; see the `push_seq` field.
 	pub fn push_seq(&self) -> &AtomicU64 {
 		&self.push_seq
 	}
 
-	/// `true` once `battery_poller` has concluded this camera has no
-	/// battery hardware and given up. Sticky for the process lifetime;
-	/// gates the poller respawn in `Self::spawn_session_tasks`.
 	pub fn battery_unsupported(&self) -> bool {
 		self.battery_unsupported.load(Ordering::Acquire)
 	}
 
-	/// The power source to act on: the explicit `power` setting, else
-	/// the detected one, else `Unknown`.
+	/// The `power` setting, else what detection has found.
 	pub fn power(&self) -> Power {
 		self.config
 			.effective_power(*self.detected_power.lock_recover())
 	}
 
-	/// `idle_disconnect` resolved against [`Self::power`].
 	pub fn idle_disconnect(&self) -> bool {
 		self.config.effective_idle_disconnect(self.power())
 	}
 
-	/// Fold one session's detection into the stored result, and drop
-	/// cached battery state once mains is known so a broker reconnect
-	/// can't replay it after discovery retracts the entity.
+	/// On mains it drops the cached battery level, so that a broker reconnect cannot publish it again
+	/// after discovery has dropped the entity.
 	fn record_power(&self, evidence: crate::power::Evidence) {
 		{
 			let mut detected = self.detected_power.lock_recover();
@@ -649,8 +427,6 @@ impl CameraHandle {
 		}
 	}
 
-	/// HA discovery view of `caps` plus the battery presence and idle
-	/// disconnect implied by [`Self::power`].
 	fn discovery_view(
 		&self,
 		caps: CameraCapabilities,
@@ -665,13 +441,7 @@ impl CameraHandle {
 		view
 	}
 
-	/// Re-emit every cached MQTT status value via retained publishes.
-	/// Called by `mqtt_loop::handle_connack` after the discovery
-	/// republish so HA recovers full state when the broker has lost
-	/// retained messages (no-persistence config, broker restart).
-	///
-	/// No-op when the camera has no MQTT client attached or when no
-	/// status has ever been published yet (cache fully empty).
+	/// For a broker that has lost its retained messages.
 	pub async fn republish_cached_status(&self) -> Result<(), bairelay_mqtt::MqttError> {
 		let Some(ref mqtt) = self.mqtt_client else {
 			return Ok(());
@@ -710,20 +480,14 @@ impl CameraHandle {
 		Ok(())
 	}
 
-	/// Seal the HA discovery publisher, shared by every camera's clone:
-	/// returns once in-flight `publish_discovery` calls have finished,
-	/// and later ones are no-ops. `unpublish_discovery` still clears.
-	/// The shutdown fan-out calls this before it unpublishes.
+	/// Waits for running [`Self::publish_discovery`] calls; later ones do nothing. One seal covers
+	/// all cameras.
 	pub async fn seal_discovery(&self) {
 		if let Some(publisher) = self.discovery_publisher.as_ref() {
 			publisher.seal().await;
 		}
 	}
 
-	/// Remove retained HA discovery config payloads for this camera
-	/// by publishing an empty retained payload on every topic
-	/// `publish_discovery` would emit. Same early-return rules apply.
-	/// Intended for graceful shutdown so HA clears the entity set.
 	pub async fn unpublish_discovery(&self) -> Result<(), bairelay_mqtt::MqttError> {
 		let Some(publisher) = self.discovery_publisher.as_ref() else {
 			return Ok(());
@@ -761,8 +525,6 @@ impl CameraHandle {
 		&self.config.name
 	}
 
-	/// MQTT topic prefix configured for this camera
-	/// (`mqtt.topic_prefix` in the config; default `"bairelay"`).
 	pub fn topic_prefix(&self) -> &str {
 		&self.topic_prefix
 	}
@@ -775,32 +537,22 @@ impl CameraHandle {
 		&self.cancel
 	}
 
-	/// Returns the currently-connected camera as a trait object, if any.
-	///
-	/// Returning `Arc<dyn CameraDriver>` (rather than the concrete
-	/// `BcCamera`) lets unit tests substitute a fake camera at this
-	/// boundary without touching the binary's call-sites.
 	pub fn bc_camera(&self) -> Option<Arc<dyn CameraDriver>> {
 		self.bc_camera.read_recover().clone()
 	}
 
-	/// End the live session, if any (used by the watchdog for idle
-	/// cameras). A no-op between sessions.
 	pub fn request_disconnect(&self) {
 		if let Some(session) = self.session_cancel.lock_recover().as_ref() {
 			session.cancel();
 		}
 	}
 
-	/// Install a fresh session token, child of the camera token.
 	fn begin_session(&self) -> CancellationToken {
 		let session = self.cancel.child_token();
 		*self.session_cancel.lock_recover() = Some(session.clone());
 		session
 	}
 
-	/// Test helper: start a session as [`Self::run_connected_session`]
-	/// does and return its token.
 	#[cfg(test)]
 	pub(crate) fn begin_session_for_test(&self) -> CancellationToken {
 		self.begin_session()
@@ -810,12 +562,7 @@ impl CameraHandle {
 		*self.state.write_recover() = new;
 	}
 
-	/// Get (or lazily create) the [`StreamSource`] for the given stream kind.
-	///
-	/// Waits for the camera to reach `Connected` state (30 s, 10 s for
-	/// mains; see [`Power::timeouts`]), polling every 100 ms. Once connected, the source is started via
-	/// `StreamSource::start` and cached in the per-camera registry so
-	/// subsequent subscribers share one Baichuan video stream.
+	/// Starts the stream on the first call. Waits for `Connected` before that.
 	pub async fn stream_source(
 		&self,
 		kind: RtspStreamKind,
@@ -844,44 +591,25 @@ impl CameraHandle {
 			tokio::time::sleep(POLL_INTERVAL).await;
 		}
 
-		// Fast path: already registered and its reader still running.
 		if let Some(source) = self.live_stream_source(kind) {
 			return Ok(source);
 		}
 
-		// Slow path: hold the async create-mutex across the start + insert
-		// so two concurrent callers can't both spawn a StreamSource (and
-		// thus both call `start_video` on the camera). The loser awaits the
-		// mutex, re-checks the map under the lock, and reuses the winner's
-		// source — no duplicate start_video is ever issued.
+		// One `start_video` per stream: a second caller waits here and finds the first's source.
 		let _create_guard = self.stream_source_create_lock.lock().await;
 
-		// Re-check under the mutex: another caller may have just created it.
 		if let Some(source) = self.live_stream_source(kind) {
 			return Ok(source);
 		}
 
-		// A dead entry (start_video failed or timed out, the stream ended,
-		// the translator panicked) would only make SETUPs wait out the SDP
-		// timeout. Await its reader, so its `stop_video` can't overlap the
-		// replacement's `start_video`, then fall through to a fresh start.
+		// Wait for the dead reader: its `stop_video` must not overlap the new `start_video`.
 		let dead = self.stream_sources.write_recover().remove(&kind);
 		if let Some(dead) = dead {
 			tracing::info!(camera = %self.config.name, stream = ?kind, "Replacing a stream source whose reader exited");
 			self.await_stream_source_stop(kind, &dead).await;
 		}
 
-		// State re-check under the create-lock: closes the TOCTOU
-		// between the polling loop above and the bc_camera_concrete
-		// read below. While we waited for the create-lock, the
-		// keepalive loop may have failed → `run_connected_session`
-		// proceeded to `stop_all_stream_sources()` → just-cleared the
-		// registry. Without this guard we would happily insert a new
-		// source into the now-empty registry and spawn a reader against
-		// a camera that's about to be dropped. Returning Unavailable
-		// here surfaces "RTSP SETUP arrived during a teardown window"
-		// to the client cleanly — the next SETUP will land in the next
-		// session.
+		// The session may have ended while this call waited for the lock.
 		if self.cancel.is_cancelled() || self.state() != CameraState::Connected {
 			return Err(StreamError::Unavailable(format!(
 				"camera '{}' is no longer in Connected state",
@@ -889,9 +617,6 @@ impl CameraHandle {
 			)));
 		}
 
-		// Need to start a new source. Grab the concrete BcCamera handle —
-		// StreamSource still takes `Arc<BcCamera>` (out of scope
-		// per design).
 		let camera = self
 			.bc_camera_concrete
 			.read_recover()
@@ -903,17 +628,7 @@ impl CameraHandle {
 				))
 			})?;
 
-		// Start the source. `StreamSource::start` only spawns a task and
-		// returns immediately, so it's cheap to do while the async mutex
-		// is held. We pass the camera-scoped last-frame buffer so every
-		// source for this camera writes to the same buffer (one JPEG per
-		// camera, not per stream).
-		//
-		// The session has already run power detection, so the defaults
-		// below see it. Gap bridging off folds the threshold to
-		// `Duration::MAX` so the ticker never fires, and arms the stall
-		// restart instead: with no replay frames, a silent camera would
-		// otherwise leave clients hanging.
+		// Without replays a silent camera would leave clients hanging, hence the stall restart.
 		let power = self.power();
 		let bridge_gaps = self.config.effective_bridge_gaps(power);
 		let tuning = SourceTuning {
@@ -941,17 +656,13 @@ impl CameraHandle {
 			tuning,
 		);
 
-		// Insert the new source under the sync lock.
 		{
 			let mut guard = self.stream_sources.write_recover();
 			guard.insert(kind, Arc::clone(&source));
 		}
 		Ok(source)
-		// `_create_guard` drops here, unblocking any waiter who will then
-		// observe our entry via the re-check.
 	}
 
-	/// The registered source for `kind`, if its reader is still running.
 	fn live_stream_source(&self, kind: RtspStreamKind) -> Option<Arc<StreamSource>> {
 		self.stream_sources
 			.read_recover()
@@ -960,8 +671,6 @@ impl CameraHandle {
 			.cloned()
 	}
 
-	/// Stop `source` and await its reader within
-	/// [`Self::STREAM_SOURCE_STOP_TIMEOUT`], warning if it overruns.
 	async fn await_stream_source_stop(&self, kind: RtspStreamKind, source: &StreamSource) {
 		if let Err(e) = source.stop_and_wait(Self::STREAM_SOURCE_STOP_TIMEOUT).await {
 			tracing::warn!(
@@ -973,24 +682,8 @@ impl CameraHandle {
 		}
 	}
 
-	/// Remove and stop any [`StreamSource`]s whose broadcast channels have
-	/// been without subscribers for at least `grace`, and any whose
-	/// reader has exited. Called by the watchdog / idle sweeps.
-	///
-	/// Holds the create lock until every pruned reader has exited, so a
-	/// SETUP in that window waits instead of issuing `start_video` while
-	/// the old reader's `stop_video` is still in flight.
-	///
-	/// Accepts an explicit `now` and `grace`, enabling
-	/// virtual-clock unit tests for the grace window. Production callers
-	/// (watchdog) thread the configured `stream_prune_grace_secs` here.
-	///
-	/// A source is pruned only when it has observed zero subscribers for
-	/// at least `grace`. This smooths rapid RTSP disconnect/reconnect so
-	/// we don't pay a cold `BcCamera::start_video` handshake on every
-	/// reconnect.
-	///
-	/// A `grace` of zero restores the legacy instantaneous-prune behaviour.
+	/// Also drops sources whose reader has exited. Holds the create lock until the pruned readers
+	/// are gone, so that a new `start_video` cannot overlap their `stop_video`.
 	pub(crate) async fn prune_idle_stream_sources_at(&self, now: Instant, grace: Duration) {
 		let _create_guard = self.stream_source_create_lock.lock().await;
 		let mut pruned = Vec::new();
@@ -1015,11 +708,6 @@ impl CameraHandle {
 		}
 	}
 
-	/// Returns `true` if any currently-registered [`StreamSource`] for
-	/// this camera reports [`GapState::Bridging`]. Used by the
-	/// per-camera preview-state aggregator to decide
-	/// whether to downgrade `PreviewState::Live` → `Connecting` for the
-	/// MQTT overlay while upstream frames are stalled.
 	pub(crate) fn any_stream_source_bridging(&self) -> bool {
 		let guard = self.stream_sources.read_recover();
 		guard
@@ -1027,23 +715,10 @@ impl CameraHandle {
 			.any(|s| s.gap_state() == crate::stream_source::GapState::Bridging)
 	}
 
-	/// Stop every registered stream source and clear the registry. Called
-	/// during session teardown so no reader task outlives the camera
-	/// connection that feeds it.
-	///
-	/// Awaits each source's reader task with a hard timeout so a
-	/// detached reader cannot keep an `Arc<BcCamera>` clone alive past
-	/// teardown — that would race the next session's `start_video` on
-	/// the same camera. The timeout matches the reader's own
-	/// `STOP_VIDEO_TIMEOUT` (5 s) plus a margin: a wedged reader still
-	/// gets dropped from the registry, just with a `warn` so the
-	/// operator can see the leak.
+	/// Waits for the readers: a detached one keeps its `Arc<BcCamera>` and races the next session.
 	async fn stop_all_stream_sources(&self) {
-		// The create lock keeps a SETUP that already passed its state
-		// check from inserting a source after the drain.
+		// Keeps a SETUP that is past its state check from inserting a source after the drain.
 		let _create_guard = self.stream_source_create_lock.lock().await;
-		// Drain entries under the write lock; await outside the lock
-		// so we don't hold a sync `RwLockWriteGuard` across `.await`.
 		let drained: Vec<(RtspStreamKind, Arc<StreamSource>)> =
 			self.stream_sources.write_recover().drain().collect();
 		for (kind, source) in drained {
@@ -1051,8 +726,7 @@ impl CameraHandle {
 		}
 	}
 
-	/// Attempt to connect and login to the camera. Returns the camera
-	/// and the device type its login `DeviceInfo` reports.
+	/// The string is the device type from the login reply.
 	async fn try_connect(&self) -> anyhow::Result<(Arc<BcCamera>, Option<String>)> {
 		let opts = crate::bc_opts::build_bc_opts_resolved(&self.config, self.power()).await?;
 		let max_enc = crate::bc_opts::max_encryption(&self.config);
@@ -1062,13 +736,6 @@ impl CameraHandle {
 		Ok((Arc::new(camera), device_info.device_type))
 	}
 
-	/// Send periodic keepalive probes to detect connection loss.
-	/// Uses [`CameraDriver::keepalive_probe`] (a lenient wrapper over
-	/// `get_linktype()` matching neolink's choice) and tolerates up to
-	/// [`Self::KEEPALIVE_MAX_FAILURES`] consecutive failures before
-	/// disconnecting. Probes every [`Self::KEEPALIVE_INTERVAL`], each
-	/// bounded by [`Self::KEEPALIVE_PROBE_TIMEOUT`]. Returns once
-	/// `session` fires or the connection is judged lost.
 	async fn keepalive_loop(
 		&self,
 		camera: &dyn CameraDriver,
@@ -1078,9 +745,6 @@ impl CameraHandle {
 		let mut consecutive_failures: u32 = 0;
 
 		loop {
-			// `session` is a child of `self.cancel`, so this one arm covers
-			// shutdown, the grace period and watchdog requests. The probe
-			// races it too, so a cancel mid-probe preempts at once.
 			let raw = tokio::select! {
 				biased;
 				_ = session.cancelled() => {
@@ -1121,63 +785,29 @@ impl CameraHandle {
 		}
 	}
 
-	/// Interval between keepalive probes. 5 s matches neolink and is
-	/// well below the camera's own idle threshold for sleep-mode
-	/// battery devices.
-	/// Backstop for a single connect attempt (discovery + socket setup).
-	/// The inner discovery retry loop owns the real timing — 5 rounds,
-	/// each bounded by `REGISTRATION_ROUND_TIMEOUT`, with exponential
-	/// backoff — and self-terminates with a named-relay error in ~80 s.
-	/// This deadline sits above that budget so it never preempts a retry
-	/// (the old 30 s cut the loop off after ~3 rounds); Ctrl+C stays
-	/// responsive via the cancel arm regardless. A still-failing attempt
-	/// then falls to the outer `ReconnectBackoff`.
+	/// Above the ~80 s that discovery needs for its 5 retries with backoff: it only ends a real hang.
 	const CONNECT_TIMEOUT: Duration = Duration::from_secs(100);
+	/// As neolink. Well below the idle time after which a battery camera sleeps.
 	pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
-	/// Per-probe timeout: strictly below [`Self::KEEPALIVE_INTERVAL`]
-	/// so a slow probe doesn't consume the entire tick budget, AND
-	/// races against cancel signals (see `keepalive_loop`) so shutdown
-	/// preempts a probe in flight. 3 s is a comfortable upper bound on
-	/// `get_linktype` latency observed on real Argus hardware (typical
-	/// is under 200 ms).
+	/// Must stay below the interval. An Argus usually answers `get_linktype` within 200 ms.
 	pub(crate) const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-	/// Hard cap on the per-session courtesy `logout()` call during
-	/// teardown. Matches `docs/implementation.md` § "Calls that spawn
-	/// internal tasks" step 4. A wedged camera that doesn't reply to
-	/// `logout` must not stall the next reconnect cycle.
 	const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
-	/// Hard cap on awaiting a stream-source reader task during session
-	/// teardown. Reader's own `STOP_VIDEO_TIMEOUT` is 5 s; we add a
-	/// small margin so a clean stop_video has time to settle before we
-	/// declare the reader detached.
+	/// More than the reader's own `STOP_VIDEO_TIMEOUT` of 5 s.
 	const STREAM_SOURCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
-	/// Bound on each session-setup request (`get_support`,
-	/// `get_ptz_preset`), matching the pollers' 10 s.
 	const SETUP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-	/// Maximum consecutive probe failures before the loop gives up and
-	/// lets the outer reconnect loop take over.
 	pub(crate) const KEEPALIVE_MAX_FAILURES: u32 = 5;
 
-	/// Drive the "just-connected" lifecycle: publish status, capability
-	/// probe, session-task spawn, keepalive loop, graceful teardown.
-	///
-	/// Extracted from `run()` so tests can drive the whole thing with a
-	/// scripted `Arc<dyn CameraDriver>` + `concrete: None`. When
-	/// `concrete` is `Some`, stream-source spawns via
-	/// [`Self::stream_source`] work and logout is attempted at the end
-	/// of teardown; when `None` (test mode) both paths are skipped.
-	/// `device_type` is the login `DeviceInfo` type, a doorbell signal.
+	/// `concrete` is `None` in tests: no streams and no logout. `device_type` comes from the login
+	/// and helps to detect a doorbell.
 	async fn run_connected_session(
 		self: &Arc<Self>,
 		driver: Arc<dyn CameraDriver>,
 		concrete: Option<Arc<BcCamera>>,
 		device_type: Option<&str>,
 	) -> SessionEnd {
-		// The token exists before state turns Connected, so a watchdog
-		// that sees Connected always has a session to cancel.
+		// Before `Connected`, so that the watchdog always finds a session to cancel.
 		let session = self.begin_session();
-		// Support goes first: power detection decides the defaults that
-		// stream sources started once Connected pick up.
+		// First: the power source decides the defaults of the streams that start once `Connected`.
 		let support = self.fetch_support(&*driver, &session).await;
 		let evidence = match &support {
 			Some(support) => Some(
@@ -1188,8 +818,7 @@ impl CameraHandle {
 		if let Some(evidence) = evidence {
 			self.record_power(evidence);
 		}
-		// Install the driver before Connected: a SETUP waiting on the
-		// state reads `bc_camera_concrete` as soon as it flips.
+		// Before `Connected`: a waiting SETUP reads `bc_camera_concrete` at once.
 		*self.bc_camera.write_recover() = Some(Arc::clone(&driver));
 		*self.bc_camera_concrete.write_recover() = concrete.clone();
 		if let Some(ip) = driver.camera_ip() {
@@ -1204,7 +833,6 @@ impl CameraHandle {
 			driver.camera_ip(),
 		);
 
-		// Publish connected status via MQTT.
 		if let Some(ref mqtt) = self.mqtt_client {
 			let publisher =
 				bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
@@ -1218,36 +846,24 @@ impl CameraHandle {
 				.await;
 		}
 
-		// Spawn per-session tasks (motion, pollers, grace period).
 		let tasks = self.spawn_session_tasks(&driver, &session).await;
 
 		let end = self.keepalive_loop(&*driver, &session).await;
 
-		// Leave Connected before teardown: the watchdog and new SETUPs
-		// key off it, and teardown can take seconds.
+		// Before the teardown, which can take seconds: the watchdog and new SETUPs look at this.
 		*self.session_cancel.lock_recover() = None;
 		self.set_state(CameraState::Disconnected);
 
-		// Close the PreviewState gap: the Live arm is over. Sleeping
-		// only if the next iteration will park; otherwise Connecting
-		// so a slow reconnect doesn't flash SLEEPING on the HA
-		// overlay.
 		self.set_preview_state(post_keepalive_preview_state(
 			self.idle_disconnect(),
 			self.wake_lock.is_idle(),
 		));
 
-		// Connection lost or shutdown -- cancel all session tasks
-		// and tear down everything that depends on the live driver.
 		session.cancel();
 		self.teardown_session_tasks(tasks, concrete).await;
 		end
 	}
 
-	/// The per-session `Connected` line: the effective power source and
-	/// where it came from (with this session's Support `battery` value,
-	/// or why detection found nothing), plus the login device type and
-	/// how the session reaches the camera.
 	fn log_connected(
 		&self,
 		evidence: Option<crate::power::Evidence>,
@@ -1279,10 +895,7 @@ impl CameraHandle {
 		);
 	}
 
-	/// Fetch the `<Support>` reply, bounded by
-	/// [`Self::SETUP_REQUEST_TIMEOUT`]. `None` when `session` ended
-	/// first; `Some(Err(()))` when the request failed or timed out
-	/// (logged here).
+	/// `None`: the session ended first. `Some(Err(()))`: failed or timed out, and logged here.
 	async fn fetch_support(
 		&self,
 		driver: &dyn CameraDriver,
@@ -1310,11 +923,6 @@ impl CameraHandle {
 		}
 	}
 
-	/// Populate the capability and preset caches for HA discovery from
-	/// `support`, then publish discovery. Without a `support` reply the
-	/// cache stays `None` so the next reconnect re-probes: a transient
-	/// error must not stick `has_ptz = false` for the session. Each
-	/// request is bounded and abandoned when `session` ends.
 	async fn probe_capabilities(
 		&self,
 		driver: &dyn CameraDriver,
@@ -1330,17 +938,15 @@ impl CameraHandle {
 		)
 		.await;
 		let has_ptz = caps.has_ptz;
-		// Hardware confirmed absent: drop any cached value so a
-		// broker reconnect can't replay it after discovery
-		// retracts the entity.
+		// Drop the cached values, so that a broker reconnect cannot publish them after discovery has
+		// dropped the entities.
 		if caps.status_led.is_absent() {
 			self.status_cache.clear_led();
 		}
 		if caps.ir_leds.is_absent() {
 			self.status_cache.clear_ir();
 		}
-		// The AI clear and the caps write share the AI publish
-		// lock, so the reconnect replay reads both or neither.
+		// Under one lock, so that the replay on reconnect sees both changes or neither.
 		{
 			let _ai_serial = self.status_cache.lock_ai_publish().await;
 			if caps.ai.is_absent() {
@@ -1349,12 +955,7 @@ impl CameraHandle {
 			*self.capabilities.write_recover() = Some(caps);
 		}
 
-		// Populate the preset cache for HA discovery's
-		// `PtPreset` select. Only meaningful when has_ptz
-		// — fixed-mount cameras return InvalidXml. Treat
-		// any read error as "no presets" (empty Vec) and
-		// keep the discovery publish going; the select
-		// just won't be emitted.
+		// Cameras without PTZ answer this with invalid XML.
 		if has_ptz {
 			match camera_tasks::cancellable(
 				session,
@@ -1395,12 +996,6 @@ impl CameraHandle {
 		}
 	}
 
-	/// Spawn the per-session tasks that hold their own clones of the
-	/// driver: preview-state aggregator + motion / battery / floodlight
-	/// pollers + PIR one-shot publish + grace-period watcher (battery
-	/// cameras only). All tasks honour `session_cancel`. Returns the
-	/// `JoinSet` so the caller can drive its own shutdown sequence after
-	/// `keepalive_loop` returns.
 	async fn spawn_session_tasks(
 		self: &Arc<Self>,
 		driver: &Arc<dyn CameraDriver>,
@@ -1408,7 +1003,6 @@ impl CameraHandle {
 	) -> tokio::task::JoinSet<()> {
 		let mut tasks = tokio::task::JoinSet::new();
 
-		// Preview-state aggregator.
 		{
 			let handle = Arc::clone(self);
 			let cancel = session_cancel.clone();
@@ -1417,8 +1011,7 @@ impl CameraHandle {
 			});
 		}
 
-		// Webhook arming, for opted-in cameras only. Spawned so its
-		// camera round trips never hold up the tasks below.
+		// Spawned: its round trips must not hold up the tasks below.
 		if self.webhook_token.is_some() && self.webhook_target.is_some() {
 			tasks.spawn(Arc::clone(self).arm_webhook(Arc::clone(driver), session_cancel.clone()));
 		}
@@ -1439,12 +1032,7 @@ impl CameraHandle {
 					self.held_press_window(),
 				));
 			}
-			// `battery_unsupported` latches when the poller concludes the
-			// camera has no battery. Skipping the respawn is what makes
-			// that verdict permanent rather than per-session — see
-			// `camera_tasks::battery_poller`. A mains camera never gets
-			// a poller: its `battery_info` probes would only fail. A known
-			// battery camera overrides the verdict.
+			// The verdict holds until restart, unless the camera is known to run on battery.
 			let known_battery = self.power() == Power::Battery;
 			if self.config.mqtt.enable_battery
 				&& (known_battery || !self.battery_unsupported())
@@ -1490,12 +1078,8 @@ impl CameraHandle {
 					session_cancel.clone(),
 				));
 			}
-			// Status LED and IR LEDs are separate features gated on their
-			// own capability; the read only runs if either is present.
-			// Spawned, not awaited: an unresponsive camera must not hold
-			// up the grace-period watcher or ignore session cancel.
-			// Only confirmed hardware is read: with presence unknown the
-			// reply value may be a placeholder.
+			// Confirmed hardware only: otherwise the reply can hold placeholder values. Spawned, so
+			// that a silent camera does not hold up the grace-period task.
 			if caps.status_led.is_present() || caps.ir_leds.is_present() {
 				tasks.spawn(camera_tasks::publish_led_state(
 					self.config.name.clone(),
@@ -1508,10 +1092,6 @@ impl CameraHandle {
 			}
 		}
 
-		// Grace-period watcher for battery cameras: when the wake-lock
-		// drops to zero, count down `idle_disconnect_timeout_secs`
-		// (default 45 s) and then cancel the session, releasing the
-		// camera back to sleep.
 		if self.idle_disconnect() {
 			let grace =
 				crate::config::resolve_idle_disconnect_timeout(&self.config, self.prune_grace);
@@ -1526,10 +1106,6 @@ impl CameraHandle {
 		tasks
 	}
 
-	/// Point this camera's webhook at the listener for the session on
-	/// `driver`; see [`camera_tasks::arm_webhook`]. The URL is derived for
-	/// the recorded camera IP, else the configured literal one; arming
-	/// skips when no URL can be derived, warning the first time.
 	async fn arm_webhook(
 		self: Arc<Self>,
 		driver: Arc<dyn CameraDriver>,
@@ -1556,19 +1132,12 @@ impl CameraHandle {
 		.await;
 	}
 
-	/// Tear down a session: drain the spawned task `JoinSet` (2 s
-	/// graceful window then `abort_all`), stop every live stream
-	/// source, log out via the concrete `BcCamera` handle if present,
-	/// clear the camera's driver/concrete slots, and publish the
-	/// disconnected MQTT status. Symmetric with
-	/// [`spawn_session_tasks`]; the caller is expected to have
-	/// already cancelled the session token and left `Connected`.
+	/// Expects a cancelled session token and a state other than `Connected`.
 	async fn teardown_session_tasks(
 		self: &Arc<Self>,
 		mut tasks: tokio::task::JoinSet<()>,
 		concrete: Option<Arc<BcCamera>>,
 	) {
-		// Give tasks a brief window to exit gracefully, then abort.
 		let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
 		tokio::pin!(drain_deadline);
 		loop {
@@ -1585,8 +1154,7 @@ impl CameraHandle {
 			}
 		}
 
-		// The motion listener is gone, so a pending Stop never lands:
-		// clear retained motion / AI state it would have cleared.
+		// The motion listener is gone, so a pending Stop never arrives.
 		if let Some(ref mqtt) = self.mqtt_client
 			&& self.config.mqtt.enable_motion
 		{
@@ -1596,24 +1164,9 @@ impl CameraHandle {
 			camera_tasks::clear_alarm_state(&publisher, &self.status_cache, caps).await;
 		}
 
-		// Tear down any live stream sources before clearing the
-		// BcCamera handle — they reference the camera we are about to
-		// drop.
+		// While the camera is still there: the readers send `stop_video`.
 		self.stop_all_stream_sources().await;
 
-		// Per-session courtesy logout, capped with `LOGOUT_TIMEOUT` so a
-		// wedged camera can't stall teardown. Uses the local `concrete`
-		// handle (the same Arc that `bc_camera_concrete` exposes) — the
-		// trait surface intentionally omits `logout()` because no other
-		// call-site needs it. `concrete = None` is the test-mode path
-		// (`run_connected_session_for_test`); skip cleanly.
-		//
-		// This is the documented step-4 of the per-session shutdown
-		// sequence in `docs/implementation.md` § "Calls that spawn
-		// internal tasks". Pre-fix, the only `logout()` call lived in
-		// `run()`'s post-loop block, but `bc_camera_concrete` was
-		// always nulled before that block ran, so `cam_for_logout` was
-		// always `None` and logout was unreachable in production.
 		if let Some(ref cam) = concrete {
 			match tokio::time::timeout(Self::LOGOUT_TIMEOUT, cam.logout()).await {
 				Ok(Ok(())) => tracing::debug!(camera = %self.config.name, "Logged out"),
@@ -1627,13 +1180,10 @@ impl CameraHandle {
 		*self.bc_camera.write_recover() = None;
 		*self.bc_camera_concrete.write_recover() = None;
 
-		// Drop the concrete handle (Arc<BcCamera>) so its backing
-		// connection threads can shut down.
 		drop(concrete);
 
 		tracing::info!(camera = %self.config.name, "Disconnected");
 
-		// Publish disconnected status via MQTT.
 		if let Some(ref mqtt) = self.mqtt_client {
 			let publisher =
 				bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
@@ -1643,9 +1193,7 @@ impl CameraHandle {
 		}
 	}
 
-	/// Main connection loop: connect, keepalive, reconnect on failure.
 	pub async fn run(self: &Arc<Self>) {
-		// Publish initial "disconnected" / "unknown" states before connecting.
 		if let Some(ref mqtt) = self.mqtt_client {
 			let publisher =
 				bairelay_mqtt::StatusPublisher::new(mqtt, &self.topic_prefix, &self.config.name);
@@ -1653,11 +1201,7 @@ impl CameraHandle {
 			let _ = publisher.publish_motion_unknown().await;
 		}
 
-		// Spawn the preview publisher at camera lifetime (NOT session
-		// scope): it must keep publishing status/preview with the
-		// current overlay caption across disconnect/sleep windows, so
-		// HA dashboards see SLEEPING / CONNECTING on stale frames
-		// instead of whatever was last published during Live.
+		// For the camera's lifetime, not the session's: the caption must change while it sleeps.
 		let preview_task = if let Some(ref mqtt) = self.mqtt_client {
 			if self.config.mqtt.enable_preview {
 				Some(tokio::spawn(camera_tasks::preview_poller(
@@ -1685,13 +1229,8 @@ impl CameraHandle {
 				break;
 			}
 
-			// For battery cameras: wait for someone to need us before connecting.
-			// This is the "parked" state — surface it to the preview overlay as
-			// `Sleeping` so subscribers (MQTT preview publisher) can caption the
-			// cached JPEG while the wake lock is zero.
-			// Before the first detection an unset `idle_disconnect` is off,
-			// so a battery camera connects once (the startup wake), is
-			// detected, and parks from then on.
+			// Before the first detection an unset `idle_disconnect` is off, so a battery camera
+			// connects once at startup and parks from then on.
 			if self.idle_disconnect() && self.wake_lock.is_idle() {
 				self.set_preview_state(PreviewState::Sleeping);
 				tracing::info!(camera = %self.config.name, "Idle disconnect enabled, waiting for wake lock...");
@@ -1707,8 +1246,6 @@ impl CameraHandle {
 			self.set_preview_state(PreviewState::Connecting);
 			tracing::info!(camera = %self.config.name, "Connecting...");
 
-			// Wrap connection attempt in a timeout + cancellation guard
-			// so that Ctrl+C works even if bairelay_neolink_core is stuck
 			let connect_result = tokio::select! {
 				_ = self.cancel.cancelled() => break,
 				result = tokio::time::timeout(Self::CONNECT_TIMEOUT, self.try_connect()) => {
@@ -1758,36 +1295,19 @@ impl CameraHandle {
 			}
 		}
 
-		// `run()` has returned ⇒ the camera is not connected. Most exit
-		// paths already land on Disconnected, but a cancel that fires
-		// while `try_connect()` is still in flight breaks out of the
-		// loop with the state left at `Connecting` — an observable lie
-		// for anything that reads `state()` after shutdown. Idempotent
-		// on the paths that already set it.
+		// A cancel during `try_connect` leaves the loop with `Connecting`.
 		self.set_state(CameraState::Disconnected);
 
-		// Ensure no stream sources outlive the camera handle even on
-		// cancelled paths (cancel mid-connect or during backoff).
-		// `run_connected_session` already drained sources + logged out
-		// + cleared the BcCamera Arcs on every successful session; this
-		// catches the paths that bypassed it.
 		self.stop_all_stream_sources().await;
 
-		// Camera-lifetime preview publisher: self.cancel has fired (we
-		// exited the outer loop via break), so the task's select arm
-		// has fired or will imminently. Await with a small timeout so
-		// shutdown doesn't hang on a wedged broker.
+		// Bounded, because the task may still wait for the broker.
 		if let Some(task) = preview_task {
 			let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 		}
 	}
 }
 
-/// Session-scoped grace-period watcher: cancels the session once the
-/// wake lock has been idle for the grace period. Exits as soon as the
-/// session ends for any other reason (shutdown, connection loss) —
-/// otherwise teardown would wait out its full drain window on a timer
-/// that has nothing left to count down.
+/// Also ends with the session: otherwise the teardown would wait its full 2 s for this timer.
 async fn grace_period_watch(gp: GracePeriod, session_cancel: CancellationToken, camera: String) {
 	tokio::select! {
 		_ = gp.run() => {
@@ -1798,21 +1318,12 @@ async fn grace_period_watch(gp: GracePeriod, session_cancel: CancellationToken, 
 	}
 }
 
-/// Per-camera preview-state aggregator body. Spawned inside the
-/// session scope of [`CameraHandle::run`] and torn
-/// down via `session_cancel`.
-///
-/// Polls every 200 ms. The full state machine lives in
-/// [`aggregate_preview_state`]; this loop only tracks `last_write` so
-/// the pure fn can distinguish the aggregator's own `Connecting`
-/// downgrade from a connect-loop-owned `Connecting` during reconnects.
 async fn aggregate_preview_state_loop(
 	handle: Arc<CameraHandle>,
 	session_cancel: CancellationToken,
 ) {
 	let mut ticker = tokio::time::interval(Duration::from_millis(200));
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// First tick fires immediately — skip it so we don't double-sample.
 	ticker.tick().await;
 	let mut last_write: Option<PreviewState> = None;
 	loop {
@@ -1829,8 +1340,7 @@ async fn aggregate_preview_state_loop(
 					|| (matches!(current, PreviewState::Connecting)
 						&& last_write != Some(PreviewState::Connecting))
 				{
-					// Connect-loop-owned state — clear our bookkeeping so
-					// we don't later confuse it for our own downgrade.
+					// Not ours: the connect loop wrote this state.
 					last_write = None;
 				}
 			}
@@ -1838,19 +1348,8 @@ async fn aggregate_preview_state_loop(
 	}
 }
 
-/// Check whether an error indicates a login/credential failure, which
-/// is retried only on [`ReconnectPolicy`]'s long login ladder.
-///
-/// Walks the anyhow source chain and matches typed
-/// `bairelay_neolink_core::Error::AuthFailed | CameraLoginFail`. The Debug-
-/// substring fallback below catches synthesised `anyhow::anyhow!(...)`
-/// errors used by some test paths and any future intermediate wrapper
-/// that doesn't preserve a downcastable source — keeping it as a
-/// belt-and-braces guard so a future bairelay_neolink_core error-type rename
-/// doesn't silently regress to retrying bad credentials every few
-/// seconds, the brute-force scenario flagged during the strict-code
-/// audit. An empty 200 login reply also surfaces as `AuthFailed`, so it
-/// takes the same long ladder.
+/// The text match catches errors that lost their type on the way. A missed one would retry bad
+/// credentials every few seconds.
 fn is_login_failure(err: &anyhow::Error) -> bool {
 	use bairelay_neolink_core::Error as CoreError;
 	for cause in err.chain() {
@@ -1865,8 +1364,6 @@ fn is_login_failure(err: &anyhow::Error) -> bool {
 		|| msg.contains("CameraLoginFail")
 		|| msg.contains("Credential error")
 }
-
-// ── ReconnectBackoff ──────────────────────────────────────────────────
 
 pub struct ReconnectBackoff {
 	initial: Duration,
@@ -1893,26 +1390,18 @@ impl ReconnectBackoff {
 		self.current = self.initial;
 	}
 
-	/// Sleep for the next backoff delay, racing against `cancel`.
-	/// Returns `true` if the sleep completed; `false` if the
-	/// cancellation token fired first. Delegates the sleep+cancel race
-	/// to [`crate::run_support::sleep_or_cancel`] so the contract is
-	/// shared with the MQTT event loop's reconnect path.
+	/// Returns `false` when `cancel` fired first.
 	pub async fn sleep_with_cancel(&mut self, cancel: &CancellationToken) -> bool {
 		let delay = self.next_delay();
 		crate::run_support::sleep_or_cancel(delay, cancel).await
 	}
 }
 
-/// Session uptime after which a lost session counts as stable: the
-/// connect ladder restarts from its floor instead of escalating.
+/// A session that lasted this long restarts the connect ladder.
 const STABLE_SESSION_UPTIME: Duration = Duration::from_secs(60);
 
-/// Retry timing for [`CameraHandle::run`]. Connect failures and lost
-/// sessions climb a 2 s to 60 s ladder; login failures climb a separate
-/// 5 to 30 min one, so bad credentials (or a camera locking out the
-/// account) are retried rarely instead of every few seconds, and fixing
-/// them needs no restart.
+/// Login failures climb their own ladder of 5 to 30 min: more tries can lock the account, and
+/// corrected credentials must work without a restart.
 pub(crate) struct ReconnectPolicy {
 	connect: ReconnectBackoff,
 	login: ReconnectBackoff,
@@ -1926,11 +1415,8 @@ impl ReconnectPolicy {
 		}
 	}
 
-	/// Delay after a session that lasted `uptime` and ended with `end`.
-	/// A requested end (grace period, watchdog) or a stable session
-	/// restarts the connect ladder; a session lost within
-	/// [`STABLE_SESSION_UPTIME`] escalates it, so a camera that accepts
-	/// a login and then drops can't drive a reconnect every 2 s.
+	/// A session lost within [`STABLE_SESSION_UPTIME`] climbs the ladder, so that a camera that
+	/// drops right after the login is not tried every 2 s.
 	pub(crate) fn after_session(&mut self, end: SessionEnd, uptime: Duration) -> Duration {
 		self.login.reset();
 		if end == SessionEnd::Requested || uptime >= STABLE_SESSION_UPTIME {
@@ -1939,7 +1425,6 @@ impl ReconnectPolicy {
 		self.connect.next_delay()
 	}
 
-	/// Delay after a failed connect attempt.
 	pub(crate) fn after_connect_error(&mut self, login_failure: bool) -> Duration {
 		if login_failure {
 			self.login.next_delay()
@@ -1951,9 +1436,6 @@ impl ReconnectPolicy {
 
 #[cfg(test)]
 impl CameraHandle {
-	/// Test helper: insert a pre-built [`StreamSource`] into the per-camera
-	/// registry without going through the connect-and-spawn path. Used by
-	/// the prune-grace unit tests.
 	pub(crate) fn insert_stream_source_for_test(
 		&self,
 		kind: RtspStreamKind,
@@ -1962,15 +1444,10 @@ impl CameraHandle {
 		self.stream_sources.write_recover().insert(kind, source);
 	}
 
-	/// Test helper: does the per-camera registry currently hold a source
-	/// for `kind`?
 	pub(crate) fn has_stream_source_for_test(&self, kind: RtspStreamKind) -> bool {
 		self.stream_sources.read_recover().contains_key(&kind)
 	}
 
-	/// Test helper: subscribe to a registered source's broadcast channel
-	/// (bumping `receiver_count` by one) without pulling in the full RTSP
-	/// provider subscription machinery.
 	pub(crate) fn subscribe_stream_for_test(
 		&self,
 		kind: RtspStreamKind,
@@ -1982,25 +1459,13 @@ impl CameraHandle {
 			.subscribe_for_test()
 	}
 
-	/// Test helper: install a `CameraDriver` (typically a
-	/// `FakeCamera`) + flip state to `Connected` so
-	/// `mqtt_dispatch::dispatch_control` finds a driver via
-	/// `bc_camera()` and proceeds past the disconnected short-circuit.
-	/// Bypasses `try_connect`; the concrete `bc_camera_concrete` slot
-	/// stays `None` because fakes are trait-only.
+	/// `bc_camera_concrete` stays `None`, so `stream_source` cannot start a stream.
 	#[allow(dead_code)] // used by upcoming mqtt_dispatch tests in this phase
 	pub(crate) fn set_driver_for_test(&self, driver: Arc<dyn CameraDriver>) {
 		*self.bc_camera.write_recover() = Some(driver);
 		self.set_state(CameraState::Connected);
 	}
 
-	/// Test-only entry into the post-connect session lifecycle.
-	/// Runs [`Self::run_connected_session`] with `concrete = None`,
-	/// skipping the stream-source spawn / logout paths that require a
-	/// real [`BcCamera`]. Use together with a scripted `FakeCamera` to
-	/// exercise the capability probe + session-tasks + keepalive +
-	/// teardown code without a live TCP socket. `device_type` stands in
-	/// for the login `DeviceInfo` type.
 	pub(crate) async fn run_connected_session_for_test(
 		self: &Arc<Self>,
 		driver: Arc<dyn CameraDriver>,
@@ -2014,9 +1479,6 @@ impl CameraHandle {
 mod tests {
 	use super::*;
 
-	/// The grace-period watcher exits when the session ends for another
-	/// reason — it must not hold teardown's drain window while the wake
-	/// lock is still held and its countdown never started.
 	#[tokio::test]
 	async fn grace_period_watch_exits_on_session_cancel() {
 		let lock = WakeLockCounter::new();
@@ -2086,26 +1548,16 @@ mod tests {
 		assert_eq!(*rx.borrow(), PreviewState::Sleeping);
 	}
 
-	/// Observes the `Sleeping → Connecting` transition driven by the
-	/// connect loop. We spawn `run()` against an unroutable address so
-	/// the loop enters its connect attempt (flipping preview state to
-	/// `Connecting`) but never actually establishes a session. The test
-	/// cancels as soon as the transition is observed.
 	#[tokio::test]
 	async fn preview_state_transitions_to_connecting_during_connect() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use crate::preview_state::PreviewState;
 		use tokio_util::sync::CancellationToken;
 
-		// Unroutable-but-parseable target: loopback port 1 refuses
-		// connections quickly on every supported platform, and the
-		// `Local` discovery method short-circuits to a direct connect
-		// when an IP is supplied.
+		// Port 1 refuses at once, and with an IP address there is no discovery.
 		let mut config = minimal_camera_config("cam");
 		config.address = Some("127.0.0.1:1".to_string());
-		// Disable idle_disconnect so the loop does NOT park in
-		// `Sleeping` waiting for a wake lock — we want it to march
-		// straight into the connect attempt.
+		// Otherwise the loop parks.
 		config.idle_disconnect = Some(false);
 
 		let cancel = CancellationToken::new();
@@ -2131,8 +1583,6 @@ mod tests {
 		.await
 		.unwrap_or(false);
 
-		// Tear down before asserting so a failing assert doesn't leak
-		// the background task.
 		cancel.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
 
@@ -2141,8 +1591,6 @@ mod tests {
 			"preview state never transitioned to Connecting"
 		);
 	}
-
-	// ── Preview-state aggregator ────────────────────
 
 	#[test]
 	fn aggregate_preview_state_live_downgrades_on_bridging() {
@@ -2208,11 +1656,8 @@ mod tests {
 		);
 	}
 
-	// ── Post-keepalive PreviewState selector ──────────────────────────
-
 	#[test]
 	fn post_keepalive_sleeping_only_when_idle_disconnect_and_wake_lock_idle() {
-		// True parked case: idle_disconnect configured + no wake lock held.
 		assert_eq!(
 			post_keepalive_preview_state(true, true),
 			PreviewState::Sleeping,
@@ -2221,7 +1666,6 @@ mod tests {
 
 	#[test]
 	fn post_keepalive_connecting_when_wake_lock_held() {
-		// Reconnect-in-progress: somebody still wants the camera awake.
 		assert_eq!(
 			post_keepalive_preview_state(true, false),
 			PreviewState::Connecting,
@@ -2230,8 +1674,6 @@ mod tests {
 
 	#[test]
 	fn post_keepalive_connecting_when_idle_disconnect_disabled() {
-		// Always-on mode: camera never parks, so a keepalive-loop return
-		// always implies a reconnect cycle, never a sleep.
 		assert_eq!(
 			post_keepalive_preview_state(false, true),
 			PreviewState::Connecting,
@@ -2241,12 +1683,6 @@ mod tests {
 			PreviewState::Connecting,
 		);
 	}
-
-	// ── Keepalive tick classification & counter ─────────────────────
-	//
-	// Stage 6 Task 33 coverage. Drives `classify_keepalive_tick` +
-	// `advance_keepalive_counter` with scripted inputs so we don't need
-	// a live `get_linktype()` round-trip to pin the decision table.
 
 	type ProbeResult = std::result::Result<
 		std::result::Result<(), bairelay_neolink_core::Error>,
@@ -2259,18 +1695,12 @@ mod tests {
 		assert_eq!(classify_keepalive_tick(raw), KeepaliveTickOutcome::Ok);
 	}
 
-	// The "UnintelligibleReply ↦ Ok" mapping moved to
-	// `CameraDriver::keepalive_probe` and is unit-tested in
-	// `crates/core/src/bc_protocol/link.rs`.
-
 	#[test]
 	fn classify_other_err_is_failed() {
 		let raw: ProbeResult = Ok(Err(bairelay_neolink_core::Error::Other("reset")));
 		assert_eq!(classify_keepalive_tick(raw), KeepaliveTickOutcome::Failed);
 	}
 
-	/// A dead connection breaks on the first probe instead of waiting
-	/// out `KEEPALIVE_MAX_FAILURES` intervals.
 	#[test]
 	fn classify_dead_connection_breaks_at_once() {
 		use bairelay_neolink_core::Error as E;
@@ -2287,11 +1717,7 @@ mod tests {
 
 	#[test]
 	fn classify_timeout_is_failed() {
-		// Construct an `Elapsed` by racing a 0 ms timeout against a
-		// never-completing future — only way to get hold of the private
-		// `Elapsed` variant in stable tokio. `current_thread` flavour:
-		// this test races one timeout to completion and exits, so a
-		// worker pool would be wasted overhead.
+		// `Elapsed` has no public constructor.
 		let raw: ProbeResult = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
@@ -2325,8 +1751,6 @@ mod tests {
 
 	#[test]
 	fn advance_failed_breaks_at_max() {
-		// Hitting MAX_FAILURES exactly must trigger the break flag —
-		// this is the "5 misses and we're out" edge.
 		assert_eq!(
 			advance_keepalive_counter(4, KeepaliveTickOutcome::Failed, 5),
 			(5, true),
@@ -2335,32 +1759,18 @@ mod tests {
 
 	#[test]
 	fn advance_saturates_on_overflow() {
-		// Paranoia: if we somehow get past the break (caller ignored
-		// the flag) the counter must not wrap around to 0 and re-enable
-		// the "healthy" branch.
 		assert_eq!(
 			advance_keepalive_counter(u32::MAX, KeepaliveTickOutcome::Failed, 5),
 			(u32::MAX, true),
 		);
 	}
 
-	// ── End-to-end cadence with the paused virtual clock ────────────
-	//
-	// Drives the raw `interval` + `classify` + `advance` wiring via the
-	// same helpers the real `keepalive_loop` uses. We don't invoke
-	// `keepalive_loop` itself because it wants a real `BcCamera`; the
-	// contract under test is "one probe every KEEPALIVE_INTERVAL, and
-	// MAX_FAILURES consecutive failures terminate the loop."
-
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn keepalive_cadence_drives_one_probe_per_interval() {
 		let mut interval = tokio::time::interval(CameraHandle::KEEPALIVE_INTERVAL);
-		// First tick fires immediately under tokio's default behaviour.
 		let t0 = tokio::time::Instant::now();
 		interval.tick().await;
 		let t1 = tokio::time::Instant::now();
-		// Second tick should require advancing the virtual clock by the
-		// configured interval.
 		tokio::time::advance(CameraHandle::KEEPALIVE_INTERVAL).await;
 		interval.tick().await;
 		let t2 = tokio::time::Instant::now();
@@ -2370,8 +1780,6 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn keepalive_counter_breaks_after_max_consecutive_failures() {
-		// Scripted sequence of all-failed ticks; counter must break on
-		// exactly the MAX_FAILURES-th failure, no sooner, no later.
 		let mut failures: u32 = 0;
 		let mut broke_on: Option<u32> = None;
 		for i in 1..=(CameraHandle::KEEPALIVE_MAX_FAILURES + 2) {
@@ -2391,8 +1799,6 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn keepalive_counter_resets_after_single_ok_tick() {
-		// Four failures then one success must zero the counter — the
-		// "intermittent blip" recovery path.
 		let mut failures: u32 = 0;
 		for _ in 0..4 {
 			let (next, should_break) = advance_keepalive_counter(
@@ -2413,13 +1819,6 @@ mod tests {
 		assert!(!should_break);
 	}
 
-	// ── is_login_failure (typed match + Debug-substring fallback) ───
-
-	/// Pin the production contract: a real `bairelay_neolink_core::Error::AuthFailed`
-	/// (the variant `try_connect()` actually returns) must drive the
-	/// permanent-bail. Pre-fix, this would have only worked accidentally
-	/// via the Debug-substring fallback; with typed downcast it's
-	/// guaranteed by the `From` impl in anyhow.
 	#[test]
 	fn is_login_failure_recognises_typed_auth_failed() {
 		let e: anyhow::Error = bairelay_neolink_core::Error::AuthFailed.into();
@@ -2432,8 +1831,6 @@ mod tests {
 		assert!(is_login_failure(&e));
 	}
 
-	/// `try_connect()` may surface auth failures wrapped in `.context(..)`
-	/// from a future call-site; the chain walk must catch them.
 	#[test]
 	fn is_login_failure_recognises_typed_auth_failed_through_context() {
 		use anyhow::Context;
@@ -2441,11 +1838,6 @@ mod tests {
 		let wrapped = e.context("connect_with_retry").unwrap_err();
 		assert!(is_login_failure(&wrapped));
 	}
-
-	// Belt-and-braces: the Debug-substring fallback still fires for
-	// synthesised `anyhow::anyhow!(...)` errors (used by some test
-	// paths and any future intermediate wrapper that doesn't preserve
-	// a downcastable source).
 
 	#[test]
 	fn is_login_failure_recognises_auth_fail() {
@@ -2471,19 +1863,14 @@ mod tests {
 		assert!(!is_login_failure(&e));
 	}
 
-	// ── ReconnectBackoff mechanics ──────────────────────────────────
-
 	#[test]
 	fn reconnect_backoff_starts_at_initial_and_doubles() {
 		let mut b = ReconnectBackoff::new(Duration::from_millis(100), Duration::from_millis(400));
 		assert_eq!(b.next_delay(), Duration::from_millis(100));
 		assert_eq!(b.next_delay(), Duration::from_millis(200));
 		assert_eq!(b.next_delay(), Duration::from_millis(400));
-		// Clamps at max on subsequent calls.
 		assert_eq!(b.next_delay(), Duration::from_millis(400));
 	}
-
-	// ── ReconnectPolicy ─────────────────────────────────────────────
 
 	const MIN: Duration = Duration::from_secs(60);
 
@@ -2504,8 +1891,6 @@ mod tests {
 		assert_eq!(p.after_connect_error(true), 5 * MIN);
 	}
 
-	/// A camera that accepts a login and then drops at once must not
-	/// reconnect on the 2 s floor forever.
 	#[test]
 	fn short_lost_sessions_escalate_the_connect_ladder() {
 		let mut p = ReconnectPolicy::new();
@@ -2554,17 +1939,14 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(config, cancel, None));
 
-		// Simulate a successful connect by flipping preview state to Live.
 		handle.set_preview_state(PreviewState::Live);
 		let mut rx = handle.preview_state_rx();
 		assert_eq!(*rx.borrow_and_update(), PreviewState::Live);
 
-		// Register an inert source and flip it to `Bridging`.
 		let source = StreamSource::start_inert_for_test();
 		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
 		source.set_gap_state_for_test(GapState::Bridging);
 
-		// Spawn the aggregator loop.
 		let session_cancel = CancellationToken::new();
 		let loop_handle = {
 			let h = Arc::clone(&handle);
@@ -2572,7 +1954,6 @@ mod tests {
 			tokio::spawn(async move { aggregate_preview_state_loop(h, c).await })
 		};
 
-		// Wait for the downgrade to Connecting.
 		let saw_downgrade = tokio::time::timeout(Duration::from_secs(2), async {
 			loop {
 				if *rx.borrow_and_update() == PreviewState::Connecting {
@@ -2590,7 +1971,6 @@ mod tests {
 			"aggregator never downgraded Live → Connecting while Bridging"
 		);
 
-		// Gap clears → aggregator should upgrade back to Live.
 		source.set_gap_state_for_test(GapState::Live);
 
 		let saw_upgrade = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2606,8 +1986,6 @@ mod tests {
 		.await
 		.unwrap_or(false);
 
-		// Tear down before asserting so a failing assert doesn't leak
-		// the background task.
 		session_cancel.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), loop_handle).await;
 
@@ -2617,10 +1995,6 @@ mod tests {
 		);
 	}
 
-	/// Drive `run()` against a parked camera with `idle_disconnect = true`
-	/// and no wake lock held. The loop must flip `PreviewState` to
-	/// `Sleeping` and await wake-lock acquisition before attempting any
-	/// connect. Cancellation lifts the loop out cleanly.
 	#[tokio::test]
 	async fn run_parks_in_sleeping_when_idle_disconnect_and_no_wake_lock() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2629,8 +2003,7 @@ mod tests {
 
 		let mut config = minimal_camera_config("cam-park");
 		config.idle_disconnect = Some(true);
-		// Unroutable address: if the park arm races our assertion,
-		// the test still won't reach the live network.
+		// Loopback, in case the loop does not park.
 		config.address = Some("127.0.0.1:1".to_string());
 
 		let cancel = CancellationToken::new();
@@ -2661,10 +2034,6 @@ mod tests {
 		assert!(saw_sleeping, "idle_disconnect loop must flip to Sleeping");
 	}
 
-	/// `run()` with an MQTT client publishes `status/connection = off`
-	/// and a motion-unknown payload before entering the connect loop
-	/// (lines 736-741). Parks via `idle_disconnect` so the network
-	/// attempt never fires.
 	#[tokio::test]
 	async fn run_publishes_initial_disconnected_status_when_mqtt_present() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2705,12 +2074,6 @@ mod tests {
 		);
 	}
 
-	/// `run()` against an unroutable address hits the
-	/// `connect_result = Err` → `is_login_failure` branch (returns
-	/// false on a connection reset/timeout), logs the connect failure,
-	/// and enters the backoff sleep. We cancel before the 2s sleep
-	/// finishes so the task exits via the `sleep_or_cancel → false`
-	/// branch.
 	#[tokio::test]
 	async fn run_backoffs_after_connect_failure_then_exits_on_cancel() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2728,34 +2091,15 @@ mod tests {
 			tokio::spawn(async move { h.run().await })
 		};
 
-		// A refused connect on 127.0.0.1:1 fails in well under a
-		// millisecond, so by now the loop is parked in the 2 s backoff
-		// sleep and the cancel below exercises the
-		// `sleep_or_cancel → false` branch. On a heavily instrumented
-		// runner the connect can still be in flight instead, in which
-		// case cancel breaks out of the connect `select!` — the final
-		// assertion holds either way, because `run()` guarantees
-		// Disconnected on every exit path.
+		// The refused connect is over by now, and the loop sleeps its 2 s.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		cancel.cancel();
 		let join_outcome = tokio::time::timeout(Duration::from_secs(10), run_handle).await;
-		// Task must actually have completed (not been canceled by the
-		// timeout). A regression that breaks cancel-during-backoff
-		// would leave the loop spinning past the 10 s timeout, and the
-		// pre-fix `let _ = ...` swallowed that case silently.
 		let join_result = join_outcome.expect("run() did not exit within 10 s after cancel");
 		join_result.expect("run() task panicked");
-		// Final state must be Disconnected — pinned so a future change
-		// to leave state as Connecting on cancel-during-backoff would
-		// surface here.
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 
-	/// Cancelling while `try_connect()` is still in flight breaks out of
-	/// the connect `select!` rather than the backoff sleep. `run()` must
-	/// still leave the camera Disconnected: otherwise anything reading
-	/// `state()` after shutdown sees a camera that claims Connecting
-	/// forever.
 	#[tokio::test]
 	async fn run_cancelled_mid_connect_still_ends_disconnected() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2763,8 +2107,7 @@ mod tests {
 
 		let mut config = minimal_camera_config("cam-midconnect");
 		config.idle_disconnect = Some(false);
-		// TEST-NET-1 blackholes rather than refusing, so the connect
-		// stays in flight instead of failing fast like a closed port.
+		// TEST-NET-1 drops packets, so that the connect stays in flight.
 		config.address = Some("192.0.2.1:9000".to_string());
 
 		let cancel = CancellationToken::new();
@@ -2775,12 +2118,9 @@ mod tests {
 			tokio::spawn(async move { h.run().await })
 		};
 
-		// Long enough for run() to set Connecting and enter try_connect().
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		cancel.cancel();
 
-		// Exiting well inside CONNECT_TIMEOUT (100 s) proves cancel broke
-		// the in-flight connect rather than waiting the attempt out.
 		tokio::time::timeout(Duration::from_secs(10), run_handle)
 			.await
 			.expect("cancel must break an in-flight connect, not wait for CONNECT_TIMEOUT")
@@ -2788,8 +2128,6 @@ mod tests {
 
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
-
-	// ── Accessor / miscellaneous surface coverage ───────────────────
 
 	#[test]
 	fn simple_accessors_reflect_initial_state() {
@@ -2805,13 +2143,9 @@ mod tests {
 		assert!(!handle.is_cancelled());
 		assert!(handle.bc_camera().is_none());
 		assert_eq!(handle.config().name, "cam-acc");
-		// Touch the cancel_token accessor — it must match the one the
-		// `new()` ctor stored internally (child of the parent token).
 		assert!(!handle.cancel_token().is_cancelled());
 	}
 
-	/// A request between sessions (e.g. a watchdog tick during teardown)
-	/// must not survive to end the next session the moment it starts.
 	#[test]
 	fn request_disconnect_between_sessions_does_not_end_the_next() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2868,9 +2202,6 @@ mod tests {
 		assert!(!CameraState::Connected.is_connecting());
 	}
 
-	/// `publish_discovery` and `unpublish_discovery` early-return Ok
-	/// when no `DiscoveryPublisher` is attached — the common case for
-	/// a config without `[mqtt.discovery]`.
 	#[tokio::test]
 	async fn discovery_no_publisher_noop_ok() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2882,10 +2213,6 @@ mod tests {
 		handle.unpublish_discovery().await.expect("ok noop");
 	}
 
-	/// `publish_discovery` / `unpublish_discovery` are also no-ops when
-	/// a publisher is present but the capabilities cache is still None
-	/// (first connect hasn't finished). Exercises the second early
-	/// return branch in both methods.
 	#[tokio::test]
 	async fn discovery_caps_none_noop_ok() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2903,7 +2230,6 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let handle = CameraHandle::new(minimal_camera_config("cam-nc"), cancel, None)
 			.with_discovery_publisher(publisher);
-		// Caps still None → both paths early-return.
 		handle
 			.publish_discovery()
 			.await
@@ -2914,11 +2240,6 @@ mod tests {
 			.expect("ok noop on None caps");
 	}
 
-	/// With caps populated and a publisher attached,
-	/// `publish_discovery` emits MQTT traffic and `unpublish_discovery`
-	/// emits retained-empty payloads on the same topics. We only
-	/// assert the published count increases; the exact topic set is
-	/// owned by the bairelay_mqtt crate and has its own tests.
 	#[tokio::test]
 	async fn discovery_publishes_and_unpublishes_with_caps() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2962,8 +2283,6 @@ mod tests {
 		);
 	}
 
-	/// `stream_source()` returns `Unavailable` when the parent cancel
-	/// token fires before the camera reaches `Connected`.
 	#[tokio::test]
 	async fn stream_source_returns_unavailable_when_cancelled() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -2985,10 +2304,6 @@ mod tests {
 		assert!(matches!(err, StreamError::Unavailable(_)));
 	}
 
-	/// With state already `Connected` (via `set_driver_for_test`)
-	/// but no concrete `BcCamera` available, `stream_source()`
-	/// returns `Unavailable` on the "bc_camera_concrete is None"
-	/// branch — because `FakeCamera` only installs the trait object.
 	#[tokio::test]
 	async fn stream_source_returns_unavailable_without_concrete_bc() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3016,12 +2331,6 @@ mod tests {
 		);
 	}
 
-	/// `stop_all_stream_sources` drops every registered source even
-	/// when the caller hasn't explicitly unsubscribed. The internal
-	/// helper is `fn`, not `pub`, but it's exercised indirectly via
-	/// the `run()` loop's teardown; here we poke it through a
-	/// test-only entry point by inserting two inert sources and
-	/// calling it through a dedicated `#[cfg(test)]` method.
 	#[tokio::test]
 	async fn stop_all_stream_sources_clears_registry() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3043,9 +2352,6 @@ mod tests {
 		assert!(!handle.has_stream_source_for_test(StreamKind::Sub));
 	}
 
-	/// `stream_source()` fast-path: an already-registered source is
-	/// returned directly without going through the concrete-BcCamera
-	/// branch. Pins the "shared source for two subscribers" contract.
 	#[tokio::test]
 	async fn stream_source_fast_path_returns_preregistered_source() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3070,13 +2376,10 @@ mod tests {
 			.stream_source(RtspStreamKind::Main)
 			.await
 			.expect("preregistered source returned");
-		// Same Arc → same pointer.
 		assert!(Arc::ptr_eq(&got, &source));
 	}
 
-	/// A registered source whose reader exited is replaced, not handed
-	/// out: the call goes past it to the create path (which fails here
-	/// only because the fake has no concrete `BcCamera`).
+	/// The call fails only because the fake has no concrete `BcCamera`.
 	#[tokio::test]
 	async fn stream_source_replaces_a_dead_source() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3105,10 +2408,6 @@ mod tests {
 		assert!(!handle.has_stream_source_for_test(RtspStreamKind::Main));
 	}
 
-	/// `is_login_failure` rejects a plain `anyhow::Error` that doesn't
-	/// match any of the three auth substrings. Guards against an
-	/// over-eager match that would short-circuit retries on e.g. a
-	/// TCP reset.
 	#[test]
 	fn is_login_failure_rejects_timeout_style_error() {
 		let e: anyhow::Error =
@@ -3116,11 +2415,8 @@ mod tests {
 		assert!(!is_login_failure(&e));
 	}
 
-	// ── Aggregator fine-grained clearing ────────────────────────────
-
 	#[test]
 	fn aggregate_connecting_with_own_downgrade_but_still_bridging_holds() {
-		// Own downgrade + still bridging ⇒ stay Connecting.
 		assert_eq!(
 			aggregate_preview_state(
 				PreviewState::Connecting,
@@ -3133,24 +2429,12 @@ mod tests {
 
 	#[test]
 	fn aggregate_live_with_own_downgrade_bookkeeping_irrelevant() {
-		// `last_own_write` only disambiguates Connecting; Live always
-		// passes through based on the bridging flag.
 		assert_eq!(
 			aggregate_preview_state(PreviewState::Live, false, Some(PreviewState::Live)),
 			PreviewState::Live,
 		);
 	}
 
-	/// Drive `run_connected_session_for_test` against a `FakeCamera`
-	/// whose keepalive always errors. Under `start_paused`, the
-	/// keepalive loop fires MAX_FAILURES ticks and returns; teardown
-	/// then runs synchronously. Asserts on:
-	/// - state Connected → Disconnected transition
-	/// - publish_connection(true) + publish_connection(false) both
-	///   emitted on the MQTT mock
-	/// - bc_camera cleared on exit
-	/// - session-task span covered (motion, battery, floodlight,
-	///   publish_pir_state) — configured via `enable_*` flags.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_covers_full_lifecycle() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3167,9 +2451,7 @@ mod tests {
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
-		// Scripted streams: empty but accept traffic so the two
-		// listen_on_* calls succeed cleanly. The floodlight channel
-		// is closed so its listener exits via `None → break`.
+		// The closed floodlight channel ends its listener.
 		type MotionItem = std::result::Result<
 			bairelay_neolink_core::bc_protocol::MotionStatus,
 			bairelay_neolink_core::bc_protocol::Error,
@@ -3195,8 +2477,7 @@ mod tests {
 					..Default::default()
 				})
 			})
-			// Argus shape: status LED (`ledCtrl` bit 0), no IR LEDs (no
-			// `ledState` ability) — the reply's IR `state` is a placeholder.
+			// As on an Argus: a status LED, and an IR `state` that is only a placeholder.
 			.with_ledstate(|| {
 				Ok(bairelay_neolink_core::bc::xml::LedState {
 					state: "close".into(),
@@ -3217,8 +2498,6 @@ mod tests {
 			})
 			.with_ptz_preset(|| Ok(bairelay_neolink_core::bc::xml::PtzPreset::default()))
 			.with_linktype(|| {
-				// Always error → keepalive_loop terminates after
-				// MAX_FAILURES consecutive failures.
 				Err(bairelay_neolink_core::bc_protocol::Error::Other(
 					"scripted link fail",
 				))
@@ -3234,15 +2513,9 @@ mod tests {
 			"bairelay".to_string(),
 			None,
 		));
-		// Motion left on (its Stop never arrives) must be cleared at
-		// teardown.
+		// Its Stop never arrives, so the teardown must clear it.
 		handle.status_cache().set_motion(true);
 
-		// Run the session inline under a hard real-time timeout so
-		// a regression (e.g. keepalive never exits) fails in
-		// bounded wall time rather than hanging `cargo test`.
-		// start_paused virtual time lets the 5-s keepalive cadence
-		// + 2-s drain deadline fire without real delay.
 		tokio::time::timeout(
 			Duration::from_secs(30),
 			handle.run_connected_session_for_test(driver, None),
@@ -3250,16 +2523,12 @@ mod tests {
 		.await
 		.expect("session must exit after MAX_FAILURES consecutive keepalive errors");
 
-		// Teardown visible: state is Disconnected, bc_camera cleared.
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert!(handle.bc_camera().is_none());
 
-		// Capability cache populated (get_support returned Ok).
 		let caps = handle.capabilities().expect("caps populated from fake");
 		assert!(caps.has_ptz);
 
-		// Both initial publish_connection(true) and final
-		// publish_connection(false) emitted on the broker.
 		let pubs = mock.published();
 		let conn_on = pubs
 			.iter()
@@ -3279,7 +2548,6 @@ mod tests {
 			"teardown must clear retained motion"
 		);
 
-		// publish_pir_state ran (configured enable_pir = true).
 		let pir_published = pubs
 			.iter()
 			.any(|(t, _, _)| t == "bairelay/cam-sess/status/pir");
@@ -3288,7 +2556,6 @@ mod tests {
 			"enable_pir = true must trigger a status/pir publish"
 		);
 
-		// publish_led_state: status LED published, IR placeholder not.
 		let has = |topic: &str, payload: &[u8]| {
 			pubs.iter()
 				.any(|(t, p, r)| t == topic && p == payload && *r)
@@ -3305,11 +2572,6 @@ mod tests {
 		);
 	}
 
-	/// Once `battery_poller` has latched the "no battery" verdict, a
-	/// later session must NOT respawn it — else every wake re-runs the
-	/// same futile probes for the life of the process. The fake here has
-	/// **no** `battery_info` configured, so `FakeCamera` panics if the
-	/// poller is spawned: the session completing at all is the assertion.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn battery_poller_not_respawned_once_camera_is_known_batteryless() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3342,7 +2604,6 @@ mod tests {
 			None,
 		));
 
-		// An earlier session's poller already gave up on this camera.
 		handle.battery_unsupported.store(true, Ordering::Release);
 		assert!(handle.battery_unsupported());
 
@@ -3362,8 +2623,6 @@ mod tests {
 		);
 	}
 
-	/// A battery camera keeps its poller through a run of refusals, even
-	/// after an earlier session latched "no battery".
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn battery_latch_does_not_apply_to_a_known_battery_camera() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3419,16 +2678,12 @@ mod tests {
 		);
 	}
 
-	/// `get_support` returning Err leaves `capabilities()` as None —
-	/// the deliberate "retry on reconnect" path. The session still
-	/// runs to completion; the get_support Err-arm is now covered.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_tolerates_get_support_error() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let config = minimal_camera_config("cam-no-caps");
-		// No MQTT so publish paths short-circuit.
 
 		let fake = FakeCameraBuilder::new()
 			.with_support(|| {
@@ -3454,7 +2709,6 @@ mod tests {
 		.await
 		.expect("session must exit");
 
-		// Caps cache stays None → "retry on next reconnect" contract.
 		assert!(
 			handle.capabilities().is_none(),
 			"get_support Err must leave caps cache empty",
@@ -3462,10 +2716,6 @@ mod tests {
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 
-	/// The session detects the power source before `Connected` and logs
-	/// it on that line; a later session whose Support request fails keeps
-	/// the earlier result. Mains turns the unset defaults to the mains
-	/// values.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_detects_power_and_keeps_it() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3520,9 +2770,6 @@ mod tests {
 		);
 	}
 
-	/// The channel `<Support>` item decides AI + doorbell presence at
-	/// connect; a confirmed-absent AI detector drops cached AI states
-	/// so a broker reconnect can't replay them after retraction.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_detects_ai_and_doorbell_presence() {
 		use crate::capabilities::Presence;
@@ -3583,9 +2830,6 @@ mod tests {
 		assert_eq!(handle.status_cache().ai_objects(), None);
 	}
 
-	/// Capability detection clears the AI cache and installs the new
-	/// caps under the AI publish lock, so a broker-reconnect replay
-	/// holding it never pairs stale objects with new caps.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_clears_ai_cache_under_publish_lock() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3655,9 +2899,6 @@ mod tests {
 		assert_eq!(cache.ai_objects(), None, "Absent AI clears the cache");
 	}
 
-	/// The login `DeviceInfo` type reaches capability detection: a
-	/// `bell` type marks the doorbell present when `<Support>` carries
-	/// no `doorbellVersion`; without it the same item reads absent.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_threads_device_type_to_doorbell_presence() {
 		use crate::capabilities::Presence;
@@ -3701,10 +2942,6 @@ mod tests {
 		assert_eq!(run(None).await, Presence::Absent);
 	}
 
-	/// `idle_disconnect = true` spawns the grace-period task; with
-	/// `wake_lock.is_idle()` also true, the grace period fires quickly
-	/// under paused time and cancels the session via `sc.cancel()`
-	/// before keepalive hits MAX_FAILURES.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_idle_disconnect_grace_path() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3738,9 +2975,6 @@ mod tests {
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 
-	/// A setup request that never answers must not hold the session:
-	/// a disconnect request mid-setup ends it at once, well before the
-	/// request's own timeout.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn disconnect_preempts_a_stalled_session_setup() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3787,8 +3021,6 @@ mod tests {
 		assert_eq!(handle.state(), CameraState::Disconnected);
 	}
 
-	/// Each session that reaches the camera directly records its IP; a
-	/// session through remote, map or relay discovery keeps the last one.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_records_the_last_direct_camera_ip() {
 		use crate::config::test_helpers::minimal_camera_config;
@@ -3830,10 +3062,7 @@ mod tests {
 		}
 	}
 
-	// ── Webhook arming ──
-
-	/// A fake whose keepalive fails at once, so its session ends on its
-	/// own after the session tasks start.
+	/// Its keepalive fails, so the session ends on its own.
 	fn short_session_camera(
 		builder: bairelay_neolink_core::bc_protocol::FakeCameraBuilder,
 	) -> Arc<bairelay_neolink_core::bc_protocol::FakeCamera> {
@@ -3847,13 +3076,10 @@ mod tests {
 			.build()
 	}
 
-	/// `cam1` at a hostname, opted in to the webhook or not, with a
-	/// listener bound on `bind`.
 	fn webhook_handle(opt_in: bool, bind: &str) -> Arc<CameraHandle> {
 		webhook_handle_at(opt_in, bind, "cam1.example.com:9000")
 	}
 
-	/// [`webhook_handle`] with the camera's configured `address`.
 	fn webhook_handle_at(opt_in: bool, bind: &str, address: &str) -> Arc<CameraHandle> {
 		let mut config = crate::config::test_helpers::minimal_camera_config("cam1");
 		config.webhook = opt_in;
@@ -3878,7 +3104,6 @@ mod tests {
 		.expect("session must exit after keepalive failures");
 	}
 
-	/// A HaCfg read closure that counts its calls and answers `cfg`.
 	fn counted_ha_cfg(
 		cfg: Option<bairelay_neolink_core::bc::xml::HaCfg>,
 	) -> (
@@ -3925,8 +3150,6 @@ mod tests {
 		assert_eq!(*fake.calls().set_ha_cfg.lock().unwrap(), vec![want]);
 	}
 
-	/// A literal-IP camera is armed on a wildcard bind before any
-	/// session has recorded its address.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_arms_a_literal_ip_camera_on_a_wildcard_bind() {
 		use bairelay_neolink_core::bc::xml::HaCfg;
@@ -4054,19 +3277,15 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let handle = CameraHandle::new(config, cancel, None);
 
-		// Empty registry → no bridging.
 		assert!(!handle.any_stream_source_bridging());
 
-		// Inert source defaults to `GapState::Live`.
 		let source = StreamSource::start_inert_for_test();
 		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
 		assert!(!handle.any_stream_source_bridging());
 
-		// Flip the source to `Bridging`.
 		source.set_gap_state_for_test(crate::stream_source::GapState::Bridging);
 		assert!(handle.any_stream_source_bridging());
 
-		// Back to Live.
 		source.set_gap_state_for_test(crate::stream_source::GapState::Live);
 		assert!(!handle.any_stream_source_bridging());
 	}
@@ -4096,9 +3315,6 @@ mod prune_grace_tests {
 
 	#[tokio::test]
 	async fn prune_with_zero_grace_drops_idle_source_on_first_sweep() {
-		// The `grace.is_zero()` shortcut: with no grace window
-		// configured, the prune sweep drops the source the moment it
-		// sees zero subscribers — no "mark + wait" cycle.
 		let handle = new_handle();
 		let source = insert_inert_source(&handle, StreamKind::Main);
 		let rx = source.subscribe_for_test();
@@ -4116,15 +3332,12 @@ mod prune_grace_tests {
 		let source = insert_inert_source(&handle, StreamKind::Main);
 		let rx = source.subscribe_for_test();
 
-		// Drop the lone receiver — broadcast subscriber count goes to zero.
 		drop(rx);
 
-		// First sweep at t0: marks `last_idle_since`, keeps the source.
 		let t0 = Instant::now();
 		handle.prune_idle_stream_sources_at(t0, GRACE).await;
 		assert!(handle.has_stream_source_for_test(StreamKind::Main));
 
-		// Halfway through the grace window: still retained.
 		handle
 			.prune_idle_stream_sources_at(t0 + Duration::from_secs(30), GRACE)
 			.await;
@@ -4140,16 +3353,13 @@ mod prune_grace_tests {
 
 		let t0 = Instant::now();
 		handle.prune_idle_stream_sources_at(t0, GRACE).await;
-		// 61s past t0 — past the 60 s grace.
 		handle
 			.prune_idle_stream_sources_at(t0 + Duration::from_secs(61), GRACE)
 			.await;
 		assert!(!handle.has_stream_source_for_test(StreamKind::Main));
 	}
 
-	/// A dead source goes on the next sweep, subscribers and grace
-	/// notwithstanding, and the sweep returns only after its reader has
-	/// exited (the reader's sender is gone, so the channel is closed).
+	/// The channel closes when the reader drops its sender, so `Closed` proves that it has exited.
 	#[tokio::test]
 	async fn prune_drops_a_dead_source_and_awaits_its_reader() {
 		let handle = new_handle();
@@ -4177,26 +3387,21 @@ mod prune_grace_tests {
 		let t0 = Instant::now();
 		handle.prune_idle_stream_sources_at(t0, GRACE).await;
 
-		// A new subscriber appears well before the grace expires.
 		let rx2 = handle.subscribe_stream_for_test(StreamKind::Main);
 
-		// Next sweep observes subs > 0 — marker cleared, source retained.
 		handle
 			.prune_idle_stream_sources_at(t0 + Duration::from_secs(30), GRACE)
 			.await;
 		assert!(handle.has_stream_source_for_test(StreamKind::Main));
 
-		// Drop the new subscriber — grace countdown must restart from here,
-		// not from `t0`.
+		// The grace starts again here, not at `t0`.
 		drop(rx2);
 		let t1 = t0 + Duration::from_secs(30);
 		handle.prune_idle_stream_sources_at(t1, GRACE).await;
-		// 59 s after t1: still within the fresh grace → retained.
 		handle
 			.prune_idle_stream_sources_at(t1 + Duration::from_secs(59), GRACE)
 			.await;
 		assert!(handle.has_stream_source_for_test(StreamKind::Main));
-		// 61 s after t1: past the fresh grace → pruned.
 		handle
 			.prune_idle_stream_sources_at(t1 + Duration::from_secs(61), GRACE)
 			.await;

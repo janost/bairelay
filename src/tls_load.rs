@@ -1,11 +1,5 @@
-//! Load and parse the TLS PEMs referenced by [`Config`](crate::config::Config): the RTSPS
-//! server certificate (+ optional client CA) and the MQTT broker CA /
-//! client certificate.
-//!
-//! All file I/O happens here so `main.rs` only sees parsed material.
-//! Errors carry the offending path (or config field, for inline PEM) so
-//! operators do not have to grep their config to find what bairelay
-//! tried to open.
+//! The TLS material that the config names, for RTSPS and for the MQTT client. Errors name the path or
+//! the config field, never the PEM text.
 
 use std::fs;
 use std::sync::Arc;
@@ -18,14 +12,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::config::TlsClientAuth;
 
-/// Parsed TLS material ready to hand to `bairelay_rtsp::server::ServerConfig`.
 #[derive(Debug)]
 pub struct LoadedTls {
 	pub tls_config: TlsConfig,
 }
 
-/// Read and parse the server PEM, optionally read+parse the client-CA
-/// PEM, then build the rustls server config.
 pub fn load_server_tls(
 	cert_path: &str,
 	tls_client_auth: TlsClientAuth,
@@ -62,14 +53,11 @@ pub fn load_server_tls(
 	Ok(LoadedTls { tls_config })
 }
 
-/// Certificates and the (at most one) private key found in a PEM blob.
 struct PemItems {
 	certs: Vec<CertificateDer<'static>>,
 	key: Option<PrivateKeyDer<'static>>,
 }
 
-/// Parse every certificate and private key in `pem`. `label` (a path or
-/// config field) names the source in errors.
 fn parse_pem(pem: &[u8], label: &str) -> Result<PemItems> {
 	let mut certs = Vec::new();
 	let mut key = None;
@@ -90,12 +78,7 @@ fn parse_pem(pem: &[u8], label: &str) -> Result<PemItems> {
 	Ok(PemItems { certs, key })
 }
 
-/// Reject a PEM bundle that carries more than one private key.
-///
-/// `cat key1.pem key2.pem cert.pem` would otherwise silently let the
-/// last key parsed become the server key — likely mismatched against
-/// the cert chain, surfacing as an opaque rustls "key does not match
-/// certificate" error at startup. Fail fast with the operator's path.
+/// Otherwise the last key would win, and rustls would only say that it does not match.
 fn set_key_or_reject(
 	slot: &mut Option<PrivateKeyDer<'static>>,
 	new_key: PrivateKeyDer<'static>,
@@ -126,20 +109,14 @@ fn load_ca_roots(ca_path: &str) -> Result<Arc<RootCertStore>> {
 	Ok(Arc::new(roots))
 }
 
-// ── MQTT broker TLS ─────────────────────────────────────────────────
-
-/// MQTT client TLS material, validated and ready for the broker client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MqttTls {
-	/// CA bundle (PEM) the broker certificate is verified against.
 	pub ca_pem: String,
-	/// Client certificate + private key (PEM) for mutual TLS.
+	/// Certificate and private key, both PEM.
 	pub client_auth: Option<(String, String)>,
 }
 
-/// Read a config value that is either a PEM file path or inline PEM
-/// text. Inline is recognised by a `-----BEGIN` marker; anything else
-/// is a path (the Neolink form). `field` names the config key in errors.
+/// A value with a `-----BEGIN` marker is inline PEM, anything else is a path.
 pub fn read_pem_source(field: &str, value: &str) -> Result<String> {
 	if value.contains("-----BEGIN") {
 		return Ok(value.to_string());
@@ -149,13 +126,8 @@ pub fn read_pem_source(field: &str, value: &str) -> Result<String> {
 	String::from_utf8(bytes).map_err(|_| anyhow!("{field} is not a PEM text file: {label}"))
 }
 
-/// Load and validate `[mqtt] tls` / `ca` / `client_auth`. `Ok(None)`
-/// when TLS isn't configured (`tls` false and no `ca`). With `tls` and
-/// no `ca`, the OS trust store is the CA bundle. Runs the same checks the MQTT client's rustls
-/// setup does — every CA certificate must load into a root store, and
-/// the client key must load and match the leaf certificate — so a
-/// wrong path, bad PEM or mismatched pair fails at startup (and in
-/// `check-config`) rather than on every broker connect.
+/// `None` without TLS. Runs the checks that the MQTT client's rustls setup does, so a bad certificate
+/// fails at startup and in `check-config`, not on every connect.
 pub fn load_mqtt_tls(
 	tls: Option<bool>,
 	ca: Option<&str>,
@@ -166,8 +138,7 @@ pub fn load_mqtt_tls(
 	})
 }
 
-/// [`load_mqtt_tls`] with the OS trust store injected, so tests don't
-/// depend on the host's CA bundle.
+/// The OS trust store is a parameter, so that tests do not need the host's.
 fn load_mqtt_tls_with(
 	tls: Option<bool>,
 	ca: Option<&str>,
@@ -210,9 +181,8 @@ fn load_mqtt_tls_with(
 					pem_label(key)
 				));
 			};
-			// Same check rustls runs when the MQTT client builds its TLS
-			// config: the key must load and match the first (leaf) cert.
-			// Explicit provider, so `check-config` needs no global install.
+			// The key must match the first certificate, as rustls checks when the MQTT client connects.
+			// Explicit provider: `check-config` installs no global one.
 			let provider = rustls::crypto::aws_lc_rs::default_provider();
 			rustls::sign::CertifiedKey::from_der(chain, private_key, &provider).map_err(|e| {
 				anyhow!(
@@ -230,7 +200,6 @@ fn load_mqtt_tls_with(
 	}))
 }
 
-/// `ca` file / inline PEM: strict — every certificate must load.
 fn load_explicit_ca(ca: &str) -> Result<String> {
 	let ca_pem = read_pem_source("[mqtt] ca", ca)?;
 	let ca_certs = parse_pem(ca_pem.as_bytes(), "[mqtt] ca")?.certs;
@@ -246,8 +215,7 @@ fn load_explicit_ca(ca: &str) -> Result<String> {
 	Ok(ca_pem)
 }
 
-/// OS trust store: lenient like rumqttc (which drops certificates it
-/// can't parse) — skip unusable entries, require at least one usable.
+/// Skips unusable entries, as rumqttc does. An explicit `ca` is strict.
 fn load_system_ca(ca_pem: String) -> Result<String> {
 	let certs = parse_pem(ca_pem.as_bytes(), "system trust store")?.certs;
 	let mut roots = RootCertStore::empty();
@@ -265,10 +233,7 @@ fn load_system_ca(ca_pem: String) -> Result<String> {
 	Ok(ca_pem)
 }
 
-/// How a PEM source appears in errors: its path, or a description for
-/// inline text — including inline text missing its `-----BEGIN` line,
-/// which is otherwise read as a path — so key material never lands in
-/// logs.
+/// For error texts: the path, but never inline text, even if its `-----BEGIN` line got lost.
 fn pem_label(value: &str) -> &str {
 	if value.contains("-----BEGIN") {
 		"inline PEM"
@@ -279,7 +244,6 @@ fn pem_label(value: &str) -> &str {
 	}
 }
 
-/// Throwaway PKI for tests: a CA plus a client certificate it signed.
 #[cfg(test)]
 pub(crate) mod test_pki {
 	use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
@@ -327,7 +291,6 @@ mod mqtt_tls_tests {
 		assert_eq!(load_mqtt_tls(None, None, None).unwrap(), None);
 	}
 
-	/// Neolink form: file paths.
 	#[test]
 	fn paths_are_read_and_validated() {
 		let pki = Pki::generate();
@@ -345,7 +308,6 @@ mod mqtt_tls_tests {
 		);
 	}
 
-	/// Existing configs with the PEM inline keep working.
 	#[test]
 	fn inline_pem_is_accepted() {
 		let pki = Pki::generate();
@@ -378,7 +340,6 @@ mod mqtt_tls_tests {
 		assert!(err.contains(&ca), "error names the path: {err}");
 	}
 
-	/// Cert and key swapped in `client_auth` fail at load time.
 	#[test]
 	fn swapped_client_cert_and_key_are_rejected() {
 		let pki = Pki::generate();
@@ -389,7 +350,6 @@ mod mqtt_tls_tests {
 		assert!(err.contains("has no certificate"), "got: {err}");
 	}
 
-	/// Errors about inline PEM name the field, never echo the PEM text.
 	#[test]
 	fn inline_pem_errors_do_not_echo_the_pem() {
 		let pki = Pki::generate();
@@ -400,9 +360,6 @@ mod mqtt_tls_tests {
 		assert!(!err.contains("PRIVATE KEY"), "PEM leaked into error: {err}");
 	}
 
-	/// `tls = true` without `ca`: the OS trust store becomes the bundle.
-	/// The store is injected (test CA) so the test doesn't depend on the
-	/// host's CA bundle.
 	#[test]
 	fn tls_without_ca_uses_system_trust_store() {
 		let pki = Pki::generate();
@@ -414,7 +371,6 @@ mod mqtt_tls_tests {
 		assert_eq!(tls.client_auth, None);
 	}
 
-	/// A system store with no usable certificate is a startup error.
 	#[test]
 	fn empty_system_trust_store_is_rejected() {
 		let err = load_mqtt_tls_with(Some(true), None, None, || Ok(String::new()))
@@ -423,8 +379,6 @@ mod mqtt_tls_tests {
 		assert!(err.contains("no usable CA certificates"), "got: {err}");
 	}
 
-	/// Explicit `tls = false` next to `ca` is a contradiction, not a
-	/// silent TLS-on.
 	#[test]
 	fn tls_false_with_ca_is_rejected() {
 		let pki = Pki::generate();
@@ -434,7 +388,6 @@ mod mqtt_tls_tests {
 		assert!(err.contains("tls = false contradicts ca"), "got: {err}");
 	}
 
-	/// An explicit `ca` wins over the system store when both apply.
 	#[test]
 	fn tls_with_ca_uses_the_ca() {
 		let pki = Pki::generate();
@@ -444,7 +397,6 @@ mod mqtt_tls_tests {
 		assert_eq!(tls.ca_pem, pki.ca_pem);
 	}
 
-	/// mTLS with a publicly-signed broker: system roots + client cert.
 	#[test]
 	fn tls_without_ca_accepts_client_auth() {
 		let pki = Pki::generate();
@@ -456,8 +408,6 @@ mod mqtt_tls_tests {
 		assert!(tls.client_auth.is_some());
 	}
 
-	/// A client cert and a key from different pairs fail at load time,
-	/// not at every broker connect.
 	#[test]
 	fn mismatched_client_cert_and_key_are_rejected() {
 		let a = Pki::generate();
@@ -469,8 +419,6 @@ mod mqtt_tls_tests {
 		assert!(err.contains("don't form a usable pair"), "got: {err}");
 	}
 
-	/// Inline key text whose `-----BEGIN` line got lost is read as a
-	/// path; the failure must not echo it.
 	#[test]
 	fn malformed_inline_value_is_not_echoed() {
 		let pki = Pki::generate();
@@ -574,10 +522,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_pem_without_private_key() {
-		// Mint a fresh server cert and write ONLY the cert (no key) so
-		// the failure mode under test is the operator's "I forgot to
-		// concatenate the key into the bundle" mistake, not "I fed the
-		// CA cert by accident."
 		let ca_kp = KeyPair::generate().unwrap();
 		let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
 		ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -596,8 +540,6 @@ mod tests {
 
 	#[test]
 	fn load_server_tls_rejects_multiple_keys_in_bundle() {
-		// `cat key1.pem key2.pem cert.pem` → previously last-key-wins,
-		// silently mismatched against the cert. Now an explicit error.
 		let (mut bundle, _ca) = ca_and_server_bundle();
 		let stray_kp = KeyPair::generate().unwrap();
 		bundle.push_str(&stray_kp.serialize_pem());
@@ -611,7 +553,6 @@ mod tests {
 	fn load_server_tls_client_ca_empty() {
 		let (bundle, _ca) = ca_and_server_bundle();
 		let bundle_file = write_temp_pem(bundle.as_bytes());
-		// Write a non-PEM file so certs() yields nothing.
 		let empty = write_temp_pem(b"# nothing here\n");
 		let res = load_server_tls(
 			bundle_file.path().to_str().unwrap(),

@@ -1,20 +1,5 @@
-//! Opt-in on-disk capture of raw `BcMedia` packets for fixture replay.
-//!
-//! When the operator passes `--dump-bcmedia <dir>` on the CLI a shared
-//! [`BcMediaDumpConfig`] is threaded through [`crate::orchestrator::Orchestrator`]
-//! into every [`crate::camera::CameraHandle`] and ultimately into every
-//! [`crate::stream_source::StreamSource`]'s reader task. The reader task
-//! mirrors every successful `BcMedia` packet to
-//! `<root>/<camera>-<stream>.bcmedia` by calling [`BcMedia::serialize`].
-//!
-//! The sidecar `<root>/<camera>-<stream>.meta.json` records when the capture
-//! started and the crate version that produced it so Tasks 3/4 (replay harness
-//! and integration tests) can guard against stale fixtures.
-//!
-//! Capture is best-effort: any IO failure is logged at `warn` (once per error
-//! shape) and then swallowed so live streaming stays healthy. When the CLI
-//! flag is absent the hot path in the reader task is a single
-//! `Option::is_some()` check — zero allocations, zero syscalls.
+//! `--dump-bcmedia <dir>`: appends every `BcMedia` packet to a file per stream, for the fixture
+//! replay. An error is logged once and never disturbs the live stream.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -24,23 +9,16 @@ use std::time::SystemTime;
 use bairelay_neolink_core::bcmedia::model::BcMedia;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
-/// Configuration threaded through the handle tree when `--dump-bcmedia` is set.
-///
-/// The only state is the destination directory; every reader task derives its
-/// own per-(camera, stream) file path from `root`.
 #[derive(Debug, Clone)]
 pub struct BcMediaDumpConfig {
-	/// Root directory for capture files. Created on first write.
 	pub root: PathBuf,
 }
 
 impl BcMediaDumpConfig {
-	/// Construct a new configuration from a root path.
 	pub fn new<P: Into<PathBuf>>(root: P) -> Self {
 		Self { root: root.into() }
 	}
 
-	/// Compute the capture file path for a given camera/stream pair.
 	pub fn bcmedia_path(&self, camera: &str, kind: RtspStreamKind) -> PathBuf {
 		debug_assert!(
 			is_safe_camera_name(camera),
@@ -49,7 +27,6 @@ impl BcMediaDumpConfig {
 		self.root.join(format!("{camera}-{kind}.bcmedia"))
 	}
 
-	/// Compute the metadata sidecar path for a given camera/stream pair.
 	pub fn meta_path(&self, camera: &str, kind: RtspStreamKind) -> PathBuf {
 		debug_assert!(
 			is_safe_camera_name(camera),
@@ -59,48 +36,24 @@ impl BcMediaDumpConfig {
 	}
 }
 
-/// Mirror of `config::validate_camera_name`'s alphabet check.
-///
-/// Camera names reach this module via `CameraConfig.name`, which is
-/// validated as `[A-Za-z0-9_-]+` at config load. If a future code path
-/// ever constructs a `BcMediaDumpConfig`-fed string from an unvalidated
-/// source (e.g. an MQTT payload), a path-traversal becomes possible. The
-/// assert is debug-only — release builds pay nothing — but it fails
-/// loudly during development the moment the invariant is broken.
+/// The name becomes part of a path. `config::validate_camera_name` has already checked it.
 fn is_safe_camera_name(s: &str) -> bool {
 	!s.is_empty()
 		&& s.chars()
 			.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Per-source writer owned by the reader task. Use
-/// [`FrameDumper::write_frame`] for every packet; call [`FrameDumper::flush`]
-/// on graceful teardown.
-///
-/// The underlying writer is boxed behind `dyn Write + Send` so tests can
-/// inject a failing writer through `FrameDumper::from_parts` without
-/// spinning up a real file. The virtual call per packet is negligible
-/// compared to the serializer cost already on the path.
 pub struct FrameDumper {
 	writer: Box<dyn Write + Send>,
 	camera: String,
 	kind: RtspStreamKind,
-	/// Reusable serialize buffer; cleared (capacity preserved) on every
-	/// frame so the per-frame allocation cost amortises after the first
-	/// few frames.
+	/// Reused for every frame.
 	scratch: Vec<u8>,
-	/// Whether we have already logged a serialize error (to avoid log spam
-	/// under sustained failures — one warn per source is enough).
 	logged_serialize_err: bool,
-	/// Whether we have already logged an IO error (same reasoning).
 	logged_io_err: bool,
 }
 
 impl FrameDumper {
-	/// Create the capture directory if missing, open the append-mode file,
-	/// and write the metadata sidecar. Returns `Err` if the IO fails — the
-	/// caller is expected to log once and then drop the dumper (the reader
-	/// task keeps running without a dumper).
 	pub fn create(
 		config: &BcMediaDumpConfig,
 		camera: &str,
@@ -108,8 +61,7 @@ impl FrameDumper {
 	) -> io::Result<Self> {
 		fs::create_dir_all(&config.root)?;
 
-		// Write the sidecar first. If it fails the main file hasn't been
-		// touched yet so the operator can retry cleanly.
+		// The sidecar first: if it fails, the capture file is untouched.
 		let meta_path = config.meta_path(camera, kind);
 		write_meta_sidecar(&meta_path, camera, kind)?;
 
@@ -128,9 +80,6 @@ impl FrameDumper {
 		})
 	}
 
-	/// Test-only constructor that wires an arbitrary writer into the
-	/// dumper so unit tests can exercise the dedup-log state machine
-	/// without touching the filesystem.
 	#[cfg(test)]
 	#[doc(hidden)]
 	pub(crate) fn from_parts(
@@ -148,17 +97,12 @@ impl FrameDumper {
 		}
 	}
 
-	/// Test-only accessor for the latched IO-error flag. Keeps the field
-	/// itself private while letting unit tests verify that
-	/// [`FrameDumper::write_frame`] flipped the flag on first failure.
 	#[cfg(test)]
 	#[doc(hidden)]
 	pub(crate) fn io_err_was_logged(&self) -> bool {
 		self.logged_io_err
 	}
 
-	/// Serialize a single `BcMedia` packet into the capture file. Errors
-	/// are logged once per shape and otherwise swallowed.
 	pub fn write_frame(&mut self, frame: &BcMedia) {
 		match dump_frame(&mut self.writer, frame, &mut self.scratch) {
 			Ok(()) => {}
@@ -187,8 +131,6 @@ impl FrameDumper {
 		}
 	}
 
-	/// Flush the buffered writer. Called on graceful teardown; failures are
-	/// logged and discarded.
 	pub fn flush(&mut self) {
 		if let Err(e) = self.writer.flush() {
 			tracing::warn!(
@@ -201,20 +143,12 @@ impl FrameDumper {
 	}
 }
 
-/// Error from the per-frame write path. Kept local to the module — callers
-/// log and move on.
 #[derive(Debug)]
 pub(crate) enum DumpError {
 	Serialize(bairelay_neolink_core::Error),
 	Io(io::Error),
 }
 
-/// Per-frame write helper, factored out so unit tests can drive it directly
-/// without spinning up a `reader_task` or a live `BcCamera`.
-///
-/// Serializes `frame` via [`BcMedia::serialize`] into `writer`. Returns
-/// [`DumpError::Serialize`] if the serializer rejects the frame, or
-/// [`DumpError::Io`] if the underlying writer fails.
 pub(crate) fn dump_frame<W: Write>(
 	writer: &mut W,
 	frame: &BcMedia,
@@ -228,9 +162,6 @@ pub(crate) fn dump_frame<W: Write>(
 	Ok(())
 }
 
-/// Write the metadata sidecar for a given (camera, stream) pair. Overwrites
-/// any prior contents — capture sessions are idempotent from the operator's
-/// point of view.
 pub(crate) fn write_meta_sidecar(
 	path: &Path,
 	camera: &str,
@@ -251,8 +182,7 @@ pub(crate) fn write_meta_sidecar(
 	Ok(())
 }
 
-/// UTC RFC 3339 timestamp at second precision
-/// (`2024-04-19T12:30:45Z`); empty if the year is outside 0..=9999.
+/// RFC 3339 in whole seconds; empty if the year is outside 0..=9999.
 pub(crate) fn format_utc_iso8601(now: SystemTime) -> String {
 	let utc = time::OffsetDateTime::from(now);
 	utc.replace_nanosecond(0)
@@ -311,9 +241,7 @@ mod tests {
 	}
 
 	fn sample_info_v1() -> BcMedia {
-		// V1 and V2 share field layout but emit different magics; capture
-		// both on the roundtrip path so a regression that confuses them
-		// breaks a test.
+		// V1 and V2 have the same fields but different magics.
 		BcMedia::InfoV1(BcMediaInfoV1 {
 			video_width: 1920,
 			video_height: 1080,
@@ -334,9 +262,7 @@ mod tests {
 	}
 
 	fn sample_aac() -> BcMedia {
-		// Realistic-ish 8-byte ADTS-style header followed by payload. The
-		// bytes are purely for wire-format assertions; duration() parsing
-		// is out of scope for this test.
+		// Only the wire format matters here; the ADTS header need not be valid.
 		let mut data = vec![
 			0xFFu8, 0xF1, // syncword + MPEG-4 / layer / protection
 			0x50, 0x80, // profile / sampling_frequency_index / channel_cfg
@@ -347,10 +273,7 @@ mod tests {
 	}
 
 	fn sample_adpcm() -> BcMedia {
-		// ADPCM payload: 4 bytes of predictor state + N bytes of samples.
-		// Length must satisfy the serializer's "(data.len() - 4) / 2"
-		// half-block calculation (see bcmedia_adpcm in ser.rs) — any
-		// data.len() > 4 is fine for that.
+		// 4 bytes of predictor state, then samples; the serializer needs more than 4 bytes.
 		let mut data = vec![0x12u8, 0x34, 0x56, 0x78]; // predictor state
 		data.extend((0..32u8).map(|n| n.wrapping_mul(3)));
 		BcMedia::Adpcm(BcMediaAdpcm { data })
@@ -358,7 +281,6 @@ mod tests {
 
 	#[test]
 	fn dump_frame_roundtrips_multiple_packets() {
-		// Every packet kind round-trips through serialize → deserialize.
 		let frames = vec![
 			sample_info_v1(),
 			sample_info_v2(),
@@ -373,7 +295,6 @@ mod tests {
 			dump_frame(&mut buf, f, &mut scratch).expect("serialize ok");
 		}
 
-		// Now parse them back in a loop — matches how Task 3 will replay.
 		let mut bytes = bytes::BytesMut::from(buf.as_slice());
 		let mut recovered = Vec::new();
 		while !bytes.is_empty() {
@@ -447,7 +368,6 @@ mod tests {
 		let captured = parsed["capture_started_at"]
 			.as_str()
 			.expect("capture_started_at is a string");
-		// Expect `YYYY-MM-DDTHH:MM:SSZ` — 20 chars, trailing Z.
 		assert_eq!(captured.len(), 20);
 		assert!(captured.ends_with('Z'));
 		assert_eq!(&captured[4..5], "-");
@@ -458,8 +378,6 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_create_fails_on_unwritable_path() {
-		// Pass an existing regular file as the "root" directory. The call
-		// should fail cleanly (Err), but must NOT panic.
 		let tmp = tempdir();
 		let blocker = tmp.path().join("blocker");
 		std::fs::write(&blocker, b"not a directory").expect("write blocker");
@@ -470,9 +388,6 @@ mod tests {
 
 	#[test]
 	fn dump_frame_succeeds_for_in_memory_and_file_writers() {
-		// Smoke test for the `dump_frame` helper on the happy path. Both
-		// an in-memory `Cursor<Vec<u8>>` and a freshly-opened
-		// `BufWriter<File>` should round-trip a single packet cleanly.
 		let mut cursor = Cursor::new(Vec::<u8>::new());
 		let mut scratch: Vec<u8> = Vec::new();
 		let res = dump_frame(&mut cursor, &sample_iframe(), &mut scratch);
@@ -490,12 +405,7 @@ mod tests {
 		assert!(!bytes.is_empty(), "file should contain serialized bytes");
 	}
 
-	/// Writer that always returns `BrokenPipe` from `write`. Used to
-	/// exercise the IO-error path of `dump_frame` / `FrameDumper` without
-	/// touching the filesystem.
 	struct FailingWriter {
-		/// Counts how many times `write` was invoked, so the dedup test
-		/// can assert the hot path did not bail out early.
 		calls: Arc<AtomicUsize>,
 	}
 
@@ -512,10 +422,6 @@ mod tests {
 
 	#[test]
 	fn dump_frame_surfaces_write_errors_to_caller() {
-		// Tag the helper's contract: underlying IO failures must come
-		// back to the caller as `DumpError::Io` so the `FrameDumper`
-		// wrapper can log-and-swallow (and so any future caller knows
-		// the helper doesn't silently drop packets).
 		let calls = Arc::new(AtomicUsize::new(0));
 		let mut writer = FailingWriter {
 			calls: calls.clone(),
@@ -537,11 +443,6 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_dedupes_io_errors_on_repeat_writes() {
-		// Drive the `FrameDumper::write_frame` state machine directly
-		// against a `FailingWriter`. The reader-task contract says
-		// write_frame must NEVER propagate an error, and the dedup
-		// flag must flip after the first failure so subsequent
-		// warnings are suppressed.
 		let calls = Arc::new(AtomicUsize::new(0));
 		let writer = FailingWriter {
 			calls: calls.clone(),
@@ -549,9 +450,6 @@ mod tests {
 		let mut dumper = FrameDumper::from_parts("cam", RtspStreamKind::Main, Box::new(writer));
 		assert!(!dumper.io_err_was_logged(), "flag starts low");
 
-		// write_frame has return type `()`; the "must not propagate"
-		// contract is that it simply does not panic / does not change
-		// control flow. Call it three times in a row.
 		dumper.write_frame(&sample_iframe());
 		assert!(
 			dumper.io_err_was_logged(),
@@ -586,19 +484,15 @@ mod tests {
 		let cfg = BcMediaDumpConfig::new(tmp.path());
 		let dumper = FrameDumper::create(&cfg, "cam-c", RtspStreamKind::Extern)
 			.expect("create succeeds on empty dir");
-		// Sidecar was written alongside the bcmedia file.
 		let meta = tmp.path().join("cam-c-extern.meta.json");
 		assert!(meta.exists(), "meta sidecar missing");
 		let bcmedia = tmp.path().join("cam-c-extern.bcmedia");
 		assert!(bcmedia.exists(), "bcmedia file not opened");
-		// Dropping the dumper releases the file without panicking.
 		drop(dumper);
 	}
 
 	#[test]
 	fn frame_dumper_flush_swallows_errors_without_panic() {
-		// A failing writer that also fails flush — flush must not
-		// propagate.
 		struct AlwaysFailFlush;
 		impl Write for AlwaysFailFlush {
 			fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
@@ -615,23 +509,12 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_dedupes_serialize_errors() {
-		// Drive the serialize-error dedup path. `dump_frame` returns
-		// `DumpError::Serialize` only when the cookie-factory serializer
-		// refuses the packet — the InfoV1/V2 / Iframe / Pframe / Aac
-		// paths don't do that with any valid `BcMedia` construction we
-		// can build here, so the most reliable way to stress the dedup
-		// flag is to write a raw frame through a FailingWriter and
-		// assert both `io_err_was_logged` flips AND further writes still
-		// call the writer (the serialize dedup counterpart is already
-		// exercised inside dump_frame).
+		// An IO error stands in: the sample packets never fail to serialize.
 		let calls = Arc::new(AtomicUsize::new(0));
 		let writer = FailingWriter {
 			calls: calls.clone(),
 		};
 		let mut dumper = FrameDumper::from_parts("cam", RtspStreamKind::Main, Box::new(writer));
-		// Three writes: first flips the flag; the dedup fields are
-		// private, but calls().load() > 0 proves every call reached the
-		// writer even once the flag was latched.
 		dumper.write_frame(&sample_iframe());
 		dumper.write_frame(&sample_pframe());
 		dumper.write_frame(&sample_info_v2());
@@ -640,10 +523,6 @@ mod tests {
 
 	#[test]
 	fn format_utc_iso8601_pre_epoch_does_not_panic() {
-		// Exercise the SystemTime::duration_since error branch: a
-		// SystemTime before UNIX_EPOCH returns a negative-duration
-		// error. The helper must handle that without panicking and
-		// produce *some* formatted string.
 		let pre = UNIX_EPOCH - std::time::Duration::from_secs(86_400);
 		let s = format_utc_iso8601(pre);
 		assert_eq!(s.len(), 20);
@@ -652,8 +531,6 @@ mod tests {
 
 	#[test]
 	fn frame_dumper_write_frame_ok_path_leaves_flags_low() {
-		// Drives the `Ok(())` arm of `write_frame` — an in-memory writer
-		// that accepts every packet must not flip either error flag.
 		let mut dumper = FrameDumper::from_parts(
 			"cam",
 			RtspStreamKind::Main,
@@ -665,30 +542,20 @@ mod tests {
 			!dumper.io_err_was_logged(),
 			"Ok path must not latch the io-err flag"
 		);
-		// Flush happy-path too (covers the success branch of flush).
 		dumper.flush();
 	}
 
 	#[test]
 	fn format_utc_iso8601_known_value() {
-		// 2024-01-01T00:00:00Z corresponds to 1704067200 seconds since epoch.
 		let ts = UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200);
 		assert_eq!(format_utc_iso8601(ts), "2024-01-01T00:00:00Z");
 
-		// A value with non-zero time-of-day.
 		let ts = UNIX_EPOCH + std::time::Duration::from_secs(1_713_529_845);
-		// 2024-04-19 at 12:30:45 UTC.
 		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
-		// Sub-second precision is dropped.
 		let ts = ts + std::time::Duration::from_millis(500);
 		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
 	}
 
-	// ── Test-local tempdir helper ───────────────────────────────────
-
-	/// Minimal tempdir replacement that avoids pulling the `tempfile`
-	/// crate into bairelay's dev-dependency set. Creates a uniquely-named
-	/// directory under the system temp dir and removes it on drop.
 	struct TempDir {
 		path: PathBuf,
 	}

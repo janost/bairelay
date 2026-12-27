@@ -1,42 +1,5 @@
-//! TCP listener that turns the camera's motion-time HTTPS connect
-//! attempt into a local motion event.
-//!
-//! Live-verified discovery (2026-04-28 pcap) showed that an Argus battery
-//! camera's only outbound traffic on motion — while bairelay is
-//! disconnected — is a single HTTPS connection to `pushx.reolink.com`.
-//! With operator-side DNS hijack of `pushx.reolink.com` →
-//! `push_listener.push_listener_addr`, that connection lands on us. The camera
-//! pins the cert chain, so we can't decode the JSON body — but we don't
-//! need to. The TCP-SYN itself is the motion signal: in a 100 s baseline
-//! capture, the camera made zero connections to `pushx.reolink.com`
-//! outside the two motion edges. So we treat any `accept()` from a
-//! registered camera's IP as a motion event, fire `status/motion=on`
-//! plus a `motion_wake_hold_secs` wake-lock, and close the socket.
-//!
-//! A camera is known by its source IP: first through the wake server's
-//! heartbeat registry, then through its address
-//! (`match_camera_by_address`), so the listener also works without
-//! the wake server.
-//!
-//! The wake-lock acquire kicks the connect loop, which uses the local
-//! BcUdp wake server to bring the camera online. Once the
-//! Baichuan session is up, the existing `motion_listener` subscribes
-//! and publishes the eventual `motion=off` from the camera itself.
-//! We publish a fallback `motion=off` after `motion_wake_hold_secs` so
-//! HA never gets stuck on "motion=on" if reconnect failed. A push that
-//! lands within `WAKE_DEDUPE_WINDOW` of a webhook wake from the same
-//! camera is that wake, already reported, and is dropped
-//! (`wake_events::push_edge`).
-//!
-//! **Threat model — source-IP trust.** A peer IP that resolves through
-//! the wake-server registry or a camera address is treated as authentic; we have no further
-//! authentication on the TCP-accept itself (the camera's TLS handshake
-//! never completes — the cert chain is pinned to Reolink's CA). On a
-//! flat home LAN, anyone able to spoof the camera's IP can fire a fake
-//! motion edge, which at worst wakes the camera for `motion_wake_hold`
-//! and publishes `status/motion=on` — bounded blast radius. Acceptable
-//! for the single-operator deployment target; explicitly out of scope
-//! for any future multi-tenant use.
+//! On motion a sleeping Argus connects to `pushx.reolink.com`, which DNS sends here. It pins the
+//! certificate, so the accept alone is the signal, and whoever has the camera's IP can fake one.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -51,26 +14,18 @@ use bairelay_wake_server::registry::CameraRegistry;
 
 use crate::camera::CameraHandle;
 
-/// Pause after a failed `accept`, so a persistent error (e.g. no free
-/// file descriptors) can't spin the loop.
+/// A lasting error, e.g. no free file descriptors, must not spin the loop.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
-/// Validated runtime config; the binary builds this from
-/// `[push_listener]` + the resolved bind fallback chain.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
 	pub bind_addr: IpAddr,
 	pub bind_port: u16,
 	pub motion_wake_hold: Duration,
-	/// TTL for `CameraRegistry::lookup_by_ip`. Mirrors the wake server's
-	/// `stale_after_ms` so a long-silent camera doesn't get its push
-	/// matched against an ancient heartbeat.
+	/// The wake server's `stale_after_ms`.
 	pub stale_after: Duration,
 }
 
-/// Run the accept loop against an already-bound `TcpListener` until
-/// `cancel` fires. The binary binds in `main.rs` so a startup-time bind
-/// error halts the process before any "started" log line.
 pub async fn run_with_listener(
 	listener: TcpListener,
 	cfg: RuntimeConfig,
@@ -90,8 +45,7 @@ pub async fn run_with_listener(
 				match accept {
 					Ok((sock, peer)) => {
 						drop(sock);
-						// A `::` bind sees IPv4 cameras as `::ffff:a.b.c.d`;
-						// camera lookups compare the plain form.
+						// A `::` bind reports an IPv4 camera as `::ffff:a.b.c.d`.
 						handle_push(peer.ip().to_canonical(), &registry, &cameras, mqtt.as_ref(), &topic_prefix, &cfg, &cancel);
 					}
 					Err(e) => {
@@ -106,10 +60,6 @@ pub async fn run_with_listener(
 	}
 }
 
-/// Match a peer IP to a known camera and (when matched) fire the motion
-/// event in a detached task so the accept loop returns to listening
-/// immediately. Detached tasks are bounded by `motion_wake_hold` plus
-/// the cancel token, so they can't outlive shutdown.
 fn handle_push(
 	peer_ip: IpAddr,
 	registry: &Arc<CameraRegistry>,
@@ -152,20 +102,7 @@ fn handle_push(
 	}
 }
 
-/// Resolve a `(name → CameraHandle)` map entry from a registry-side UID.
-/// Long-form (firmware-suffixed) UIDs from `D2R_HB` need to match short
-/// configured UIDs via `starts_with`, mirroring
-/// [`CameraRegistry::lookup_fresh`].
-///
-/// Resolution is **deterministic**: when two configured UIDs both
-/// prefix the registry UID (e.g. `UID-A` and `UID-AB` both prefix
-/// `UID-AB-XYZ`), the **longest** match wins — never the
-/// HashMap-iteration-order accident. This guards the prefix logic
-/// against silent cross-camera dispatch when configured UIDs share
-/// roots.
-///
-/// Made `pub(crate)` so the unit test below can drive it without a
-/// live socket.
+/// Two configured UIDs can match, if one is the other plus four characters: the longer one wins.
 pub(crate) fn match_camera_by_uid<'a>(
 	cameras: &'a HashMap<String, Arc<CameraHandle>>,
 	registry_uid: &str,
@@ -180,10 +117,8 @@ pub(crate) fn match_camera_by_uid<'a>(
 		.max_by_key(|h| h.config().uid.as_deref().map_or(0, str::len))
 }
 
-/// The camera at `peer_ip`, by the address its last direct session
-/// used ([`CameraHandle::camera_ip`]) or its literal configured
-/// `address` ([`CameraHandle::configured_ip`]). Two cameras at one IP
-/// are ambiguous, so neither matches.
+/// By the camera's last session address or its configured one; two cameras at one IP match
+/// neither.
 pub(crate) fn match_camera_by_address(
 	cameras: &HashMap<String, Arc<CameraHandle>>,
 	peer_ip: IpAddr,
@@ -243,7 +178,6 @@ mod tests {
 
 	#[test]
 	fn match_by_address_uses_the_last_session_ip() {
-		// A hostname or UID camera is known by the IP it was last reached at.
 		let named = handle_with_address("named", Some("cam.local:9000"));
 		let cameras = HashMap::from([("named".into(), Arc::clone(&named))]);
 		let ip: IpAddr = "192.168.1.30".parse().unwrap();
@@ -267,7 +201,6 @@ mod tests {
 		assert!(match_camera_by_address(&cameras, "192.168.1.20".parse().unwrap()).is_none());
 	}
 
-	/// Run the listener on `listener` with a mock MQTT client.
 	fn spawn_listener(
 		listener: TcpListener,
 		registry: Arc<CameraRegistry>,
@@ -301,8 +234,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn push_matches_by_address_without_a_registry_entry() {
-		// Wake server off: the registry stays empty and the camera is
-		// found by its configured IP.
 		let handle = handle_with_address("porch", Some("127.0.0.1:9000"));
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
@@ -327,7 +258,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn dual_stack_bind_matches_an_ipv4_camera() {
-		// A `::` bind reports an IPv4 peer as `::ffff:127.0.0.1`.
 		let Ok(listener) = TcpListener::bind("[::]:0").await else {
 			return; // no IPv6 on this host
 		};
@@ -369,9 +299,6 @@ mod tests {
 
 	#[test]
 	fn match_by_uid_long_form_prefix() {
-		// Argus heartbeats long-form (config UID + 4-character firmware
-		// suffix); configured UID is the short form. Same rule as
-		// `bairelay_wake_server::registry::uid_matches`.
 		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 		cameras.insert(
 			"front".into(),
@@ -390,11 +317,8 @@ mod tests {
 
 	#[test]
 	fn match_by_uid_prefers_longest_prefix_match() {
-		// Registry returns `UID-A1234`, which is both `UID-A` plus a
-		// 4-character suffix and `UID-A1234` exactly. The exact (longer)
-		// UID must win, never the HashMap-iteration accident. Repeat
-		// with both insertion orders to guard against incidental
-		// ordering.
+		// `UID-A1234` is `UID-A` plus four characters and also a whole UID. Both insertion orders,
+		// because the map's order must not matter.
 		for (first, second) in [("short", "long"), ("long", "short")] {
 			let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 			let short = handle_with_uid("short", Some("UID-A"));
@@ -426,7 +350,6 @@ mod tests {
 
 	#[test]
 	fn match_by_uid_rejects_loose_prefix() {
-		// A truncated or over-long UID must not select a camera by prefix.
 		let mut cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 		cameras.insert(
 			"front".into(),
@@ -445,8 +368,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_with_listener_returns_on_cancel() {
-		// Pre-bind on an ephemeral port and pass to run_with_listener —
-		// the same shape `main.rs` uses to surface bind errors at startup.
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
 		let registry = bairelay_wake_server::make_registry();
@@ -481,10 +402,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn end_to_end_tcp_connect_no_mqtt_takes_wake_only_path() {
-		// MQTT-disabled deployments still drive the wake-lock path —
-		// that is the wake-lock-only path of `motion_edge`. Connect from a
-		// matching peer IP, observe the wake-lock count rises, then
-		// the hold expires.
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
 			"WAKEUID00000",
@@ -525,7 +442,6 @@ mod tests {
 			.await
 			.expect("connect");
 
-		// Wake lock should rise within the hold window.
 		for _ in 0..50 {
 			if handle.wake_lock().count() >= 1 {
 				break;
@@ -537,7 +453,6 @@ mod tests {
 			"the wake-lock-only path must acquire a wake-lock"
 		);
 
-		// Wait through hold, then the lock falls back to 0.
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		cancel.cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
@@ -545,13 +460,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn end_to_end_tcp_connect_unrelated_uid_does_not_fire_wrong_camera() {
-		// Defence-in-depth around the long-form/short-form prefix
-		// match. Registry maps IP→UID-ALPHA; the only configured
-		// camera has UID-BRAVO. A push from that IP must NOT fire
-		// motion on the BRAVO camera (different UID), and there is
-		// no ALPHA camera to fire either, so the listener's
-		// observable behaviour is silent — no MQTT publish, no wake
-		// lock acquired.
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
 			"ALPHAUID0123",
@@ -618,12 +526,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn end_to_end_tcp_connect_drives_wake_lock_and_motion_publish() {
-		// Stand up the listener on an ephemeral port. Pre-populate the
-		// registry with a UID-IP mapping that matches our connection's
-		// peer IP (always 127.0.0.1). Configure one camera with the
-		// short UID so the prefix-match resolves. Connect once;
-		// expect status/motion=on within ~1 s and a wake-lock
-		// acquire on that handle.
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
 			"FAKEUID01234",
@@ -664,22 +566,18 @@ mod tests {
 			.await
 		});
 
-		// Connect and close, like the camera after our cert is rejected.
 		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
 			.await
 			.expect("connect");
 
-		// Allow the spawned motion-edge task to run publish_motion(true).
 		let saw_on = poll_published(&mock, Duration::from_secs(2), |t, p| {
 			t == "bairelay/front/status/motion" && p == b"on"
 		})
 		.await;
 		assert!(saw_on, "expected status/motion=on after connect");
 
-		// Wake-lock count should be 1 while the hold is in effect.
 		assert!(handle.wake_lock().count() >= 1);
 
-		// Wait through the hold, expect the fallback off publish.
 		let saw_off = poll_published(&mock, Duration::from_millis(500), |t, p| {
 			t == "bairelay/front/status/motion" && p == b"off"
 		})
@@ -692,9 +590,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn later_push_owns_the_fallback_clear() {
-		// Push A at t=0 and B at t≈400 ms, hold 600 ms. A's window ends
-		// first but B's is still running, so only B may clear — at
-		// t≈1000 ms, not 600 ms.
+		// A at 0 ms and B at about 400 ms, both held for 600 ms: only B may clear, at 1000 ms.
 		let registry = bairelay_wake_server::make_registry();
 		registry.upsert(
 			"YARDUID01234",
@@ -799,7 +695,6 @@ mod tests {
 			cancel.clone(),
 		));
 
-		// The webhook reported this wake first.
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		assert!(crate::wake_events::claim_wake(
 			&handle,
@@ -808,7 +703,6 @@ mod tests {
 		let _conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
 			.await
 			.unwrap();
-		// The listener reached the camera and dropped the edge.
 		let absorbed = tokio::time::timeout(Duration::from_secs(2), async {
 			while !logs
 				.text()

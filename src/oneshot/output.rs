@@ -13,19 +13,12 @@ pub enum Outcome {
 	Snapshot {
 		bytes: usize,
 		path: Option<String>,
-		/// `jpeg` for `get_snapshot` output, `h264` or `h265` for
-		/// `--use-stream` raw-bitstream dumps.
+		/// `jpeg`, or `h264` / `h265` for `--use-stream-raw`.
 		format: String,
 	},
 	Battery {
 		percent: u32,
-		/// Battery voltage in raw integer millivolts. Carried on the wire
-		/// as `BatteryInfo.voltage: i32` (millivolts) by bairelay_neolink_core; we
-		/// preserve it that way so JSON output is stable. Earlier
-		/// versions emitted `voltage_v: f32` which serialised as
-		/// `3.941000061035156` in `--json` output for some integer-mV
-		/// inputs (f32 → f64 widening). Human formatter divides by 1000
-		/// for the operator-facing volts string.
+		/// An integer, because an `f32` in volts printed `3.941000061035156` in JSON.
 		voltage_mv: u32,
 		charge_status: String,
 		low_power: bool,
@@ -50,8 +43,7 @@ pub enum Outcome {
 		build_day: String,
 	},
 	Siren,
-	/// `talk` played a clip. `config_source` is `config`, `camera` or
-	/// `defaults` (the tier that produced the `TalkConfig`).
+	/// `config_source` is `config`, `camera` or `defaults`.
 	Talk {
 		config_source: String,
 		sample_rate: u16,
@@ -65,9 +57,7 @@ pub enum Outcome {
 	StatusLight {
 		state: bool,
 	},
-	/// `supported` is false when the firmware has no `<HaCfg>`; `code`
-	/// is then the camera's error reply code, or `None` for an empty
-	/// reply, and the other fields are `None`.
+	/// Without support, `code` is the camera's error code, or `None` after an empty reply.
 	Webhook {
 		supported: bool,
 		#[serde(skip_serializing_if = "Option::is_none")]
@@ -107,15 +97,10 @@ pub enum Outcome {
 		action: String,
 	},
 	Abilities {
-		/// Login username the camera scoped these abilities to.
 		username: String,
-		/// Re-serialised XML form of the camera's `AbilityInfo` reply.
-		/// Verbatim contents of the `quick_xml::se::to_string` output —
-		/// stable enough to drop into a fixture and cheap to grep through.
+		/// Serialised again by us, not the camera's own bytes.
 		xml: String,
-		/// Flat list of every `(module, name, kind)` triple parsed out of
-		/// the XML. `kind` is `"rw"` or `"ro"` per the abilityValue suffix
-		/// (matches the gate `populate_abilities` builds against).
+		/// `kind` is `rw` or `ro`.
 		entries: Vec<AbilityEntry>,
 	},
 }
@@ -181,9 +166,7 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 			},
 		),
 		Outcome::Floodlight { state } => (
-			// Stdout for both read and set paths — the reported state IS
-			// the confirmation. Matches the pir / status-light shape so
-			// piping works uniformly.
+			// On stdout after a set too: the state is the confirmation.
 			format!("Floodlight: {}\n", if *state { "on" } else { "off" }),
 			String::new(),
 		),
@@ -366,11 +349,9 @@ fn format_human(outcome: &Outcome) -> (String, String) {
 	}
 }
 
-/// Longest camera-supplied string, in characters, printed in human mode.
 const URL_DISPLAY_MAX: usize = 512;
 
-/// Replace control characters with their escaped form so camera-supplied
-/// text cannot inject terminal escape sequences.
+/// Camera text must not inject terminal escape sequences.
 pub fn sanitize_display(s: &str) -> String {
 	s.chars()
 		.map(|c| {
@@ -383,8 +364,6 @@ pub fn sanitize_display(s: &str) -> String {
 		.collect()
 }
 
-/// [`sanitize_display`] after cutting `s` to `max` characters, marking a
-/// cut with an ellipsis.
 fn display_text(s: &str, max: usize) -> String {
 	let mut out = sanitize_display(&s.chars().take(max).collect::<String>());
 	if s.chars().nth(max).is_some() {
@@ -603,7 +582,6 @@ mod tests {
 		let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 		assert_eq!(parsed["ok"], true);
 		assert_eq!(parsed["percent"], 87);
-		// Raw integer mV — no f32 → f64 widening, no `3.941000061035156`.
 		assert_eq!(parsed["voltage_mv"], 3940);
 		assert!(
 			parsed.get("voltage_v").is_none(),
@@ -694,8 +672,6 @@ mod tests {
 
 	#[test]
 	fn human_floodlight_on_vs_off() {
-		// Floodlight state is a query-result (used for both read and
-		// set paths), so it goes to stdout.
 		let (stdout_on, _) = format_success(Mode::Human, &Outcome::Floodlight { state: true });
 		let (stdout_off, _) = format_success(Mode::Human, &Outcome::Floodlight { state: false });
 		assert!(stdout_on.contains("on"));
@@ -1008,8 +984,7 @@ mod tests {
 			.as_array()
 			.expect("entries must be a JSON array");
 		assert_eq!(arr.len(), 1);
-		// AbilityEntry.kind survives the top-level "kind" strip — strip
-		// is positional (top-level only), nested struct fields untouched.
+		// Only the top-level `kind` is stripped.
 		assert_eq!(arr[0]["module"], "network");
 		assert_eq!(arr[0]["name"], "ping");
 		assert_eq!(arr[0]["kind"], "rw");

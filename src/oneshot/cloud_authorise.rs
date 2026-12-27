@@ -1,12 +1,5 @@
-//! `cloud-authorise` — one-time interactive MFA bootstrap for cloud cameras.
-//!
-//! A host whose outbound IP Reolink doesn't recognise gets `8208 mfa_required`
-//! on the cloud token mint. This command clears that once: it triggers the
-//! chosen verification method, reads the code, completes the verified login,
-//! and writes the ~30-day `mfa_trust_token` to `config-cloud-auth.json` beside
-//! the config. The connect path then replays it (see
-//! [`crate::config::apply_cloud_auth`] + `cloud::mint_bundle`) until it lapses,
-//! at which point this is re-run.
+//! Reolink answers `8208 mfa_required` to a host it does not know. This stores the tokens that
+//! the connect path uses until they lapse.
 
 use crate::config::{CLOUD_AUTH_FILE, Config};
 use crate::oneshot::classify::{EXIT_CONNECTION, EXIT_OK, EXIT_USAGE};
@@ -14,10 +7,8 @@ use bairelay_neolink_core::cloud::{self, CloudAuth};
 use std::io::Write;
 use std::path::Path;
 
-/// Verification methods the bootstrap accepts.
 pub const METHODS: &[&str] = &["email", "totp", "backup_code"];
 
-/// Current unix time in seconds.
 fn now_unix() -> i64 {
 	std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
@@ -25,10 +16,8 @@ fn now_unix() -> i64 {
 		.unwrap_or(0)
 }
 
-/// Serialise `auth` to `path` as JSON, owner-read/write only (`0600` on Unix —
-/// the trust token is a ~30-day account credential). A new file is
-/// created `0600`, so the token is never readable by others, and an
-/// existing one is narrowed to `0600` before the token is written.
+/// The token is an account credential: a new file is created `0600`, an old one narrowed to it before
+/// the write.
 pub fn write_auth(path: &Path, auth: &CloudAuth) -> std::io::Result<()> {
 	let json = serde_json::to_string_pretty(auth).map_err(std::io::Error::other)?;
 	let mut options = std::fs::OpenOptions::new();
@@ -38,14 +27,13 @@ pub fn write_auth(path: &Path, auth: &CloudAuth) -> std::io::Result<()> {
 	let mut file = options.open(path)?;
 	#[cfg(unix)]
 	{
-		// `mode` only applies on create; tighten a pre-existing file too.
+		// `mode` only applies on create.
 		use std::os::unix::fs::PermissionsExt;
 		file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
 	}
 	file.write_all(json.as_bytes())
 }
 
-/// Read one trimmed line from stdin after printing `label`.
 fn prompt(label: &str) -> String {
 	print!("{label}");
 	let _ = std::io::stdout().flush();
@@ -54,8 +42,6 @@ fn prompt(label: &str) -> String {
 	line.trim().to_string()
 }
 
-/// Run the interactive bootstrap, returning a process exit code. Account
-/// credentials come from the config root; `method` is one of [`METHODS`].
 pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 	if !METHODS.contains(&method) {
 		eprintln!("cloud-authorise: unknown --method '{method}' (use one of {METHODS:?})");
@@ -72,8 +58,7 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 		}
 	};
 
-	// Drive the bootstrap; the closure prints the method-specific prompt
-	// (after the code request, since `email` mails it) and reads the code.
+	// The prompt comes after the code request, since `email` mails the code.
 	let auth = match cloud::mfa_bootstrap(account, password, method, |m| {
 		match m {
 			"email" => println!("A verification code was emailed to {account}."),
@@ -110,7 +95,6 @@ mod tests {
 
 	#[test]
 	fn now_unix_is_a_recent_timestamp() {
-		// Sanity-pins the helper used to report the trust token's lifetime.
 		assert!(now_unix() > 1_700_000_000);
 	}
 
@@ -175,8 +159,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_rejects_missing_account_without_network() {
-		// Valid method, but no cloud_account/password -> usage error before
-		// any network call.
 		let cfg = Config::default();
 		let code = run(Path::new("/nonexistent/config.toml"), &cfg, "email").await;
 		assert_eq!(code, EXIT_USAGE);

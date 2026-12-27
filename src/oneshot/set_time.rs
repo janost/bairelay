@@ -6,10 +6,7 @@ use crate::local_time;
 use super::output::Outcome;
 
 pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
-	// `now_local()` carries the captured UTC offset. The Baichuan
-	// `SystemGeneral` packet encodes both the wall-clock components
-	// and `time_zone = -offset.whole_seconds()`, so the camera's OSD
-	// renders the operator's local time rather than UTC.
+	// Carries the UTC offset, so the camera shows local time.
 	let now = local_time::now_local();
 	cam.set_time(now).await.context("set_time failed")?;
 	Ok(Outcome::SetTime {
@@ -32,8 +29,6 @@ mod tests {
 		assert!(!utc.is_empty());
 		let calls = fake.calls().set_time.lock().unwrap();
 		assert_eq!(calls.len(), 1);
-		// Can't assert exact time but sanity-check that the outcome
-		// string roughly matches the recorded timestamp by year prefix.
 		let year = calls[0].year();
 		assert!(utc.starts_with(&year.to_string()));
 	}

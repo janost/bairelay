@@ -1,22 +1,14 @@
-//! PTZ motion shared by the CLI (`ptz <cam> control` / `zoom`) and the
-//! MQTT `control/ptz` / `control/zoom` handlers, so both move the
-//! camera the same way.
-
 use std::time::Duration;
 
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction, Error};
 
-/// Move speed when the caller doesn't pick one (neolink's).
+/// As in neolink.
 pub const DEFAULT_SPEED: f32 = 32.0;
-/// Longest move; a larger `amount / speed` is clamped to it.
 pub const MAX_MOVE: Duration = Duration::from_secs(10);
-/// Bound on each camera call (move, stop, zoom).
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Move `direction` at `speed` for `amount / speed` seconds (clamped
-/// to [`MAX_MOVE`]), then send `Stop`, also after a failed move:
-/// without it the camera keeps moving. `Direction::Stop` sends one
-/// stop. Returns the move's error, else the stop's.
+/// Sends `Stop` after a failed move too: without it the camera keeps moving.
+/// Returns the move's error, else the stop's.
 pub async fn ptz_move(
 	cam: &dyn CameraDriver,
 	direction: Direction,
@@ -35,21 +27,17 @@ pub async fn ptz_move(
 	moved.and(stopped)
 }
 
-/// Zoom to `level` (the operator's float scale; `1.0` is position
-/// 1000).
 pub async fn zoom(cam: &dyn CameraDriver, level: f32) -> Result<(), Error> {
 	bounded(cam.zoom_to(zoom_position(level))).await
 }
 
-/// `zoom_to` position for a zoom `level`: `level * 1000`, rounded;
-/// negative and NaN levels are 0.
+/// Level 1.0 is position 1000.
 pub fn zoom_position(level: f32) -> u32 {
 	// `as` saturates and maps NaN to 0.
 	(level * 1000.0).round() as u32
 }
 
-/// How long a move of `amount` at `speed` runs; 0 for a non-positive
-/// or NaN ratio.
+/// 0 for a non-positive or NaN ratio.
 fn move_duration(amount: f32, speed: f32) -> Duration {
 	Duration::try_from_secs_f32(amount / speed)
 		.unwrap_or(Duration::ZERO)

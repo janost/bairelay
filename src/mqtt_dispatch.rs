@@ -1,5 +1,3 @@
-//! Routes incoming MQTT control commands to the appropriate BcCamera methods.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +24,7 @@ pub async fn dispatch_control(
 		return;
 	};
 
-	// Wakeup is special — it must work even when camera is disconnected,
-	// because its purpose is to trigger the connection via wake lock.
+	// Detached: it holds the wake lock for `minutes`.
 	if let ControlCommand::Wakeup { minutes, .. } = &cmd {
 		tracing::info!(camera = %camera_name, minutes, "Wakeup requested");
 		let wl = cam.wake_lock().clone();
@@ -36,7 +33,6 @@ pub async fn dispatch_control(
 		let mins = *minutes;
 		tokio::spawn(async move {
 			let _guard = wl.acquire();
-			// Wait for camera to connect, with timeout and cancellation
 			let connect_timeout = tokio::time::timeout(Duration::from_secs(120), async {
 				loop {
 					if cam_clone.state().is_connected() {
@@ -54,7 +50,7 @@ pub async fn dispatch_control(
 					}
 				}
 			}
-			// Camera connected — now start the countdown
+			// `minutes` count from the connect.
 			tokio::select! {
 				_ = cancel.cancelled() => {},
 				_ = tokio::time::sleep(Duration::from_secs(mins as u64 * 60)) => {},
@@ -63,18 +59,13 @@ pub async fn dispatch_control(
 		return;
 	}
 
-	// Talk loads the WAV before it takes the wake lock (a bad path must
-	// not wake a battery camera), runs past CMD_TIMEOUT, and reports on
-	// `status/talk`, so it has its own path.
+	// Loads the WAV before it takes the wake lock: a bad path must not wake a battery camera.
 	if let ControlCommand::Talk { path, .. } = &cmd {
 		dispatch_talk(cam, path, mqtt, topic_prefix).await;
 		return;
 	}
 
-	// Acquire the wake lock FIRST. If the camera is sleeping, this is
-	// what triggers the connection — the camera task is parked on
-	// `wait_for_acquire()`. Holding the guard until dispatch ends keeps
-	// the camera awake for the duration of the command.
+	// Wakes a sleeping camera and keeps it awake until the dispatch ends.
 	let _guard = cam.wake_lock().acquire();
 	let reply_topic = cmd.control_topic(topic_prefix);
 	tracing::debug!(camera = %camera_name, command = %reply_topic, "Dispatching control command");
@@ -82,12 +73,7 @@ pub async fn dispatch_control(
 	let bc = match cam.bc_camera() {
 		Some(bc) => bc,
 		None => {
-			// Camera is asleep / connecting. The wake-lock acquire above
-			// has already kicked off the connect; wait for it (bounded)
-			// and respect the camera's cancellation token. Argus
-			// cameras come up in 1-3 s in practice; 15 s gives margin
-			// for slow discovery without making a stuck command sit
-			// here for a minute.
+			// An Argus connects in 1-3 s; the rest is margin for slow discovery.
 			tracing::info!(
 				camera = %camera_name,
 				"Camera not connected; waking and waiting before dispatch"
@@ -120,8 +106,7 @@ pub async fn dispatch_control(
 		} => {
 			let _led = cam.led_write_lock().lock().await;
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.led_light_set(state)).await);
-			// The command always goes out; state is published only for
-			// confirmed hardware — otherwise the re-read may be a placeholder.
+			// Publish only for confirmed hardware: for missing hardware the re-read is a placeholder.
 			let present = cam
 				.capabilities()
 				.is_some_and(|c| c.status_led.is_present());
@@ -159,7 +144,6 @@ pub async fn dispatch_control(
 		} => {
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.pir_set(state)).await);
 			if result.is_ok() {
-				// Re-publish PIR state after change
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
 				let _ = publisher.publish_pir(state).await;
 				cam.status_cache().set_pir(state);
@@ -206,13 +190,7 @@ pub async fn dispatch_control(
 				result
 			}
 			None => {
-				// Cache-miss must surface as FAIL to the operator —
-				// previously this returned Ok(()) and the dispatch loop
-				// published `OK` on the reply topic, so an HA automation
-				// or `mosquitto_pub` user saw "success" while the camera
-				// never moved. The cache is populated on connect and on
-				// `query/ptz/preset`; a miss means either a typo or a
-				// stale dashboard.
+				// A typo or a stale dashboard: the reply must be FAIL, as the camera does not move.
 				tracing::warn!(camera = %camera, name = %name, "PTZ preset name not in cache");
 				Err(bairelay_neolink_core::bc_protocol::Error::Other(
 					"PTZ preset name not in cache",
@@ -231,11 +209,10 @@ pub async fn dispatch_control(
 			}
 		}
 		ControlCommand::Wakeup { .. } | ControlCommand::Talk { .. } => {
-			// Handled above (before connection check)
+			// Both returned at the top of the function.
 			unreachable!()
 		}
-		// Query commands -- serialize response as XML to status topic
-		// (non-retained), matching neolink behavior.
+		// Query replies are XML and not retained, as in neolink.
 		ControlCommand::QueryBattery { ref camera, .. } => {
 			match timeout(CMD_TIMEOUT, bc.battery_info()).await {
 				Ok(Ok(info)) => {
@@ -252,10 +229,7 @@ pub async fn dispatch_control(
 		ControlCommand::QueryPreview { ref camera } => {
 			match timeout(CMD_TIMEOUT, bc.get_snapshot()).await {
 				Ok(Ok(jpeg)) => {
-					// One-shot render (no shared cache); cheaper than
-					// threading the per-camera OverlayCache in for a
-					// single operator-triggered query. JPEG decode, draw
-					// and re-encode are CPU work, so off the runtime.
+					// CPU work, so off the runtime.
 					let overlay = cam.config().pause.preview_overlay;
 					let state = *cam.preview_state_rx().borrow();
 					let render = tokio::task::spawn_blocking(move || {
@@ -327,7 +301,6 @@ pub async fn dispatch_control(
 		}
 	};
 
-	// Publish OK/FAIL reply (non-retained) to the control topic.
 	let reply = if result.is_ok() { "OK" } else { "FAIL" };
 	tracing::debug!(camera = %camera_name, command = %reply_topic, result = reply, "Command completed");
 	let _ = mqtt.publish(&reply_topic, reply.as_bytes()).await;
@@ -337,9 +310,6 @@ pub async fn dispatch_control(
 	}
 }
 
-/// Wait until the camera's `bc_camera()` returns `Some`, polling every
-/// 250 ms up to `deadline`. Cancellation token wins immediately.
-/// Returns `None` on timeout or cancellation.
 async fn wait_for_bc_camera(
 	cam: &Arc<CameraHandle>,
 	deadline: Duration,
@@ -360,10 +330,7 @@ async fn wait_for_bc_camera(
 	}
 }
 
-/// `control/talk`: play the host WAV at `path`. Publishes `playing`,
-/// then `done` or `error: <code>` on `status/talk` (codes:
-/// [`crate::talk::TalkError::code`]; never the path or OS text), and
-/// `OK` / `FAIL` on the control topic like every other command.
+/// Errors on `status/talk` carry only [`crate::talk::TalkError::code`], never the path or OS text.
 async fn dispatch_talk(cam: &Arc<CameraHandle>, path: &str, mqtt: &SharedMqttClient, prefix: &str) {
 	let camera = cam.name().to_string();
 	let status_topic = topics::status_talk(prefix, &camera);
@@ -415,11 +382,6 @@ async fn run_talk(
 	Ok(())
 }
 
-/// Collapse a `timeout(..).await` outcome into a plain camera-result,
-/// converting an `Err(Elapsed)` into our canonical "Command timed out"
-/// error. Pulled out so the 11 identical call-sites in this module
-/// share one implementation — and so the failure-path test doesn't
-/// need a fake camera that hangs 30 s.
 pub(crate) fn timeout_to_result<T>(
 	outcome: std::result::Result<
 		std::result::Result<T, bairelay_neolink_core::bc_protocol::Error>,
@@ -433,8 +395,6 @@ pub(crate) fn timeout_to_result<T>(
 	})
 }
 
-/// Serialize a serde-compatible struct to XML string (matches neolink's
-/// quick-xml serialization for query responses).
 fn serialize_xml<T: serde::Serialize>(value: &T) -> Result<String, String> {
 	quick_xml::se::to_string(value).map_err(|e| format!("XML serialization failed: {e}"))
 }
@@ -491,11 +451,6 @@ mod tests {
 		map
 	}
 
-	/// Build a [`CameraHandle`] with a pre-built [`FakeCamera`] installed
-	/// via [`CameraHandle::set_driver_for_test`], returning a cameras
-	/// map ready for [`dispatch_control`] plus the retained `FakeCamera`
-	/// handle so the test can assert on [`FakeCamera::calls`] after the
-	/// dispatcher runs.
 	fn test_cameras_with_fake(
 		name: &str,
 		fake: StdArc<FakeCamera>,
@@ -517,36 +472,23 @@ mod tests {
 			camera: "cam-missing".to_string(),
 			state: true,
 		};
-		// Must not panic; must return quickly (early-exit).
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 	}
 
 	#[tokio::test]
 	async fn dispatch_disconnected_camera_waits_then_drops_on_cancel() {
-		// Camera is Disconnected and there is no run loop, so the
-		// wake-lock acquire never lands a `bc_camera`. Dispatch should
-		// wait, then bail when the camera's cancel token fires —
-		// without panicking and without spinning forever. The bound is
-		// 60 s (production timeout); cancellation breaks out earlier.
 		let cameras = test_cameras("cam-disc");
 		let mqtt = SharedMqttClient::for_test_stub("dispatch-disc");
 		let cmd = ControlCommand::Led {
 			camera: "cam-disc".to_string(),
 			state: false,
 		};
-		// Cancel before dispatch so wait_for_bc_camera returns immediately.
 		cameras.get("cam-disc").unwrap().cancel_token().cancel();
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 	}
 
 	#[tokio::test]
 	async fn dispatch_wakeup_spawns_task_without_panicking() {
-		// Wakeup is the only command that tolerates a disconnected
-		// camera — it acquires the wake lock and waits for the run
-		// loop to connect. Since we have no run loop here, the
-		// spawned task will eventually time out; the dispatcher
-		// itself returns immediately. Cancel the camera's token so
-		// the spawned task exits cleanly at the end of the test.
 		let cameras = test_cameras("cam-wake");
 		let mqtt = SharedMqttClient::for_test_stub("dispatch-wake");
 		let cmd = ControlCommand::Wakeup {
@@ -554,13 +496,11 @@ mod tests {
 			minutes: 1,
 		};
 		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-		// Cancel so the background task exits — otherwise it would
-		// linger for the 120 s connect-timeout budget.
+		// Ends the spawned task, which would wait 120 s for a connect.
 		cameras.get("cam-wake").unwrap().cancel_token().cancel();
 		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 
-	/// A camera handle with `talk_dir` set (or not) and a fake driver.
 	fn talk_cameras(
 		name: &str,
 		talk_dir: Option<std::path::PathBuf>,
@@ -603,8 +543,6 @@ mod tests {
 			.collect()
 	}
 
-	/// `control/talk` loads the WAV, calls `talk` once, and reports
-	/// `playing` then `done` on `status/talk`.
 	#[tokio::test]
 	async fn dispatch_talk_plays_wav_and_reports_status() {
 		let dir = tempfile::tempdir().unwrap();
@@ -631,7 +569,6 @@ mod tests {
 		);
 	}
 
-	/// A path outside `talk_dir` is refused before any camera call.
 	#[tokio::test]
 	async fn dispatch_talk_outside_talk_dir_reports_code() {
 		let root = tempfile::tempdir().unwrap();
@@ -654,7 +591,6 @@ mod tests {
 		);
 	}
 
-	/// A second talk while one holds the camera's talk lock is refused.
 	#[tokio::test]
 	async fn dispatch_talk_while_playing_reports_busy() {
 		let dir = tempfile::tempdir().unwrap();
@@ -672,8 +608,6 @@ mod tests {
 		);
 	}
 
-	/// Without `talk_dir`, MQTT talk is refused outright: the file is
-	/// never opened and the camera never woken.
 	#[tokio::test]
 	async fn dispatch_talk_without_talk_dir_is_disabled() {
 		let wav = tempfile::NamedTempFile::new().unwrap();
@@ -698,9 +632,6 @@ mod tests {
 		assert_eq!(cameras["cam-talk-off"].wake_lock().count(), 0);
 	}
 
-	/// `ControlCommand::Reboot` dispatches to `CameraDriver::reboot`
-	/// exactly once. Fake records the invocation count; the OK reply
-	/// is published on the control topic.
 	#[tokio::test]
 	async fn dispatch_reboot_invokes_driver_and_replies_ok() {
 		let fake = FakeCameraBuilder::new().build();
@@ -731,9 +662,6 @@ mod tests {
 		);
 	}
 
-	/// `ControlCommand::Floodlight { state: true }` dispatches to
-	/// `set_floodlight_manual(true, 30)` — the hard-coded 30-second
-	/// duration is part of the current contract and must not drift.
 	#[tokio::test]
 	async fn dispatch_floodlight_on_invokes_driver_with_30s_duration() {
 		let fake = FakeCameraBuilder::new().build();
@@ -758,8 +686,6 @@ mod tests {
 		);
 	}
 
-	/// `ControlCommand::Floodlight { state: false }` — same path,
-	/// opposite state.
 	#[tokio::test]
 	async fn dispatch_floodlight_off_invokes_driver_with_30s_duration() {
 		let fake = FakeCameraBuilder::new().build();
@@ -783,9 +709,6 @@ mod tests {
 		);
 	}
 
-	/// `ControlCommand::Pir { state: true }` dispatches to
-	/// `pir_set(true)` and republishes the new state on
-	/// `status/pir` so HA reflects the change.
 	#[tokio::test]
 	async fn dispatch_pir_set_invokes_driver_and_republishes_state() {
 		let fake = FakeCameraBuilder::new().build();
@@ -804,7 +727,6 @@ mod tests {
 		.await;
 
 		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![true]);
-		// Both the status republish and the OK reply should appear.
 		let rows = mock.published();
 		assert!(
 			rows.iter()
@@ -820,15 +742,8 @@ mod tests {
 		);
 	}
 
-	/// `ControlCommand::PtzPresetByName` with a name that isn't in the
-	/// preset cache must publish `FAIL` on the reply topic, not `OK`.
-	/// Previously this returned `Ok(())` and operators saw a successful
-	/// reply while the camera never moved.
 	#[tokio::test]
 	async fn dispatch_ptz_preset_by_name_cache_miss_replies_fail() {
-		// `cam.preset_id_for_name(...)` returns `None` for any name that
-		// hasn't been populated by `replace_preset_cache`. A fresh
-		// FakeCamera-backed CameraHandle has an empty cache.
 		let fake = FakeCameraBuilder::new().build();
 		let (cameras, _fake) = test_cameras_with_fake("cam-pn", fake);
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -844,8 +759,6 @@ mod tests {
 		)
 		.await;
 
-		// The reply topic mirrors the inbound command topic; cache-miss
-		// must produce a non-retained `FAIL`.
 		let publishes = mock.published();
 		let reply = publishes
 			.iter()
@@ -854,8 +767,6 @@ mod tests {
 		assert_eq!(reply.1, b"FAIL", "cache-miss must reply FAIL");
 	}
 
-	/// `ControlCommand::PtzAssign { preset_id: 1, name: "Home" }`
-	/// dispatches to `set_ptz_preset(1, "Home")`.
 	#[tokio::test]
 	async fn dispatch_ptz_assign_invokes_driver_with_id_and_name() {
 		let fake = FakeCameraBuilder::new().build();
@@ -880,11 +791,7 @@ mod tests {
 		);
 	}
 
-	/// `ControlCommand::Ptz { direction: Up, amount: 0.0 }` dispatches to
-	/// `send_ptz` twice: first with the requested direction+speed, then
-	/// unconditionally with `Direction::Stop` so the camera halts even if
-	/// the initial move errored. Amount 0.0 keeps the sleep duration at
-	/// zero so the test doesn't wait on a real clock.
+	/// `amount: 0.0` makes the move last zero seconds.
 	#[tokio::test]
 	async fn dispatch_ptz_directional_move_sends_direction_then_stop() {
 		use bairelay_neolink_core::bc_protocol::Direction;
@@ -913,19 +820,11 @@ mod tests {
 		);
 	}
 
-	/// Even when the initial `send_ptz(direction)` errors, the dispatch
-	/// must still call `send_ptz(Stop)` — a camera that moved partway
-	/// before the command failed should not be left running.
 	#[tokio::test]
 	async fn dispatch_ptz_directional_still_stops_on_error() {
 		use bairelay_neolink_core::bc_protocol::Direction;
 
-		// FakeCamera::send_ptz always returns Ok in the scaffolding, so
-		// simulate error via a single-attempt counter-closure is not
-		// possible without new FakeCamera plumbing. Instead we test the
-		// always-stop invariant indirectly: a directional move must
-		// record exactly two send_ptz calls regardless of amount,
-		// because the second (Stop) is unconditional.
+		// The fake can't fail `send_ptz`, so this only checks that a stop follows the move.
 		let fake = FakeCameraBuilder::new().build();
 		let (cameras, fake) = test_cameras_with_fake("cam-pe", fake);
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
@@ -947,8 +846,6 @@ mod tests {
 		assert_eq!(calls[1].0, Direction::Stop, "second call must be Stop");
 	}
 
-	/// `ControlCommand::PtzPreset { preset_id: 3 }` dispatches to
-	/// `moveto_ptz_preset(3)`.
 	#[tokio::test]
 	async fn dispatch_ptz_preset_invokes_driver_moveto() {
 		let fake = FakeCameraBuilder::new().build();
@@ -969,7 +866,6 @@ mod tests {
 		assert_eq!(*fake.calls().moveto_ptz_preset.lock().unwrap(), vec![3u8]);
 	}
 
-	/// `ControlCommand::Led { state: true }` dispatches to `led_light_set(true)`.
 	#[tokio::test]
 	async fn dispatch_led_on_invokes_driver() {
 		let fake = FakeCameraBuilder::new()
@@ -1004,8 +900,6 @@ mod tests {
 		assert_eq!(cameras["cam-led"].status_cache().led(), Some(true));
 	}
 
-	/// `ControlCommand::Ir` maps each IrMode variant onto the matching
-	/// `LightState` and calls `irled_light_set`.
 	#[tokio::test]
 	async fn dispatch_ir_maps_each_mode_variant() {
 		use bairelay_neolink_core::bc_protocol::LightState;
@@ -1015,7 +909,6 @@ mod tests {
 			(IrMode::Auto, LightState::Auto),
 		];
 		for (mode, expected) in cases {
-			// Re-read after the write reports the requested mode.
 			let cam_state = match mode {
 				IrMode::On => "open",
 				IrMode::Off => "close",
@@ -1040,7 +933,6 @@ mod tests {
 			let calls = fake.calls().irled_light_set.lock().unwrap().clone();
 			assert_eq!(calls.len(), 1, "one irled_light_set call per dispatch");
 			assert_eq!(calls[0], expected);
-			// New mode republished on status/ir (retained) and cached.
 			assert!(
 				mock.published()
 					.iter()
@@ -1054,7 +946,6 @@ mod tests {
 
 	use crate::capabilities::Presence;
 
-	/// Mark both status LED and IR LEDs as confirmed hardware.
 	fn with_led_hardware(cam: &CameraHandle) {
 		cam.set_capabilities_for_test(crate::capabilities::CameraCapabilities {
 			status_led: Presence::Present,
@@ -1063,9 +954,6 @@ mod tests {
 		});
 	}
 
-	/// Presence unknown (capabilities never probed, or the probe gave
-	/// no signal): commands still reach the camera, but the re-read
-	/// may be a placeholder, so no state is published or cached.
 	#[tokio::test]
 	async fn dispatch_led_and_ir_with_unknown_presence_publish_no_state() {
 		let fake = FakeCameraBuilder::new()
@@ -1091,8 +979,6 @@ mod tests {
 		assert_eq!((cache.led(), cache.ir()), (None, None));
 	}
 
-	/// Camera confirmed to lack a status LED: `control/led` still goes
-	/// out, but no `status/led` is published.
 	#[tokio::test]
 	async fn dispatch_led_on_camera_without_status_led_publishes_no_state() {
 		let fake = FakeCameraBuilder::new()
@@ -1130,8 +1016,6 @@ mod tests {
 			.collect()
 	}
 
-	/// The camera answers OK but ignores the write: bairelay publishes
-	/// what the post-write re-read reports, not what was requested.
 	#[tokio::test]
 	async fn dispatch_ir_publishes_camera_state_not_requested_mode() {
 		let fake = FakeCameraBuilder::new()
@@ -1152,8 +1036,6 @@ mod tests {
 		assert_eq!(cameras["cam-ir"].status_cache().ir(), Some(IrMode::Auto));
 	}
 
-	/// Re-read fails after a successful write: fall back to publishing
-	/// the requested value.
 	#[tokio::test]
 	async fn dispatch_led_falls_back_to_requested_when_reread_fails() {
 		let fake = FakeCameraBuilder::new()
@@ -1178,8 +1060,6 @@ mod tests {
 		assert_eq!(cameras["cam-led"].status_cache().led(), Some(false));
 	}
 
-	/// Camera known to lack IR LEDs: `control/ir` still goes to the
-	/// camera, but the placeholder `state` it reads back isn't published.
 	#[tokio::test]
 	async fn dispatch_ir_on_camera_without_ir_leds_publishes_no_state() {
 		let fake = FakeCameraBuilder::new()
@@ -1202,8 +1082,6 @@ mod tests {
 		assert_eq!(cameras["cam-noir"].status_cache().ir(), None);
 	}
 
-	/// A failed write publishes no state, leaves the cache alone, and
-	/// replies FAIL.
 	#[tokio::test]
 	async fn dispatch_failed_led_and_ir_writes_publish_nothing() {
 		let fake = FakeCameraBuilder::new().with_led_writes_failing().build();
@@ -1229,8 +1107,6 @@ mod tests {
 		);
 	}
 
-	/// `Siren { state: true }` invokes `siren()`; `state: false` is a no-op
-	/// (the command still replies `OK`).
 	#[tokio::test]
 	async fn dispatch_siren_on_invokes_driver_and_off_is_noop() {
 		let fake = FakeCameraBuilder::new().build();
@@ -1248,7 +1124,6 @@ mod tests {
 		.await;
 		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
 
-		// Off path is an explicit Ok(()) — no siren() call.
 		dispatch_control(
 			ControlCommand::Siren {
 				camera: "cam-siren".to_string(),
@@ -1266,8 +1141,6 @@ mod tests {
 		);
 	}
 
-	/// `FloodlightTasks { state: true }` dispatches to
-	/// `floodlight_tasks_enable(true)`.
 	#[tokio::test]
 	async fn dispatch_floodlight_tasks_invokes_driver() {
 		let fake = FakeCameraBuilder::new().build();
@@ -1289,7 +1162,6 @@ mod tests {
 		);
 	}
 
-	/// `Zoom { level }` dispatches to `zoom_to(ptz::zoom_position(level))`.
 	#[tokio::test]
 	async fn dispatch_zoom_scales_level_to_zoom_to() {
 		let fake = FakeCameraBuilder::new().build();
@@ -1308,8 +1180,6 @@ mod tests {
 		assert_eq!(*fake.calls().zoom_to.lock().unwrap(), vec![500u32]);
 	}
 
-	/// `QueryBattery` calls `battery_info()` and publishes a
-	/// serialized XML payload to `status/battery`.
 	#[tokio::test]
 	async fn dispatch_query_battery_publishes_xml() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
@@ -1340,9 +1210,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryBattery` with a driver error — the dispatch still completes,
-	/// replies OK on the control topic, and no status/battery row is
-	/// published.
 	#[tokio::test]
 	async fn dispatch_query_battery_handles_driver_error() {
 		let fake = FakeCameraBuilder::new()
@@ -1372,17 +1239,10 @@ mod tests {
 		);
 	}
 
-	/// `QueryPreview` asks the driver for a snapshot and publishes the
-	/// bytes on `status/preview`.
 	#[tokio::test]
 	async fn dispatch_query_preview_publishes_jpeg() {
 		let jpeg: Vec<u8> = {
-			// Minimal valid JPEG so the overlay renderer (if on) doesn't
-			// crash — the dispatch path runs overlay only when
-			// `preview_overlay` is true in config, which our
-			// minimal_camera_config defaults it to whatever PauseConfig
-			// defaults are; render() on non-Live state would need a
-			// decodable image. Use a small synthetic RGB encoded as JPEG.
+			// The overlay renderer needs a JPEG that decodes.
 			let img = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
 			let mut out = Vec::new();
 			image::DynamicImage::ImageRgb8(img)
@@ -1408,9 +1268,6 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		// Preview poller initial state is Sleeping — overlay ON will
-		// render text atop the JPEG so bytes differ from input; we only
-		// assert a publish on the preview topic happened.
 		assert!(
 			mock.published()
 				.iter()
@@ -1420,8 +1277,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPreview` with a driver error — the dispatch still finishes
-	/// without panicking and nothing is published on `status/preview`.
 	#[tokio::test]
 	async fn dispatch_query_preview_handles_driver_error() {
 		let fake = FakeCameraBuilder::new()
@@ -1446,8 +1301,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPreview` with `preview_overlay = false` takes the
-	/// passthrough branch (line 211) — raw JPEG is republished as-is.
 	#[tokio::test]
 	async fn dispatch_query_preview_passthrough_when_overlay_disabled() {
 		let jpeg: Vec<u8> = {
@@ -1493,7 +1346,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPir` publishes the camera's PIR state on `status/pir`.
 	#[tokio::test]
 	async fn dispatch_query_pir_publishes_xml() {
 		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
@@ -1523,8 +1375,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPir` with a driver error — dispatch returns without
-	/// publishing anything to `status/pir`.
 	#[tokio::test]
 	async fn dispatch_query_pir_handles_driver_error() {
 		let fake = FakeCameraBuilder::new()
@@ -1553,11 +1403,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPtzPreset` re-queries the camera, replaces the cached
-	/// preset list, and replies OK on the control topic. The HA
-	/// discovery republish is exercised via `publish_discovery`; with
-	/// no `DiscoveryPublisher` attached on the test handle that call
-	/// is a silent no-op so we only assert the cache + reply here.
 	#[tokio::test]
 	async fn dispatch_query_ptz_preset_refreshes_cache_and_replies_ok() {
 		use bairelay_neolink_core::bc::xml::{Preset, PresetList, PtzPreset};
@@ -1583,7 +1428,6 @@ mod tests {
 			})
 			.build();
 		let (cameras, _fake) = test_cameras_with_fake("cam-qptz", fake);
-		// Seed a stale cache so we can prove the handler replaced it.
 		cameras
 			.get("cam-qptz")
 			.unwrap()
@@ -1610,8 +1454,6 @@ mod tests {
 		);
 	}
 
-	/// When `get_ptz_preset` returns an error, the handler logs and
-	/// leaves the existing cache intact (no clobber to empty).
 	#[tokio::test]
 	async fn dispatch_query_ptz_preset_driver_error_preserves_cache() {
 		let fake = FakeCameraBuilder::new()
@@ -1648,8 +1490,6 @@ mod tests {
 		);
 	}
 
-	/// When `get_ptz_preset` hangs past `CMD_TIMEOUT` the handler logs
-	/// and replies OK; the cache is left intact.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_query_ptz_preset_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_ptz_preset_pending().build();
@@ -1677,10 +1517,6 @@ mod tests {
 		);
 	}
 
-	/// Directional PTZ where the move hits a timeout (amount > 10 * 32
-	/// would normally just cap at 10s sleep; instead we put enough
-	/// budget pressure by ... actually we just exercise the successful
-	/// move with amount > 0 so the sleep branch runs.)
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_ptz_with_positive_amount_sleeps_before_stop() {
 		use bairelay_neolink_core::bc_protocol::Direction;
@@ -1689,7 +1525,7 @@ mod tests {
 		let (cameras, fake) = test_cameras_with_fake("cam-pds", fake);
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 
-		// amount = 32 → seconds = 32/32 = 1s of sleep between dir+stop.
+		// 32 / DEFAULT_SPEED = 1 s between move and stop.
 		dispatch_control(
 			ControlCommand::Ptz {
 				camera: "cam-pds".to_string(),
@@ -1709,9 +1545,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryBattery` whose driver hangs past the 30 s `CMD_TIMEOUT`
-	/// budget — the dispatcher must log the timeout and return without
-	/// publishing anything on `status/battery`.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_query_battery_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
@@ -1725,8 +1558,6 @@ mod tests {
 			&mqtt,
 			"bairelay",
 		);
-		// Run the dispatcher and the clock-advance task concurrently so
-		// the timeout future fires while we await the dispatcher.
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
@@ -1739,7 +1570,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPir` whose driver hangs past 30 s — same expectation.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_query_pir_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_pirstate_pending().build();
@@ -1764,7 +1594,6 @@ mod tests {
 		);
 	}
 
-	/// `QueryPreview` whose driver hangs past 30 s — no preview publish.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_query_preview_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_snapshot_pending().build();
@@ -1789,10 +1618,6 @@ mod tests {
 		);
 	}
 
-	/// PTZ where `send_ptz(direction)` hangs past the 30 s timeout —
-	/// dispatcher logs the timeout, then issues the unconditional Stop.
-	/// Both calls land in the call log because the pending fake
-	/// records the call before suspending.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_ptz_directional_timeout_still_stops() {
 		use bairelay_neolink_core::bc_protocol::Direction;
@@ -1809,28 +1634,16 @@ mod tests {
 			&mqtt,
 			"bairelay",
 		);
-		// First send_ptz timeout, then unconditional stop call ALSO
-		// times out. Advance well past 60 s so both fire.
+		// Two 30 s timeouts: the move, then the stop.
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(70)).await;
 		});
-		// Both directional and stop calls were recorded on entry to
-		// `send_ptz` (before the pending await).
 		let calls = fake.calls().send_ptz.lock().unwrap().clone();
 		assert_eq!(calls.len(), 2, "both directional and stop calls recorded");
 		assert_eq!(calls[0].0, Direction::Down);
 		assert_eq!(calls[1].0, Direction::Stop);
 	}
 
-	/// PTZ where `send_ptz(direction)` returns Err — dispatcher logs the
-	/// inner-error warn (line 119-120) and still issues the Stop. Use a
-	/// fake variant where send_ptz fails — current FakeCamera always
-	/// returns Ok, so we skip this and rely on the pending-timeout path
-	/// to cover the warn-then-stop arm.
-	///
-	/// Siren whose driver hangs past 30 s — dispatcher should still
-	/// reply OK on the control topic since `state: true` is forwarded to
-	/// `bc.siren()` whose timeout returns the normalised error.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_siren_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_siren_pending().build();
@@ -1848,7 +1661,6 @@ mod tests {
 		let (_, _) = tokio::join!(dispatch, async {
 			tokio::time::advance(Duration::from_secs(31)).await;
 		});
-		// siren() was entered (and the call recorded) before pending.
 		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
 	}
 

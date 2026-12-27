@@ -1,30 +1,16 @@
-//! CLI → oneshot-action converters and log-directive helpers.
-//!
-//! Pure glue lifted out of `main.rs` so unit tests can cover every
-//! branch without spawning the full binary. The functions here bridge
-//! the clap-derived enums in [`crate::cli`] with the action / type
-//! enums the `oneshot` modules consume. Living in the library (rather
-//! than as `From` impls on either side) keeps `crate::oneshot` free of
-//! CLI concerns and `crate::cli` free of `bairelay_neolink_core` concerns —
-//! each enum stays focused on its own boundary.
+//! From the clap enums to the `oneshot` and core types, so that neither side knows the other.
 
 use tracing_subscriber::EnvFilter;
 
 use crate::cli;
 use crate::oneshot;
 
-/// Decide whether to emit ANSI colour codes on the log stream. Off
-/// when stderr is not a TTY (redirected to a file, piped to another
-/// program, captured by a process supervisor) or when `NO_COLOR` is
-/// set per <https://no-color.org>. Keeps the four-combination
-/// decision table testable; the live TTY probe happens in `main.rs`.
+/// `NO_COLOR`: <https://no-color.org>.
 pub fn should_emit_ansi(stderr_is_tty: bool, no_color_set: bool) -> bool {
 	stderr_is_tty && !no_color_set
 }
 
-/// Translate a `-v` count into a `RUST_LOG` directive. `RUST_LOG`
-/// always wins if set in the environment (explicit beats implicit —
-/// operator-visible).
+/// `RUST_LOG` wins when it is set.
 pub fn verbosity_env_filter(verbose: u8) -> EnvFilter {
 	if let Ok(explicit) = EnvFilter::try_from_default_env() {
 		return explicit;
@@ -38,14 +24,11 @@ pub fn verbosity_env_filter(verbose: u8) -> EnvFilter {
 	EnvFilter::new(directive)
 }
 
-/// The `ptz` sub-command, defaulting an absent one to listing presets
-/// (`Preset { preset_id: None }`), the same as `ptz <cam> preset`.
 pub fn ptz_cmd_or_list(cmd: &Option<cli::PtzCommand>) -> cli::PtzCommand {
 	cmd.clone()
 		.unwrap_or(cli::PtzCommand::Preset { preset_id: None })
 }
 
-/// Map a CLI-level PTZ direction onto the bairelay_neolink_core value.
 pub fn ptz_direction_to_core(
 	d: cli::PtzDirection,
 ) -> bairelay_neolink_core::bc_protocol::Direction {
@@ -60,7 +43,6 @@ pub fn ptz_direction_to_core(
 	}
 }
 
-/// Map a CLI-level service-name onto the oneshot `Service` enum.
 pub fn service_name_to_core(s: cli::ServiceName) -> oneshot::services::Service {
 	use cli::ServiceName;
 	use oneshot::services::Service;
@@ -74,8 +56,6 @@ pub fn service_name_to_core(s: cli::ServiceName) -> oneshot::services::Service {
 	}
 }
 
-/// Clone / normalise a `cli::ServiceAction`. An absent action
-/// defaults to `get` (read-mode).
 pub fn clone_service_action(a: &Option<cli::ServiceAction>) -> oneshot::services::Action {
 	use cli::{OnOff, ServiceAction};
 	use oneshot::services::Action;
@@ -91,15 +71,7 @@ pub fn clone_service_action(a: &Option<cli::ServiceAction>) -> oneshot::services
 	}
 }
 
-/// Translate a CLI [`cli::UserAction`] into the oneshot
-/// [`oneshot::users::Action`]. An absent action defaults to `list`.
-///
-/// `Add` / `Password` carry the password as `Option<String>` so the
-/// operator can omit it; [`oneshot::password_source::resolve`] then
-/// prompts (blocking TTY / stdin read). The one-shot path fills it in
-/// before connecting via
-/// [`oneshot::password_source::resolve_command`], so here it is only
-/// validated.
+/// [`oneshot::password_source::resolve_command`] has filled in an omitted password before this runs.
 pub fn clone_user_action(a: &Option<cli::UserAction>) -> anyhow::Result<oneshot::users::Action> {
 	use cli::{UserAction, UserTypeArg};
 	use oneshot::password_source::{self, PROMPT_ADD, PROMPT_PASSWORD};
@@ -130,8 +102,6 @@ pub fn clone_user_action(a: &Option<cli::UserAction>) -> anyhow::Result<oneshot:
 	Ok(action)
 }
 
-/// Coarse-grained label for a one-shot exit code, for error reporting
-/// to operators.
 pub fn exit_code_to_kind(code: i32) -> &'static str {
 	use crate::oneshot::classify::{
 		EXIT_CONFIG, EXIT_CONNECTION, EXIT_INTERRUPTED, EXIT_PROTOCOL, EXIT_UNSUPPORTED, EXIT_USAGE,
@@ -153,13 +123,9 @@ mod tests {
 
 	#[test]
 	fn should_emit_ansi_only_when_tty_and_no_color_unset() {
-		// TTY + no NO_COLOR → colour on (interactive terminal).
 		assert!(should_emit_ansi(true, false));
-		// Not a TTY (file redirect, pipe) → colour off regardless.
 		assert!(!should_emit_ansi(false, false));
-		// NO_COLOR set → colour off even on a TTY.
 		assert!(!should_emit_ansi(true, true));
-		// Both off-conditions → colour off.
 		assert!(!should_emit_ansi(false, true));
 	}
 
@@ -367,9 +333,6 @@ mod tests {
 	#[test]
 	fn clone_user_action_empty_provided_password_rejected() {
 		use cli::{UserAction, UserTypeArg};
-		// Empty positional should classify as a usage error (operator
-		// pilot error: `bairelay users add bob user ""`). The
-		// password resolver enforces non-empty regardless of source.
 		let err = clone_user_action(&Some(UserAction::Add {
 			name: "bob".into(),
 			password: Some(String::new()),
@@ -385,7 +348,6 @@ mod tests {
 
 	#[test]
 	fn verbosity_honours_explicit_rust_log() {
-		// Force the explicit branch by setting RUST_LOG.
 		let previous = std::env::var("RUST_LOG").ok();
 		unsafe {
 			std::env::set_var("RUST_LOG", "warn");

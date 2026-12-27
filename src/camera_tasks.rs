@@ -1,7 +1,5 @@
-//! Per-camera async tasks that run while a camera session is active.
-//!
-//! Each task is spawned when a camera connects and cancelled when the
-//! connection drops (via a session-scoped `CancellationToken`).
+//! Per-camera MQTT tasks. They end with the session, except `preview_poller`, which runs as long as
+//! the camera's own loop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +28,6 @@ use crate::status_cache::StatusCache;
 use crate::stream_source::MutexPoisonRecover as _;
 use crate::wake_lock::{WakeLockCounter, WakeLockGuard};
 
-// ── Motion Detection ─────────────────────────────────────────────────
-
-/// MQTT object class of a core AI detection class.
 fn mqtt_ai_object(object: CoreAiObject) -> AiObject {
 	match object {
 		CoreAiObject::Person => AiObject::Person,
@@ -43,12 +38,8 @@ fn mqtt_ai_object(object: CoreAiObject) -> AiObject {
 	}
 }
 
-/// `(object, detected)` publishes for the AI objects whose state changed
-/// from `prev` to `next` (all five when `prev` is `None`). An `on` is
-/// evidence of the hardware and always publishes. An `off` publishes
-/// only while `caps` keeps the object's topic, or once the object has
-/// been published `on` (`seen_on`), so it never re-creates a topic that
-/// discovery retracts.
+/// An `off` publishes only while `caps` keeps the topic or after an `on` (`seen_on`): it must not
+/// create a topic again that discovery retracted.
 pub(crate) fn ai_object_publishes(
 	caps: CameraCapabilitiesView,
 	prev: Option<AiObjects>,
@@ -65,13 +56,11 @@ pub(crate) fn ai_object_publishes(
 		.map(|(_, object, detected)| (object, detected))
 }
 
-/// The AI object set an update diffs against.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AiBaseline {
 	/// This set; `None` publishes every class.
 	Known(Option<AiObjects>),
-	/// Whatever the status cache holds, read under the AI publish lock:
-	/// the set the last session or forwarded alarm published.
+	/// The status cache's set, read under the AI publish lock.
 	Cache,
 }
 
@@ -81,12 +70,8 @@ impl Default for AiBaseline {
 	}
 }
 
-/// Cache `next` for broker-reconnect replay, publish the AI object
-/// states that changed since `baseline`, and record the objects
-/// published `on` in `seen_on`. Holds [`StatusCache::lock_ai_publish`]
-/// while it reads the baseline, caches and publishes, so a replay emits
-/// either the set before this one or this one, never a stale set after
-/// it.
+/// Holds the AI publish lock while it reads the baseline, caches and publishes, so a
+/// broker-reconnect replay never emits an older set after this one.
 async fn publish_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
@@ -111,9 +96,7 @@ async fn publish_ai_objects(
 	}
 }
 
-/// Session teardown: publish `status/motion` and every AI object that is
-/// on as off (all retained), as the Stop that would clear them can't
-/// arrive once the session is gone. Leaves topics already off alone.
+/// Session teardown: the Stop that would clear motion and the AI objects can no longer arrive.
 pub(crate) async fn clear_alarm_state(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
@@ -123,8 +106,7 @@ pub(crate) async fn clear_alarm_state(
 		let _ = publisher.publish_motion(false).await;
 		cache.set_motion(false);
 	}
-	// Every cached object was published on, so its topic exists and an
-	// off may be published even where `caps` now retracts it.
+	// Every cached object was published `on`, so its `off` may go out even where `caps` retracts it.
 	let mut seen_on = cache.ai_objects().unwrap_or_default();
 	publish_ai_objects(
 		publisher,
@@ -137,11 +119,8 @@ pub(crate) async fn clear_alarm_state(
 	.await;
 }
 
-/// Session-start AI reset: publish `off` for every object whose topic
-/// `caps` keeps (retracted topics are cleared by discovery), clearing a
-/// retained `on` an earlier session or process left, and cache the
-/// empty set. Returns the session's starting `(last, seen_on)`: the set
-/// the first update diffs against and the objects published `on`.
+/// Session start: clears a retained `on` that an earlier session or process left.
+/// Returns the first `(last, seen_on)`.
 async fn reset_ai_objects(
 	publisher: &StatusPublisher<'_>,
 	cache: &StatusCache,
@@ -161,23 +140,15 @@ async fn reset_ai_objects(
 	(reset, seen_on)
 }
 
-/// How long a motion subscription must last before its failure restarts
-/// the resubscribe backoff from 1 s.
+/// A motion subscription that lasted this long resets the resubscribe backoff.
 const MOTION_STREAM_STABLE: Duration = Duration::from_secs(60);
 
-/// How long active motion holds the wake lock without a fresh Start.
-/// Cameras repeat Start in every push while motion lasts, so this much
-/// silence means the Stop was lost; without it a lost Stop would keep a
-/// battery camera awake until the session ends some other way.
+/// Cameras repeat Start in every push while motion lasts, so this much silence means a lost Stop,
+/// which would otherwise keep a battery camera awake.
 pub(crate) const MOTION_START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wake lock the motion listener holds for motion and doorbell presses.
-///
-/// A motion Start holds it until `hold` after the matching Stop, or
-/// [`MOTION_START_TIMEOUT`] after the last Start if no Stop arrives. A
-/// press holds it for `hold` from the press, and leaves an active
-/// motion's release to its Stop. `motion_until` is `Some` exactly while
-/// motion is active; `release_at` only inside a hold window.
+/// `motion_until` is `Some` exactly while motion is active, `release_at` only inside a hold window.
+/// A press during active motion leaves the release to the Stop.
 struct EventWakeHold {
 	wake_lock: WakeLockCounter,
 	hold: Duration,
@@ -203,20 +174,16 @@ impl EventWakeHold {
 		}
 	}
 
-	/// When the lock goes next, absent new events.
 	fn deadline(&self) -> Option<tokio::time::Instant> {
 		self.motion_until.or(self.release_at)
 	}
 
-	/// Motion started (or repeated): cancel any pending release and
-	/// hold the lock, refreshing the lost-Stop deadline.
 	fn motion_start(&mut self) {
 		self.release_at = None;
 		self.motion_until = Some(tokio::time::Instant::now() + MOTION_START_TIMEOUT);
 		self.acquire();
 	}
 
-	/// Motion stopped: release `hold` from now.
 	fn motion_stop(&mut self) {
 		self.motion_until = None;
 		if self.guard.is_some() {
@@ -224,8 +191,6 @@ impl EventWakeHold {
 		}
 	}
 
-	/// Doorbell pressed: hold the lock, releasing `hold` from now unless
-	/// motion is active.
 	fn doorbell_press(&mut self) {
 		self.acquire();
 		if self.motion_until.is_none() {
@@ -233,7 +198,6 @@ impl EventWakeHold {
 		}
 	}
 
-	/// Apply one alarm update: its motion transition, then its press.
 	fn apply(&mut self, update: &AlarmUpdate) {
 		match update.motion {
 			MotionStatus::Start(_) => self.motion_start(),
@@ -245,7 +209,6 @@ impl EventWakeHold {
 		}
 	}
 
-	/// Hold window expired, or active motion went silent: drop the lock.
 	fn release(&mut self) {
 		self.guard = None;
 		self.motion_until = None;
@@ -253,16 +216,12 @@ impl EventWakeHold {
 	}
 }
 
-/// Record motion state `on` in `last` and report whether it differs from
-/// the previous state (`None` is unknown, so any state differs).
 fn motion_changed(last: &mut Option<bool>, on: bool) -> bool {
 	last.replace(on) != Some(on)
 }
 
-/// Report motion state `on`. A local transition (per [`motion_changed`])
-/// is logged; `status/motion` is published and cached on a local
-/// transition, or when the status cache holds another state (e.g. the
-/// push listener's fallback `off` while motion is still on).
+/// Also publishes without a local change when the cache disagrees, e.g. after the push listener's
+/// fallback `off`.
 async fn report_motion(
 	camera_name: &str,
 	publisher: &StatusPublisher<'_>,
@@ -284,9 +243,7 @@ async fn report_motion(
 	}
 }
 
-/// What one cmd 33 alarm stream has reported so far: the motion state
-/// (`None` is unknown), the AI objects the next update diffs against
-/// and the objects published `on`.
+/// What one cmd 33 alarm stream has reported; `motion_on: None` is unknown.
 #[derive(Debug, Default)]
 pub(crate) struct AlarmReport {
 	pub(crate) motion_on: Option<bool>,
@@ -294,9 +251,6 @@ pub(crate) struct AlarmReport {
 	pub(crate) seen_on: AiObjects,
 }
 
-/// Publish a doorbell press, unless another source (the session, the
-/// webhook or a forwarded alarm) published one within
-/// [`crate::status_cache::DOORBELL_PRESS_DEDUPE_WINDOW`].
 pub(crate) async fn report_doorbell_press(
 	camera_name: &str,
 	publisher: &StatusPublisher<'_>,
@@ -312,17 +266,7 @@ pub(crate) async fn report_doorbell_press(
 	}
 }
 
-/// Publish one alarm update: its motion transition through
-/// [`report_motion`], its AI objects through [`publish_ai_objects`]
-/// and its doorbell press. Cameras repeat Start in every push while
-/// motion lasts; `report_motion` publishes transitions or a stale cache.
-///
-/// The publishes run one after another so each topic's on/off order
-/// holds. They stay bounded: a publish only enqueues into rumqttc's
-/// 256-slot request channel, one update touches at most seven topics
-/// (motion, five AI objects, doorbell), and the AI publishes wait on
-/// the AI publish lock, which the broker-reconnect replay holds only
-/// for its five enqueues.
+/// Publishes run one after another so each topic keeps its on/off order.
 pub(crate) async fn report_alarm_update(
 	camera_name: &str,
 	publisher: &StatusPublisher<'_>,
@@ -388,14 +332,8 @@ pub async fn motion_listener(
 	held_press_window: Option<Duration>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	// Sustained network flap with N cameras × M retries/min produces a
-	// firehose of warns and pointless reconnect attempts. Use a 1 → 60 s
-	// exponential ladder, reset only after a subscription that lasted
-	// `MOTION_STREAM_STABLE`: a stream that dies right after subscribing
-	// would otherwise resubscribe every second.
+	// Reset only after `MOTION_STREAM_STABLE`: a stream that dies at once would retry every second.
 	let mut backoff = ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-	// Last reported AI object states and the objects published `on`
-	// this session, both starting from the session-start reset.
 	let ai_caps = CameraCapabilitiesView::from(caps);
 	let mut report = tokio::select! {
 		_ = cancel.cancelled() => return,
@@ -410,8 +348,7 @@ pub async fn motion_listener(
 		let mut motion_data = match bc_camera.listen_on_motion().await {
 			Ok(md) => md,
 			Err(e @ CoreError::MissingAbility { .. }) => {
-				// Retrying can't grant the ability; same as the
-				// floodlight listener.
+				// Retrying can't grant the ability.
 				tracing::debug!(camera = %camera_name, error = %e, "Motion listener not supported");
 				return;
 			}
@@ -424,11 +361,8 @@ pub async fn motion_listener(
 			}
 		};
 		let subscribed_at = tokio::time::Instant::now();
-		// This listener owns the press edge: `listen_on_motion` reports
-		// the raw `visitor` state. The edge starts again on each
-		// subscribe. A press published within `held_press_window` (e.g.
-		// the webhook's, whose wake brought this session up) is the
-		// `visitor` state the camera may still report: held.
+		// `listen_on_motion` reports the raw `visitor` state. After a recent press (the webhook's,
+		// whose wake started this session) the camera may still report that one: held.
 		let mut visitor_edge = if held_press_window.is_some_and(|window| {
 			status_cache.doorbell_pressed_within(window, tokio::time::Instant::now())
 		}) {
@@ -437,20 +371,12 @@ pub async fn motion_listener(
 			VisitorEdge::default()
 		};
 
-		// The pending release deadline is polled inline via the
-		// select! arm below — no detached `tokio::spawn`, so at most
-		// one "release N seconds from now" future exists per listener,
-		// regardless of event flap rate.
 		let mut wake_hold = EventWakeHold::new(wake_lock.clone(), motion_wake_hold);
-		// Last published motion state; unknown on each subscribe, so the
-		// first Start or Stop publishes.
+		// Unknown on each subscribe, so the first Start or Stop publishes.
 		report.motion_on = None;
 
 		loop {
-			// `sleep_until` requires a concrete deadline. When no
-			// release is scheduled, point it 24 h out as a placeholder
-			// — the `if release_at.is_some()` guard disables that arm,
-			// so the placeholder is never actually reached.
+			// Placeholder: the `if` guard below disables the arm while no release is due.
 			let release_at = wake_hold.deadline();
 			let release_deadline = release_at
 				.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
@@ -458,15 +384,9 @@ pub async fn motion_listener(
 			tokio::select! {
 				_ = cancel.cancelled() => return,
 				_ = tokio::time::sleep_until(release_deadline), if release_at.is_some() => {
-					// Hold-down expired, or motion went silent without a
-					// Stop — drop the wake-lock guard so the camera
-					// becomes eligible for idle disconnect.
 					wake_hold.release();
 				}
-				// Every update is consumed in order: `next_motion()`
-				// would coalesce a buffered Start behind a press.
-				// Session teardown aborts a listener still busy
-				// publishing after 2 s.
+				// `next_motion()` would coalesce a buffered Start behind a press.
 				result = motion_data.next_alarm_update() => {
 					let update = match result {
 						Ok(update) => visitor_edge.apply(update),
@@ -489,9 +409,7 @@ pub async fn motion_listener(
 			}
 		}
 
-		// Inner loop bailed (camera-side error). Release the dead
-		// subscription before the backoff. A long-lived stream earns a
-		// fresh 1 s start; one that died quickly keeps climbing.
+		// Release the dead subscription before the backoff.
 		drop(motion_data);
 		if subscribed_at.elapsed() >= MOTION_STREAM_STABLE {
 			backoff.reset();
@@ -502,45 +420,21 @@ pub async fn motion_listener(
 	}
 }
 
-// ── Battery Poller ───────────────────────────────────────────────────
-
-/// Consecutive "camera refused the battery command" replies before the
-/// poller concludes the camera has no battery and stops asking.
-///
-/// Three rather than one: `UnintelligibleReply` is a structural catch-all
-/// for "reply shape I didn't expect", not a dedicated unsupported-command
-/// code — a 200 carrying garbled XML raises it too. One occurrence is not
-/// conclusive. Three in a row, spaced a full `battery_update` apart, with
-/// any success or transport blip resetting the streak, is.
+/// A garbled 200 reply raises `UnintelligibleReply` too, so a single refusal proves nothing.
 pub(crate) const BATTERY_MAX_UNSUPPORTED: u32 = 3;
 
-/// Shorthand for one `timeout(..., battery_info()).await` outcome.
 pub(crate) type TickResult<T> =
 	std::result::Result<std::result::Result<T, CoreError>, tokio::time::error::Elapsed>;
 
-/// What one battery poll told us about the camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatteryTickOutcome {
-	/// Got a battery level. Reset the streak.
 	Ok,
-	/// The camera answered and refused. Evidence it has no battery.
 	Unsupported,
-	/// Timeout, transport error, mid-reconnect. Says nothing about
-	/// whether the camera has a battery — reset the streak.
 	Transient,
 }
 
-/// Fold a battery-poll outcome into a [`BatteryTickOutcome`].
-///
-/// The load-bearing distinction is *refused* vs *failed*. A camera that
-/// replies with a non-200 (or a 200 without a `battery_info` payload) has
-/// said something about its hardware; a camera that timed out or dropped
-/// the connection has not. Only the former may ever disable polling — see
-/// [`advance_battery_counter`].
-///
-/// `MissingAbility` is deliberately absent: a missing ability key does not
-/// prove the camera lacks the feature, so it must never latch a permanent
-/// disable. It falls through to `Transient`.
+/// Only a camera that answers and refuses says something about its hardware. `MissingAbility` does
+/// not: a missing ability key does not prove that the feature is absent.
 pub(crate) fn classify_battery_tick<T>(outcome: &TickResult<T>) -> BatteryTickOutcome {
 	match outcome {
 		Ok(Ok(_)) => BatteryTickOutcome::Ok,
@@ -549,12 +443,6 @@ pub(crate) fn classify_battery_tick<T>(outcome: &TickResult<T>) -> BatteryTickOu
 	}
 }
 
-/// Update the consecutive-refusal counter, and report whether the poller
-/// should now give up.
-///
-/// Pure, so the decision table can be unit-tested without a camera.
-/// Anything that is not a refusal clears the streak — see the doc on
-/// `classify_battery_tick` for why a transient error must not count.
 pub(crate) fn advance_battery_counter(
 	consecutive_unsupported: u32,
 	outcome: BatteryTickOutcome,
@@ -569,23 +457,8 @@ pub(crate) fn advance_battery_counter(
 	}
 }
 
-/// Poll `battery_info()` and publish `status/battery_level`.
-///
-/// Gives up once the camera has refused the command
-/// `BATTERY_MAX_UNSUPPORTED` times in a row **and has never once
-/// answered it**, setting `battery_unsupported` so `spawn_session_tasks`
-/// doesn't re-probe on the next reconnect. Mains-powered models have no
-/// battery and refuse every probe; without the give-up they are re-asked
-/// every `battery_update` ms for the life of the process.
-///
-/// The never-answered condition is what makes the latch safe. A camera
-/// that has produced even one battery level has proven the hardware is
-/// there, so a later run of malformed replies — which
-/// `classify_battery_tick` cannot distinguish from a refusal — can
-/// never silence a real battery.
-///
-/// `battery_unsupported` is `None` for a camera known to run on a battery:
-/// its refusals (an Argus answers 400 while it wakes) never end the poller.
+/// Gives up (sets `battery_unsupported`) after a streak of refusals, never once a level was read.
+/// `None`: known battery camera, whose refusals don't count; an Argus answers 400 while it wakes.
 #[allow(clippy::too_many_arguments)]
 pub async fn battery_poller(
 	camera_name: String,
@@ -599,14 +472,10 @@ pub async fn battery_poller(
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-	// Delay, not the default Burst: a poll that stalls to the 10 s timeout
-	// leaves several deadlines overdue, and Burst would fire them
-	// back-to-back with no spacing — collapsing the refusal streak's
-	// evidence window to milliseconds. Delay keeps every probe a full
-	// `interval_ms` apart.
+	// Burst would fire the ticks missed during a 10 s timeout back to back and complete the refusal
+	// streak within milliseconds.
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// Drop the immediate first tick: it lands the instant the session
-	// establishes, when a just-woken camera is least likely to answer.
+	// Skip the tick at session start, when a just-woken camera is least likely to answer.
 	ticker.tick().await;
 
 	let mut consecutive_unsupported: u32 = 0;
@@ -665,26 +534,8 @@ pub async fn battery_poller(
 	}
 }
 
-// ── Preview Poller ───────────────────────────────────────────────────
-
-/// Periodically publish the buffered JPEG for `status/preview`.
-///
-/// Refreshes and publishes the camera's preview JPEG.
-///
-/// Each tick asks the camera for a fresh snapshot via
-/// `BcCamera::get_snapshot` **only when the camera is already connected** —
-/// i.e. some other wake lock holder (an RTSP session, a `control/wakeup`
-/// call, etc.) is keeping the camera awake. The poller itself does NOT
-/// acquire a wake lock, so battery cameras aren't kept alive just to feed
-/// previews. Matches neolink's `run_passive_task(get_snapshot)` semantics.
-///
-/// Fresh snapshots are also cached on [`LastFrameBuffer`] so the MQTT
-/// `query/preview` command and the RTSP placeholder path both see up-to-
-/// date content.
-///
-/// Oversized JPEGs (>32 KiB raw) are skipped with a one-shot warn so the
-/// poller doesn't kick tight brokers (some mosquitto configs reject
-/// payloads larger than ~10 KiB; 4K snapshots are 1–2 MiB).
+/// Takes no wake lock: asks for a new snapshot only while something else keeps the camera connected,
+/// and otherwise publishes the cached JPEG.
 #[allow(clippy::too_many_arguments)]
 pub async fn preview_poller(
 	camera_name: String,
@@ -701,7 +552,6 @@ pub async fn preview_poller(
 	let overlay_cache = Arc::new(OverlayCache::new());
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// Drop the immediate first tick to avoid an unexpected burst on connect.
 	ticker.tick().await;
 	let mut failing = false;
 
@@ -709,14 +559,6 @@ pub async fn preview_poller(
 		tokio::select! {
 			_ = cancel.cancelled() => break,
 			_ = ticker.tick() => {
-				// If the camera is awake, refresh the cached JPEG from a
-				// live snapshot. If it's asleep/reconnecting we skip the
-				// snapshot (would force an unwanted wake and defeats
-				// idle_disconnect) but still proceed to publish the
-				// cached bytes with the current overlay caption — that's
-				// the whole point of the overlay: HA dashboards
-				// should see SLEEPING / CONNECTING on stale frames so
-				// users can tell live from stale.
 				if camera.state().is_connected()
 					&& let Some(bc) = camera.bc_camera() {
 						let Some(snapshot) =
@@ -738,25 +580,11 @@ pub async fn preview_poller(
 						}
 					}
 
-				// Publish the current cached JPEG (fresh if we just
-				// refreshed above, stale otherwise) with the overlay
-				// matching the current PreviewState.
 				let Some(jpeg_bytes) = last_frame.jpeg() else {
-					// No frame cached yet (startup wake hasn't run, or
-					// get_snapshot has never succeeded). Nothing useful
-					// to publish; silently skip — the next tick will
-					// retry.
 					continue;
 				};
 
-				// overlay a CONNECTING/SLEEPING caption
-				// on the cached JPEG before publishing whenever the per-
-				// camera PreviewState is non-Live. Gated by
-				// `pause.preview_overlay` (default true) so operators can
-				// opt out of the image/ab_glyph dependency at runtime.
-				//
-				// The render decodes and re-encodes the JPEG, so it runs
-				// on the blocking pool rather than a runtime worker.
+				// Decodes and re-encodes the JPEG: too slow for a runtime worker.
 				let state = *preview_state_rx.borrow_and_update();
 				let payload = if preview_overlay_enabled {
 					let cache = Arc::clone(&overlay_cache);
@@ -773,9 +601,6 @@ pub async fn preview_poller(
 				};
 
 				if let Err(e) = publisher.publish_preview(&payload).await {
-					// If the broker advertises a lower MaxPacketSize the
-					// send is rejected here — log as warn so operators see
-					// they may need to raise broker message_size_limit.
 					tracing::warn!(
 						camera = %camera_name,
 						bytes = payload.len(),
@@ -787,8 +612,6 @@ pub async fn preview_poller(
 		}
 	}
 }
-
-// ── Floodlight Poller ────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub async fn floodlight_poller(
@@ -802,8 +625,7 @@ pub async fn floodlight_poller(
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-	// As in battery_poller: keep polls a full interval apart after a
-	// stalled one, and skip the tick that lands as the session starts.
+	// As in `battery_poller`.
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	ticker.tick().await;
 
@@ -832,8 +654,6 @@ pub async fn floodlight_poller(
 		}
 	}
 }
-
-// ── Floodlight Listener ─────────────────────────────────────────────
 
 pub async fn floodlight_listener(
 	camera_name: String,
@@ -873,10 +693,6 @@ pub async fn floodlight_listener(
 	}
 }
 
-// ── PIR Initial Publish ──────────────────────────────────────────────
-
-/// Query and publish PIR state once on connect. After that, PIR state
-/// only changes via `control/pir` commands (handled in mqtt_dispatch).
 pub async fn publish_pir_state(
 	camera_name: String,
 	bc_camera: Arc<dyn CameraDriver>,
@@ -907,12 +723,7 @@ pub async fn publish_pir_state(
 	}
 }
 
-// ── Cancellable camera requests ──────────────────────────────────────
-
-/// Await a camera request bounded by `limit`, abandoning it the moment
-/// `cancel` fires: `None` when cancelled, else the timeout result. A
-/// poll in flight at shutdown or session end must not hold teardown
-/// for its whole timeout — the camera may already be logged out.
+/// `None` when `cancel` fires: teardown must not wait out the timeout of a request in flight.
 pub(crate) async fn cancellable<F: std::future::Future>(
 	cancel: &CancellationToken,
 	limit: Duration,
@@ -925,8 +736,6 @@ pub(crate) async fn cancellable<F: std::future::Future>(
 	}
 }
 
-/// Log a preview snapshot failure: warn on the first failure after a
-/// success (or at start), debug while it keeps failing.
 fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Display) {
 	if *failing {
 		tracing::debug!(camera = %camera, error = %why, "preview snapshot still failing");
@@ -936,27 +745,18 @@ fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Dis
 	*failing = true;
 }
 
-// ── Wake-time retry ──────────────────────────────────────────────────
-
-/// Per-attempt bound for a snapshot request.
 pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Per-attempt bound for a webhook configuration read.
 const HA_CFG_TIMEOUT: Duration = Duration::from_secs(5);
-/// Upper bound on a webhook write, which is a set plus a read-back.
+/// Covers the write and the read-back.
 const HA_CFG_SET_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after the first attempt a retry may still start.
 const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
-/// Wait between attempts after a wake-time "service unavailable" reply.
 const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
-/// Message id of the snapshot request.
 const SNAPSHOT_MSG_ID: u32 = 109;
-/// Message id of the webhook configuration read.
 const HA_CFG_MSG_ID: u32 = 806;
 /// Reply code an Argus returns while it finishes waking ("not yet ready").
 const NOT_READY_CODE: u16 = 400;
 
-/// Whether `e` is the camera's 400 "service unavailable" reply to
-/// request `msg_id`, which an Argus returns while it finishes waking.
 fn is_not_ready(e: &bairelay_neolink_core::Error, msg_id: u32) -> bool {
 	matches!(
 		e,
@@ -965,12 +765,7 @@ fn is_not_ready(e: &bairelay_neolink_core::Error, msg_id: u32) -> bool {
 	)
 }
 
-/// Run `attempt` (bounded by `limit` each), retrying the wake-time 400
-/// reply for `msg_id` every [`NOT_READY_BACKOFF`] for as long as the
-/// next attempt would start no later than [`NOT_READY_WINDOW`] after the
-/// first one. Any other error or a timeout returns immediately. `None`
-/// when `cancel` fires, during an attempt or a backoff. Retried replies
-/// log at debug; the caller reports the final failure.
+/// Retries only the 400 that an Argus answers while it wakes. `None` when `cancel` fires.
 async fn retry_while_waking<T, Fut>(
 	msg_id: u32,
 	name: &str,
@@ -1006,9 +801,7 @@ where
 	}
 }
 
-/// Request a snapshot, retrying the wake-time 400 reply (attempts at 0,
-/// 2, ... 12 s; the last may run its full [`SNAPSHOT_TIMEOUT`], so the
-/// sequence ends within 22 s). See [`retry_while_waking`].
+/// Attempts at 0, 2, ... 12 s; the last one ends within 22 s.
 pub(crate) async fn snapshot_with_retry(
 	camera: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
 	name: &str,
@@ -1020,20 +813,15 @@ pub(crate) async fn snapshot_with_retry(
 	.await
 }
 
-/// What a webhook (`HaCfg`) probe found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HaCfgSupport {
-	/// The firmware has HaCfg; its stored configuration.
 	Supported(bairelay_neolink_core::bc::xml::HaCfg),
 	/// A 200 reply without `<HaCfg>`: no support.
 	EmptyReply,
-	/// A persistent error reply with this code: no support.
 	ErrorReply(u16),
 }
 
 impl HaCfgSupport {
-	/// The camera's error reply code, when that is why HaCfg is
-	/// unsupported.
 	pub(crate) fn error_code(&self) -> Option<u16> {
 		match self {
 			Self::ErrorReply(code) => Some(*code),
@@ -1042,10 +830,8 @@ impl HaCfgSupport {
 	}
 }
 
-/// Probe the camera's webhook (`HaCfg`) support. Retries the wake-time
-/// 400 through [`retry_while_waking`]; a persistent error reply (any
-/// non-200 code) means the firmware lacks the feature, as does an empty
-/// reply. Transport errors, timeouts and cancellation are errors.
+/// A persistent error reply or an empty reply means no support; transport errors and timeouts
+/// are `Err`.
 pub(crate) async fn ha_cfg_support(
 	camera: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
 	name: &str,
@@ -1069,44 +855,29 @@ pub(crate) async fn ha_cfg_support(
 	}
 }
 
-// ── Webhook arming ───────────────────────────────────────────────────
-
-/// What one webhook arming pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArmOutcome {
-	/// The firmware has no HaCfg.
 	Unsupported,
-	/// The camera already POSTs to the URL; nothing is written.
 	AlreadyArmed,
-	/// Written, and the read-back matches.
 	Armed,
 	/// Written, but the read-back differs from what was written.
 	Unconfirmed,
-	/// The read or the write failed or timed out.
 	Failed,
-	/// The session ended first.
 	Cancelled,
 }
 
 /// What webhook arming remembers across one camera's sessions.
 #[derive(Debug, Default)]
 pub(crate) struct ArmMemo {
-	/// Set once "firmware lacks HaCfg" is logged.
 	unsupported_logged: AtomicBool,
-	/// Set once a skip for an unknown camera address is warned.
 	unknown_camera_warned: AtomicBool,
-	/// Set once a skip for a loopback-only host is warned.
 	loopback_only_warned: AtomicBool,
-	/// `(desired, stored)` from the last write whose read-back differed:
-	/// the URL written and the URL the camera kept instead. A later pass
-	/// with the same pair is left alone, so such a camera is not
-	/// rewritten on every session; a new desired URL is still written.
+	/// `(desired, stored)` of the last write that the camera did not keep as written. The same pair is
+	/// not written again in the next session.
 	unconfirmed: std::sync::Mutex<Option<(String, String)>>,
 }
 
 impl ArmMemo {
-	/// Log that arming is skipped for `reason`: a warning the first time
-	/// for each reason, debug after.
 	pub(crate) fn report_no_host(
 		&self,
 		name: &str,
@@ -1127,19 +898,11 @@ impl ArmMemo {
 
 /// `version` attribute written when the camera's own read has none.
 const HA_CFG_VERSION: &str = "1.1";
-/// Longest host [`url_host`] returns: a DNS name's limit.
+/// The limit of a DNS name.
 const MAX_LOGGED_HOST: usize = 253;
 
-/// Point the camera's HaCfg webhook at `url`: read it through
-/// [`ha_cfg_support`], then write `enable=1`, `url`, `verify_cert=0`
-/// unless it is already enabled on `url`. Replacing a different
-/// non-empty URL logs that URL's host only, since its path or query
-/// can hold another system's secret; `url` itself is never logged, as
-/// its path holds this camera's token; a URL bairelay wrote on an
-/// earlier run (see `is_own_stale_url`) is refreshed without a
-/// warning. Missing HaCfg logs once per `memo`, and a URL the camera
-/// stored instead of `url` on the last write of the same `url` is not
-/// rewritten. Bounded and cancel-aware.
+/// Never logs a full URL: ours holds this camera's token, and another system's can hold a secret in
+/// its path or query.
 pub(crate) async fn arm_webhook(
 	camera: &dyn CameraDriver,
 	name: &str,
@@ -1234,12 +997,7 @@ pub(crate) async fn arm_webhook(
 	}
 }
 
-/// The host of an `http` or `https` webhook URL, for logging: no
-/// scheme, user info, port, path, query or fragment. `None` for any
-/// other scheme, an `@` after the authority (where user info could end
-/// up logged as the host), an empty host, a host longer than
-/// [`MAX_LOGGED_HOST`], or one holding a byte outside letters, digits
-/// and `.-_:[]`.
+/// For logging. `None` for an `@` after the authority, where user info could pass for the host.
 pub(crate) fn url_host(url: &str) -> Option<&str> {
 	let (scheme, rest) = url.split_once("://")?;
 	if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
@@ -1260,18 +1018,14 @@ pub(crate) fn url_host(url: &str) -> Option<&str> {
 	(!host.is_empty() && host.len() <= MAX_LOGGED_HOST && host.bytes().all(safe)).then_some(host)
 }
 
-/// Whether `stored` is a URL bairelay wrote, as left by an earlier run:
-/// one that shares `url`'s prefix up to and including the hook path
-/// prefix, or one on any host whose path is exactly a hook path (after
-/// a config or host change).
+/// Same listener, or exactly a hook path on any host (the config or this host's address changed).
 fn is_own_stale_url(stored: &str, url: &str) -> bool {
 	use crate::webhook_listener::{HOOK_PATH_PREFIX, is_hook_path};
 	let same_listener = url
 		.find(HOOK_PATH_PREFIX)
 		.map(|i| &url[..i + HOOK_PATH_PREFIX.len()])
 		.is_some_and(|prefix| stored.starts_with(prefix));
-	// The authority ends at the first `/`, `?` or `#`; only a `/` there
-	// starts a path.
+	// Only a `/` that ends the authority starts a path.
 	let hook_path = stored
 		.split_once("://")
 		.map(|(_, rest)| &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..])
@@ -1279,10 +1033,7 @@ fn is_own_stale_url(stored: &str, url: &str) -> bool {
 	same_listener || hook_path
 }
 
-// ── LED / IR Initial Publish ─────────────────────────────────────────
-
-/// Camera IR `state` → MQTT mode. Unknown values map to `None` so a
-/// firmware with a new spelling publishes nothing rather than a lie.
+/// `None` for an unknown spelling: publish nothing rather than a wrong state.
 pub(crate) fn ir_mode_from_camera(state: &str) -> Option<IrMode> {
 	match state.to_ascii_lowercase().as_str() {
 		"open" => Some(IrMode::On),
@@ -1292,7 +1043,6 @@ pub(crate) fn ir_mode_from_camera(state: &str) -> Option<IrMode> {
 	}
 }
 
-/// Camera status-LED `lightState` → on/off; unknown values → `None`.
 pub(crate) fn led_on_from_camera(light_state: &str) -> Option<bool> {
 	match light_state.to_ascii_lowercase().as_str() {
 		"open" => Some(true),
@@ -1311,19 +1061,14 @@ async fn publish_status_led(publisher: &StatusPublisher<'_>, cache: &StatusCache
 	cache.set_led(on);
 }
 
-/// The IR / LED value a `control/ir` or `control/led` just wrote.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LedWrite {
 	Ir(IrMode),
 	Led(bool),
 }
 
-/// After a successful IR / status-LED write, publish what the camera
-/// now reports for the field that was written — the camera may ignore
-/// a write and still answer OK. Only that field is published: the
-/// other half of `<LedState>` is a separate feature. If the re-read
-/// fails, fall back to the requested value. Callers hold the camera's
-/// LED write lock.
+/// Reads the value back, as a camera may ignore a write and still answer OK. The caller holds the
+/// camera's LED write lock.
 pub(crate) async fn publish_after_led_write(
 	bc_camera: &dyn CameraDriver,
 	publisher: &StatusPublisher<'_>,
@@ -1352,12 +1097,7 @@ pub(crate) async fn publish_after_led_write(
 	}
 }
 
-/// Query once on connect and publish the IR mode and/or status LED —
-/// each only if the camera has that hardware (`caps`). One
-/// `get_ledstate()` reply carries both fields, but the value for absent
-/// hardware is a placeholder, so presence comes from `caps`, never from
-/// the reply. After this they change only via `control/ir` /
-/// `control/led` (handled in mqtt_dispatch).
+/// The reply carries placeholders for hardware the camera lacks, so presence comes from `caps`.
 pub async fn publish_led_state(
 	camera_name: String,
 	bc_camera: Arc<dyn CameraDriver>,
@@ -1394,10 +1134,7 @@ pub async fn publish_led_state(
 	}
 }
 
-/// Build the exact error `BcCamera::battery_info` raises when a camera
-/// answers the battery-info request with anything other than a 200
-/// carrying a `battery_info` payload — i.e. the camera refusing the
-/// command outright. A mains-powered camera returns this on every poll.
+/// What `BcCamera::battery_info` returns when the camera refuses the command.
 #[cfg(test)]
 pub(crate) fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
 	use bairelay_neolink_core::bc::model::{Bc, BcMeta, MSG_ID_BATTERY_INFO};
@@ -1422,19 +1159,10 @@ mod tests {
 	use bytes::Bytes;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
-	/// Helper: every status-publishing task takes an `Arc<StatusCache>`
-	/// as its final argument. Tests that don't assert on cache contents
-	/// pass a fresh default. Wrapped in a helper to keep the call sites
-	/// terse and not bind a dependency on the StatusCache constructor
-	/// shape into every test.
 	fn empty_cache() -> Arc<StatusCache> {
 		Arc::new(StatusCache::default())
 	}
 
-	/// Poll the mock MQTT handle for up to `budget`, returning `true`
-	/// as soon as any captured publish row satisfies `pred`. Factored
-	/// out so the five poller/listener tests below don't duplicate the
-	/// "sleep 10 ms, re-check, give up after 2 s" scaffolding.
 	async fn await_publish_matching<F>(mock: &MockHandle, budget: Duration, pred: F) -> bool
 	where
 		F: Fn(&(String, Vec<u8>, bool)) -> bool,
@@ -1451,15 +1179,8 @@ mod tests {
 		.unwrap_or(false)
 	}
 
-	/// `motion_listener` publishes `status/motion = on` to MQTT the first
-	/// time it observes a `MotionStatus::Start` from the camera's motion
-	/// stream. Tight assertion: the retained-publish tuple with exactly
-	/// the expected topic and payload must appear in the mock handle
-	/// within 200 ms of the event being pushed into the fake channel.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_publishes_motion_on_start_event() {
-		// Script a motion stream: tx stays with the test, rx goes into
-		// the fake so the listener pulls from our channel.
 		type MotionItem = std::result::Result<
 			bairelay_neolink_core::bc_protocol::MotionStatus,
 			bairelay_neolink_core::bc_protocol::Error,
@@ -1489,8 +1210,6 @@ mod tests {
 			None,
 		));
 
-		// Push a Start event and wait briefly for the publish to
-		// flow through.
 		motion_tx
 			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
 				std::time::Instant::now(),
@@ -1513,9 +1232,6 @@ mod tests {
 		);
 	}
 
-	/// `battery_poller` publishes `status/battery_level = "<percent>"`
-	/// on every successful `battery_info()` call. Drives one tick, asserts
-	/// on the retained topic + clamped numeric payload, then cancels.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_publishes_level_on_success() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
@@ -1559,9 +1275,6 @@ mod tests {
 		);
 	}
 
-	/// Transient `battery_info` error on the first poll does not kill the
-	/// task — a later successful closure call still produces a publish.
-	/// The poller swallows `Err` at debug and keeps ticking.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_tolerates_transient_error_and_recovers() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
@@ -1628,15 +1341,12 @@ mod tests {
 		let ok: TickResult<BatteryInfo> = Ok(Ok(BatteryInfo::default()));
 		assert_eq!(classify_battery_tick(&ok), BatteryTickOutcome::Ok);
 
-		// The camera answered and said no.
 		let refused: TickResult<BatteryInfo> = Ok(Err(battery_refused()));
 		assert_eq!(
 			classify_battery_tick(&refused),
 			BatteryTickOutcome::Unsupported
 		);
 
-		// `MissingAbility` must NOT latch a disable: a missing ability
-		// key doesn't prove the camera lacks the hardware.
 		let missing: TickResult<BatteryInfo> = Ok(Err(
 			bairelay_neolink_core::bc_protocol::Error::MissingAbility {
 				name: "battery".into(),
@@ -1649,7 +1359,6 @@ mod tests {
 			BatteryTickOutcome::Transient
 		);
 
-		// Anything else is a transport-level blip.
 		let other: TickResult<BatteryInfo> = Ok(Err(
 			bairelay_neolink_core::bc_protocol::Error::Other("transient"),
 		));
@@ -1658,7 +1367,6 @@ mod tests {
 
 	#[test]
 	fn advance_battery_counter_only_trips_on_consecutive_unsupported() {
-		// Streak builds and trips at exactly `max`.
 		assert_eq!(
 			advance_battery_counter(0, BatteryTickOutcome::Unsupported, 3),
 			(1, false)
@@ -1672,23 +1380,17 @@ mod tests {
 			(3, true)
 		);
 
-		// A success clears the streak.
 		assert_eq!(
 			advance_battery_counter(2, BatteryTickOutcome::Ok, 3),
 			(0, false)
 		);
 
-		// So does a transient error: a camera that refused twice and then
-		// dropped its connection has not proven it lacks a battery.
 		assert_eq!(
 			advance_battery_counter(2, BatteryTickOutcome::Transient, 3),
 			(0, false)
 		);
 	}
 
-	/// A camera that refuses `battery_info` on every poll must make the
-	/// poller give up: the task exits on its own, sets the shared
-	/// "unsupported" flag, and publishes nothing.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_gives_up_after_repeated_refusals() {
 		let fake = FakeCameraBuilder::new()
@@ -1711,8 +1413,6 @@ mod tests {
 			Some(Arc::clone(&unsupported)),
 		));
 
-		// The task must terminate WITHOUT anyone cancelling it. If it
-		// still runs after the budget, the give-up path never fired.
 		let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
 
 		assert!(
@@ -1732,9 +1432,6 @@ mod tests {
 		);
 	}
 
-	/// The give-up must not fire on a camera that merely has a flaky
-	/// link: refusal, refusal, transient error, then success. The streak
-	/// resets and the poller keeps serving a real battery.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_survives_refusals_broken_by_a_transient_error() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
@@ -1790,10 +1487,6 @@ mod tests {
 		);
 	}
 
-	/// A camera that answers once has proven it has a battery. A later
-	/// unbroken run of refusals — which `classify_battery_tick` cannot
-	/// tell apart from garbled replies on a real battery camera — must
-	/// therefore never latch the permanent disable.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_never_disables_a_camera_that_once_answered() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
@@ -1804,7 +1497,6 @@ mod tests {
 
 		let fake = FakeCameraBuilder::new()
 			.with_battery_info(move || {
-				// One good reading, then refuse forever.
 				if call_c.fetch_add(1, Ordering::AcqRel) == 0 {
 					Ok(BatteryInfo {
 						battery_percent: 55,
@@ -1838,7 +1530,6 @@ mod tests {
 		.await;
 		assert!(saw_level, "the one good reading must publish");
 
-		// Far more than BATTERY_MAX_UNSUPPORTED refusals have now landed.
 		tokio::time::sleep(Duration::from_millis(300)).await;
 
 		cancel.cancel();
@@ -1854,9 +1545,6 @@ mod tests {
 		);
 	}
 
-	/// `floodlight_listener` forwards each camera-originated event on the
-	/// subscription channel to MQTT. Send one FloodlightStatus with
-	/// status=1 and assert `status/floodlight = {"state":"on"}`.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_listener_publishes_on_event() {
 		use bairelay_neolink_core::bc::xml::{FloodlightStatus, FloodlightStatusList};
@@ -1902,8 +1590,6 @@ mod tests {
 		);
 	}
 
-	/// `floodlight_poller` reads `is_floodlight_tasks_enabled` on every
-	/// tick and publishes the result to `status/floodlight_tasks`.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_poller_publishes_tasks_enabled_state() {
 		let fake = FakeCameraBuilder::new()
@@ -1939,9 +1625,6 @@ mod tests {
 		);
 	}
 
-	/// `publish_pir_state` (the one-shot PIR reader invoked on connect)
-	/// should publish `status/pir = on` when the camera's PIR enable flag
-	/// is 1.
 	#[tokio::test]
 	async fn publish_pir_state_publishes_enabled() {
 		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
@@ -2016,22 +1699,14 @@ mod tests {
 		assert_eq!(rendered, jpeg, "Live state must be passthrough");
 	}
 
-	/// Drive `preview_poller` for one tick against a not-connected
-	/// `CameraHandle` whose `LastFrameBuffer` holds a cached JPEG — the
-	/// disconnected branch must skip the snapshot call but still
-	/// publish the cached bytes with the current overlay caption.
-	/// Covers the post-Phase-2H camera-lifetime-spawned preview loop.
 	#[tokio::test]
 	async fn preview_poller_publishes_cached_jpeg_while_disconnected() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 
-		// Pre-seed the shared buffer so the "publish stale bytes"
-		// branch has content to emit.
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		last_frame.set_jpeg(fake_jpeg());
 
-		// Minimal camera in its default `Sleeping` / disconnected state.
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("cam-preview-test"),
@@ -2042,8 +1717,6 @@ mod tests {
 		let (mqtt, mqtt_handle) = bairelay_mqtt::test_support::mock_client();
 		let rx = handle.preview_state_rx();
 
-		// Drive the poller: 10ms ticker fires near-immediately;
-		// cancel after 100ms — plenty of time for at least one tick.
 		let cancel_task = cancel.clone();
 		let task = tokio::spawn(async move {
 			tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2064,9 +1737,6 @@ mod tests {
 		.await;
 		let _ = task.await;
 
-		// At least one preview publish must have landed on the expected
-		// retained topic. Captures regression where the poller writes to
-		// the wrong topic prefix or fails to publish at all.
 		let topics = mqtt_handle.published_topics();
 		assert!(
 			topics
@@ -2077,8 +1747,6 @@ mod tests {
 		);
 	}
 
-	/// Same shape, but with `preview_overlay_enabled = false` — covers
-	/// the bypass branch where the raw cached JPEG is published as-is.
 	#[tokio::test]
 	async fn preview_poller_honours_overlay_disabled_flag() {
 		use crate::camera::CameraHandle;
@@ -2118,9 +1786,6 @@ mod tests {
 		let _ = task.await;
 	}
 
-	/// Motion Stop following a Start releases the wake guard via a
-	/// spawned task. The publish-motion-off MQTT row must appear, and
-	/// the channel close after the Stop must exit the listener cleanly.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_publishes_motion_off_on_stop_event() {
 		type MotionItem = std::result::Result<
@@ -2151,7 +1816,6 @@ mod tests {
 			None,
 		));
 
-		// Start then Stop in quick succession.
 		motion_tx
 			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
 				std::time::Instant::now(),
@@ -2175,11 +1839,6 @@ mod tests {
 		assert!(saw_off, "Stop event must publish status/motion=off");
 	}
 
-	/// Wake-lock hold-down: Start acquires the lock; Stop schedules an
-	/// inline release after `motion_wake_hold`; the lock remains held
-	/// across the window and is dropped exactly once when the timer
-	/// expires. Pins the post-Phase-3D refactor that replaced the
-	/// detached `tokio::spawn` release with a `select!` arm.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_holds_wake_lock_through_hold_down() {
 		type MotionItem = std::result::Result<
@@ -2196,8 +1855,7 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let wl = crate::wake_lock::WakeLockCounter::new();
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		// 500 ms hold-down absorbs tarpaulin instrumentation slop on
-		// the timer; smaller windows have flaked under coverage.
+		// Smaller windows flaked under tarpaulin.
 		let hold = Duration::from_millis(500);
 
 		let task = tokio::spawn(motion_listener(
@@ -2213,7 +1871,6 @@ mod tests {
 			None,
 		));
 
-		// Start → wake lock acquired.
 		motion_tx
 			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
 				std::time::Instant::now(),
@@ -2223,7 +1880,6 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		assert_eq!(wl.count(), 1, "Start must acquire the wake lock");
 
-		// Stop → lock still held during hold-down window.
 		motion_tx
 			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Stop(
 				std::time::Instant::now(),
@@ -2237,7 +1893,6 @@ mod tests {
 			"wake lock must remain held during the post-stop hold-down",
 		);
 
-		// Past the deadline → lock dropped exactly once.
 		tokio::time::sleep(Duration::from_millis(700)).await;
 		assert_eq!(
 			wl.count(),
@@ -2249,10 +1904,6 @@ mod tests {
 		let _ = task.await;
 	}
 
-	/// A fresh Start during the hold-down window cancels the pending
-	/// release and keeps holding the existing wake-lock guard. Critical
-	/// invariant: each listener holds **at most one** guard, regardless
-	/// of motion-event flap rate.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_start_during_hold_down_cancels_release() {
 		type MotionItem = std::result::Result<
@@ -2269,7 +1920,6 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let wl = crate::wake_lock::WakeLockCounter::new();
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		// 500 ms hold-down absorbs tarpaulin instrumentation slop.
 		let hold = Duration::from_millis(500);
 
 		let task = tokio::spawn(motion_listener(
@@ -2285,7 +1935,6 @@ mod tests {
 			None,
 		));
 
-		// Start → Stop → Start, all within the hold-down window.
 		motion_tx
 			.send(Ok(bairelay_neolink_core::bc_protocol::MotionStatus::Start(
 				std::time::Instant::now(),
@@ -2307,9 +1956,6 @@ mod tests {
 			.await
 			.unwrap();
 
-		// Past the original hold-down deadline (which the second Start
-		// must have cancelled) — lock is still held because no Stop
-		// has fired since the re-arm.
 		tokio::time::sleep(Duration::from_millis(700)).await;
 		assert_eq!(
 			wl.count(),
@@ -2321,8 +1967,6 @@ mod tests {
 		let _ = task.await;
 	}
 
-	/// `MotionStatus::NoChange` events are not published but must not
-	/// break the listener — a Start following a NoChange still emits on.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_ignores_nochange_and_continues() {
 		type MotionItem = std::result::Result<
@@ -2378,11 +2022,6 @@ mod tests {
 		assert!(saw_on, "NoChange must not block subsequent Start publish");
 	}
 
-	/// When `next_motion()` returns `Err`, the inner loop breaks; the
-	/// outer loop sleeps 1 s then re-calls `listen_on_motion`, which
-	/// panics (stream already consumed). Cancel the task before that
-	/// retry lands so we observe only the "inner Err → break" path
-	/// cleanly.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_breaks_inner_loop_on_next_motion_error() {
 		type MotionItem = std::result::Result<
@@ -2413,8 +2052,7 @@ mod tests {
 			None,
 		));
 
-		// Push one Err into the motion channel. The listener will log
-		// and break; we cancel before the 1s retry sleep finishes.
+		// Cancel before the 1 s retry: the fake panics on a second `listen_on_motion`.
 		motion_tx
 			.send(Err(bairelay_neolink_core::bc_protocol::Error::Other(
 				"scripted next_motion failure",
@@ -2427,18 +2065,13 @@ mod tests {
 		let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
 	}
 
-	// ── Alarm updates: AI objects + doorbell press ──────────────────
-
 	type AlarmItem = std::result::Result<
 		bairelay_neolink_core::bc_protocol::AlarmUpdate,
 		bairelay_neolink_core::bc_protocol::Error,
 	>;
 
-	/// `motion_listener` fed full alarm updates from scripted channels,
-	/// one per subscribe.
 	struct AlarmRig {
 		txs: Vec<tokio::sync::mpsc::Sender<AlarmItem>>,
-		/// Index in `txs` of the stream the listener reads now.
 		stream: usize,
 		mock: MockHandle,
 		wake_lock: WakeLockCounter,
@@ -2460,7 +2093,6 @@ mod tests {
 			Self::spawn_streams(hold, caps, cache, 1)
 		}
 
-		/// A rig whose camera serves `streams` successive subscribes.
 		fn spawn_streams(
 			hold: Duration,
 			caps: CameraCapabilities,
@@ -2470,8 +2102,6 @@ mod tests {
 			Self::spawn_full(hold, caps, cache, streams, None)
 		}
 
-		/// A rig whose listener treats a press within `window` as a
-		/// held visitor state.
 		fn spawn_held(hold: Duration, cache: Arc<StatusCache>, window: Duration) -> Self {
 			Self::spawn_full(hold, CameraCapabilities::default(), cache, 1, Some(window))
 		}
@@ -2519,9 +2149,7 @@ mod tests {
 			}
 		}
 
-		/// Queue one update without letting the listener run. `visitor`
-		/// is the raw state, as `listen_on_motion` reports it; the
-		/// listener derives presses from it.
+		/// Does not let the listener run; `send` does.
 		async fn queue(&self, motion: MotionStatus, objects: Option<AiObjects>, visitor: bool) {
 			self.queue_update(bairelay_neolink_core::bc_protocol::AlarmUpdate {
 				motion,
@@ -2536,8 +2164,7 @@ mod tests {
 			self.txs[self.stream].send(Ok(update)).await.unwrap();
 		}
 
-		/// Fail the current stream so the listener resubscribes to the
-		/// next one after its 1 s backoff.
+		/// The listener takes the next stream after its 1 s backoff.
 		async fn fail_stream(&mut self) {
 			let error = bairelay_neolink_core::bc_protocol::Error::Other("scripted failure");
 			self.txs[self.stream].send(Err(error)).await.unwrap();
@@ -2545,7 +2172,6 @@ mod tests {
 			tokio::time::sleep(Duration::from_secs(2)).await;
 		}
 
-		/// Queue one update and let the listener process it.
 		async fn send(&self, motion: MotionStatus, objects: Option<AiObjects>, visitor: bool) {
 			self.queue(motion, objects, visitor).await;
 			settle().await;
@@ -2562,8 +2188,7 @@ mod tests {
 				.collect()
 		}
 
-		/// `(object, payload)` of every `status/ai/<object>` publish, in
-		/// order; asserts each one is retained.
+		/// `(object, payload)` in publish order.
 		fn ai_rows(&self) -> Vec<(String, String)> {
 			let prefix = "bairelay/cam1/status/ai/";
 			self.mock
@@ -2586,8 +2211,7 @@ mod tests {
 		}
 	}
 
-	/// Let spawned tasks drain their queues. Under paused time the clock
-	/// moves 1 ms, far below any hold under test.
+	/// Moves the paused clock 1 ms, far below any hold under test.
 	async fn settle() {
 		tokio::time::sleep(Duration::from_millis(1)).await;
 	}
@@ -2614,9 +2238,6 @@ mod tests {
 			.collect()
 	}
 
-	/// Listener start resets every AI object to `off` (clearing a
-	/// retained `on` a previous session left) and caches the reset;
-	/// later sets publish only the objects whose state changed.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_resets_ai_objects_then_publishes_changes() {
 		let cache = empty_cache();
@@ -2664,9 +2285,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// The start reset waits for an AI publish sequence in flight (the
-	/// broker-reconnect replay) and publishes after it, so the reset is
-	/// the last retained word.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_ai_reset_serialises_behind_replay() {
 		let cache = empty_cache();
@@ -2687,8 +2305,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// Cancel while the start reset waits on the AI publish lock exits
-	/// the listener promptly.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_cancel_during_ai_reset_is_prompt() {
 		let cache = empty_cache();
@@ -2712,8 +2328,6 @@ mod tests {
 		}
 	}
 
-	/// Argus-like caps (AI, no doorbell): `off` skips the retracted
-	/// face/package topics until the object has been seen `on`.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_skips_retracted_ai_off_until_seen_on() {
 		let caps = ai_caps(Presence::Present, Presence::Absent);
@@ -2735,9 +2349,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A lost Stop must not hold the wake lock for the rest of the
-	/// session: active motion with no fresh Start releases after
-	/// `MOTION_START_TIMEOUT`, and each repeated Start refreshes it.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_releases_wake_hold_when_stop_never_arrives() {
 		let rig = AlarmRig::spawn_with(
@@ -2761,8 +2372,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// Teardown clears motion and AI objects left on, once; topics
-	/// already off stay quiet.
 	#[tokio::test]
 	async fn clear_alarm_state_turns_off_what_is_on() {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -2798,8 +2407,6 @@ mod tests {
 		assert_eq!(cache.motion(), Some(false));
 	}
 
-	/// AI confirmed absent: only an `on` (evidence) and its later `off`
-	/// publish.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_ai_absent_publishes_no_unseen_off() {
 		let caps = ai_caps(Presence::Absent, Presence::Unknown);
@@ -2818,8 +2425,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A press publishes one non-retained `press` and holds the wake
-	/// lock for `motion_wake_hold`, like a Start followed by a Stop.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_doorbell_press_publishes_and_holds_wake_lock() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -2836,7 +2441,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A press during active motion leaves the release to the Stop.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_doorbell_press_never_shortens_active_motion() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -2854,9 +2458,7 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// `visitor` is a state the doorbell repeats in every push for
-	/// seconds after one press; a press is only its rising edge. Two
-	/// physical presses in this live sequence publish exactly two.
+	/// A live sequence: the doorbell repeats `visitor` in every push for seconds after one press.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_presses_at_visitor_rising_edges() {
 		use bairelay_neolink_core::bc_protocol::classify_alarm;
@@ -2888,8 +2490,7 @@ mod tests {
 			if rig.rows("doorbell").len() > before {
 				presses.push(index + 1);
 			}
-			// Space every push beyond the press dedupe window, so only
-			// the edge decides which pushes are presses.
+			// Beyond the dedupe window, so only the edge decides.
 			tokio::time::sleep(
 				crate::status_cache::DOORBELL_PRESS_DEDUPE_WINDOW + Duration::from_secs(1),
 			)
@@ -2899,8 +2500,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// The press edge starts again on each subscribe: the first
-	/// `visitor` push a new subscription sees is a press.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_press_edge_resets_on_resubscribe() {
 		let mut rig = AlarmRig::spawn_streams(
@@ -2923,9 +2522,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A session that comes up while the camera still reports the
-	/// `visitor` state of a press already published (e.g. by the
-	/// webhook) publishes no second press, even past the dedupe window.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_skips_the_held_visitor_of_a_recent_press() {
 		let cache = empty_cache();
@@ -2935,15 +2531,12 @@ mod tests {
 		rig.send(no_change(), None, true).await;
 		rig.send(no_change(), None, true).await;
 		assert!(rig.rows("doorbell").is_empty(), "the held visitor state");
-		// Cleared, then pressed again: a new press.
 		rig.send(no_change(), None, false).await;
 		rig.send(no_change(), None, true).await;
 		assert_eq!(rig.rows("doorbell"), vec![("press".to_string(), false)]);
 		rig.stop().await;
 	}
 
-	/// A press older than the window, or no window, leaves the first
-	/// `visitor` push a press.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_presses_on_a_visitor_outside_the_window() {
 		for window in [Some(Duration::from_secs(30)), None] {
@@ -2963,7 +2556,6 @@ mod tests {
 		}
 	}
 
-	/// A press inside the post-motion hold re-arms it from the press.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_doorbell_press_extends_post_motion_hold() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -2992,8 +2584,6 @@ mod tests {
 		assert_eq!(last, Some(true));
 	}
 
-	/// A camera repeats Start in every push while motion lasts:
-	/// `status/motion` publishes `on` once and caches it.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_publishes_motion_on_once_for_consecutive_starts() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -3009,7 +2599,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// `status/motion` publishes every transition, in order.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_publishes_each_motion_transition() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -3026,8 +2615,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A repeated Start publishes nothing and keeps the lock; the hold
-	/// runs from the last Stop.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_repeated_start_keeps_wake_hold() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -3052,8 +2639,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A Start republishes `on` when the status cache holds `off` (the
-	/// push listener's fallback clear) while motion is still on.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_republishes_start_over_cached_off() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -3068,8 +2653,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// The motion state is unknown on each subscribe: the first Start
-	/// after a resubscribe publishes again.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_publishes_first_motion_after_resubscribe() {
 		let mut rig = AlarmRig::spawn_streams(
@@ -3088,8 +2671,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A Start buffered ahead of a press-only update is still handled:
-	/// every queued update is consumed, none coalesced away.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_handles_start_buffered_ahead_of_press() {
 		let rig = AlarmRig::spawn(Duration::from_secs(30));
@@ -3105,17 +2686,8 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// `floodlight_listener` returns quietly when `listen_on_floodlight`
-	/// errors — e.g. the camera doesn't support floodlight. The task
-	/// joins without panicking and no publishes are emitted.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_listener_exits_cleanly_on_subscribe_error() {
-		// Build without calling `.with_floodlight_stream(...)` → the
-		// fake's `listen_on_floodlight` returns Err (via `unset()`
-		// actually panics — but we need a real error. Provide a
-		// drained channel instead so the `listen_on_floodlight` call
-		// succeeds and `rx.recv()` returns None immediately — matches
-		// the "None → break" path on line 300.)
 		let (tx, rx) =
 			tokio::sync::mpsc::channel::<bairelay_neolink_core::bc::xml::FloodlightStatusList>(1);
 		drop(tx); // close the sender so rx.recv() returns None.
@@ -3139,8 +2711,6 @@ mod tests {
 		);
 	}
 
-	/// `publish_pir_state` with a driver error — publishes nothing and
-	/// returns cleanly.
 	#[tokio::test]
 	async fn publish_pir_state_handles_driver_error() {
 		let fake = FakeCameraBuilder::new()
@@ -3170,9 +2740,6 @@ mod tests {
 		);
 	}
 
-	/// `floodlight_poller` error branch: `is_floodlight_tasks_enabled`
-	/// returns Err, and the poller swallows it at debug without
-	/// publishing.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_poller_tolerates_err_without_publishing() {
 		let fake = FakeCameraBuilder::new()
@@ -3194,7 +2761,6 @@ mod tests {
 			cancel.clone(),
 			empty_cache(),
 		));
-		// Let at least one tick fire + settle.
 		tokio::time::sleep(Duration::from_millis(80)).await;
 		cancel.cancel();
 		let _ = task.await;
@@ -3207,10 +2773,6 @@ mod tests {
 		);
 	}
 
-	/// `preview_poller` while connected refreshes the cached JPEG via
-	/// the driver's `get_snapshot()` and publishes the result. Covers
-	/// the `state().is_connected() && bc_camera().is_some()` arm +
-	/// the `Ok(bytes)` → `set_jpeg` branch in the poller body.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn preview_poller_refreshes_jpeg_while_connected() {
 		use crate::camera::CameraHandle;
@@ -3232,7 +2794,6 @@ mod tests {
 		handle.set_driver_for_test(driver);
 
 		let last_frame = Arc::new(LastFrameBuffer::new());
-		// Pre-seed with different bytes so we can observe the refresh.
 		last_frame.set_jpeg(Bytes::from_static(&[0u8; 4]));
 		let rx = handle.preview_state_rx();
 
@@ -3258,7 +2819,6 @@ mod tests {
 		.await;
 		let _ = canceller.await;
 
-		// The cached buffer should now match the fresh JPEG from the driver.
 		let got = last_frame.jpeg().expect("buffer populated");
 		assert_eq!(
 			got.as_ref(),
@@ -3267,9 +2827,6 @@ mod tests {
 		);
 	}
 
-	/// `preview_poller` connected path with a driver that errors on
-	/// snapshot — the poller swallows the error and still publishes
-	/// the pre-existing cached bytes.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn preview_poller_tolerates_snapshot_error_while_connected() {
 		use crate::camera::CameraHandle;
@@ -3317,15 +2874,12 @@ mod tests {
 		let _ = canceller.await;
 	}
 
-	/// With no cached JPEG, the disconnected poller has nothing to
-	/// publish — the `last_frame.jpeg() is None → continue` branch.
 	#[tokio::test]
 	async fn preview_poller_noops_when_buffer_is_empty() {
 		use crate::camera::CameraHandle;
 		use crate::config::test_helpers::minimal_camera_config;
 
 		let last_frame = Arc::new(LastFrameBuffer::new());
-		// Deliberately leave the buffer empty.
 		let cancel = CancellationToken::new();
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("cam-preview-empty"),
@@ -3357,11 +2911,6 @@ mod tests {
 		let _ = task.await;
 	}
 
-	/// `motion_listener` with a driver that errors on every
-	/// `listen_on_motion` subscribe: the outer loop must sleep for 1 s
-	/// then retry. We cancel during the retry sleep so the task exits
-	/// via the `cancel.cancelled()` arm of the retry-sleep select
-	/// (lines 40, 87 of camera_tasks.rs).
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn motion_listener_retries_after_subscribe_error() {
 		let fake = FakeCameraBuilder::new()
@@ -3388,15 +2937,11 @@ mod tests {
 			None,
 		));
 
-		// Give the listener enough wall time to invoke
-		// `listen_on_motion` (fails) and enter the retry-sleep, but
-		// cancel well before the 1 s sleep elapses.
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		cancel.cancel();
 		let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
 	}
 
-	/// A camera without the motion ability is not resubscribed forever.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_returns_on_missing_ability() {
 		let fake = FakeCameraBuilder::new()
@@ -3428,9 +2973,7 @@ mod tests {
 		.expect("MissingAbility must end the listener");
 	}
 
-	/// A stream that fails right after subscribing keeps climbing the
-	/// backoff (subscribes at 0, 1, 3 and 7 s) instead of resubscribing
-	/// every second.
+	/// Subscribes at 0, 1, 3 and 7 s.
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_backs_off_a_stream_that_dies_at_once() {
 		let mut builder = FakeCameraBuilder::new();
@@ -3469,8 +3012,6 @@ mod tests {
 		task.await.unwrap();
 	}
 
-	/// Like the battery poller, the floodlight poller skips the tick that
-	/// lands as the session starts and polls one interval later.
 	#[tokio::test(start_paused = true)]
 	async fn floodlight_poller_skips_the_session_start_tick() {
 		use std::sync::atomic::AtomicUsize;
@@ -3501,11 +3042,6 @@ mod tests {
 		task.await.unwrap();
 	}
 
-	/// `floodlight_listener` with a driver that errors on
-	/// `listen_on_floodlight`: the listener logs and returns
-	/// immediately (early-return branch). Pins the "camera doesn't
-	/// support floodlight" path where previously tests only covered
-	/// the closed-channel case.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_listener_returns_on_subscribe_error() {
 		let fake = FakeCameraBuilder::new()
@@ -3517,9 +3053,6 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
-		// No spawn: the listener must return before we touch cancel.
-		// If the early-return branch regresses, the test will hang on
-		// `floodlight_listener` until the outer harness timeout fires.
 		tokio::time::timeout(
 			Duration::from_millis(500),
 			floodlight_listener(
@@ -3541,10 +3074,6 @@ mod tests {
 		);
 	}
 
-	/// `battery_poller` whose driver hangs past 10 s — the per-tick
-	/// timeout fires and the poller logs a debug. Drives one tick under
-	/// paused virtual clock so the test runs in microseconds; cancels
-	/// before the next tick to avoid a publish race.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn battery_poller_timeout_branch_logs_and_continues() {
 		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
@@ -3566,8 +3095,6 @@ mod tests {
 		tokio::task::yield_now().await;
 		cancel.cancel();
 		let _ = task.await;
-		// Battery level publish must NOT have happened — the timeout
-		// branch logs and continues without publishing.
 		assert!(
 			!mock
 				.published()
@@ -3576,7 +3103,6 @@ mod tests {
 		);
 	}
 
-	/// `floodlight_poller` timeout branch — driver hangs past 10 s.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn floodlight_poller_timeout_branch_logs_and_continues() {
 		let fake = FakeCameraBuilder::new()
@@ -3594,12 +3120,10 @@ mod tests {
 			cancel.clone(),
 			empty_cache(),
 		));
-		// Advance past the first tick (20 ms) plus the 10 s per-tick timeout.
 		tokio::time::advance(Duration::from_secs(11)).await;
 		tokio::task::yield_now().await;
 		cancel.cancel();
 		let _ = task.await;
-		// Timeout branch must NOT have published anything.
 		assert!(
 			!mock
 				.published()
@@ -3628,9 +3152,7 @@ mod tests {
 		assert_eq!(led_on_from_camera("blink"), None);
 	}
 
-	/// A snapshot in flight when cancel fires is abandoned, not awaited
-	/// for its 10 s timeout. Real time: a paused clock would hide the
-	/// stall by auto-advancing through the timeout.
+	/// Real time: a paused clock would run through the 10 s timeout and hide the stall.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn preview_poller_abandons_in_flight_snapshot_on_cancel() {
 		use crate::camera::CameraHandle;
@@ -3662,7 +3184,6 @@ mod tests {
 			.unwrap();
 	}
 
-	/// Same for a floodlight-tasks request in flight when cancel fires.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn floodlight_poller_abandons_in_flight_request_on_cancel() {
 		let fake = FakeCameraBuilder::new()
@@ -3687,7 +3208,6 @@ mod tests {
 			.unwrap();
 	}
 
-	/// Same for a battery request in flight when cancel fires.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn battery_poller_abandons_in_flight_request_on_cancel() {
 		let fake = FakeCameraBuilder::new().with_battery_info_pending().build();
@@ -3748,8 +3268,6 @@ mod tests {
 			.collect()
 	}
 
-	/// Camera with both: one reply publishes IR mode and status LED
-	/// (retained) and records them for broker-reconnect replay.
 	#[tokio::test]
 	async fn publish_led_state_publishes_both_when_both_present() {
 		let (mock, cache) = run_led_state(("open", "close"), caps(true, true)).await;
@@ -3765,8 +3283,6 @@ mod tests {
 		assert_eq!(cache.led(), Some(false));
 	}
 
-	/// Status LED, no IR LEDs (Argus): the reply's IR `state` is a
-	/// placeholder and must not be published.
 	#[tokio::test]
 	async fn publish_led_state_status_led_only_ignores_ir_placeholder() {
 		let (mock, cache) = run_led_state(("close", "close"), caps(true, false)).await;
@@ -3778,8 +3294,6 @@ mod tests {
 		assert_eq!((cache.ir(), cache.led()), (None, Some(false)));
 	}
 
-	/// IR LEDs, no status LED: the reply's `lightState` is a placeholder
-	/// (observed `open` on a camera with no visible light).
 	#[tokio::test]
 	async fn publish_led_state_ir_only_ignores_status_led_placeholder() {
 		let (mock, cache) = run_led_state(("auto", "open"), caps(false, true)).await;
@@ -3791,8 +3305,6 @@ mod tests {
 		assert_eq!((cache.ir(), cache.led()), (Some(IrMode::Auto), None));
 	}
 
-	/// Unrecognised camera values publish nothing for that field — the
-	/// other field still lands.
 	#[tokio::test]
 	async fn publish_led_state_skips_unknown_values() {
 		let (mock, cache) = run_led_state(("dusk", "open"), caps(true, true)).await;
@@ -3804,7 +3316,6 @@ mod tests {
 		assert_eq!(cache.ir(), None);
 	}
 
-	/// Driver error publishes nothing.
 	#[tokio::test]
 	async fn publish_led_state_handles_driver_error() {
 		let fake = FakeCameraBuilder::new()
@@ -3828,7 +3339,6 @@ mod tests {
 		assert!(mock.published().is_empty());
 	}
 
-	/// Timeout branch — driver hangs past 10 s; nothing published.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn publish_led_state_timeout_branch() {
 		let fake = FakeCameraBuilder::new().with_ledstate_pending().build();
@@ -3846,7 +3356,6 @@ mod tests {
 		assert!(mock.published().is_empty());
 	}
 
-	/// `publish_pir_state` timeout branch — driver hangs past 10 s.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn publish_pir_state_timeout_branch() {
 		let fake = FakeCameraBuilder::new().with_pirstate_pending().build();
@@ -3870,8 +3379,6 @@ mod tests {
 		);
 	}
 
-	// ── ha_cfg_support ───────────────────────────────────────────────
-
 	fn ha_cfg_sample() -> bairelay_neolink_core::bc::xml::HaCfg {
 		bairelay_neolink_core::bc::xml::HaCfg {
 			version: "1.1".into(),
@@ -3881,7 +3388,6 @@ mod tests {
 		}
 	}
 
-	/// Fake whose HaCfg read fails with `errs` in order, then succeeds.
 	fn scripted_ha_cfg(
 		errs: Vec<fn() -> bairelay_neolink_core::Error>,
 	) -> (Arc<dyn CameraDriver>, Arc<std::sync::atomic::AtomicUsize>) {
@@ -3976,8 +3482,6 @@ mod tests {
 		assert!(format!("{err:#}").contains("cancelled"));
 	}
 
-	// ── arm_webhook ──────────────────────────────────────────────────
-
 	const ARM_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 	const ARM_URL: &str = "http://192.0.2.5:8780/hook/0123456789abcdef0123456789abcdef";
 	const FOREIGN_URL: &str =
@@ -3992,13 +3496,10 @@ mod tests {
 		}
 	}
 
-	/// What [`arm_webhook`] writes for [`ARM_URL`].
 	fn armed_cfg() -> bairelay_neolink_core::bc::xml::HaCfg {
 		ha_cfg(1, ARM_URL, 0)
 	}
 
-	/// Fake whose first HaCfg read returns `stored`; the read-back after
-	/// a write returns `back`.
 	fn ha_cfg_camera(
 		stored: bairelay_neolink_core::bc::xml::HaCfg,
 		back: Option<bairelay_neolink_core::bc::xml::HaCfg>,
@@ -4115,7 +3616,6 @@ mod tests {
 		}
 	}
 
-	/// A URL from an earlier run differs from ours only in its token.
 	#[tokio::test(start_paused = true)]
 	async fn arm_refreshes_our_own_stale_token_without_a_warning() {
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
@@ -4135,8 +3635,6 @@ mod tests {
 		}
 	}
 
-	/// A hook URL of bairelay's on another host or port (the config or
-	/// this host changed) is bairelay's own, refreshed without a warning.
 	#[tokio::test(start_paused = true)]
 	async fn arm_refreshes_our_own_url_from_another_host_without_a_warning() {
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
@@ -4179,8 +3677,6 @@ mod tests {
 		}
 	}
 
-	/// A new desired URL (the camera's IP changed) is written even
-	/// though the camera still stores what it stored last time.
 	#[tokio::test(start_paused = true)]
 	async fn arm_writes_a_new_desired_url_over_a_remembered_mismatch() {
 		let truncated = ha_cfg(1, &ARM_URL[..40], 0);
@@ -4204,7 +3700,6 @@ mod tests {
 		}
 	}
 
-	/// Each skip reason warns once; repeats of a reason log at debug.
 	#[test]
 	fn report_no_host_warns_once_per_reason() {
 		use crate::webhook_listener::NoWebhookHost::{LoopbackOnly, UnknownCamera};
@@ -4227,8 +3722,6 @@ mod tests {
 		assert_eq!(out.matches("DEBUG").count(), 3, "{out}");
 	}
 
-	/// A camera that keeps storing something other than what was
-	/// written (here a truncated URL) is written once, not every pass.
 	#[tokio::test(start_paused = true)]
 	async fn arm_does_not_rewrite_what_the_camera_keeps_storing() {
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
@@ -4371,14 +3864,10 @@ mod tests {
 		assert_eq!(url_host(&long), None);
 	}
 
-	// ── snapshot_with_retry ──────────────────────────────────────────
-
 	fn unavailable(id: u32) -> bairelay_neolink_core::Error {
 		bairelay_neolink_core::Error::CameraServiceUnavailable { id, code: 400 }
 	}
 
-	/// Fake whose snapshot fails with `errs` in order, then succeeds;
-	/// the counter records every attempt.
 	fn scripted_snapshot(
 		errs: Vec<fn() -> bairelay_neolink_core::Error>,
 	) -> (Arc<dyn CameraDriver>, Arc<std::sync::atomic::AtomicUsize>) {
@@ -4406,7 +3895,6 @@ mod tests {
 		assert_eq!(calls.load(Ordering::SeqCst), 2);
 	}
 
-	/// 400 until ~8 s after the first attempt, then bytes.
 	#[tokio::test(start_paused = true)]
 	async fn snapshot_retry_succeeds_once_camera_is_ready_after_8s() {
 		let t0 = tokio::time::Instant::now();
@@ -4426,7 +3914,6 @@ mod tests {
 		assert_eq!(t0.elapsed(), Duration::from_secs(8));
 	}
 
-	/// Persistent 400: attempts at 0, 2, ... 12 s, then the 400 is returned.
 	#[tokio::test(start_paused = true)]
 	async fn snapshot_retry_gives_up_after_the_window() {
 		let (cam, calls) = scripted_snapshot(vec![|| unavailable(109); 30]);
@@ -4487,7 +3974,6 @@ mod tests {
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 	}
 
-	/// Failure, failure, success, failure: warn, debug, (reset), warn.
 	#[test]
 	fn preview_failure_warns_once_per_streak() {
 		let captured = crate::test_logs::capture_at(tracing::Level::DEBUG);

@@ -1,11 +1,4 @@
-//! Two-way audio (`talk`): play a WAV file through the camera speaker.
-//!
-//! Shared by the `talk` one-shot subcommand and the MQTT
-//! `control/talk` topic. The flow ports the neolink talk client: query
-//! `TalkAbility`, resolve the `TalkConfig` with a three-tier fallback,
-//! encode the audio to DVI4 IMA ADPCM, and send it with one `talk`
-//! call. GStreamer is replaced by the pure-Rust [`wav`] reader and the
-//! [`adpcm::encode_dvi4`] encoder.
+//! Ported from the neolink talk client, without GStreamer.
 
 pub mod wav;
 
@@ -19,31 +12,21 @@ use crate::config::{CameraConfig, TalkConfigOverride, validate_talk_config};
 use bairelay_rtsp::transcode::adpcm;
 use wav::MonoPcm;
 
-/// ADPCM block size in bytes for a camera `length_per_encoder`, as
-/// neolink computes it (`src/talk/mod.rs:98`): `length_per_encoder / 2`
-/// data bytes plus the 4-byte header. The core `BcCamera::talk` chunks
-/// its input by the same size.
+/// As in neolink. `BcCamera::talk` cuts its input into blocks of the same size.
 pub fn block_align_for(length_per_encoder: u16) -> usize {
 	usize::from(length_per_encoder / 2) + adpcm::BLOCK_HEADER_LEN
 }
 
-/// Longest clip `talk` accepts. Playback holds the camera awake for
-/// the whole clip, so a mistaken long file must not drain a battery
-/// camera; a doorbell announcement is seconds long.
+/// Playback holds the camera awake: a long file by mistake must not drain the battery.
 pub const MAX_CLIP: Duration = Duration::from_secs(60);
 
-/// Margin above the clip length for the connect-free part of a talk
-/// operation (TalkAbility query, TalkConfig handshake, talk-stop).
+/// Time beyond the clip for the ability query, the handshake and the talk-stop.
 pub const TALK_OP_MARGIN: Duration = Duration::from_secs(30);
 
-/// Which tier of [`resolve_talk_config`] produced the `TalkConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TalkConfigSource {
-	/// `[cameras.talk_config]` in the config file.
 	ConfigOverride,
-	/// The camera's `TalkAbility` reply.
 	CameraAbility,
-	/// The standard Reolink ADPCM parameters.
 	Defaults,
 }
 
@@ -57,18 +40,8 @@ impl TalkConfigSource {
 	}
 }
 
-/// Resolve the `TalkConfig` to send, in priority order:
-///
-/// 1. the `[cameras.talk_config]` override, when present;
-/// 2. the first entry of each list in the camera's `TalkAbility`, when
-///    all three lists are non-empty and the entry passes the same
-///    [`validate_talk_config`] rules as the table;
-/// 3. the standard Reolink ADPCM defaults (FDX, followVideoStream,
-///    adpcm, 16000 Hz, 16 bit, 1024, mono).
-///
-/// A failed `TalkAbility` query is passed as `TalkAbility::default()`
-/// (empty lists). `channel_id` is left at 0; the caller sets it.
-/// Returns the config and the tier that produced it.
+/// The override, else the first entries of a valid `TalkAbility`, else the Reolink defaults. A failed
+/// query is an empty `TalkAbility`; the caller sets `channel_id`.
 pub fn resolve_talk_config(
 	ability: &TalkAbility,
 	override_cfg: Option<&TalkConfigOverride>,
@@ -96,8 +69,7 @@ pub fn resolve_talk_config(
 			length_per_encoder: ac.length_per_encoder,
 			sound_track: ac.sound_track.clone(),
 		};
-		// Camera input: a reply we cannot encode (or that would panic
-		// the encoder) falls back to the defaults instead of failing.
+		// Camera input: an entry that would panic the encoder falls back to the defaults.
 		match validate_talk_config(&as_table) {
 			Ok(()) => {
 				let cfg = TalkConfig {
@@ -135,15 +107,12 @@ fn from_override(o: &TalkConfigOverride) -> TalkConfig {
 	}
 }
 
-/// Deadline for loading a WAV file (metadata, read, decode).
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Deadline for the `TalkAbility` query. Battery doorbells never answer
-/// it; the query then falls back to the defaults.
+/// Battery doorbells never answer this query.
 pub const ABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A talk failure, with a short stable [`code`](TalkError::code) for
-/// the MQTT `status/talk` topic. `Display` never includes the path.
+/// `Display` never includes the path.
 #[derive(Debug, thiserror::Error)]
 pub enum TalkError {
 	#[error("MQTT talk is disabled; set talk_dir to enable it")]
@@ -165,7 +134,7 @@ pub enum TalkError {
 }
 
 impl TalkError {
-	/// Short code published as `error: <code>` on `status/talk`.
+	/// Published as `error: <code>` on `status/talk`, so keep it stable.
 	pub fn code(&self) -> &'static str {
 		match self {
 			TalkError::Disabled => "disabled",
@@ -180,7 +149,6 @@ impl TalkError {
 	}
 }
 
-/// Check `--volume` before any camera contact.
 pub fn check_volume(volume: f32) -> Result<()> {
 	if !volume.is_finite() || volume < 0.0 {
 		bail!("volume must be a finite number >= 0, got {volume}");
@@ -188,10 +156,7 @@ pub fn check_volume(volume: f32) -> Result<()> {
 	Ok(())
 }
 
-/// Load a WAV clip for `talk` and check its length, on a blocking
-/// thread under [`LOAD_TIMEOUT`]. Runs before any camera connection so
-/// a bad file never wakes the camera. With `talk_dir`, the path must
-/// lie under it (see `confine`).
+/// Runs before the connect, so that a bad file never wakes the camera.
 pub async fn load_clip(
 	path: &std::path::Path,
 	talk_dir: Option<&std::path::Path>,
@@ -235,14 +200,8 @@ fn load_clip_blocking(
 	Ok(clip)
 }
 
-/// Resolve `path` under `talk_dir` without telling an MQTT client
-/// anything about files outside it.
-///
-/// A path that is not under `talk_dir` by name (or has a `..`
-/// component) is `OutsideTalkDir` before any filesystem access. A path
-/// under it that does not canonicalise, or whose symlinks lead out of
-/// `talk_dir`, is `NotFound` either way, so a symlink cannot be used
-/// to probe whether its target exists.
+/// Gives an MQTT client no way to probe files outside `talk_dir`: a symlink that leads out reports
+/// `NotFound`, like a missing file.
 fn confine(
 	path: &std::path::Path,
 	talk_dir: &std::path::Path,
@@ -261,14 +220,10 @@ fn confine(
 	Ok(resolved)
 }
 
-/// Playback length of `clip`.
 pub fn clip_duration(clip: &MonoPcm) -> Duration {
 	Duration::from_secs_f64(clip.samples.len() as f64 / f64::from(clip.sample_rate))
 }
 
-/// Encode `clip` for `cfg`: resample to `cfg.audio_config.sample_rate`,
-/// apply `volume`, encode DVI4 ADPCM blocks of
-/// `length_per_encoder / 2 + 4` bytes.
 pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Result<Vec<u8>> {
 	let ac = &cfg.audio_config;
 	if ac.audio_type != "adpcm" {
@@ -307,7 +262,6 @@ pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Result<Vec<u
 	))
 }
 
-/// Result of one [`play`] call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TalkSummary {
 	pub source: TalkConfigSource,
@@ -316,15 +270,8 @@ pub struct TalkSummary {
 	pub duration: Duration,
 }
 
-/// Resolve the `TalkConfig`, encode `clip`, and play it with one `talk`
-/// call on an already-connected camera.
-///
-/// A camera with a `[cameras.talk_config]` table skips the
-/// `TalkAbility` query (battery doorbells never answer message 10) and
-/// the `two_way_audio` check: the operator pinned the parameters.
-/// Without the table, a camera whose ability report lacks
-/// `two_way_audio` is refused with `MissingAbility`, and the query runs
-/// under [`ABILITY_TIMEOUT`] (falling back to the defaults).
+/// `[cameras.talk_config]` skips the query and the ability check: battery doorbells never answer
+/// message 10 and do not advertise `two_way_audio`.
 pub async fn play(
 	cam: &dyn CameraDriver,
 	cam_cfg: &CameraConfig,
@@ -336,8 +283,7 @@ pub async fn play(
 		TalkAbility::default()
 	} else {
 		if cam.ability_advertised("two_way_audio").await == Some(false) {
-			// A bare core error, so the one-shot exit code classifier
-			// maps it to its own code.
+			// A bare core error keeps its own exit code.
 			return Err(BcError::MissingAbility {
 				name: "two_way_audio".to_string(),
 				requested: "write".to_string(),
@@ -370,8 +316,7 @@ pub async fn play(
 		length_per_encoder = ac.length_per_encoder,
 		"talk: TalkConfig resolved"
 	);
-	// Resampling and encoding a full clip is CPU-bound work; keep it
-	// off the async workers.
+	// CPU work, so off the async workers.
 	let adpcm = {
 		let (clip, cfg) = (clip.clone(), cfg.clone());
 		tokio::task::spawn_blocking(move || encode_for(&clip, &cfg, volume))
@@ -385,8 +330,7 @@ pub async fn play(
 		blocks: adpcm.len() / block_align,
 		duration: clip_duration(clip),
 	};
-	// `context` keeps the core error downcastable, so the one-shot exit
-	// code classifier still maps camera errors to their own codes.
+	// `context` keeps the core error downcastable for the exit code.
 	cam.talk(&adpcm, cfg).await.context("talk failed")?;
 	Ok(summary)
 }
@@ -467,7 +411,7 @@ mod tests {
 		let (cfg, src) = resolve_talk_config(&TalkAbility::default(), None);
 		assert_eq!(src, TalkConfigSource::Defaults);
 		assert_eq!(cfg, defaults());
-		// One empty list is enough to fall through (doorbell reply shape).
+		// The shape of a doorbell's reply: one list is empty.
 		let mut partial = camera_ability();
 		partial.audio_config_list.clear();
 		assert_eq!(resolve_talk_config(&partial, None).0, defaults());
@@ -550,8 +494,6 @@ mod tests {
 		assert_eq!(calls[0].1, want);
 	}
 
-	/// No override, and the camera never answers the TalkAbility query
-	/// (message 10): `play` falls back to the defaults after 5 s.
 	#[tokio::test(start_paused = true)]
 	async fn play_times_out_unanswered_ability_query() {
 		let fake = FakeCameraBuilder::new().with_talk_ability_pending().build();
@@ -568,8 +510,6 @@ mod tests {
 		assert_eq!(fake.calls().talk.lock().unwrap().len(), 1);
 	}
 
-	/// With an override the query is never sent, so a camera that never
-	/// answers message 10 costs no wait.
 	#[tokio::test(start_paused = true)]
 	async fn play_with_override_skips_ability_query() {
 		let fake = FakeCameraBuilder::new().with_talk_ability_pending().build();
@@ -596,8 +536,7 @@ mod tests {
 		std::fs::write(&inside, &wav).unwrap();
 		std::fs::write(&outside, &wav).unwrap();
 		assert!(load_clip(&inside, Some(&allowed)).await.is_ok());
-		// Outside talk_dir, existing or not, is the same code: no
-		// existence oracle.
+		// The same code whether the file exists or not.
 		for p in [
 			outside.clone(),
 			root.path().join("missing.wav"),
@@ -611,8 +550,7 @@ mod tests {
 			.await
 			.unwrap_err();
 		assert_eq!(err.code(), "not_found");
-		// A symlink out of talk_dir reports not_found whether or not
-		// its target exists.
+		// `not_found` whether the target exists or not.
 		#[cfg(unix)]
 		{
 			std::os::unix::fs::symlink(root.path(), allowed.join("up")).unwrap();
@@ -623,7 +561,6 @@ mod tests {
 				assert_eq!(err.code(), "not_found", "{name}");
 			}
 		}
-		// No talk_dir: any regular file is accepted; a directory is not.
 		assert!(load_clip(&outside, None).await.is_ok());
 		let err = load_clip(root.path(), None).await.unwrap_err();
 		assert_eq!(err.code(), "not_a_file");
@@ -639,8 +576,6 @@ mod tests {
 		}
 	}
 
-	/// Override present, `two_way_audio` not advertised: no check, and
-	/// the override's TalkConfig is played.
 	#[tokio::test]
 	async fn play_with_override_skips_missing_ability_check() {
 		let fake = FakeCameraBuilder::new().with_abilities(&[]).build();
@@ -660,8 +595,6 @@ mod tests {
 		assert_eq!(calls[0].1.audio_config.sample_rate, 8000);
 	}
 
-	/// No override, `two_way_audio` not advertised: `MissingAbility`
-	/// before any query, and nothing is played.
 	#[tokio::test]
 	async fn play_without_override_keeps_missing_ability_gate() {
 		let fake = FakeCameraBuilder::new().with_abilities(&[]).build();

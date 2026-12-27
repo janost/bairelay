@@ -10,7 +10,6 @@ pub async fn run(cam: &dyn CameraDriver, set: Option<bool>) -> Result<Outcome> {
 			.context("led_light_set failed")?;
 	}
 	let led = cam.get_ledstate().await.context("get_ledstate failed")?;
-	// light_state values from the camera are "open" / "close".
 	let state = matches!(led.light_state.as_str(), "open");
 	Ok(Outcome::StatusLight { state })
 }

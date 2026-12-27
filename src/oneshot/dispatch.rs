@@ -1,13 +1,3 @@
-//! Pure dispatch of a parsed [`Command`] to the matching one-shot
-//! subcommand body. Extracted from `main::run_oneshot` so the 16
-//! match arms can be unit-tested against a `FakeCamera` without
-//! standing up `runner::run` + a live TCP socket.
-//!
-//! The two service-mode variants (`Mqtt` / `Rtsp` / `MqttRtsp`) are
-//! filtered upstream by `Cli::is_oneshot()` before we get here; if one
-//! leaks through it's a bug in the CLI layer and the match arm returns
-//! a usage error instead of unwinding.
-
 use std::path::Path;
 
 use anyhow::Result;
@@ -23,14 +13,7 @@ use crate::oneshot::{
 	services, set_time, siren, snapshot, status_light, users, version, webhook,
 };
 
-/// Pre-flight check for `snapshot --json`: the JSON status line and
-/// the JPEG bytes both target stdout, so writing both would truncate
-/// the image. Catch this up-front so bad invocations exit in ms
-/// rather than after a 30-second connect timeout.
-///
-/// Returns `Err` only when `json_mode = true` AND the command is a
-/// `Snapshot` with no `--output` path. Every other combination is
-/// valid and returns `Ok(())`.
+/// The JSON status line would corrupt the JPEG on stdout. Checked before connecting.
 pub fn snapshot_json_preflight(json_mode: bool, cmd: &Command) -> Result<()> {
 	if json_mode && let Command::Snapshot { output: None, .. } = cmd {
 		return Err(UsageError::new(
@@ -41,16 +24,7 @@ pub fn snapshot_json_preflight(json_mode: bool, cmd: &Command) -> Result<()> {
 	Ok(())
 }
 
-/// Look up `camera_name` in `config.cameras`. Returns a cloned
-/// [`crate::config::CameraConfig`] on match, `Err(UsageError)` when
-/// the name isn't present.
-///
-/// Maps to `EXIT_USAGE = 2` per the table in `docs/architecture.md` §
-/// Error handling: an unknown camera name is an operator typo, not a
-/// malformed config. `EXIT_CONFIG = 3` is reserved for "config file
-/// present but malformed" — the camera-not-found case shares the
-/// `check-config` precedent of treating "operator pointed somewhere
-/// that doesn't exist" as usage.
+/// An unknown name is a typo: `UsageError` (exit 2), not a config error (exit 3).
 pub fn find_camera_config(
 	config: &crate::config::Config,
 	camera_name: &str,
@@ -66,15 +40,6 @@ pub fn find_camera_config(
 		})
 }
 
-/// Run the single one-shot body for `cmd` against `cam`.
-///
-/// `json` is threaded through solely to feed the `snapshot` pre-flight
-/// check (JSON mode without `--output` refuses to run — mixing JSON
-/// status and JPEG bytes on stdout truncates the payload).
-///
-/// Returns the command's [`Outcome`] on success, or any error the
-/// underlying subcommand body produced. Errors flow up to
-/// `main::run_oneshot` for exit-code classification.
 pub async fn dispatch_oneshot(
 	cam: &dyn CameraDriver,
 	cmd: &Command,
@@ -96,10 +61,6 @@ pub async fn dispatch_oneshot(
 			..
 		} => {
 			if *use_stream {
-				// Neolink-compat no-op: the operator asked for
-				// stream-sourced JPEG, but every battery camera we
-				// support has the `snap` ability, which produces a
-				// JPEG directly. Tell them once, then delegate.
 				tracing::info!(
 					"--use-stream is a neolink-compat no-op on bairelay (battery cams all support `snap`); \
 					delegating to get_snapshot. Use --use-stream-raw if you want NAL bytes."
@@ -135,80 +96,41 @@ pub async fn dispatch_oneshot(
 		}
 		Command::Services {
 			service, action, ..
-		} => {
-			// Bare `services <cam>` → list all six; anything else
-			// goes through the single-service path with the usual
-			// get-default treatment of an absent action.
-			match service {
-				None => services::run_all(cam).await,
-				Some(svc) => {
-					let svc = service_name_to_core(*svc);
-					let action = clone_service_action(action);
-					services::run(cam, svc, action).await
-				}
+		} => match service {
+			None => services::run_all(cam).await,
+			Some(svc) => {
+				let svc = service_name_to_core(*svc);
+				let action = clone_service_action(action);
+				services::run(cam, svc, action).await
 			}
-		}
+		},
 		Command::Users { action, .. } => {
-			// `run_oneshot_to` resolves an omitted password before
-			// connecting (`password_source::resolve_command`), so
-			// `clone_user_action` only validates it here.
 			let action = clone_user_action(action)?;
 			users::run(cam, action).await
 		}
 		Command::Mqtt | Command::Rtsp { .. } | Command::MqttRtsp { .. } => {
-			// Reaching this arm means upstream (Cli::is_oneshot,
-			// run_oneshot's service-mode short-circuit) failed to
-			// route a service-mode command. That's a programmer bug,
-			// not a user mistake — exit code 1 (EXIT_UNEXPECTED), not
-			// the usage-error 2 the previous shape produced. Plain
-			// `anyhow::anyhow!` deliberately bypasses every classifier
-			// arm in `classify::classify` so it falls through to the
-			// "unknown" branch.
+			// A bug in our routing: a plain error exits 1, not the usage code 2.
 			Err(anyhow::anyhow!(
 				"internal: service-mode command routed through oneshot dispatch"
 			))
 		}
-		Command::Talk { .. } => {
-			// `run_support::run_oneshot` routes `talk` itself: it needs
-			// the camera config (`[cameras.talk_config]`) and loads the
-			// WAV before connecting. Reaching here is a programmer bug.
-			Err(anyhow::anyhow!(
-				"internal: talk routed through generic camera dispatch"
-			))
-		}
-		Command::CheckConfig => {
-			// Same shape as above: `run_support::run_oneshot`
-			// short-circuits `check-config` before reaching
-			// `dispatch_oneshot`; if we got here, the early-return was
-			// bypassed. Programmer bug → EXIT_UNEXPECTED.
-			Err(anyhow::anyhow!(
-				"internal: check-config routed through camera dispatch"
-			))
-		}
-		Command::CloudAuthorise { .. } => {
-			// `run_oneshot` short-circuits `cloud-authorise` (no camera)
-			// before dispatch; reaching here means that was bypassed.
-			Err(anyhow::anyhow!(
-				"internal: cloud-authorise routed through camera dispatch"
-			))
-		}
-		Command::RenderHassioConfig { .. } => {
-			// `main::async_main` dispatches `render-hassio-config`
-			// before the one-shot pipeline runs; reaching this arm
-			// means the early-return was bypassed. Programmer bug.
-			Err(anyhow::anyhow!(
-				"internal: render-hassio-config routed through camera dispatch"
-			))
-		}
+		Command::Talk { .. } => Err(anyhow::anyhow!(
+			"internal: talk routed through generic camera dispatch"
+		)),
+		Command::CheckConfig => Err(anyhow::anyhow!(
+			"internal: check-config routed through camera dispatch"
+		)),
+		Command::CloudAuthorise { .. } => Err(anyhow::anyhow!(
+			"internal: cloud-authorise routed through camera dispatch"
+		)),
+		Command::RenderHassioConfig { .. } => Err(anyhow::anyhow!(
+			"internal: render-hassio-config routed through camera dispatch"
+		)),
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	//! Cover every dispatch arm against a `FakeCamera`. Each test
-	//! builds the minimal `Command` payload for its variant, scripts
-	//! the matching FakeCamera method (read or setter), and asserts
-	//! on the returned `Outcome` + `FakeCalls` log.
 
 	use super::*;
 	use crate::cli::{
@@ -409,8 +331,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_pir_set_runs_set_branch() {
-		// pir::run also reads back state after set, so the fake must
-		// supply pirstate too.
+		// `pir::run` reads the state back after the write.
 		let fake = FakeCameraBuilder::new()
 			.with_pirstate(|| {
 				Ok(RfAlarmCfg {
@@ -506,7 +427,6 @@ mod tests {
 			}),
 		};
 		let _ = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		// The move, then the stop.
 		assert_eq!(fake.calls().send_ptz.lock().unwrap().len(), 2);
 	}
 
@@ -661,7 +581,6 @@ mod tests {
 
 	#[test]
 	fn snapshot_json_preflight_allows_non_snapshot_in_json_mode() {
-		// --json on any non-Snapshot command is fine.
 		snapshot_json_preflight(true, &Command::Reboot(args())).unwrap();
 	}
 
@@ -697,10 +616,6 @@ mod tests {
 	async fn dispatch_service_variants_classify_as_unexpected() {
 		use crate::oneshot::classify::{EXIT_UNEXPECTED, EXIT_USAGE, classify};
 
-		// Reaching `dispatch_oneshot` with a service-mode variant or
-		// CheckConfig is a programmer bug — must classify to
-		// EXIT_UNEXPECTED, not the usage-error EXIT_USAGE the
-		// previous wrapper accidentally produced.
 		let cases = [Command::Mqtt, Command::CheckConfig];
 		for cmd in &cases {
 			let fake = FakeCameraBuilder::new().build();

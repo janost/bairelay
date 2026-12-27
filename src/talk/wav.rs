@@ -1,13 +1,7 @@
-//! Minimal WAV reader for the talk path: RIFF/WAVE, 16-bit integer PCM
-//! (`WAVE_FORMAT_PCM` or `WAVE_FORMAT_EXTENSIBLE` with the PCM
-//! sub-format), any channel count (downmixed to mono by averaging),
-//! plus a linear resampler and a volume gain. No external codec.
-
 use anyhow::{Context, Result, bail};
 
 use super::TalkError;
 
-/// Decoded mono PCM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonoPcm {
 	pub sample_rate: u32,
@@ -17,23 +11,17 @@ pub struct MonoPcm {
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Highest sample rate accepted from a WAV file.
 pub const MAX_SAMPLE_RATE: u32 = 48_000;
-/// Most channels accepted from a WAV file (downmixed to mono).
 pub const MAX_CHANNELS: u16 = 2;
-/// Largest WAV file read: [`super::MAX_CLIP`] at [`MAX_SAMPLE_RATE`],
-/// [`MAX_CHANNELS`], 16 bit, plus 1 MiB for headers and metadata chunks.
+/// [`super::MAX_CLIP`] in the largest accepted format, plus 1 MiB for headers and metadata.
 pub const MAX_WAV_BYTES: u64 =
 	super::MAX_CLIP.as_secs() * MAX_SAMPLE_RATE as u64 * MAX_CHANNELS as u64 * 2 + (1 << 20);
 
-/// Read and decode a WAV file from disk. Only a regular file is read
-/// (a FIFO or device would block or never end), and at most
-/// [`MAX_WAV_BYTES`] are read. Blocking; call from a blocking thread.
+/// Only regular files: a FIFO or a device would block or never end. Blocking.
 pub fn read_wav_file(path: &std::path::Path) -> Result<MonoPcm, TalkError> {
 	use std::io::Read;
 	let file = open_nonblocking(path).map_err(|_| TalkError::NotFound)?;
-	// Type and size come from the open handle, so a path swapped after
-	// any earlier check cannot change what is read.
+	// From the open handle, so a path swapped after an earlier check changes nothing.
 	let meta = file.metadata().map_err(|_| TalkError::NotFound)?;
 	if !meta.is_file() {
 		return Err(TalkError::NotAFile);
@@ -55,9 +43,7 @@ pub fn read_wav_file(path: &std::path::Path) -> Result<MonoPcm, TalkError> {
 	parse_wav(&bytes).map_err(TalkError::Decode)
 }
 
-/// Open read-only. On unix with `O_NONBLOCK`: opening a FIFO without
-/// it blocks until a writer appears. Reads from a regular file ignore
-/// the flag.
+/// Without `O_NONBLOCK`, opening a FIFO blocks until a writer appears.
 fn open_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 	let mut opts = std::fs::OpenOptions::new();
 	opts.read(true);
@@ -77,7 +63,6 @@ fn le_u32(b: &[u8], at: usize) -> u32 {
 	u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// Parse a WAV byte buffer into mono 16-bit PCM.
 pub fn parse_wav(bytes: &[u8]) -> Result<MonoPcm> {
 	if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
 		bail!("not a RIFF/WAVE file");
@@ -89,8 +74,7 @@ pub fn parse_wav(bytes: &[u8]) -> Result<MonoPcm> {
 		let id = &bytes[pos..pos + 4];
 		let len = le_u32(bytes, pos + 4) as usize;
 		let body_start = pos + 8;
-		// Tolerate a data chunk whose declared size runs past EOF (some
-		// streaming writers leave it at 0xFFFFFFFF).
+		// Some streaming writers leave the data size at 0xFFFFFFFF.
 		let body_end = body_start.saturating_add(len).min(bytes.len());
 		let body = &bytes[body_start..body_end];
 		match id {
@@ -162,8 +146,6 @@ pub fn parse_wav(bytes: &[u8]) -> Result<MonoPcm> {
 	})
 }
 
-/// Linear-interpolation resampler. Returns the input unchanged when the
-/// rates match.
 pub fn resample_linear(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
 	if from == to || samples.is_empty() {
 		return samples.to_vec();
@@ -183,7 +165,6 @@ pub fn resample_linear(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
 		.collect()
 }
 
-/// Multiply by `volume`, saturating at the i16 range.
 pub fn apply_volume(samples: &mut [i16], volume: f32) {
 	if (volume - 1.0).abs() < f32::EPSILON {
 		return;
@@ -198,7 +179,6 @@ pub fn apply_volume(samples: &mut [i16], volume: f32) {
 pub(crate) mod tests {
 	use super::*;
 
-	/// Build a canonical 16-bit PCM WAV for tests.
 	pub(crate) fn make_wav(rate: u32, channels: u16, interleaved: &[i16]) -> Vec<u8> {
 		let data_len = (interleaved.len() * 2) as u32;
 		let mut v = Vec::new();
@@ -232,7 +212,6 @@ pub(crate) mod tests {
 	#[test]
 	fn downmixes_stereo_and_skips_unknown_chunks() {
 		let mut wav = make_wav(8000, 2, &[100, 300, -100, -300]);
-		// Splice an odd-length LIST chunk (with pad byte) before fmt.
 		let mut list = b"LIST".to_vec();
 		list.extend_from_slice(&3u32.to_le_bytes());
 		list.extend_from_slice(b"abc\0");
@@ -286,8 +265,6 @@ pub(crate) mod tests {
 			.status()
 			.expect("run mkfifo");
 		assert!(st.success());
-		// Must return at once: the non-blocking open never waits for a
-		// writer.
 		assert!(matches!(read_wav_file(&fifo), Err(TalkError::NotAFile)));
 		assert!(matches!(
 			read_wav_file(&dir.path().join("missing.wav")),
@@ -301,7 +278,7 @@ pub(crate) mod tests {
 	#[test]
 	fn read_rejects_oversized_file_before_reading() {
 		let f = tempfile::NamedTempFile::new().unwrap();
-		// Sparse: the size check must fire on the handle's length.
+		// A sparse file: only its length is over the limit.
 		f.as_file().set_len(MAX_WAV_BYTES + 1).unwrap();
 		let err = read_wav_file(f.path()).unwrap_err();
 		assert!(format!("{err}").contains("larger than"), "{err}");

@@ -1,15 +1,3 @@
-//! MQTT-side event-loop helpers extracted from `main.rs` so the per-
-//! event branch table can be unit-tested without spinning up a real
-//! broker + `rumqttc::EventLoop`.
-//!
-//! [`run_event_loop`] is the production loop `main.rs` spawns, generic
-//! over an [`EventSource`] so tests feed it scripted events. It wraps
-//! [`classify_event`] + a pair of side-effect helpers. Tests drive the
-//! classifier on every rumqttc event shape, the loop over scripted
-//! events, and the subscribe / discovery-republish helpers against
-//! captured `mock_client` sinks and FakeCamera-backed `CameraHandle`
-//! maps.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +12,6 @@ use crate::camera::CameraHandle;
 use crate::config::Config;
 use crate::mqtt_dispatch::dispatch_control;
 
-/// Resolve the MQTT topic prefix from config, defaulting to
-/// `"bairelay"` when MQTT is disabled entirely. Centralised so the
-/// fallback string can't drift between main.rs and tests.
 pub fn resolve_topic_prefix(config: &Config) -> String {
 	config
 		.mqtt
@@ -35,9 +20,6 @@ pub fn resolve_topic_prefix(config: &Config) -> String {
 		.unwrap_or_else(|| "bairelay".to_string())
 }
 
-/// Convert the config's `[users]` block into the RTSP server's auth
-/// record shape. Pulled out so a test can assert name / password
-/// propagate correctly without instantiating the full server.
 pub fn build_rtsp_users(config: &Config) -> Vec<bairelay_rtsp::rtsp::auth::UserCred> {
 	config
 		.users
@@ -49,10 +31,7 @@ pub fn build_rtsp_users(config: &Config) -> Vec<bairelay_rtsp::rtsp::auth::UserC
 		.collect()
 }
 
-/// Build the MQTT broker config struct from the parsed TOML form.
-/// `Ok(None)` without `[mqtt]`. Loads and validates the TLS material
-/// (`ca`, `client_auth` — each a file path or inline PEM), so a bad
-/// certificate fails here rather than at the first broker connect.
+/// Loads the TLS files, so a bad certificate fails here and not at the first broker connect.
 pub fn build_broker_config(config: &Config) -> anyhow::Result<Option<bairelay_mqtt::MqttConfig>> {
 	let Some(mqtt_config) = config.mqtt.as_ref() else {
 		return Ok(None);
@@ -77,13 +56,8 @@ pub fn build_broker_config(config: &Config) -> anyhow::Result<Option<bairelay_mq
 	}))
 }
 
-/// Seal HA discovery (in-flight publishes finish, later ones are
-/// no-ops), then publish "disconnected" availability for every camera.
-/// Discovery configs stay retained: deleting them would make HA drop
-/// each entity and its registry customisations on every restart.
-/// Wrapped under a 2 s hard timeout by the caller.
-/// Returns nothing — per-camera errors are logged and elided so a
-/// single bad publish doesn't abort the shutdown fan-out.
+/// Discovery configs stay retained: without them Home Assistant would drop each entity and its
+/// settings on every restart.
 pub async fn publish_shutdown_fanout(
 	camera_names: &[String],
 	cameras: &HashMap<String, Arc<CameraHandle>>,
@@ -99,42 +73,21 @@ pub async fn publish_shutdown_fanout(
 	}
 }
 
-/// Convenience: the hard-cap duration main.rs uses when awaiting the
-/// shutdown fanout. Kept as a named constant so the test doesn't have
-/// to repeat the magic number.
 pub const SHUTDOWN_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Coarse-grained action an incoming rumqttc event maps onto. The
-/// production loop matches on this enum to drive side effects;
-/// classification itself is pure, so it's exhaustively covered by a
-/// decision-table test.
 #[derive(Debug)]
 pub enum EventAction<'a> {
-	/// A camera control publish landed — dispatch it.
 	Publish {
-		/// Topic the message arrived on.
 		topic: &'a str,
-		/// Raw payload bytes.
 		payload: &'a [u8],
-		/// Broker replayed a retained message rather than a live one.
+		/// A replayed retained message, not a live one.
 		retain: bool,
 	},
-	/// The broker just completed the CONNECT handshake. Subscribe all
-	/// cameras + re-publish HA discovery payloads where caps exist.
 	ConnAck,
-	/// A transport-level error we log and ignore; rumqttc will retry.
 	LogError,
-	/// An uninteresting event (Outgoing, PingResp, other protocol
-	/// chatter) — do nothing.
 	Ignore,
 }
 
-/// Pure decision table: convert a `Result<Event, ConnectionError>` from
-/// `rumqttc::EventLoop::poll()` into an [`EventAction`].
-///
-/// Borrow-level: the `EventAction::Publish` variant borrows from the
-/// caller's `Event`, so the `match` that consumed `event` must keep
-/// ownership alive while dispatch runs.
 pub fn classify_event<'a, E>(event: &'a Result<Event, E>) -> EventAction<'a> {
 	match event {
 		Ok(Event::Incoming(Packet::Publish(msg))) => EventAction::Publish {
@@ -148,17 +101,14 @@ pub fn classify_event<'a, E>(event: &'a Result<Event, E>) -> EventAction<'a> {
 	}
 }
 
-/// Drops retained publishes on the control/query topics. The broker
-/// replays a retained message on every subscribe, so a retained
-/// `control/reboot` would reboot the camera on every reconnect and
-/// start. Warns once per topic so the operator can clear it.
+/// The broker replays retained messages on every subscribe: a retained `control/reboot` would reboot
+/// the camera on every reconnect.
 #[derive(Debug, Default)]
 pub struct RetainedFilter {
 	warned: std::collections::HashSet<String>,
 }
 
 impl RetainedFilter {
-	/// `true` when the publish should be dispatched.
 	pub fn admit(&mut self, topic: &str, retain: bool) -> bool {
 		if !retain {
 			return true;
@@ -179,23 +129,8 @@ impl RetainedFilter {
 	}
 }
 
-/// Backoff state for the MQTT event-loop reconnect path.
-///
-/// `rumqttc::EventLoop::poll()` returns the underlying socket error
-/// immediately and on the next call attempts to reconnect — with no
-/// internal pacing. When the broker is down the operator otherwise sees
-/// hundreds of identical `Connection refused` warnings per second.
-///
-/// The state machine here:
-///
-/// - On each error: returns `(delay, should_log)`. Delay is exponential
-///   (1, 2, 4, 8, 16, 30 s; capped at 30 s). At most **one** warn per
-///   `RELOG_PERIOD` regardless of which error the loop is currently
-///   seeing — a flapping broker that alternates between
-///   `Connection refused` and `Broken pipe` no longer defeats the
-///   dedupe by changing message identity.
-/// - On success (any non-error event): caller calls `reset()`, restoring
-///   the loud-once / quick-reconnect behaviour for the next outage.
+/// `rumqttc::EventLoop::poll()` retries without a pause: a missing broker gives hundreds of errors per
+/// second.
 #[derive(Debug)]
 pub struct MqttBackoff {
 	consecutive: u32,
@@ -210,9 +145,6 @@ impl Default for MqttBackoff {
 }
 
 impl MqttBackoff {
-	/// One-minute relog period — matches the typical MQTT keepalive
-	/// cadence so the operator gets a periodic "still down" reminder
-	/// without the per-poll spam.
 	pub const RELOG_PERIOD: Duration = Duration::from_secs(60);
 
 	pub fn new() -> Self {
@@ -223,29 +155,19 @@ impl MqttBackoff {
 		}
 	}
 
-	/// Record an error and return `(delay_before_next_poll, should_log)`.
-	/// Internal call is `record_error_at(Instant::now())`; the test
-	/// seam takes an explicit `now` so the relog window is testable
-	/// without sleeping. The `_msg` argument exists for caller
-	/// ergonomics (the call site logs the message) but is no longer
-	/// part of the dedupe key — see the type-level docstring.
 	pub fn record_error(&mut self, _msg: &str) -> (Duration, bool) {
 		self.record_error_at(_msg, std::time::Instant::now())
 	}
 
 	pub fn record_error_at(&mut self, _msg: &str, now: std::time::Instant) -> (Duration, bool) {
-		// Window-based dedupe: log on first occurrence after a reset,
-		// then again only after `relog_period` has elapsed. The
-		// message content is intentionally NOT part of the gate so a
-		// flapping broker alternating between distinct error strings
-		// can't defeat the limiter.
+		// Not keyed on the text: a flapping broker alternates between errors.
 		let should_log = self
 			.last_logged_at
 			.is_none_or(|t| now.duration_since(t) >= self.relog_period);
 		if should_log {
 			self.last_logged_at = Some(now);
 		}
-		// Sequence: 1, 2, 4, 8, 16, 30, 30, ... seconds.
+		// 1, 2, 4, 8, 16, 30, 30, ... s
 		let exp = self.consecutive.min(5);
 		let raw = 1u64 << exp;
 		let delay = Duration::from_secs(raw.min(30));
@@ -253,30 +175,20 @@ impl MqttBackoff {
 		(delay, should_log)
 	}
 
-	/// Reset on any successful event — the next error is loud + retried
-	/// quickly again.
 	pub fn reset(&mut self) {
 		self.consecutive = 0;
 		self.last_logged_at = None;
 	}
 }
 
-/// Side effect: on CONNECT success, subscribe every camera's topic set
-/// and re-publish HA discovery payloads for cameras whose capability
-/// cache is already populated.
 pub async fn handle_connack(
 	cameras: &HashMap<String, Arc<CameraHandle>>,
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) {
 	tracing::info!("MQTT broker connected");
-	// Subscribe all cameras (not just connected ones — we need to
-	// receive wakeup commands for sleeping cameras too). When the
-	// broker is misbehaving every camera fails in the same way; log
-	// the first failure verbosely and then aggregate the rest into
-	// a single warn so a 50-camera fleet doesn't emit 50 lines per
-	// ConnAck. Sibling discipline to `MqttBackoff`'s window dedupe
-	// on the broker reconnect path.
+	// Sleeping cameras too, for their wakeup commands. One warning for all failures: a bad broker fails
+	// every camera the same way.
 	let mut subscribe_failures: Vec<String> = Vec::new();
 	for name in cameras.keys() {
 		tracing::debug!(camera = %name, "Subscribing to MQTT topics");
@@ -294,10 +206,7 @@ pub async fn handle_connack(
 			"Failed to subscribe additional cameras after the first failure (suppressed for log brevity)"
 		);
 	}
-	// Re-publish HA discovery for every camera whose capability
-	// cache is already populated. Cameras still `None` here will
-	// publish via their own post-first-connect path; skipping them
-	// avoids leaking a pre-caps (stale has_ptz = false) payload.
+	// A camera without caps publishes after its first connect; a payload before that would lack PTZ.
 	for (name, cam) in cameras.iter() {
 		if cam.capabilities().is_none() {
 			continue;
@@ -311,14 +220,6 @@ pub async fn handle_connack(
 		}
 	}
 
-	// Re-emit each camera's last-known status (battery / motion /
-	// floodlight / floodlight_tasks / pir) from its in-memory cache.
-	// Brokers without persistence wipe retained messages on restart;
-	// without this republish HA would show "unknown" for event-driven
-	// or long-polled sensors until the next event/poll. The cache is
-	// fully empty until the matching publishers have run at least
-	// once, so this is a no-op on the very first ConnAck of a fresh
-	// process and only contributes work after real state has flowed.
 	for (name, cam) in cameras.iter() {
 		if let Err(e) = cam.republish_cached_status().await {
 			tracing::warn!(
@@ -330,11 +231,8 @@ pub async fn handle_connack(
 	}
 }
 
-/// A source of MQTT events: the broker connection in production, a
-/// scripted channel in tests.
 pub trait EventSource {
 	type Error: std::fmt::Display;
-	/// The next event, as `rumqttc::EventLoop::poll` yields it.
 	fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send;
 }
 
@@ -345,13 +243,8 @@ impl EventSource for MqttEventLoop {
 	}
 }
 
-/// The in-flight [`handle_connack`] run. Its publishes wait on slots
-/// in the rumqttc request channel, which only the event loop's `poll`
-/// drains, so it runs on its own task while the loop keeps polling.
-/// A newer ConnAck supersedes it; dropping it aborts it. Once `stop`
-/// fires (shutdown has begun), a run in flight ends and no new run
-/// starts, so a reconnect can't re-create the HA entities the shutdown
-/// fan-out deletes.
+/// Runs beside the loop: its publishes wait on slots that only the loop's `poll` drains. Once `stop`
+/// fires, no run starts and one in flight ends.
 pub(crate) struct ConnAckTask {
 	run: Option<tokio::task::JoinHandle<()>>,
 	stop: CancellationToken,
@@ -362,8 +255,6 @@ impl ConnAckTask {
 		Self { run: None, stop }
 	}
 
-	/// Abort the previous run, if any, and start one for a new ConnAck,
-	/// unless `stop` has fired.
 	pub(crate) fn restart(
 		&mut self,
 		cameras: &Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -378,8 +269,7 @@ impl ConnAckTask {
 		let (cameras, mqtt, prefix) = (Arc::clone(cameras), mqtt.clone(), topic_prefix.to_string());
 		let stop = self.stop.clone();
 		self.run = Some(tokio::spawn(async move {
-			// Biased: a run first polled after `stop` fired must not
-			// start, and one poll of `handle_connack` can run it whole.
+			// Biased: one poll of `handle_connack` can run it whole, even after `stop` fired.
 			tokio::select! {
 				biased;
 				_ = stop.cancelled() => {}
@@ -388,7 +278,6 @@ impl ConnAckTask {
 		}));
 	}
 
-	/// Abort the in-flight run, if any.
 	pub(crate) fn abort(&mut self) {
 		if let Some(task) = self.run.take() {
 			task.abort();
@@ -402,11 +291,8 @@ impl Drop for ConnAckTask {
 	}
 }
 
-/// Drive the MQTT event loop until `cancel` fires: dispatch control
-/// publishes, start ConnAck handling (see `ConnAckTask`), and pace
-/// reconnects on errors. Exiting aborts a ConnAck run still in flight.
-/// `shutdown` stops ConnAck handling only; the loop keeps polling until
-/// `cancel`, so the cameras' final publishes still reach the broker.
+/// `shutdown` only stops ConnAck handling: the loop polls until `cancel`, so the cameras' last
+/// publishes still reach the broker.
 pub async fn run_event_loop<S: EventSource>(
 	mut event_loop: S,
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
@@ -444,10 +330,6 @@ pub async fn run_event_loop<S: EventSource>(
 						connack.restart(&cameras, &mqtt, &topic_prefix);
 					}
 					EventAction::LogError => {
-						// `rumqttc::EventLoop::poll()` returns errors with
-						// no internal pacing — without our own backoff, a
-						// missing broker produces hundreds of identical
-						// "Connection refused" warnings per second.
 						if let Err(ref e) = event {
 							let msg = e.to_string();
 							let (delay, should_log) = backoff.record_error(&msg);
@@ -542,7 +424,6 @@ mod tests {
 
 	#[test]
 	fn classify_other_packet_returns_ignore() {
-		// PingResp and Outgoing fall into the _ arm.
 		let ev = pingresp_event();
 		assert!(matches!(classify_event(&ev), EventAction::Ignore));
 
@@ -581,10 +462,6 @@ mod tests {
 
 	#[test]
 	fn mqtt_backoff_alternating_messages_stay_suppressed() {
-		// Previously the dedupe was keyed on message identity, so a
-		// flapping broker alternating between distinct error strings
-		// re-introduced log spam at every poll. Window-based dedupe
-		// keeps it quiet regardless of message content.
 		let mut bo = MqttBackoff::new();
 		let t0 = std::time::Instant::now();
 		bo.record_error_at("Connection refused", t0);
@@ -611,7 +488,6 @@ mod tests {
 	fn mqtt_backoff_reset_restores_first_error_behaviour() {
 		let mut bo = MqttBackoff::new();
 		let t0 = std::time::Instant::now();
-		// Burn three consecutive errors so the next would be 8 s + suppressed.
 		for _ in 0..3 {
 			bo.record_error_at("Connection refused", t0);
 		}
@@ -630,7 +506,6 @@ mod tests {
 		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
 		let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 		handle_connack(&cameras, &mqtt, "bairelay").await;
-		// No panic, no assertions — just the empty-loop path.
 	}
 
 	use crate::config::{Config, MqttServerConfig, UserConfig};
@@ -722,8 +597,6 @@ mod tests {
 		assert!(b.client_auth.is_none());
 	}
 
-	/// `ca` + `client_auth` given as file paths are read and passed on as
-	/// PEM text — previously `client_auth` was dropped entirely.
 	#[test]
 	fn build_broker_config_loads_ca_and_client_auth_from_files() {
 		let pki = crate::tls_load::test_pki::Pki::generate();
@@ -780,7 +653,6 @@ mod tests {
 			"bairelay",
 		)
 		.await;
-		// One disconnect publish per name.
 		assert!(mock.count() >= 2, "expected at least 2 publishes");
 	}
 
@@ -798,19 +670,12 @@ mod tests {
 		));
 		let mut cameras = HashMap::new();
 		cameras.insert("cam-a".to_string(), handle);
-		// No capabilities installed → publish_discovery path is skipped
-		// entirely. This drives the `subscribe_all` call + the
-		// `capabilities().is_none() → continue` arm. No assertion
-		// needed: coverage is the entire point.
 		handle_connack(&cameras, &mqtt, "bairelay").await;
 	}
 
-	// ── run_event_loop ──────────────────────────────────────────────
-
 	type Polls = Arc<std::sync::atomic::AtomicUsize>;
 
-	/// Events fed from a channel; counts `poll` calls. Pends forever once
-	/// the script runs dry.
+	/// Pends forever once the script runs dry.
 	struct ScriptedEvents {
 		rx: tokio::sync::mpsc::UnboundedReceiver<Result<Event, &'static str>>,
 		polls: Polls,
@@ -829,9 +694,6 @@ mod tests {
 		}
 	}
 
-	/// `run_event_loop` over a scripted source, with one
-	/// [`connack_camera`], so its ConnAck replay can wait on the AI
-	/// publish lock.
 	struct LoopRig {
 		tx: tokio::sync::mpsc::UnboundedSender<Result<Event, &'static str>>,
 		polls: Polls,
@@ -842,9 +704,7 @@ mod tests {
 		task: tokio::task::JoinHandle<()>,
 	}
 
-	/// Camera `cam1` with caps and a motion-only discovery publisher on
-	/// `mqtt`, whose status cache holds a vehicle detection: its ConnAck
-	/// handling publishes discovery and replays five AI states.
+	/// Its ConnAck handling publishes discovery and replays five AI states.
 	fn connack_camera(mqtt: &SharedMqttClient) -> Arc<CameraHandle> {
 		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc_protocol::AiObject;
@@ -903,7 +763,6 @@ mod tests {
 			}
 		}
 
-		/// Wait (bounded) until the loop has called `poll` `n` times.
 		async fn await_polls(&self, n: usize, why: &str) {
 			tokio::time::timeout(Duration::from_secs(1), async {
 				while self.polls.load(std::sync::atomic::Ordering::SeqCst) < n {
@@ -939,9 +798,7 @@ mod tests {
 		}
 	}
 
-	/// ConnAck handling that waits on the AI publish lock (a motion
-	/// listener blocked on a full request channel) leaves the loop
-	/// polling, so the channel keeps draining and the lock frees.
+	/// The lock stands for a motion listener blocked on a full request channel.
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_keeps_polling_while_connack_handling_waits() {
 		let rig = LoopRig::spawn();
@@ -967,8 +824,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A new ConnAck aborts the previous, still-waiting handler: one
-	/// replay runs, not two.
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_new_connack_aborts_previous_handler() {
 		let rig = LoopRig::spawn();
@@ -986,8 +841,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// Cancel exits the loop promptly while ConnAck handling waits, and
-	/// the abandoned handler is aborted.
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_exit_aborts_pending_connack_handler() {
 		let rig = LoopRig::spawn();
@@ -1011,9 +864,6 @@ mod tests {
 		assert_eq!(ai, 0, "aborted handler must not replay");
 	}
 
-	/// Once global shutdown starts, a ConnAck neither republishes
-	/// discovery nor replays status, and the loop keeps polling until
-	/// its own cancel.
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_ignores_connack_after_shutdown() {
 		let rig = LoopRig::spawn();
@@ -1029,7 +879,6 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// Shutdown aborts a ConnAck run already in flight.
 	#[tokio::test(start_paused = true)]
 	async fn event_loop_shutdown_aborts_in_flight_connack_handler() {
 		let rig = LoopRig::spawn();
@@ -1049,9 +898,7 @@ mod tests {
 		rig.stop().await;
 	}
 
-	/// A ConnAck run first polled after `stop` fired does nothing: the
-	/// stop arm wins even though `handle_connack` could finish in that
-	/// one poll. Repeated so an unbiased pick can't pass by chance.
+	/// Repeated so that an unbiased `select!` can't pass by chance.
 	#[tokio::test]
 	async fn connack_run_polled_after_stop_does_not_run() {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();

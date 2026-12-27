@@ -1,36 +1,17 @@
-//! Lightweight service supervisor for `main.rs`.
-//!
-//! Centralises the spawn → cancel → join-with-timeout pattern that
-//! every long-running task in the binary uses. Each registered
-//! service:
-//!
-//! 1. Receives a clone of the supervisor's [`CancellationToken`].
-//! 2. Runs until that token fires (or it returns on its own).
-//! 3. Is named, so shutdown logs identify which service exited.
-//!
-//! This does **not** attempt to be a generic actor framework. The
-//! MQTT event loop lives outside the supervisor because it needs a
-//! distinct cancellation token (the camera teardown publishes its
-//! final `disconnected` status onto MQTT, so MQTT must outlive the
-//! orchestrator). Everything that shares the global token is fair
-//! game.
+//! The MQTT event loop is no service here: camera teardown still publishes, so MQTT must outlive the
+//! others and has its own token.
 
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-/// A named service and its join handle. Internal-only — the supervisor
-/// owns the lifecycle and exposes only the high-level methods below.
 struct Service {
 	name: String,
 	handle: JoinHandle<()>,
 }
 
-/// Owns a CancellationToken and the JoinHandles of every spawned
-/// service. Drop-safe: the cancellation token doesn't fire on drop,
-/// callers MUST call [`Supervisor::shutdown`] explicitly so the
-/// services see a graceful cancel signal.
+/// Dropping it does not cancel the token: call [`Supervisor::shutdown`].
 pub struct Supervisor {
 	cancel: CancellationToken,
 	services: Vec<Service>,
@@ -44,9 +25,6 @@ impl Supervisor {
 		}
 	}
 
-	/// Spawn a service that gets a clone of the supervisor's cancel
-	/// token. The service body runs until the token fires or it
-	/// returns naturally.
 	pub fn spawn<F, Fut>(&mut self, name: impl Into<String>, body: F)
 	where
 		F: FnOnce(CancellationToken) -> Fut + Send + 'static,
@@ -61,23 +39,17 @@ impl Supervisor {
 		self.services.push(Service { name, handle });
 	}
 
-	/// Number of currently-tracked services. Test seam.
 	#[cfg(test)]
 	pub(crate) fn len(&self) -> usize {
 		self.services.len()
 	}
 
-	/// Test seam — returns true when no services are tracked.
 	#[cfg(test)]
 	pub(crate) fn is_empty(&self) -> bool {
 		self.services.is_empty()
 	}
 
-	/// Cancel the token (if not already cancelled), then join every
-	/// service within one shared `budget`, so N wedged services cost
-	/// `budget`, not N × `budget`. Logs the name + exit status of each
-	/// service so a wedged subsystem is visible without needing strace;
-	/// one still running at the deadline is abandoned.
+	/// All services share one `budget`; one still running at the deadline is abandoned.
 	pub async fn shutdown(mut self, budget: Duration) {
 		self.cancel.cancel();
 		let deadline = tokio::time::Instant::now() + budget;
@@ -120,7 +92,6 @@ mod tests {
 		sup.spawn("idler", move |cancel| async move {
 			cancel.cancelled().await;
 		});
-		// shutdown() fires the cancel and joins.
 		sup.shutdown(Duration::from_secs(1)).await;
 	}
 
@@ -128,10 +99,8 @@ mod tests {
 	async fn shutdown_times_out_on_wedged_service() {
 		let mut sup = Supervisor::new(CancellationToken::new());
 		sup.spawn("wedged", move |_cancel| async move {
-			// Ignore cancel and sleep forever (well, virtual forever).
 			tokio::time::sleep(Duration::from_secs(86_400)).await;
 		});
-		// Shutdown with a short budget — should not block forever.
 		let start = tokio::time::Instant::now();
 		sup.shutdown(Duration::from_millis(50)).await;
 		let elapsed = start.elapsed();
@@ -163,14 +132,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn shutdown_logs_panicking_service_via_join_error() {
-		// A service that panics surfaces as `Ok(Err(JoinError))` from
-		// the timeout. Cover the warn branch so the supervisor's
-		// log-and-continue contract is locked.
 		let mut sup = Supervisor::new(CancellationToken::new());
 		sup.spawn("panicker", move |_cancel| async move {
 			panic!("intentional");
 		});
-		// shutdown must NOT propagate the panic.
 		sup.shutdown(Duration::from_secs(1)).await;
 	}
 }

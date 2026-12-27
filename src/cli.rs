@@ -2,11 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// Custom help template: clap 4 doesn't support `help_heading` on
-/// Subcommand enum variants, so the Commands block is hand-rolled
-/// here to split "Service modes" from "Camera commands". Keep in
-/// sync with the `Command` enum below when adding / renaming
-/// subcommands — `cargo test` will fail fast if the wording drifts.
+/// Hand-written, because clap 4 has no headings for subcommands: a new `Command` needs a line here.
 const HELP_TEMPLATE: &str = "\
 {name} {version} — {about-with-newline}
 {usage-heading} {usage}
@@ -43,7 +39,6 @@ Options:
 {options}\
 ";
 
-/// RTSP relay for Reolink Baichuan cameras.
 #[derive(Debug, Parser)]
 #[command(
 	name = "bairelay",
@@ -78,14 +73,12 @@ pub struct Cli {
 	pub command: Command,
 }
 
-/// Floodlight on/off literal for the `floodlight` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum FloodlightState {
 	On,
 	Off,
 }
 
-/// PTZ direction used by `ptz control`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PtzDirection {
 	Up,
@@ -95,7 +88,6 @@ pub enum PtzDirection {
 	Stop,
 }
 
-/// Network service name used by `services`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ServiceName {
 	Baichuan,
@@ -106,14 +98,12 @@ pub enum ServiceName {
 	Onvif,
 }
 
-/// User permission level used by `users add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum UserTypeArg {
 	User,
 	Administrator,
 }
 
-/// Subcommands under `ptz`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum PtzCommand {
 	#[command(about = "Move to a stored preset. Omit <id> to list presets instead")]
@@ -130,12 +120,7 @@ pub enum PtzCommand {
 	Zoom { amount: f32 },
 }
 
-/// Subcommands under `services <service>`.
-///
-/// `port: u16` (not `u32`) so clap rejects values outside `0..=65535` at
-/// CLI parse time. Port `0` is rejected later in the dispatch path —
-/// allowing it through clap keeps the error message close to the call
-/// site instead of buried in clap's per-arg formatting.
+/// Port 0 parses here and is refused at dispatch.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ServiceAction {
 	/// Print current state.
@@ -150,20 +135,13 @@ pub enum ServiceAction {
 	Set { port: u16, enabled: OnOff },
 }
 
-/// On / off literal used by `services set` and future toggles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OnOff {
 	On,
 	Off,
 }
 
-/// Subcommands under `users`.
-///
-/// `password` is intentionally `Option<String>` on `Add` and
-/// `Password` so the operator can omit it and bairelay will prompt
-/// (TTY, no-echo) or read from stdin. Passing it positionally still
-/// works for backward compat but exposes the value to `ps auxww` /
-/// shell history; the prompt path is the safer default.
+/// `password` is optional so that it can stay out of `ps` and the shell history.
 #[derive(Debug, Clone, Subcommand)]
 pub enum UserAction {
 	/// List all configured users.
@@ -187,7 +165,6 @@ pub enum UserAction {
 	Delete { name: String },
 }
 
-/// Arguments common to every one-shot subcommand.
 #[derive(Debug, Clone, clap::Args)]
 pub struct OneShotArgs {
 	#[arg(help = "Camera name (must match a [[cameras]] entry in the config)")]
@@ -286,10 +263,7 @@ pub enum Command {
 		volume: f32,
 	},
 
-	/// Dump the camera's `abilityInfo` XML and the flat list of
-	/// permission triples it carries. Read-only; safe to run on a
-	/// production camera. Used to capture ground-truth ability strings
-	/// for `MissingAbility` gate decisions.
+	/// Dump the camera's `abilityInfo` XML and the permissions in it as a flat list. Read-only.
 	Abilities(OneShotArgs),
 
 	/// Read the camera's HTTP webhook configuration (enable, url,
@@ -361,9 +335,7 @@ pub enum Command {
 		method: String,
 	},
 
-	/// Render Home Assistant Supervisor options + a TOML overlay into
-	/// a complete bairelay config file. Internal subcommand used by the
-	/// HA add-on entrypoint shim; operators do not invoke this directly.
+	/// Internal: the add-on's entrypoint calls this.
 	#[command(hide = true)]
 	RenderHassioConfig {
 		#[arg(long = "options-json", value_name = "PATH")]
@@ -386,14 +358,10 @@ pub enum Command {
 }
 
 impl Cli {
-	/// Returns the config path. Now a single global arg, so this just
-	/// forwards `self.config`.
 	pub fn config_path(&self) -> &std::path::Path {
 		&self.config
 	}
 
-	/// Returns the `--dump-bcmedia` directory, if set. Only the RTSP-bearing
-	/// subcommands accept the flag; every other mode returns `None`.
 	pub fn dump_bcmedia_path(&self) -> Option<&std::path::Path> {
 		match &self.command {
 			Command::Rtsp { dump_bcmedia, .. } => dump_bcmedia.as_deref(),
@@ -421,26 +389,18 @@ impl Cli {
 		}
 	}
 
-	/// Returns true for the `check-config` subcommand. Routed through
-	/// the one-shot pipeline (so it exits via `std::process::exit`) but
-	/// short-circuits before anything that needs a camera.
 	pub fn is_check_config(&self) -> bool {
 		matches!(self.command, Command::CheckConfig)
 	}
 
-	/// Returns true for the `cloud-authorise` subcommand — a config-level,
-	/// no-camera interactive command (like `check-config`), routed through the
-	/// one-shot pipeline but short-circuited before any camera connection.
 	pub fn is_cloud_authorise(&self) -> bool {
 		matches!(self.command, Command::CloudAuthorise { .. })
 	}
 
-	/// Returns true if the selected mode includes MQTT.
 	pub fn wants_mqtt(&self) -> bool {
 		matches!(&self.command, Command::Mqtt | Command::MqttRtsp { .. })
 	}
 
-	/// Returns true if the selected mode includes RTSP.
 	pub fn wants_rtsp(&self) -> bool {
 		matches!(
 			&self.command,
@@ -448,8 +408,6 @@ impl Cli {
 		)
 	}
 
-	/// Returns true for one-shot control subcommands (reboot, snapshot, …)
-	/// and `check-config`. The three long-running service modes return false.
 	pub fn is_oneshot(&self) -> bool {
 		!matches!(
 			self.command,
@@ -457,8 +415,6 @@ impl Cli {
 		)
 	}
 
-	/// Returns the target camera name for one-shot subcommands; `None` for
-	/// the long-running service modes and for `check-config`.
 	pub fn camera_name(&self) -> Option<&str> {
 		match &self.command {
 			Command::Mqtt
@@ -538,7 +494,6 @@ mod tests {
 
 	#[test]
 	fn parse_reboot_subcommand() {
-		// Global -c accepted after the subcommand as before...
 		let cli = Cli::try_parse_from(["bairelay", "reboot", "-c", "c.toml", "driveway"]).unwrap();
 		let Command::Reboot(args) = &cli.command else {
 			panic!("wrong variant")
@@ -546,7 +501,7 @@ mod tests {
 		assert_eq!(args.camera, "driveway");
 		assert_eq!(cli.config_path(), std::path::Path::new("c.toml"));
 
-		// ...and, for neolink drop-in compat, also before.
+		// neolink accepts it before the subcommand.
 		let cli = Cli::try_parse_from(["bairelay", "-c", "c.toml", "reboot", "driveway"]).unwrap();
 		assert_eq!(cli.config_path(), std::path::Path::new("c.toml"));
 		let Command::Reboot(args) = &cli.command else {
@@ -557,8 +512,7 @@ mod tests {
 
 	#[test]
 	fn parse_image_is_alias_for_snapshot() {
-		// Neolink calls this `image`; we keep `snapshot` as the
-		// canonical name but accept `image` too for parity.
+		// neolink's name for `snapshot`.
 		let cli = Cli::try_parse_from(["bairelay", "image", "driveway", "--output", "/tmp/x.jpg"])
 			.unwrap();
 		let Command::Snapshot {
@@ -578,7 +532,7 @@ mod tests {
 
 	#[test]
 	fn parse_snapshot_with_output() {
-		// Neolink-compat: `-c` accepted BEFORE the subcommand.
+		// neolink accepts `-c` before the subcommand.
 		let cli = Cli::try_parse_from([
 			"bairelay",
 			"-c",
@@ -599,7 +553,7 @@ mod tests {
 
 	#[test]
 	fn parse_snapshot_file_path_alias() {
-		// `-f` and `--file-path` are neolink-compat aliases for `--output`.
+		// neolink's names for `--output`.
 		for arg in ["-f", "--file-path"] {
 			let cli = Cli::try_parse_from(["bairelay", "snapshot", "driveway", arg, "/tmp/x.jpg"])
 				.unwrap();
@@ -617,8 +571,6 @@ mod tests {
 
 	#[test]
 	fn parse_snapshot_use_stream_is_noop_flag() {
-		// --use-stream is a neolink-compat no-op; it parses but the
-		// dispatch layer just logs a note and delegates to snap.
 		let cli = Cli::try_parse_from([
 			"bairelay",
 			"snapshot",
@@ -667,7 +619,6 @@ mod tests {
 
 	#[test]
 	fn parse_snapshot_conflicting_stream_flags_errors() {
-		// clap's conflicts_with refuses both flags at once.
 		let err = Cli::try_parse_from([
 			"bairelay",
 			"snapshot",
@@ -699,7 +650,6 @@ mod tests {
 
 	#[test]
 	fn parse_floodlight_read_and_set() {
-		// No-arg form now reads instead of erroring.
 		let cli = Cli::try_parse_from(["bairelay", "floodlight", "driveway"]).unwrap();
 		let Command::Floodlight { common, state } = &cli.command else {
 			panic!("wrong variant")
@@ -788,8 +738,6 @@ mod tests {
 
 	#[test]
 	fn parse_ptz_tree() {
-		// Bare form defaults to listing presets (cmd is None → dispatch
-		// layer rewrites to PtzCommand::Preset { preset_id: None }).
 		let cli = Cli::try_parse_from(["bairelay", "ptz", "driveway"]).unwrap();
 		let Command::Ptz { cmd, .. } = &cli.command else {
 			panic!("wrong variant")
@@ -842,8 +790,6 @@ mod tests {
 
 	#[test]
 	fn parse_services_tree() {
-		// Bare `services <cam>` parses to service = None AND action
-		// = None (dispatch lists all six).
 		let cli = Cli::try_parse_from(["bairelay", "services", "driveway"]).unwrap();
 		let Command::Services {
 			service, action, ..
@@ -854,7 +800,6 @@ mod tests {
 		assert!(service.is_none());
 		assert!(action.is_none());
 
-		// `services <cam> <svc>` with no action → service = Some, action = None.
 		let cli = Cli::try_parse_from(["bairelay", "services", "driveway", "http"]).unwrap();
 		let Command::Services {
 			service, action, ..
@@ -891,8 +836,6 @@ mod tests {
 
 	#[test]
 	fn parse_users_tree() {
-		// Bare `users <cam>` parses to action = None (dispatch treats
-		// it as `list`).
 		let cli = Cli::try_parse_from(["bairelay", "users", "driveway"]).unwrap();
 		let Command::Users { action, .. } = &cli.command else {
 			panic!("wrong variant")
@@ -905,10 +848,6 @@ mod tests {
 		};
 		assert!(matches!(action, Some(UserAction::List)));
 
-		// New positional shape: <name> <user_type> [<password>].
-		// Operator-supplied positional password still works (legacy /
-		// drop-in compat), but the role moves to the second slot so
-		// the trailing password can be optional.
 		let cli = Cli::try_parse_from([
 			"bairelay", "users", "driveway", "add", "bob", "user", "p4ss",
 		])
@@ -928,8 +867,6 @@ mod tests {
 		assert_eq!(password.as_deref(), Some("p4ss"));
 		assert!(matches!(user_type, UserTypeArg::User));
 
-		// Password omitted: parses to None and the prompt/stdin path
-		// fires later in `clone_user_action`.
 		let cli =
 			Cli::try_parse_from(["bairelay", "users", "driveway", "add", "bob", "user"]).unwrap();
 		let Command::Users { action, .. } = &cli.command else {
@@ -972,23 +909,17 @@ mod tests {
 		assert_eq!(*volume, 0.5);
 		assert_eq!(cli.camera_name(), Some("door"));
 		assert!(cli.is_oneshot());
-		// neolink-compat alias and default volume.
 		let cli =
 			Cli::try_parse_from(["bairelay", "talk", "door", "--file-path", "a.wav"]).unwrap();
 		let Command::Talk { volume, .. } = &cli.command else {
 			panic!("expected Talk");
 		};
 		assert_eq!(*volume, 1.0);
-		// --file is required.
 		assert!(Cli::try_parse_from(["bairelay", "talk", "door"]).is_err());
 	}
 
 	#[test]
 	fn help_template_lists_all_subcommands_grouped() {
-		// The hand-rolled help_template must stay in sync with the
-		// Command enum. If someone adds a new camera command without
-		// adding its line here, the help output drifts silently; this
-		// test pins both the group headings and every subcommand name.
 		let mut buf = Vec::new();
 		use clap::CommandFactory;
 		Cli::command().write_help(&mut buf).unwrap();

@@ -7,8 +7,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_CONFIG: i32 = 3;
 pub const EXIT_CONNECTION: i32 = 4;
 pub const EXIT_PROTOCOL: i32 = 5;
-/// Camera protocol is fine but this model / user lacks the capability
-/// being requested (e.g. `status-light` on an Argus battery cam).
+/// This model or user lacks the capability, e.g. `status-light` on an Argus.
 pub const EXIT_UNSUPPORTED: i32 = 6;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
@@ -29,7 +28,7 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 		if let Some(core_err) = cause.downcast_ref::<CoreError>() {
 			return classify_core(core_err);
 		}
-		// A connect / login / op deadline: the camera never answered.
+		// A connect, login or operation deadline.
 		if cause.is::<tokio::time::error::Elapsed>() {
 			return EXIT_CONNECTION;
 		}
@@ -39,19 +38,13 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 
 fn classify_core(err: &CoreError) -> i32 {
 	match err {
-		// Auth / login family — camera rejected our credentials, or
-		// login handshake returned an error status.
 		CoreError::CameraLoginFail
 		| CoreError::AuthFailed
-		// Discovery family — no reply, register refused us, relay
-		// lookup failed, no dmap / no dev from reolink servers.
 		| CoreError::DiscoveryTimeout
 		| CoreError::DiscoveryIgnored
 		| CoreError::NoDmap
 		| CoreError::NoDev
 		| CoreError::RegisterError
-		// Transport drop family — TCP / UDP / relay / camera
-		// terminated the connection partway through.
 		| CoreError::DroppedConnection
 		| CoreError::DroppedConnectionTry(_)
 		| CoreError::BroadcastDroppedConnectionTry(_)
@@ -60,30 +53,18 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::CannotInitCamera
 		| CoreError::RelayTerminate
 		| CoreError::CameraTerminate
-		// Address resolution — DNS or IP parsing failed before we
-		// ever got onto the wire.
 		| CoreError::AddrResolutionError
 		| CoreError::AddrParseError(_)
-		// Timeout family — nothing came back in time at the
-		// transport layer.
 		| CoreError::Timeout(_)
 		| CoreError::TimeoutError(_)
 		| CoreError::TimeoutDisconnected
 		| CoreError::BcUdpTimeout
 		| CoreError::BcUdpReconnectTimeout
-		// BcUdp drop family — UDP inner channel died.
 		| CoreError::BcUdpDropReceiver(_)
 		| CoreError::BcUdpDropSender
 		| CoreError::BcUdpPayloadDroppedInner
-		// Underlying std::io::Error bubbled up.
 		| CoreError::Io(_) => EXIT_CONNECTION,
-		// Camera answered truthfully that it does not expose the
-		// requested ability (e.g. battery cams lack `ledState`).
-		// This is a compatibility outcome, not a protocol bug.
 		CoreError::MissingAbility { .. } => EXIT_UNSUPPORTED,
-		// Everything not explicitly classified above is treated as a
-		// protocol-layer failure. Add new core variants to the
-		// connection or unsupported arms when appropriate.
 		_ => EXIT_PROTOCOL,
 	}
 }
@@ -165,16 +146,12 @@ mod tests {
 
 	#[test]
 	fn classify_auth_failure_is_connection() {
-		// AuthFailed means the camera rejected our credentials — same
-		// operator-facing family as CameraLoginFail, not a protocol bug.
 		let e: anyhow::Error = CoreError::AuthFailed.into();
 		assert_eq!(classify(&e), EXIT_CONNECTION);
 	}
 
 	#[test]
 	fn classify_missing_ability_is_unsupported() {
-		// Argus battery cams lack ledState; that's a compatibility
-		// answer from the camera, not a protocol bug.
 		let e: anyhow::Error = CoreError::MissingAbility {
 			name: "ledState".into(),
 			requested: "read".into(),

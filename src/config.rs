@@ -2,16 +2,13 @@ use bairelay_mqtt::discovery::Feature;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-// ── Enums ──────────────────────────────────────────────────────────────
-
 #[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsClientAuth {
 	#[default]
 	None,
 	Request,
-	/// Bairelay accepts both `"require"` (the bairelay/clap-style spelling)
-	/// and `"required"` (neolink's spelling) for drop-in compat.
+	/// `required` is neolink's spelling.
 	#[serde(alias = "required")]
 	Require,
 }
@@ -51,8 +48,6 @@ pub enum MaxEncryption {
 	BcEncrypt,
 }
 
-// ── Top-level Config ───────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -62,27 +57,19 @@ pub struct Config {
 	#[serde(default = "default_bind_port")]
 	pub bind_port: u16,
 
-	/// Path to a single PEM file containing the server's cert chain and
-	/// private key (concatenated). Neolink-compat. When set, bairelay
-	/// spawns a TLS listener on `tls_bind_port`.
+	/// Path of one PEM file with the certificate chain and the private key.
 	#[serde(default)]
 	pub certificate: Option<String>,
 
-	/// Client-cert mode for the TLS listener. Neolink-compat: accepts
-	/// `"none"` / `"request"` / `"require"`, plus `"required"` as a serde
-	/// alias for `Require`. Has no effect when `certificate` is unset.
+	/// No effect without `certificate`.
 	#[serde(default)]
 	pub tls_client_auth: TlsClientAuth,
 
-	/// TCP port for the TLS listener. Bairelay extension (neolink runs
-	/// TLS on the same port and replaces plain). Default 8555 when
-	/// `certificate` is set; ignored otherwise.
+	/// Default 8555. Unlike in neolink, TLS gets its own port next to plain RTSP.
 	#[serde(default)]
 	pub tls_bind_port: Option<u16>,
 
-	/// PEM bundle containing CA cert(s) used to verify client certs in
-	/// `tls_client_auth = "request" | "require"` modes. Bairelay
-	/// extension; required when `tls_client_auth` is non-`none`.
+	/// PEM bundle for checking client certificates; required unless `tls_client_auth` is `none`.
 	#[serde(default)]
 	pub tls_client_ca: Option<String>,
 
@@ -92,72 +79,34 @@ pub struct Config {
 	#[serde(default)]
 	pub mqtt: Option<MqttServerConfig>,
 
-	/// Optional `[wake_server]` block. Disabled by default; when `enable =
-	/// true` the orchestrator spawns the local BcUdp wake server alongside
-	/// RTSP and MQTT. Operators must also redirect DNS for
-	/// `p2p*.reolink.com` to the bairelay box for cameras to register.
+	/// Needs `p2p*.reolink.com` redirected to this host in DNS.
 	#[serde(default)]
 	pub wake_server: Option<bairelay_wake_server::WakeServerConfig>,
 
-	/// Optional `[push_listener]` block. Disabled by default. When enabled,
-	/// bairelay binds a TCP listener on `bind_addr:bind_port` and treats
-	/// every incoming connection from a registered camera's IP as a
-	/// motion event — fires `status/motion=on` and acquires a
-	/// `motion_wake_hold_secs` wake-lock so the connect loop reconnects.
-	/// Pairs with a DNS hijack of `pushx.reolink.com` → bairelay's IP at
-	/// the operator's resolver. See `docs/cloud-interception.md` § Part II.
+	/// Needs `pushx.reolink.com` redirected to this host in DNS, see `docs/cloud-interception.md`.
 	#[serde(default)]
 	pub push_listener: Option<PushListenerConfig>,
 
-	/// Optional `[webhook]` block. Disabled by default. When enabled,
-	/// bairelay serves `POST /hook/<token>` for cameras with
-	/// `webhook = true`, which report wake reasons and alarms there.
 	#[serde(default)]
 	pub webhook: Option<WebhookConfig>,
 
-	/// Neolink-compat: tokio-console debugging knob. Bairelay does not
-	/// integrate `tokio-console`; verbosity is driven by `RUST_LOG`
-	/// (or `-v` / `-vv` / `-vvv` on the CLI). Accepted so old configs
-	/// parse cleanly; produces a one-line warning at startup.
+	/// Neolink key, ignored with a warning.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tokio_console: Option<bool>,
 
-	/// Grace window in seconds before an idle `StreamSource` is pruned by
-	/// the watchdog. `0` restores the legacy instantaneous-prune behaviour
-	/// shipped pre-Phase-2G; the default `30` smooths rapid RTSP
-	/// disconnect/reconnect so clients don't pay a fresh `start_video`
-	/// handshake on every reconnect. See `docs/architecture.md`.
-	///
-	/// **Invariant: keep this ≤ each camera's `idle_disconnect_timeout_secs`.**
-	/// Otherwise an idle `StreamSource` outlives the underlying Baichuan
-	/// session — a fast reconnect that lands during the gap finds a cached
-	/// source pointing at a disconnected camera and pays a stale-broadcast
-	/// then cold-wake penalty before recovering. The 30 s default sits
-	/// strictly below the 45 s `idle_disconnect_timeout_secs` default by
-	/// design. If an operator inverts the relationship,
-	/// [`resolve_idle_disconnect_timeout`] silently clamps the per-camera
-	/// value to `prune_grace + 15 s` and
-	/// [`warn_idle_timeout_below_prune_floor`] logs a one-line warning at
-	/// startup so the override is visible.
-	///
-	/// The watchdog sweeps every 30 s, so an idle source is actually
-	/// dropped between `grace` and `grace + 30 s` after its last
-	/// subscriber leaves. Don't expect sub-sweep precision.
+	/// Seconds an idle `StreamSource` is kept for a quick reconnect; the watchdog checks every 30 s.
+	/// A camera's idle timeout must not be shorter, see [`resolve_idle_disconnect_timeout`].
 	#[serde(default = "default_prune_grace_secs")]
 	pub stream_prune_grace_secs: u64,
 
-	/// Reolink account e-mail, used to mint sigV3 token bundles for cameras with
-	/// `discovery = "cloud"`. Document-root level; shared by all cloud cameras.
+	/// Reolink account for all cameras with `discovery = "cloud"`.
 	#[serde(default)]
 	pub cloud_account: Option<String>,
 
-	/// Reolink account password, paired with `cloud_account`.
 	#[serde(default)]
 	pub cloud_password: Option<String>,
 
-	/// Directory that MQTT `control/talk` paths must lie under. Unset,
-	/// MQTT talk is refused (`error: disabled`). Must be an absolute path
-	/// to an existing directory. Does not restrict the `talk` CLI.
+	/// MQTT `control/talk` paths must lie under this; unset refuses MQTT talk. The CLI ignores it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub talk_dir: Option<std::path::PathBuf>,
 
@@ -188,42 +137,23 @@ impl Default for Config {
 	}
 }
 
-// ── PushListenerConfig ─────────────────────────────────────────────────
-
-/// TCP listener that observes the camera's motion-time HTTPS
-/// connect attempt to `pushx.reolink.com` and treats it as a motion
-/// event. Operator-side DNS hijack for `pushx.reolink.com` →
-/// `push_listener_addr` is the prerequisite. Listener doesn't
-/// terminate TLS — the connection's existence is the signal; we
-/// close immediately. The source IP is matched against the wake
-/// server's heartbeat registry, then each camera's address.
-///
-/// Field names are deliberately prefixed (`push_listener_addr` /
-/// `push_listener_port`) rather than `bind_addr` / `bind_port` so an
-/// operator pasting them into the wrong scope can't silently shadow
-/// the top-level RTSP `bind_addr` and so the placement scanner has
-/// no ambiguous keys to special-case.
+/// The connection itself is the motion signal: it is closed without TLS. The `push_listener_` prefix
+/// keeps a misplaced key from being taken for the top-level `bind_addr`.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PushListenerConfig {
 	#[serde(default)]
 	pub enable: bool,
 
-	/// Bind address. `None` falls back (in priority order) to the
-	/// `[wake_server]` bind, then the top-level `bind_addr`. Override
-	/// when the wake-server box runs another HTTPS service (HA, nginx).
+	/// Unset uses the top-level `bind`.
 	#[serde(default)]
 	pub push_listener_addr: Option<String>,
 
-	/// Bind port. Default `443` matches `pushx.reolink.com`'s port —
-	/// override when something else owns 443 on this host.
+	/// Cameras connect to `pushx.reolink.com:443`.
 	#[serde(default = "default_push_listener_port")]
 	pub push_listener_port: u16,
 
-	/// How long a single push event holds the wake-lock. The connect
-	/// loop has this long to establish a Baichuan session before the
-	/// camera goes back to sleep. Default 30 s; lower values miss
-	/// slow reconnects, higher values hold the camera awake longer.
+	/// Too low, and the camera sleeps again before a slow connect succeeds.
 	#[serde(default = "default_motion_wake_hold_secs")]
 	pub motion_wake_hold_secs: f64,
 }
@@ -243,36 +173,27 @@ fn default_push_listener_port() -> u16 {
 	443
 }
 
-// ── WebhookConfig ──────────────────────────────────────────────────────
-
-/// Default `[webhook] webhook_port`.
 pub const DEFAULT_WEBHOOK_PORT: u16 = 8780;
 
-/// HTTP listener that receives the camera's HaCfg webhook POSTs. Keys
-/// are prefixed (`webhook_addr` / `webhook_port`) for the same reason
-/// as [`PushListenerConfig`]'s.
+/// Prefixed keys for the same reason as in [`PushListenerConfig`].
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
 	#[serde(default)]
 	pub enable: bool,
 
-	/// Bind address. `None` falls back to the top-level `bind_addr`.
+	/// Unset uses the top-level `bind`.
 	#[serde(default)]
 	pub webhook_addr: Option<String>,
 
-	/// Bind port.
 	#[serde(default = "default_webhook_port")]
 	pub webhook_port: u16,
 
-	/// `host:port` the cameras are told to POST to, when the bind
-	/// address is not what they can reach (NAT, reverse proxy, a
-	/// wildcard bind). Parsed by [`parse_webhook_advertise`].
+	/// `host:port` for the cameras when they can't reach the bind address (NAT, proxy, wildcard).
 	#[serde(default)]
 	pub webhook_advertise: Option<String>,
 
-	/// How long one webhook wake or alarm edge holds the camera's wake
-	/// lock, so the connect loop reaches it while it is awake.
+	/// Long enough for the connect loop to reach the camera while it is awake.
 	#[serde(default = "default_motion_wake_hold_secs")]
 	pub motion_wake_hold_secs: f64,
 }
@@ -293,8 +214,7 @@ fn default_webhook_port() -> u16 {
 	DEFAULT_WEBHOOK_PORT
 }
 
-/// A parsed `webhook_advertise`: an IP or hostname plus a non-zero port.
-/// `Display` gives `host:port`, bracketing an IPv6 host.
+/// `Display` gives `host:port`, with brackets around IPv6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookAdvertise {
 	pub host: String,
@@ -312,8 +232,6 @@ impl std::fmt::Display for WebhookAdvertise {
 }
 
 impl WebhookAdvertise {
-	/// Whether the host is loopback: an IP literal in a loopback range,
-	/// or `localhost`.
 	pub fn is_loopback(&self) -> bool {
 		match self.host.parse::<std::net::IpAddr>() {
 			Ok(ip) => ip.to_canonical().is_loopback(),
@@ -326,9 +244,7 @@ impl WebhookAdvertise {
 	}
 }
 
-/// Warn when `[webhook] webhook_advertise` names a loopback host: only
-/// a camera on this host (a simulator) can reach it. Called once at
-/// startup and by `check-config`, alongside [`warn_wire_debug_enabled`].
+/// Only a camera on this host, e.g. a simulator, can reach a loopback address.
 pub fn warn_loopback_webhook_advertise(config: &Config) {
 	let advertise = config
 		.webhook
@@ -343,8 +259,6 @@ pub fn warn_loopback_webhook_advertise(config: &Config) {
 	}
 }
 
-/// Parse a `webhook_advertise` value: `ip:port`, `hostname:port` or
-/// `[ipv6]:port`, with a port above 0. Pure; no DNS.
 pub fn parse_webhook_advertise(raw: &str) -> Result<WebhookAdvertise, String> {
 	let parsed = crate::bc_opts::parse_address(raw)?;
 	let port = match parsed.port {
@@ -362,8 +276,6 @@ pub fn parse_webhook_advertise(raw: &str) -> Result<WebhookAdvertise, String> {
 	Ok(WebhookAdvertise { host, port })
 }
 
-// ── UserConfig ─────────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
@@ -372,8 +284,6 @@ pub struct UserConfig {
 	#[serde(alias = "password", default)]
 	pub pass: String,
 }
-
-// ── MqttServerConfig ───────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -387,10 +297,8 @@ pub struct MqttServerConfig {
 	#[serde(default)]
 	pub credentials: Option<(String, String)>,
 
-	/// TLS to the broker. `Some(true)` with `ca` unset verifies the
-	/// broker against the OS trust store; `ca` alone also enables TLS.
-	/// `Option` so an explicit `tls = false` next to `ca` can be
-	/// rejected rather than silently overridden.
+	/// `Some(true)` without `ca` uses the OS trust store; `ca` alone enables TLS too. An `Option`, so
+	/// that `false` next to `ca` can be refused.
 	#[serde(default)]
 	pub tls: Option<bool>,
 
@@ -400,19 +308,12 @@ pub struct MqttServerConfig {
 	#[serde(default)]
 	pub client_auth: Option<(String, String)>,
 
-	/// Root segment for all bairelay-owned MQTT topics
-	/// (`{topic_prefix}/{cam}/status`, etc.) and the driver of HA
-	/// discovery identifier/unique_id strings. Default `"bairelay"`.
-	/// Set to `"neolink"` for drop-in migration from an existing
-	/// neolink deployment — every topic path and HA identifier flips
-	/// in lockstep. See `docs/architecture.md`.
+	/// Also the root of the Home Assistant ids: `"neolink"` keeps the topics and ids of an old neolink
+	/// setup.
 	#[serde(default = "default_topic_prefix")]
 	pub topic_prefix: String,
 
-	/// Home Assistant MQTT discovery settings. Presence of the
-	/// `[mqtt.discovery]` table enables discovery; absence disables
-	/// it entirely. Matches neolink's shape. See
-	/// `docs/architecture.md`.
+	/// The table's presence enables discovery.
 	#[serde(default)]
 	pub discovery: Option<MqttDiscoveryConfig>,
 }
@@ -432,23 +333,13 @@ impl Default for MqttServerConfig {
 	}
 }
 
-// ── MqttDiscoveryConfig ────────────────────────────────────────────────
-
-/// Configuration for publishing Home Assistant MQTT discovery
-/// payloads. Operator must commit to a `topic` (HA's discovery
-/// prefix — conventionally `"homeassistant"` but not hard-coded) and
-/// may narrow `features` from the default full set.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MqttDiscoveryConfig {
-	/// HA discovery root topic. Required; no default. Must be a
-	/// single segment — no embedded slashes.
+	/// One segment, no slashes.
 	pub topic: String,
 
-	/// Set of HA discovery feature families to emit. Defaults to
-	/// the full [`Feature::ALL`] set. Per-camera `enable_*` flags
-	/// and live capability detection further gate what actually
-	/// goes on the wire.
+	/// The `enable_*` flags and the camera's capabilities narrow this further.
 	#[serde(default = "default_features")]
 	pub features: HashSet<Feature>,
 }
@@ -456,8 +347,6 @@ pub struct MqttDiscoveryConfig {
 fn default_features() -> HashSet<Feature> {
 	Feature::ALL.iter().copied().collect()
 }
-
-// ── CameraConfig ───────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -475,23 +364,18 @@ pub struct CameraConfig {
 	#[serde(alias = "pass", default)]
 	pub password: Option<String>,
 
-	/// Reolink account credentials for `discovery = "cloud"` cameras. Not parsed
-	/// from the `[[cameras]]` table — copied from the document-root
-	/// `cloud_account` / `cloud_password` by [`parse_config`].
+	/// Copied from the document root by [`parse_config`].
 	#[serde(skip)]
 	pub cloud_account: Option<String>,
 	#[serde(skip)]
 	pub cloud_password: Option<String>,
-	/// Host's MFA trust token from a `cloud-authorise` bootstrap. Not parsed
-	/// from TOML — loaded from the sibling `config-cloud-auth.json` by
-	/// [`apply_cloud_auth`] and consulted only for `discovery = "cloud"`.
+	/// From `config-cloud-auth.json`, see [`apply_cloud_auth`].
 	#[serde(skip)]
 	pub cloud_mfa_trust_token: Option<String>,
-	/// Host's refresh token from the same bootstrap (refresh-grant fallback).
+	/// Refresh token from the same file; it replaces the password grant.
 	#[serde(skip)]
 	pub cloud_refresh_token: Option<String>,
-	/// Document-root `talk_dir`, copied onto each camera by
-	/// [`parse_config`] for the MQTT `control/talk` path check.
+	/// Copied from the document root by [`parse_config`].
 	#[serde(skip)]
 	pub talk_dir: Option<std::path::PathBuf>,
 
@@ -507,15 +391,11 @@ pub struct CameraConfig {
 	#[serde(default)]
 	pub max_encryption: MaxEncryption,
 
-	/// How the camera is powered. `auto` (the default) uses what the
-	/// camera's Support XML reports; see [`CameraConfig::effective_power`].
-	/// Several defaults below follow the effective power source.
+	/// Several defaults below follow it, see [`CameraConfig::effective_power`].
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub power: Option<PowerSource>,
 
-	/// Disconnect when nothing holds a wake lock, so a battery camera can
-	/// sleep. Unset follows the power source: on for battery, off for
-	/// mains or unknown. See [`CameraConfig::effective_idle_disconnect`].
+	/// Unset: on for battery, off for mains or unknown.
 	#[serde(
 		default,
 		alias = "idle",
@@ -524,29 +404,16 @@ pub struct CameraConfig {
 	)]
 	pub idle_disconnect: Option<bool>,
 
-	/// Seconds to wait after the last wake lock drops before the camera
-	/// is told to sleep. `None` uses the 45 s default. A `[cameras.pause]
-	/// timeout = N` (Neolink compat) overrides this at startup.
+	/// Falls back to `[cameras.pause] timeout` (neolink's key), then to 45 s.
 	#[serde(default)]
 	pub idle_disconnect_timeout_secs: Option<f64>,
 
-	/// Seconds the motion-driven wake lock is held after a `MotionStop`
-	/// event before being released. Spec §4.2 calls this the "configurable
-	/// timeout after motion stops"; this knob exposes it. Default 30 s.
-	/// Lower values make battery cameras sleep sooner after motion ends;
-	/// raise to keep RTSP / preview warm for a few extra seconds.
+	/// Seconds the wake lock stays held after a motion stop.
 	#[serde(default = "default_motion_wake_hold_secs")]
 	pub motion_wake_hold_secs: f64,
 
-	/// Startup buffer, in milliseconds, the video pacer holds before the
-	/// first frame of a stream goes out; audio uses the same value capped
-	/// at 500 ms. Battery cameras (Argus) deliver each GOP as a ~900 ms
-	/// burst followed by ~1.1 s of silence, and 1500 ms keeps playback
-	/// continuous across those gaps; mains cameras stream steadily. Unset
-	/// follows the power source, see
-	/// [`CameraConfig::effective_stream_latency_ms`]. `0` disables
-	/// pacing: frames reach clients as the camera delivers them. At most
-	/// [`MAX_STREAM_LATENCY_MS`].
+	/// The pacer holds this much before the first frame: an Argus sends each GOP as a ~900 ms burst,
+	/// then nothing for ~1.1 s. `0` disables pacing.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stream_latency_ms: Option<u32>,
 
@@ -559,35 +426,20 @@ pub struct CameraConfig {
 	#[serde(default)]
 	pub pause: PauseConfig,
 
-	/// Per-camera RTSP access control allowlist. Empty means "any
-	/// authenticated user (or anonymous, when no auth is configured)".
-	/// Task 24 will add validation that each entry matches a globally
-	/// configured `[[users]]` name.
+	/// Empty allows every authenticated user, or everyone when there are no `[[users]]`.
 	#[serde(default)]
 	pub permitted_users: Vec<String>,
 
-	/// Wire-level protocol debugging. When `true`, the Baichuan codec
-	/// dumps each decrypted control payload (login replies included) at
-	/// trace level — set `RUST_LOG=info,bairelay_neolink_core::bc::de=trace`
-	/// to see them. The leading `info,` is load-bearing: a bare
-	/// `bairelay_neolink_core::bc::de=trace` is a single-target allowlist
-	/// that silences every other line (a silent console), so keep a
-	/// baseline level before the comma. The dumps contain credential
-	/// hashes and camera UIDs; don't share them publicly. `verbose` is
-	/// the neolink-compat alias.
+	/// Dumps every decrypted control payload, with credential hashes and UIDs, at trace level. Needs
+	/// `RUST_LOG=info,bairelay_neolink_core::bc::de=trace`; without `info,` all other lines are lost.
 	#[serde(default, skip_serializing_if = "Option::is_none", alias = "verbose")]
 	pub debug: Option<bool>,
 
-	/// Arm the camera's HaCfg webhook so it reports wake reasons and
-	/// alarms to the `[webhook]` listener. Requires `[webhook] enable`.
+	/// Requires `[webhook] enable`.
 	#[serde(default)]
 	pub webhook: bool,
 
-	// ── Neolink migration compat (deprecated; warn + ignore) ──────────
-	// Each Option<_> exists only so old configs parse cleanly under
-	// `deny_unknown_fields`. `warn_neolink_compat_fields` emits a one-
-	// line message per set field at startup pointing operators at the
-	// bairelay equivalent (or stating that the knob is out of scope).
+	// Neolink keys, accepted because of `deny_unknown_fields` and ignored with a warning.
 	#[serde(default, skip_serializing_if = "Option::is_none", alias = "print")]
 	pub print_format: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none", alias = "time")]
@@ -620,21 +472,13 @@ pub struct CameraConfig {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub strict: Option<bool>,
 
-	/// Two-way audio (`talk`) parameters to send as the Baichuan
-	/// `TalkConfig` (msg 201) instead of the camera's `TalkAbility`
-	/// reply. A battery doorbell NEEDS this table, even an empty one:
-	/// it does not answer `TalkAbility` and does not advertise the
-	/// `two_way_audio` ability, so without the table `talk::play`
-	/// refuses talk. With the table set, bairelay skips both the
-	/// `TalkAbility` query and the ability check. See
-	/// [`TalkConfigOverride`].
+	/// A battery doorbell needs this table, even an empty one: it neither answers `TalkAbility` nor
+	/// advertises `two_way_audio`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub talk_config: Option<TalkConfigOverride>,
 }
 
-/// `[cameras.talk_config]`: the `TalkConfig` values for `talk`. Each
-/// field defaults to the standard Reolink ADPCM value, so an empty table
-/// selects the defaults outright.
+/// Every field defaults to the standard Reolink ADPCM value.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TalkConfigOverride {
@@ -731,9 +575,6 @@ impl Default for CameraConfig {
 	}
 }
 
-// ── Power source ──────────────────────────────────────────────────────
-
-/// Per-camera `power` setting.
 #[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerSource {
@@ -744,9 +585,7 @@ pub enum PowerSource {
 	Mains,
 }
 
-/// The power source bairelay acts on: the explicit `power` setting,
-/// else what the camera reported, else `Unknown`. `Unknown` keeps the
-/// battery-safe behaviour except where noted on each default.
+/// `Unknown` is treated like battery, except where a default says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
 	Battery,
@@ -755,7 +594,6 @@ pub enum Power {
 }
 
 impl Power {
-	/// Lower-case name for logs.
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Power::Battery => "battery",
@@ -764,8 +602,7 @@ impl Power {
 		}
 	}
 
-	/// Deadlines that cover a battery camera waking. A mains camera is
-	/// already awake, so it gets short ones and a dead camera fails fast.
+	/// A mains camera is already awake: short deadlines let a dead one fail fast.
 	pub fn timeouts(self) -> PowerTimeouts {
 		match self {
 			Power::Mains => PowerTimeouts {
@@ -782,19 +619,16 @@ impl Power {
 	}
 }
 
-/// Stream-setup deadlines picked by [`Power::timeouts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerTimeouts {
-	/// `start_video` reply.
 	pub start_video: std::time::Duration,
-	/// A SETUP waiting for the camera session to reach `Connected`.
+	/// A SETUP waits this long for the session to reach `Connected`.
 	pub wait_connected: std::time::Duration,
-	/// A SETUP waiting for the first keyframe's SDP parameters.
+	/// A SETUP waits this long for the SDP parameters of the first keyframe.
 	pub sdp_ready: std::time::Duration,
 }
 
 impl CameraConfig {
-	/// The explicit `power` setting, else `detected`.
 	pub fn effective_power(&self, detected: Power) -> Power {
 		match self.power.unwrap_or_default() {
 			PowerSource::Auto => detected,
@@ -803,14 +637,11 @@ impl CameraConfig {
 		}
 	}
 
-	/// `idle_disconnect`, else on only for battery. Unknown stays off:
-	/// the startup wake connects a battery camera anyway, detection runs
-	/// in that session, and later sessions park.
+	/// Unknown stays off: the startup wake connects the camera anyway, and that session detects it.
 	pub fn effective_idle_disconnect(&self, power: Power) -> bool {
 		self.idle_disconnect.unwrap_or(power == Power::Battery)
 	}
 
-	/// `stream_latency_ms`, else 200 for mains and 1500 otherwise.
 	pub fn effective_stream_latency_ms(&self, power: Power) -> u32 {
 		self.stream_latency_ms.unwrap_or(match power {
 			Power::Mains => MAINS_STREAM_LATENCY_MS,
@@ -818,13 +649,10 @@ impl CameraConfig {
 		})
 	}
 
-	/// `[cameras.pause] bridge_gaps`, else off only for mains.
 	pub fn effective_bridge_gaps(&self, power: Power) -> bool {
 		self.pause.bridge_gaps.unwrap_or(power != Power::Mains)
 	}
 }
-
-// ── MqttConfig (per-camera) ───────────────────────────────────────────
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -856,10 +684,7 @@ pub struct MqttConfig {
 	#[serde(default)]
 	pub enable_pir: bool,
 
-	/// Neolink-compat: per-camera HA discovery override. Bairelay uses
-	/// a global `[mqtt.discovery]` table only; this per-camera knob is
-	/// accepted with a warning and has no effect. Operators should
-	/// move the `topic` / `features` to the global table.
+	/// Neolink key, ignored with a warning: only the global `[mqtt.discovery]` counts.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub discovery: Option<MqttDiscoveryConfig>,
 }
@@ -882,11 +707,7 @@ impl Default for MqttConfig {
 }
 
 impl From<&MqttConfig> for bairelay_mqtt::discovery::CameraEnableFlags {
-	/// Map the per-camera `[cameras.mqtt]` toggles onto the
-	/// discovery-side `CameraEnableFlags`. Features without a
-	/// per-camera flag (`camera`, `ir`, `reboot`, `pt`, `siren`) pass
-	/// through unconditionally — gating is delegated to the global
-	/// `features` config and live capability detection.
+	/// Features without a per-camera flag pass through.
 	fn from(m: &MqttConfig) -> Self {
 		Self {
 			motion: m.enable_motion,
@@ -898,13 +719,10 @@ impl From<&MqttConfig> for bairelay_mqtt::discovery::CameraEnableFlags {
 	}
 }
 
-// ── PauseConfig ────────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PauseConfig {
-	/// Fill upstream silences with the last frame. Unset follows the
-	/// power source; see [`CameraConfig::effective_bridge_gaps`].
+	/// Fills silences of the camera with the last frame. Unset follows the power source.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub bridge_gaps: Option<bool>,
 
@@ -914,12 +732,7 @@ pub struct PauseConfig {
 	#[serde(default = "default_true")]
 	pub preview_overlay: bool,
 
-	// ── Neolink migration compat (deprecated; warn + ignore) ─────────
-	// These fields were valid in neolink's `[cameras.pause]` block
-	// under the motion-driven pause model. Bairelay's gap-bridging
-	// framing has no direct equivalent, so they are accepted to keep
-	// old configs parsing but produce a migration warning at startup
-	// and have no runtime effect.
+	// Neolink keys, ignored with a warning.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub on_motion: Option<bool>,
 
@@ -935,12 +748,7 @@ pub struct PauseConfig {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mode: Option<String>,
 
-	/// Neolink migration compat: `timeout` was the pause-on-motion
-	/// post-motion delay. Bairelay has no equivalent in the gap-
-	/// bridging model, so we reuse this key to set the idle-disconnect
-	/// grace period (the closest analogue — "seconds the camera lingers
-	/// before sleeping"). Overrides the camera's
-	/// `idle_disconnect_timeout_secs` if that field is unset.
+	/// Neolink's key, used when `idle_disconnect_timeout_secs` is unset.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<f64>,
 }
@@ -960,8 +768,6 @@ impl Default for PauseConfig {
 		}
 	}
 }
-
-// ── Default value functions ────────────────────────────────────────────
 
 fn default_bind_addr() -> String {
 	"0.0.0.0".to_string()
@@ -988,14 +794,8 @@ const fn default_2000() -> u64 {
 }
 
 fn default_gap_threshold() -> f64 {
-	// Argus 4K-HEVC cameras deliver each GOP as a sub-second burst then
-	// idle briefly before the next; observed inter-burst wallclock
-	// varies 700–1400 ms even on a healthy stream. A 1 s threshold
-	// misfired during normal operation, Bridging synth_pts then raced
-	// past the camera's PTS, and clients (mpv, HA) saw 1 s backward
-	// timestamp jumps + audio underruns every ~2 s. 3 s leaves headroom
-	// for normal bursting while still catching multi-second silences
-	// (camera waking, reconnecting).
+	// An Argus sends each GOP as a burst, with gaps of 700-1400 ms: 1 s fired in normal operation and
+	// made timestamps jump back.
 	3.0
 }
 
@@ -1003,32 +803,20 @@ const fn default_prune_grace_secs() -> u64 {
 	30
 }
 
-/// `stream_latency_ms` when unset, for battery or unknown power: covers
-/// the Argus burst-idle pattern.
+/// Covers the bursts and gaps of an Argus.
 pub const BATTERY_STREAM_LATENCY_MS: u32 = 1500;
 
-/// `stream_latency_ms` when unset, for mains power: steady streams need
-/// only a small cushion.
+/// Steady streams need only a small cushion.
 pub const MAINS_STREAM_LATENCY_MS: u32 = 200;
 
-/// Upper bound on `stream_latency_ms`. The video pacer queue holds 300
-/// frames, so a longer cushion would overflow it on 60 fps streams.
+/// The pacer queue holds 300 frames: a longer buffer would overflow it at 60 fps.
 pub const MAX_STREAM_LATENCY_MS: u32 = 5000;
 
 const fn default_motion_wake_hold_secs() -> f64 {
 	30.0
 }
 
-// ── Parsing ────────────────────────────────────────────────────────────
-
-/// Top-level scalar config keys. Used by [`validate_top_level_key_placement`]
-/// to detect operator typos where one of these is pasted *after* a `[section]`
-/// header — TOML scopes the key to the open section instead of the document
-/// root, and it then either fails serde with a cryptic "unknown field" or
-/// (worse, before this layer existed) silently disappeared.
-///
-/// Includes serde aliases (e.g. `bind` for `bind_addr`) so an operator who
-/// types either form gets caught.
+/// Below a `[section]` header TOML would put these root keys into that table.
 const TOP_LEVEL_SCALAR_KEYS: &[&str] = &[
 	"bind",
 	"bind_addr",
@@ -1042,22 +830,7 @@ const TOP_LEVEL_SCALAR_KEYS: &[&str] = &[
 	"talk_dir",
 ];
 
-/// Walk a parsed TOML document and flag any scalar key that lives inside
-/// a non-root table but matches a known top-level Config field. Catches
-/// the common typo:
-///
-/// ```toml
-/// [mqtt]
-/// broker_addr = "..."
-///
-/// certificate = "/path"   # ← lands inside [mqtt], not at the root
-/// ```
-///
-/// Errors with one line per misplaced key naming the section path and
-/// telling the operator how to fix. Called from [`parse_config`] before
-/// serde deserialisation so the message is friendlier than serde's
-/// "unknown field" or, worse, a silent drop on a struct that is missing
-/// `deny_unknown_fields`.
+/// Runs before serde, whose "unknown field" would not say that the key sits in the wrong table.
 pub fn validate_top_level_key_placement(root: &toml::Table) -> Result<(), String> {
 	let mut misplaced: Vec<(String, String)> = Vec::new();
 	for (key, child) in root {
@@ -1112,21 +885,13 @@ fn walk_for_misplaced(path: &str, value: &toml::Value, out: &mut Vec<(String, St
 	}
 }
 
-/// Parse a TOML string into a Config. Runs the placement scanner
-/// before serde deserialisation so misplaced top-level keys get a
-/// dedicated diagnostic instead of serde's "unknown field" error.
-///
-/// `Config` deserialises from the source text, not the scanned
-/// `Table`: only the text carries spans, so its errors point at a
-/// line and column.
+/// Deserialises from the text, not from the scanned table: only the text has line and column.
 pub fn parse_config(toml_str: &str) -> Result<Config, String> {
 	let table: toml::Table =
 		toml::from_str(toml_str).map_err(|e| format!("Failed to parse config: {e}"))?;
 	validate_top_level_key_placement(&table)?;
 	let mut config: Config =
 		toml::from_str(toml_str).map_err(|e| format!("Failed to parse config: {e}"))?;
-	// The Reolink account for "cloud" cameras lives at the document root; copy
-	// it onto each camera so the per-camera connect path can mint a bundle.
 	for cam in &mut config.cameras {
 		cam.cloud_account = config.cloud_account.clone();
 		cam.cloud_password = config.cloud_password.clone();
@@ -1135,15 +900,10 @@ pub fn parse_config(toml_str: &str) -> Result<Config, String> {
 	Ok(config)
 }
 
-/// Filename of the host's MFA trust-token store, written by `cloud-authorise`
-/// and read here. Lives beside the config file.
+/// Written by `cloud-authorise`, next to the config file.
 pub const CLOUD_AUTH_FILE: &str = "config-cloud-auth.json";
 
-/// Attach the host's stored MFA trust token (from `config-cloud-auth.json`
-/// beside `config_path`) to each `discovery = "cloud"` camera, so the cloud
-/// mint can clear Reolink's login verification headlessly. A missing file is
-/// the normal case (host not bootstrapped); an account-mismatched or expired
-/// token is ignored with a warning pointing at `cloud-authorise`.
+/// A missing file is normal. An expired token, or one of another account, is ignored with a warning.
 pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 	let auth_path = config_path.with_file_name(CLOUD_AUTH_FILE);
 	let raw = match std::fs::read_to_string(&auth_path) {
@@ -1183,10 +943,6 @@ pub fn apply_cloud_auth(config: &mut Config, config_path: &std::path::Path) {
 	}
 }
 
-// ── Validation ─────────────────────────────────────────────────────────
-
-// ── Test helpers ──────────────────────────────────────────────────────
-
 pub mod test_helpers {
 	use super::*;
 
@@ -1208,17 +964,7 @@ pub mod test_helpers {
 	}
 }
 
-/// Log a one-line migration warning for each deprecated neolink-style
-/// `[cameras.pause]` field present in the parsed config. Called once at
-/// startup after `parse_config` and before `validate_config`.
-///
-/// `on_motion` / `on_client` / `on_disconnect` / `motion_timeout` /
-/// `mode` are accepted only so old configs continue to parse; they
-/// have no runtime effect in the gap-bridging model.
-///
-/// `timeout` is kept as a soft alias for
-/// [`CameraConfig::idle_disconnect_timeout_secs`] — see
-/// [`resolve_idle_disconnect_timeout`].
+/// `timeout` still has an effect, see [`resolve_idle_disconnect_timeout`]; the others have none.
 pub fn warn_deprecated_pause_fields(config: &Config) {
 	for cam in &config.cameras {
 		let p = &cam.pause;
@@ -1269,17 +1015,6 @@ pub fn warn_deprecated_pause_fields(config: &Config) {
 	}
 }
 
-/// Log a one-line migration warning for each neolink-only field that
-/// bairelay accepts (so old configs parse cleanly under
-/// `deny_unknown_fields`) but has no runtime effect, paired with a
-/// pointer to the bairelay equivalent. Called once at startup after
-/// [`warn_deprecated_pause_fields`].
-///
-/// Top-level `tokio_console` and per-camera `print_format` /
-/// `update_time` / `buffer_duration` / `use_splash` / `splash_pattern` /
-/// `max_discovery_retries` / `push_notifications` / `strict` are all
-/// no-ops in bairelay; the per-camera `[cameras.mqtt] discovery` block
-/// is also a no-op (bairelay uses a single global `[mqtt.discovery]`).
 pub fn warn_neolink_compat_fields(config: &Config) {
 	if config.tokio_console.is_some() {
 		tracing::warn!(
@@ -1344,11 +1079,7 @@ pub fn warn_neolink_compat_fields(config: &Config) {
 	}
 }
 
-/// Log a one-line notice for each camera with wire-level protocol
-/// debugging enabled (`[cameras] debug = true`). The trace-level
-/// payload dumps it unlocks include credential hashes and camera UIDs,
-/// so the operator should know the knob is live before sharing logs.
-/// Called once at startup alongside [`warn_neolink_compat_fields`].
+/// The dumps contain credential hashes and UIDs: say so before the operator shares a log.
 pub fn warn_wire_debug_enabled(config: &Config) {
 	for cam in &config.cameras {
 		if cam.debug == Some(true) {
@@ -1360,20 +1091,8 @@ pub fn warn_wire_debug_enabled(config: &Config) {
 	}
 }
 
-/// Resolve the effective idle-disconnect grace period for a camera,
-/// honouring the deprecated `[cameras.pause] timeout` alias. Falls back
-/// to 45 s if neither is set.
-///
-/// **Runtime floor.** When the configured value is **strictly shorter**
-/// than `prune_grace`, this returns `prune_grace + 15 s` instead — the
-/// invariant on `Config::stream_prune_grace_secs` says a cached
-/// `StreamSource` must not outlive the Baichuan session that feeds it,
-/// so we clamp silently at resolution time and let
-/// [`warn_idle_timeout_below_prune_floor`] log the operator-facing
-/// warning once at startup. Equal values do not trigger the clamp:
-/// at the moment the source prunes, the camera also disconnects, so
-/// the windows just touch instead of overlapping. The 45/30 default
-/// pair clears the floor with a 15 s margin by design.
+/// A value below `prune_grace` becomes `prune_grace + 15 s`: a cached `StreamSource` must not outlive
+/// the session that feeds it.
 pub fn resolve_idle_disconnect_timeout(
 	cam: &CameraConfig,
 	prune_grace: std::time::Duration,
@@ -1390,13 +1109,6 @@ pub fn resolve_idle_disconnect_timeout(
 	}
 }
 
-/// Log a one-line config warning for each camera whose configured
-/// `idle_disconnect_timeout_secs` (or `pause.timeout` alias) is shorter
-/// than the global `stream_prune_grace_secs`. The runtime clamps the
-/// value silently via [`resolve_idle_disconnect_timeout`]; this helper
-/// surfaces the clamp to operators so they know their explicit config
-/// was overridden. Called once at startup, alongside
-/// [`warn_deprecated_pause_fields`].
 pub fn warn_idle_timeout_below_prune_floor(config: &Config) {
 	let prune = std::time::Duration::from_secs(config.stream_prune_grace_secs);
 	let safe_floor = prune + std::time::Duration::from_secs(15);
@@ -1421,18 +1133,11 @@ pub fn warn_idle_timeout_below_prune_floor(config: &Config) {
 	}
 }
 
-/// Effective TLS listener port (used when `certificate` is set).
 pub const DEFAULT_TLS_BIND_PORT: u16 = 8555;
 
-/// Longest accepted value of a `*_secs` duration setting: one day.
-/// Far past any sane hold or timeout, and it keeps every later
-/// `Duration::from_secs_f64` call in range (that panics on NaN,
-/// negative, infinite and too-large values).
+/// One day. Keeps `Duration::from_secs_f64`, which panics out of range, safe in later code.
 pub const MAX_DURATION_SECS: f64 = 86_400.0;
 
-/// Check a `*_secs` setting: a representable `Duration` (finite, not
-/// negative), at most [`MAX_DURATION_SECS`], and non-zero unless
-/// `allow_zero`. `what` names the setting in the error.
 fn check_duration_secs(what: &str, secs: f64, allow_zero: bool) -> Result<(), String> {
 	let ok = std::time::Duration::try_from_secs_f64(secs)
 		.is_ok_and(|d| (allow_zero || !d.is_zero()) && secs <= MAX_DURATION_SECS);
@@ -1449,11 +1154,8 @@ fn check_duration_secs(what: &str, secs: f64, allow_zero: bool) -> Result<(), St
 	))
 }
 
-/// Validate a parsed Config. Returns Ok(()) or Err with a description.
 pub fn validate_config(config: &Config) -> Result<(), String> {
-	// Plain RTSP listener: bind_port = 0 means "skip plain", which is
-	// only valid if the TLS listener will run instead. relaxed
-	// the previous unconditional rejection.
+	// `bind_port = 0` skips the plain listener, so TLS must run instead.
 	if config.bind_port == 0 && config.certificate.is_none() {
 		return Err(
 			"bind_port must be greater than 0 unless certificate is set (TLS-only mode)"
@@ -1461,9 +1163,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		);
 	}
 
-	// TLS validation. Only meaningful when certificate is set; else the
-	// other TLS knobs are silently ignored to mirror neolink's behaviour
-	// of starting plain when no cert is present.
+	// Without `certificate` the other TLS keys are ignored, as in neolink.
 	if config.certificate.is_some() {
 		let tls_port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
 		if tls_port == 0 {
@@ -1496,17 +1196,12 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		return Err("tls_client_auth requires certificate to be set".to_string());
 	}
 
-	// Validate the MQTT topic prefix: non-empty, alphanumeric/_/- only.
-	// Slashes are forbidden because the prefix is a single segment and
-	// embedding one would silently shift every child topic.
+	// A slash would move every child topic.
 	if let Some(ref mqtt) = config.mqtt {
 		if mqtt.topic_prefix.is_empty() {
 			return Err("mqtt.topic_prefix must not be empty".to_string());
 		}
-		// ASCII-only intentionally — `char::is_alphanumeric` is Unicode
-		// (e.g. "café", "中文" pass) but the MQTT topic flows through
-		// every downstream consumer (HA discovery, broker ACLs, log
-		// formatters) under an ASCII-only assumption.
+		// ASCII only: `char::is_alphanumeric` would accept "café".
 		if !mqtt
 			.topic_prefix
 			.chars()
@@ -1518,10 +1213,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			));
 		}
 
-		// HA discovery config: if present, the discovery root topic
-		// must be a single non-empty segment. Slashes would split the
-		// root and silently shift every child config topic out from
-		// under HA.
 		if let Some(ref d) = mqtt.discovery {
 			if d.topic.is_empty() {
 				return Err("mqtt.discovery.topic must not be empty".to_string());
@@ -1535,11 +1226,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		}
 	}
 
-	// Each RTSP user must have a non-empty password. Empty passwords
-	// degrade both Basic and Digest auth to "accept any input that
-	// hashes/encodes the empty string", which is indistinguishable from
-	// disabling auth for that account and easy to trip over
-	// accidentally. Refuse at startup so operators notice.
+	// An empty password would turn authentication off for that user.
 	let mut user_names_seen: HashSet<&str> = HashSet::new();
 	for (i, user) in config.users.iter().enumerate() {
 		if user.name.trim().is_empty() {
@@ -1559,14 +1246,10 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 	let mut names = HashSet::new();
 
 	for (i, cam) in config.cameras.iter().enumerate() {
-		// No empty names
 		if cam.name.trim().is_empty() {
 			return Err(format!("Camera #{}: name must not be empty", i));
 		}
 
-		// Name must be MQTT-safe: ASCII alphanumeric + `_` + `-`. ASCII
-		// is intentional — see the topic_prefix validation above for
-		// the rationale (downstream consumers assume ASCII).
 		if !cam
 			.name
 			.chars()
@@ -1578,17 +1261,14 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			));
 		}
 
-		// No duplicate names
 		if !names.insert(&cam.name) {
 			return Err(format!("Duplicate camera name: '{}'", cam.name));
 		}
 
-		// A local password is required — except for "cloud" cameras, which
-		// authenticate with a cloud-minted sigV3 token, not a device password.
+		// Cloud cameras log in with a minted token instead.
 		if cam.password.is_none() && cam.discovery != DiscoveryMethod::Cloud {
 			return Err(format!("Camera '{}': password is required", cam.name));
 		}
-		// Cloud cameras need the account credentials to mint that token.
 		if cam.discovery == DiscoveryMethod::Cloud
 			&& (cam.cloud_account.is_none() || cam.cloud_password.is_none())
 		{
@@ -1598,7 +1278,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 				cam.name
 			));
 		}
-		// The cloud token is minted per-UID, so a cloud camera must have one.
+		// The token is minted per UID.
 		if cam.discovery == DiscoveryMethod::Cloud && cam.uid.is_none() {
 			return Err(format!(
 				"Camera '{}': discovery = \"cloud\" requires a uid",
@@ -1612,7 +1292,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			return Err(format!("Camera '{}': invalid address: {e}", cam.name));
 		}
 
-		// Camera must have address or uid
 		if cam.address.is_none() && cam.uid.is_none() {
 			return Err(format!(
 				"Camera '{}': either address or uid must be provided",
@@ -1620,7 +1299,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			));
 		}
 
-		// MQTT update intervals >= 500
 		if cam.mqtt.battery_update < 500 {
 			return Err(format!(
 				"Camera '{}': battery_update must be >= 500ms, got {}",
@@ -1640,14 +1318,10 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 			));
 		}
 
-		// Every duration below is turned into a `Duration` long after
-		// parse (`from_secs_f64` panics on a bad value); refuse at startup
-		// while the error still has context.
 		let cam_secs = |what: &str, secs: f64, allow_zero: bool| {
 			check_duration_secs(&format!("Camera '{}': {what}", cam.name), secs, allow_zero)
 		};
-		// Checked unless explicitly off: an unset value turns on for
-		// battery cameras, which is only known at runtime.
+		// An unset value can still turn on at runtime, for a battery camera.
 		if cam.pause.bridge_gaps != Some(false) {
 			cam_secs(
 				"pause.gap_threshold_secs",
@@ -1673,26 +1347,20 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		}
 	}
 
-	// `[push_listener]` validation. The block itself is optional and the
-	// enable=false case is a no-op; everything below is gated on enable.
 	if let Some(ref pl) = config.push_listener
 		&& pl.enable
 	{
-		// 0 is allowed: release the wake-lock immediately.
 		check_duration_secs(
 			"[push_listener]: motion_wake_hold_secs",
 			pl.motion_wake_hold_secs,
 			true,
 		)?;
-		// Operator config rejects port 0; the chosen ephemeral port is
-		// never surfaced, so DNS-redirect from cameras can't reach it.
+		// Cameras could not find an ephemeral port.
 		if pl.push_listener_port == 0 {
 			return Err("[push_listener]: push_listener_port must be greater than 0".to_string());
 		}
-		// A push is attributed to a camera by source IP: the wake
-		// server's heartbeat registry, else a camera's `address` (its IP
-		// literal, or the IP a hostname resolved to on the last session).
-		// With neither, every push misses silently.
+		// A push is matched by source IP, from the wake server's heartbeats or a camera's `address`.
+		// Without either, every push is lost silently.
 		let wake_enabled = config.wake_server.as_ref().is_some_and(|w| w.enable);
 		if !wake_enabled && config.cameras.iter().all(|c| c.address.is_none()) {
 			return Err(
@@ -1702,13 +1370,11 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		}
 	}
 
-	// `[webhook]` validation, plus the per-camera opt-in it gates.
 	let webhook_enabled = config.webhook.as_ref().is_some_and(|w| w.enable);
 	if let Some(wh) = config.webhook.as_ref().filter(|w| w.enable) {
 		if wh.webhook_port == 0 {
 			return Err("[webhook]: webhook_port must be greater than 0".to_string());
 		}
-		// The other TCP listeners that run alongside, by config key.
 		let tls_port = config
 			.certificate
 			.as_ref()
@@ -1761,9 +1427,6 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		));
 	}
 
-	// Each entry of `permitted_users` on a camera must reference a globally
-	// configured `[[users]]` name. This catches typos at startup rather
-	// than at the first failed RTSP authentication.
 	let user_names: HashSet<&str> = config.users.iter().map(|u| u.name.as_str()).collect();
 	for camera in &config.cameras {
 		for pu in &camera.permitted_users {
@@ -1804,15 +1467,8 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 /// Smallest `length_per_encoder` accepted for talk: a 64-byte block.
 pub const MIN_TALK_LENGTH_PER_ENCODER: u16 = 120;
 
-/// Check a talk `TalkConfig` (the `[cameras.talk_config]` table, or a
-/// camera's `TalkAbility` entry) against what the ADPCM talk path can
-/// encode: `adpcm`, a non-zero rate, and a block payload
-/// (`length_per_encoder / 2`) of at least 60 bytes and a multiple of 4.
-///
-/// The block rules are GStreamer `adpcmenc`'s for `layout=dvi`
-/// (`MIN_ADPCM_BLOCK_SIZE` 64, data in 4-byte words per channel). The
-/// neolink talk client encoded with it, so those are the only block
-/// shapes known to reach a camera; our encoder could do others.
+/// The block rules are those of GStreamer's `adpcmenc`, which the neolink client used: no other block
+/// shape is known to work on a camera.
 pub fn validate_talk_config(t: &TalkConfigOverride) -> Result<(), String> {
 	if t.audio_type != "adpcm" {
 		return Err(format!(
@@ -1848,7 +1504,6 @@ mod tests {
 		assert!(err.contains("line 2"), "{err}");
 	}
 
-	/// A config with `[webhook] enable` and `webhook_advertise`.
 	fn advertising(enable: bool, advertise: &str) -> Config {
 		Config {
 			webhook: Some(WebhookConfig {
@@ -1895,8 +1550,6 @@ mod tests {
 			.unwrap_or(0)
 	}
 
-	/// Build a config + sibling auth file in a fresh temp dir; returns the
-	/// (config_path, dir) so the caller can run `apply_cloud_auth` + clean up.
 	fn auth_fixture(
 		tag: &str,
 		account: &str,
@@ -1930,8 +1583,6 @@ mod tests {
 		config
 	}
 
-	/// Unset knobs follow the effective power source; an explicit
-	/// setting wins over both the detected and the configured power.
 	#[test]
 	fn power_based_defaults_and_explicit_wins() {
 		let unset = CameraConfig::default();
@@ -2023,7 +1674,6 @@ mod tests {
 			config.cameras[0].cloud_mfa_trust_token.as_deref(),
 			Some("TT")
 		);
-		// Non-cloud camera must NOT receive the token.
 		assert_eq!(config.cameras[1].cloud_mfa_trust_token, None);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -2110,7 +1760,6 @@ mod tests {
 		"#;
 		let cfg = parse_config(toml).expect("parse");
 		let cam = &cfg.cameras[0];
-		// Top-level creds copied onto the camera; no local password required.
 		assert_eq!(cam.cloud_account.as_deref(), Some("owner@example.com"));
 		assert_eq!(cam.cloud_password.as_deref(), Some("secret"));
 		assert!(cam.password.is_none());

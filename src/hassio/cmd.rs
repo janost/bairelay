@@ -1,5 +1,3 @@
-//! Implementation of the `bairelay render-hassio-config` subcommand.
-
 use std::path::Path;
 
 use crate::config::{CameraConfig, Config, validate_config};
@@ -23,9 +21,7 @@ pub fn run(
 
 	let mqtt_flags = options::MqttServiceFlags {
 		host: mqtt_host.filter(|s| !s.is_empty()),
-		// Treat 0 as "unset" — the s6 entrypoint passes `--mqtt-port 0` when
-		// bashio's MQTT service lookup fails (integration uninstalled). Port 0
-		// is meaningless as a client connection target so it's a safe sentinel.
+		// The entrypoint passes `--mqtt-port 0` when the MQTT service lookup fails.
 		port: mqtt_port.filter(|&p| p != 0),
 		username: mqtt_user.filter(|s| !s.is_empty()),
 		password: mqtt_pass.filter(|s| !s.is_empty()),
@@ -54,11 +50,7 @@ pub fn run(
 	Ok(())
 }
 
-/// Serialise `cfg` to TOML with default-valued fields stripped, so the
-/// emitted file shows only what the operator actually configured (form
-/// inputs + overlay overrides + injected MQTT broker creds). Loading the
-/// stripped file back through `Config::deserialize` reapplies the same
-/// defaults, so behaviour is unchanged — only the on-disk noise is.
+/// Writes only what differs from the defaults.
 fn minimize_render(cfg: &Config) -> anyhow::Result<String> {
 	let mut value =
 		toml::Value::try_from(cfg).map_err(|e| anyhow::anyhow!("serialise config: {e}"))?;
@@ -79,9 +71,6 @@ fn minimize_render(cfg: &Config) -> anyhow::Result<String> {
 	toml::to_string_pretty(&value).map_err(|e| anyhow::anyhow!("serialise stripped config: {e}"))
 }
 
-/// Recursively remove from `value` every table key whose value matches
-/// the same key's value in `default`. Nested tables are recursed into;
-/// if a nested table becomes empty after stripping, it is also removed.
 fn strip_defaults(value: &mut toml::Value, default: &toml::Value) {
 	let (toml::Value::Table(t), toml::Value::Table(d)) = (value, default) else {
 		return;
@@ -126,13 +115,11 @@ mod tests {
 			..CameraConfig::default()
 		});
 		let out = minimize_render(&cfg).unwrap();
-		// All default top-level fields gone.
 		assert!(!out.contains("bind ="), "stripped: bind\n{out}");
 		assert!(!out.contains("bind_port"), "stripped: bind_port\n{out}");
 		assert!(!out.contains("users"), "stripped: users\n{out}");
 		assert!(!out.contains("tls_client_auth"));
 		assert!(!out.contains("stream_prune_grace_secs"));
-		// Camera defaults gone, only the operator-supplied fields remain.
 		assert!(out.contains(r#"name = "cam1""#));
 		assert!(out.contains(r#"uid = "UID1""#));
 		assert!(out.contains(r#"username = "admin""#));

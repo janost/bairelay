@@ -1,15 +1,11 @@
-//! Per-camera state used to drive the MQTT preview overlay.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewState {
-	/// Camera is connected and producing frames.
 	Live,
-	/// Camera is in its connect / reconnect / wake loop.
 	Connecting,
-	/// Camera is intentionally disconnected (grace period fired).
+	/// Disconnected on purpose, after the grace period.
 	Sleeping,
 }
 

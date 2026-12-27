@@ -25,9 +25,6 @@ impl UsageError {
 pub struct InterruptedError;
 
 impl InterruptedError {
-	// Canonical constructor. We deliberately do not derive `Default`
-	// to avoid two parallel constructors (`new()` vs `default()`)
-	// for a unit struct.
 	#[allow(clippy::new_without_default)]
 	pub fn new() -> Self {
 		Self

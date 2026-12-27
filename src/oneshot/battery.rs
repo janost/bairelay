@@ -5,10 +5,7 @@ use super::output::Outcome;
 
 pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 	let info = cam.battery_info().await.context("battery_info failed")?;
-	// Voltage is reported in millivolts (confirmed against captured
-	// samples). Clamp percent to 100 — some Argus firmwares briefly
-	// report 101 on warm boot. We surface mV as the integer the wire
-	// uses, not as a converted float — see Outcome::Battery doc.
+	// Some Argus firmwares briefly report 101 % on a warm boot.
 	Ok(Outcome::Battery {
 		percent: info.battery_percent.min(100),
 		voltage_mv: info.voltage.max(0) as u32,

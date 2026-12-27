@@ -1,5 +1,3 @@
-//! `BcCameraOpt` builder shared by the camera connect loop and CLI.
-
 use crate::config::{self, CameraConfig, Power};
 use bairelay_neolink_core::bc_protocol::Error as CoreError;
 use bairelay_neolink_core::bc_protocol::{
@@ -8,18 +6,15 @@ use bairelay_neolink_core::bc_protocol::{
 use std::net::IpAddr;
 use std::time::Duration;
 
-/// Upper bound on a single hostname lookup.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Host part of a camera `address`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressHost {
 	Ip(IpAddr),
 	Name(String),
 }
 
-/// A parsed camera `address`: `ip`, `ip:port`, `host`, `host:port`,
-/// `[ipv6]` / `[ipv6]:port`, or bare IPv6.
+/// From `ip`, `ip:port`, `host`, `host:port`, `[ipv6]`, `[ipv6]:port` or bare IPv6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAddress {
 	pub host: AddressHost,
@@ -37,7 +32,6 @@ fn valid_hostname(h: &str) -> bool {
 			.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
-/// Parse a camera `address` string. Pure; no DNS.
 pub fn parse_address(raw: &str) -> Result<ParsedAddress, String> {
 	let s = raw.trim();
 	if s.is_empty() {
@@ -95,9 +89,7 @@ pub fn parse_address(raw: &str) -> Result<ParsedAddress, String> {
 	})
 }
 
-/// Resolve a hostname to IPs under [`RESOLVE_TIMEOUT`]. Failure carries
-/// `CoreError::AddrResolutionError` so one-shots exit with the
-/// connection code.
+/// Fails with `AddrResolutionError`, so that a one-shot exits with the connection code.
 pub async fn resolve_host(host: &str) -> anyhow::Result<Vec<IpAddr>> {
 	let fail = |why: String| {
 		anyhow::Error::new(CoreError::AddrResolutionError)
@@ -119,13 +111,8 @@ pub async fn resolve_host(host: &str) -> anyhow::Result<Vec<IpAddr>> {
 	Ok(ips)
 }
 
-/// Build a `BcCameraOpt` from the service `CameraConfig` using the same
-/// rules the long-running camera connect loop uses. Hostnames are not
-/// resolved here; see [`build_bc_opts_resolved`].
-///
-/// `power` is the camera's effective power source. A mains camera with
-/// an `address` connects over TCP only: when it is down, UID discovery
-/// would otherwise end up on the Reolink relay.
+/// Does not resolve hostnames. A mains camera with an `address` connects over TCP only: when it is
+/// down, UID discovery could end on the Reolink relay.
 pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	let mut addrs = vec![];
 	let mut port = None;
@@ -158,9 +145,7 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 			ConnectionProtocol::TcpUdp
 		},
 		discovery,
-		// 5 rounds with exponential backoff (1,2,4,8,16 s) is plenty for
-		// Reolink's lazy registration to catch up / a battery cam to wake;
-		// each round is itself bounded by REGISTRATION_ROUND_TIMEOUT.
+		// With backoff (1, 2, 4, 8, 16 s): enough for a late registration or a waking camera.
 		max_discovery_retries: 5,
 		credentials: Credentials {
 			username: cfg.username.clone(),
@@ -174,12 +159,8 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 	}
 }
 
-/// [`build_bc_opts`] plus DNS resolution of a hostname `address`, run
-/// on every connect attempt so DNS/DHCP changes are picked up. With a
-/// `uid` set, a failure is warned (camera name + host only) and the
-/// connect continues with empty `addrs` so UID discovery runs. Without
-/// one, the failure is returned unlogged, naming the host, for the
-/// caller to report as a connect failure.
+/// Resolves on every attempt, as the address may change. With a `uid` a failure is only warned about
+/// and discovery runs; without one it is returned.
 pub async fn build_bc_opts_resolved(
 	cfg: &CameraConfig,
 	power: Power,
@@ -201,8 +182,6 @@ pub async fn build_bc_opts_resolved(
 	Ok(opts)
 }
 
-/// Translate the config-level max-encryption enum into the bairelay_neolink_core
-/// value that `BcCamera::login_with_maxenc` expects.
 pub fn max_encryption(cfg: &CameraConfig) -> MaxEncryption {
 	match cfg.max_encryption {
 		config::MaxEncryption::None => MaxEncryption::None,
@@ -249,13 +228,9 @@ mod tests {
 		assert_eq!(opts.credentials.username, "admin");
 		assert_eq!(opts.credentials.password.as_deref(), Some("s3cret"));
 		assert!(!opts.debug);
-		// Address parse: 192.168.1.187 must be present.
 		assert!(opts.addrs.iter().any(|a| a.to_string() == "192.168.1.187"));
 	}
 
-	/// Mains with an address is TCP-only, so a down camera never falls
-	/// through to UID discovery and the relay; without an address the
-	/// UID path is all there is.
 	#[test]
 	fn mains_with_address_connects_tcp_only() {
 		let cfg = sample_cfg();
@@ -281,7 +256,6 @@ mod tests {
 
 	#[test]
 	fn max_encryption_maps_every_variant() {
-		// sample_cfg() uses max_encryption = "aes".
 		assert!(matches!(max_encryption(&sample_cfg()), MaxEncryption::Aes));
 
 		let none_cfg: CameraConfig = toml::from_str(
@@ -358,8 +332,6 @@ mod tests {
 
 	#[test]
 	fn build_bc_opts_maps_each_discovery_variant() {
-		// Cover every arm of the `cfg.discovery → DiscoveryMethods`
-		// match so a future addition forces this table to grow.
 		let tests = [
 			("local", DiscoveryMethods::Local),
 			("remote", DiscoveryMethods::Remote),
@@ -484,16 +456,12 @@ mod tests {
 		assert_eq!(opts.port, Some(9000));
 	}
 
-	/// Run `fut` on this thread with a WARN-level subscriber; returns its
-	/// output and every WARN line it emitted.
 	async fn capture_warns<T>(fut: impl std::future::Future<Output = T>) -> (T, String) {
 		let captured = crate::test_logs::capture_at(tracing::Level::WARN);
 		let out = fut.await;
 		(out, captured.text())
 	}
 
-	/// Without a uid the failure is the caller's to log: the error names
-	/// the host and nothing is warned here.
 	#[tokio::test]
 	async fn build_bc_opts_resolved_fails_unresolvable_host_without_uid() {
 		let mut cfg = sample_cfg();
@@ -509,7 +477,6 @@ mod tests {
 		assert!(logs.is_empty(), "no warn on the no-uid path, got: {logs}");
 	}
 
-	/// With a uid the failure is warned once and UID discovery runs.
 	#[tokio::test]
 	async fn build_bc_opts_resolved_falls_back_to_uid_on_unresolvable_host() {
 		let mut cfg = sample_cfg();

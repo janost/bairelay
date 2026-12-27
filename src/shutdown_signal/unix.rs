@@ -1,11 +1,8 @@
-//! Unix: SIGINT (Ctrl+C) or SIGTERM.
-
 use std::future::Future;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 pub(super) fn requested() -> impl Future<Output = &'static str> + Send + 'static {
-	// `signal()` installs each handler synchronously, replacing the
-	// default kill action from this point on.
+	// `signal()` replaces the default kill action at once.
 	let int = listen(SignalKind::interrupt(), "SIGINT");
 	let term = listen(SignalKind::terminate(), "SIGTERM");
 	async move {
@@ -22,8 +19,7 @@ fn listen(kind: SignalKind, name: &str) -> Option<Signal> {
 		.ok()
 }
 
-/// Resolve on delivery; never resolve when the listener couldn't be
-/// installed, so a registration failure can't pose as a shutdown.
+/// Never resolves for `None`: a failed registration must not look like a shutdown request.
 async fn recv(signal: Option<Signal>) {
 	match signal {
 		Some(mut s) => {
@@ -38,9 +34,7 @@ mod tests {
 	use super::*;
 	use std::time::Duration;
 
-	/// SIGTERM delivered to this process resolves the future. The handler
-	/// is installed by `requested()` before the signal is sent, so the
-	/// test binary can't be killed by the default action.
+	/// `requested()` installs the handler before the signal is sent, so the test binary survives.
 	#[tokio::test]
 	async fn sigterm_resolves_shutdown_request() {
 		let shutdown = requested();

@@ -1,10 +1,5 @@
-//! Process shutdown request: Ctrl+C on every platform, plus SIGTERM on
-//! Unix. systemd, Docker and the HA app's s6 supervisor all stop
-//! services with SIGTERM, whose default action kills the process before
-//! camera logout, MQTT status / discovery cleanup, or stream teardown
-//! can run.
-//!
-//! Platform-specific listeners live in `unix.rs` / `other.rs`.
+//! systemd, Docker and the add-on's s6 stop services with SIGTERM, whose default action would kill the
+//! process before the cameras are logged out.
 
 #[cfg(not(unix))]
 mod other;
@@ -18,20 +13,14 @@ use unix as platform;
 
 use std::future::Future;
 
-/// Register the shutdown-signal handlers now (SIGINT + SIGTERM on Unix;
-/// Ctrl+C elsewhere registers on first poll) and return a future that
-/// resolves with the signal's name on the first request. Registering
-/// eagerly (not on first poll) closes the window where an early
-/// SIGTERM would still hit the default kill action. Must be called
-/// inside a Tokio runtime.
+/// On Unix the handlers are installed by the call, not on first poll: an early SIGTERM must not hit
+/// the default action. Call inside a Tokio runtime.
 pub fn requested() -> impl Future<Output = &'static str> + Send + 'static {
 	platform::requested()
 }
 
-/// Force-exit on the next shutdown signal. Call right after the first
-/// one: Tokio never uninstalls its handlers, so without this a second
-/// Ctrl+C / SIGTERM during a wedged teardown would be swallowed and
-/// only SIGKILL could stop the process.
+/// Tokio never uninstalls its handlers: without this, a second signal during a stuck teardown would
+/// be swallowed.
 pub fn force_exit_on_next(exit_code: i32) {
 	let next = requested();
 	tokio::spawn(async move {

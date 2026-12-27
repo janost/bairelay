@@ -1,9 +1,5 @@
-//! Power-source detection from the camera's `<Support>` reply.
-//!
-//! Battery models report `battery > 0` on their channel's `<Support>`
-//! item and mains models `battery = 0`, WiFi-mains included (nodelink-js
-//! model fixtures). Transport, login device type and model name are not
-//! reliable signals, so they are not consulted.
+//! Battery models report `battery > 0` on their channel's `<Support>` item, mains models 0, WiFi ones
+//! included (nodelink-js fixtures). Transport, device type and model name are no reliable signals.
 
 use std::fmt;
 
@@ -13,26 +9,18 @@ use bairelay_neolink_core::bc_protocol::CameraDriver;
 use crate::capabilities::channel_item;
 use crate::config::Power;
 
-/// The signal one session's detection was based on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
-	/// The channel's `<Support>` item carries `battery`.
 	SupportBattery(u32),
 	/// No `battery` field, but a login ability name contains "battery".
 	BatteryAbility,
-	/// The `<Support>` reply has no item for the channel, and no
-	/// battery ability is advertised.
 	NoSupportItem(u8),
-	/// The channel's item has no `battery` field, and no battery
-	/// ability is advertised.
 	NoBatteryField(u8),
-	/// `get_support` failed or timed out.
 	SupportFailed,
 }
 
 impl Evidence {
-	/// Fold this session's evidence into the `earlier` result: an
-	/// unknown result (a failed request, say) never erases a known one.
+	/// An unknown result, e.g. a failed request, never erases a known one.
 	pub fn fold(self, earlier: Power) -> Power {
 		match self.power() {
 			Power::Unknown => earlier,
@@ -40,7 +28,6 @@ impl Evidence {
 		}
 	}
 
-	/// The power source this evidence points to.
 	pub fn power(self) -> Power {
 		match self {
 			Evidence::SupportBattery(0) => Power::Mains,
@@ -66,9 +53,7 @@ impl fmt::Display for Evidence {
 	}
 }
 
-/// Detect the power source of `channel` from `support` (`None` when the
-/// request failed). A missing `battery` field falls back to the login
-/// abilities, matching nodelink-js's `/battery/i` test.
+/// `support` is `None` when the request failed. The ability fallback is nodelink-js's `/battery/i`.
 pub async fn detect(driver: &dyn CameraDriver, support: Option<&Support>, channel: u8) -> Evidence {
 	let Some(support) = support else {
 		return Evidence::SupportFailed;
@@ -125,7 +110,6 @@ mod tests {
 		);
 		assert_eq!(detect(&*plain, Some(&s), 0).await.power(), Power::Mains);
 		assert_eq!(detect(&*plain, Some(&s), 1).await.power(), Power::Battery);
-		// The Support field wins over the abilities.
 		assert_eq!(
 			detect(&*battery_ability, Some(&s), 0).await.power(),
 			Power::Mains

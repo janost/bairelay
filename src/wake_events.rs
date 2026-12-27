@@ -1,12 +1,4 @@
-//! Wake-lock holds and motion edges shared by the listeners that hear
-//! from a sleeping camera: the push listener and the webhook listener.
-//!
-//! The two listeners can report one wake twice; `claim_wake` folds
-//! them into one.
-//!
-//! Each entry point spawns a detached task bounded by its hold window
-//! and the cancel token, so the caller's accept loop never waits on it
-//! and nothing outlives shutdown.
+//! What the push and webhook listeners do on a sign of life from a sleeping camera.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,13 +11,10 @@ use bairelay_mqtt::{SharedMqttClient, StatusPublisher};
 use crate::camera::CameraHandle;
 use crate::status_cache::WakeSource;
 
-/// Upper bound on the fallback `motion=off` publish, so a wedged broker
-/// can't hold the runtime open during shutdown.
+/// A broker that hangs must not hold up the shutdown.
 const FALLBACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// The MQTT client for a camera's motion-family events (motion, AI
-/// objects, doorbell presses): `None` without MQTT or when the camera
-/// has `[cameras.mqtt] enable_motion = false`.
+/// `enable_motion` also covers AI objects and doorbell presses.
 pub(crate) fn event_mqtt<'a>(
 	handle: &CameraHandle,
 	mqtt: Option<&'a SharedMqttClient>,
@@ -33,9 +22,8 @@ pub(crate) fn event_mqtt<'a>(
 	mqtt.filter(|_| handle.config().mqtt.enable_motion)
 }
 
-/// Claim a wake for `source`: `false` when the other source already
-/// reported this wake (see [`crate::status_cache::WAKE_DEDUPE_WINDOW`]),
-/// in which case the caller takes no hold and publishes no motion.
+/// `false` if the other source already reported this wake: the caller then neither holds nor
+/// publishes motion.
 pub(crate) fn claim_wake(handle: &CameraHandle, source: WakeSource) -> bool {
 	let claimed = handle
 		.status_cache()
@@ -46,8 +34,6 @@ pub(crate) fn claim_wake(handle: &CameraHandle, source: WakeSource) -> bool {
 	claimed
 }
 
-/// A push-listener edge: a [`motion_edge`] unless a webhook wake
-/// already covers it. Returns whether the edge was acted on.
 pub(crate) fn push_edge(
 	handle: Arc<CameraHandle>,
 	mqtt: Option<&SharedMqttClient>,
@@ -62,9 +48,7 @@ pub(crate) fn push_edge(
 	true
 }
 
-/// A motion edge from a sleeping camera: publish `status/motion=on`,
-/// then [`motion_hold`]. Without MQTT, or with `enable_motion` off, the
-/// edge is a wake-lock hold only.
+/// Without MQTT, or with `enable_motion` off, this only holds the wake lock.
 pub(crate) fn motion_edge(
 	handle: Arc<CameraHandle>,
 	mqtt: Option<&SharedMqttClient>,
@@ -75,12 +59,8 @@ pub(crate) fn motion_edge(
 	spawn_motion_hold(handle, mqtt, topic_prefix, hold, cancel, true);
 }
 
-/// Hold the camera's wake lock for `hold` so the connect loop reaches
-/// it, then publish a fallback `status/motion=off` so motion never
-/// sticks `on` when no session follows. Bumps the camera's
-/// [`CameraHandle::push_seq`]: only the newest edge's window clears
-/// motion, across push, webhook PIR and forwarded-alarm edges. For a
-/// caller that has already published `on`.
+/// Holds the wake lock for `hold`, then publishes `off` in case no session follows, unless a newer
+/// edge took over (`push_seq`). The caller publishes `on` itself.
 pub(crate) fn motion_hold(
 	handle: Arc<CameraHandle>,
 	mqtt: Option<&SharedMqttClient>,
@@ -142,8 +122,6 @@ fn spawn_motion_hold(
 	});
 }
 
-/// Hold the camera's wake lock for `hold` (or until cancel) so the
-/// connect loop reaches the camera while it is awake.
 pub(crate) fn spawn_wake_hold(
 	handle: Arc<CameraHandle>,
 	hold: Duration,

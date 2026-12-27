@@ -1,6 +1,4 @@
-//! HA add-on glue: parse Supervisor's options.json + an optional TOML
-//! overlay into a single bairelay [`crate::config::Config`], validate,
-//! and emit. Exposed via the `bairelay render-hassio-config` subcommand.
+//! `render-hassio-config`: Supervisor's options.json plus a TOML overlay become one config.
 
 pub mod cmd;
 pub mod merge;

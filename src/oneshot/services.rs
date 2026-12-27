@@ -4,7 +4,6 @@ use bairelay_neolink_core::bc_protocol::CameraDriver;
 use super::errors::UsageError;
 use super::output::{Outcome, ServiceEntry};
 
-/// Which camera network service to inspect or configure.
 #[derive(Debug, Clone, Copy)]
 pub enum Service {
 	Baichuan,
@@ -28,13 +27,6 @@ impl Service {
 	}
 }
 
-/// What to do with the service: read, enable, disable, set port, or both.
-///
-/// Port is `u16` (matching the CLI surface in `cli.rs::ServiceAction`).
-/// `0` is rejected at dispatch time as `UsageError` (operator typo
-/// guard); the cast to `u32` happens at the `CameraDriver` boundary
-/// since bairelay_neolink_core's `set_http(set_on, set_port: Option<u32>)` etc.
-/// take a wider type.
 #[derive(Debug, Clone)]
 pub enum Action {
 	Get,
@@ -45,8 +37,7 @@ pub enum Action {
 }
 
 pub async fn run(cam: &dyn CameraDriver, service: Service, action: Action) -> Result<Outcome> {
-	// Apply the mutation first (if any), then always read back so the
-	// returned Outcome reflects the camera's current state.
+	// Always read back, so the outcome is the camera's state.
 	match &action {
 		Action::Get => {}
 		Action::On => apply_toggle(cam, service, Some(true), None).await?,
@@ -65,22 +56,14 @@ pub async fn run(cam: &dyn CameraDriver, service: Service, action: Action) -> Re
 	})
 }
 
-/// Per-RPC timeout for `run_all`'s six sequential reads. Without it
-/// one hung RPC eats the whole `runner::OP_TIMEOUT`, which drops the
-/// op and every partial result with it. All six must fit inside that
-/// budget (checked below), so a list always comes back.
+/// One hung read must not use up `runner::OP_TIMEOUT`, which would lose the other results too.
 const PER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const _: () = assert!(
 	PER_RPC_TIMEOUT.as_secs() * 6 < super::runner::OP_TIMEOUT.as_secs(),
 	"run_all's six reads must finish inside the one-shot op timeout"
 );
 
-/// Read every service in one shot. Used by `bairelay services <cam>`
-/// with no positional service argument. Each failed service becomes an
-/// entry with `enabled = None` rather than failing the whole call —
-/// older firmwares don't expose all six on every channel, and any
-/// individual RPC that exceeds `PER_RPC_TIMEOUT` degrades to the
-/// same "unknown" entry instead of starving the remaining reads.
+/// A failed or late read becomes an entry with `enabled = None`: older firmwares lack some services.
 pub async fn run_all(cam: &dyn CameraDriver) -> Result<Outcome> {
 	const ALL: [Service; 6] = [
 		Service::Baichuan,
@@ -371,15 +354,12 @@ mod tests {
 		let Outcome::ServiceList { services } = outcome else {
 			panic!("wrong variant");
 		};
-		// baichuan failed
 		assert_eq!(services[0].name, "baichuan");
 		assert_eq!(services[0].port, 0);
 		assert!(services[0].enabled.is_none());
-		// http ok
 		assert_eq!(services[1].name, "http");
 		assert_eq!(services[1].port, 80);
 		assert_eq!(services[1].enabled, Some(true));
-		// rtsp port returned but enable=None
 		assert_eq!(services[4].name, "rtsp");
 		assert_eq!(services[4].port, 554);
 		assert!(services[4].enabled.is_none());
@@ -387,16 +367,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_port_zero_is_usage_error() {
-		// Operator typo guard: `bairelay services cam http port 0` would
-		// otherwise reach the camera and surface as an opaque
-		// camera-side rejection. Map to UsageError → EXIT_USAGE = 2 so
-		// CI scripts can branch cleanly.
 		let fake = all_enabled_fake();
 		let err = run(&*fake, Service::Http, Action::Port(0))
 			.await
 			.expect_err("port 0 must be rejected");
 		assert!(format!("{err:#}").contains("port 0 is not valid"));
-		// Camera was never asked.
 		assert!(fake.calls().set_http.lock().unwrap().is_empty());
 	}
 

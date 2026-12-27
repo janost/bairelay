@@ -5,8 +5,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::camera::CameraHandle;
 
-// ── Watchdog ─────────────────────────────────────────────────────────
-
 pub struct Watchdog {
 	interval: Duration,
 	prune_grace: Duration,
@@ -14,12 +12,7 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-	/// Construct a Watchdog.
-	///
-	/// `interval` is the sweep cadence (30 s in production).
-	/// `prune_grace` is how long an idle `StreamSource` must have been
-	/// without subscribers before the sweep drops it — see
-	/// `Config::stream_prune_grace_secs`.
+	/// `prune_grace`: how long a `StreamSource` without subscribers is kept.
 	pub fn new(interval: Duration, prune_grace: Duration, cancel: CancellationToken) -> Self {
 		Self {
 			interval,
@@ -28,9 +21,6 @@ impl Watchdog {
 		}
 	}
 
-	/// Runs the watchdog loop, periodically checking cameras and requesting
-	/// disconnect for any that are connected, idle, and have
-	/// `idle_disconnect` enabled.  Returns when the cancellation token fires.
 	pub async fn run(&self, cameras: Arc<HashMap<String, Arc<CameraHandle>>>) {
 		let mut interval = tokio::time::interval(self.interval);
 
@@ -39,26 +29,12 @@ impl Watchdog {
 				_ = self.cancel.cancelled() => break,
 				_ = interval.tick() => {
 					for (name, cam) in cameras.iter() {
-						// Defensive cleanup: drop any StreamSources whose
-						// broadcast channels have been without subscribers
-						// for at least `prune_grace`. Normal session
-						// teardown should already do this, so this is a
-						// safety net for anything that leaked — with a
-						// grace window that smooths rapid RTSP reconnects.
+						// Nothing else stops a source without viewers while the camera stays connected.
 						cam.prune_idle_stream_sources_at(Instant::now(), self.prune_grace)
 							.await;
 
-						// Safety-net disconnect: only fire when the camera
-						// has been wake-lock-idle for longer than its grace
-						// period. The per-camera `GracePeriod` task in
-						// `grace_period.rs` handles the normal path; the
-						// watchdog used to redundantly disconnect on
-						// instantaneous `is_idle()` and would race-tear
-						// camera sessions a few hundred ms before an MQTT
-						// `control/wakeup` could land. With the grace gate
-						// the watchdog only fires when grace_period.rs
-						// failed (didn't get spawned, panicked, etc.) —
-						// the safety-net role its docs always claimed.
+						// Safety net for a failed `GracePeriod` task. Without the grace it would
+						// race a `control/wakeup`.
 						if cam.idle_disconnect() && cam.state().is_connected() {
 							let grace = crate::config::resolve_idle_disconnect_timeout(
 								cam.config(),
@@ -96,8 +72,6 @@ mod tests {
 		);
 		let cameras: Arc<HashMap<String, Arc<CameraHandle>>> = Arc::new(HashMap::new());
 		cancel.cancel();
-		// With the token already cancelled, run() must return on the
-		// next select cycle, not hang.
 		tokio::time::timeout(Duration::from_secs(1), wd.run(cameras))
 			.await
 			.expect("watchdog respects cancellation");
@@ -105,11 +79,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn watchdog_sweeps_cameras_and_triggers_disconnect_request() {
-		// Build a camera in the disconnected default state. Since the
-		// run loop isn't running, `state().is_connected()` is false and
-		// the `idle_disconnect` branch inside the sweep is skipped —
-		// but the `prune_idle_stream_sources_at` path still fires.
-		// The test asserts the sweep completes one tick and cancel works.
+		// Not connected, so only the prune path runs.
 		let cancel = CancellationToken::new();
 		let mut cfg = minimal_camera_config("cam-wd");
 		cfg.idle_disconnect = Some(true);
@@ -136,15 +106,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn watchdog_requests_disconnect_for_idle_connected_camera() {
-		// Drive the inner branch (idle_disconnect && is_connected &&
-		// idle_since past grace): the watchdog must call
-		// `request_disconnect()`, which cancels the live session token.
-		// Uses `set_driver_for_test` to flip state to Connected without a
-		// real socket, plus `begin_session_for_test` for the token.
-		//
-		// A tiny grace (50 ms) and an acquire+release give `idle_since`
-		// a timestamp; a never-acquired lock returns `None` and the
-		// watchdog leaves the camera alone.
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let cancel = CancellationToken::new();
@@ -155,9 +116,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new().build();
 		cam.set_driver_for_test(fake);
 		assert!(cam.state().is_connected());
-		// Stamp a release into idle_since so the watchdog has
-		// something to compare against; sleep past the 50 ms grace
-		// before kicking off the watchdog so the elapsed check fires.
+		// A never-acquired lock has no `idle_since`: stamp a release, then let the 50 ms grace pass.
 		drop(cam.wake_lock().acquire());
 		tokio::time::sleep(Duration::from_millis(80)).await;
 		assert!(cam.wake_lock().is_idle());
@@ -168,11 +127,7 @@ mod tests {
 		map.insert("cam-idle".to_string(), Arc::clone(&cam));
 		let cameras = Arc::new(map);
 
-		// `prune_grace` must stay below the camera's configured
-		// `idle_disconnect_timeout_secs` (50 ms here) so
-		// `resolve_idle_disconnect_timeout` doesn't clamp the grace
-		// up to `prune_grace + 15s` (the production-safe floor that
-		// keeps a stream-source from outliving its session).
+		// Below the camera's 50 ms timeout, or `resolve_idle_disconnect_timeout` raises the grace.
 		let wd = Watchdog::new(
 			Duration::from_millis(20),
 			Duration::from_millis(10),
@@ -183,8 +138,6 @@ mod tests {
 			let _ = tokio::time::timeout(Duration::from_secs(2), wd.run(cameras)).await;
 		});
 
-		// Wait for the watchdog to fire request_disconnect, with a
-		// generous budget for the 20 ms ticker on a loaded runner.
 		let signal_seen = tokio::time::timeout(Duration::from_millis(500), session.cancelled())
 			.await
 			.is_ok();

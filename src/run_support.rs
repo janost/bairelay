@@ -1,12 +1,4 @@
-//! Pure-logic helpers extracted from `main.rs` so each step of the
-//! bring-up / teardown pipeline is unit-testable without a real
-//! broker, orchestrator, or signal-handler wiring.
-//!
-//! `main()` itself is still uncoverable (it's the binary entrypoint
-//! wired to `#[tokio::main]`), but the **data-shape** decisions —
-//! picking the one-shot output mode, loading + validating config,
-//! formatting success / failure payloads, and the shutdown-signal
-//! fanout — now live here behind straightforward function signatures.
+//! Start-up and one-shot steps. The `_to` functions take writers, so tests can read the output.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,17 +13,12 @@ use crate::oneshot::dispatch::{dispatch_oneshot, find_camera_config, snapshot_js
 use crate::oneshot::output::{Mode, Outcome, format_failure, format_success};
 use crate::oneshot::{runner, snapshot};
 
-/// Pick the one-shot output mode from the CLI flag. Extracted so the
-/// `cli.json → Mode` mapping is pinned in one place.
 pub fn cli_output_mode(cli: &Cli) -> Mode {
 	if cli.json { Mode::Json } else { Mode::Human }
 }
 
-/// Why [`load_config`] failed. [`Self::exit_code`] is the one-shot exit
-/// code; the daemon reports it through `anyhow`.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-	/// The operator pointed at nothing: a usage error, not a bad config.
 	#[error("config file not found: {}", .0.display())]
 	NotFound(PathBuf),
 	#[error("read {}: {source}", path.display())]
@@ -46,7 +33,6 @@ pub enum LoadError {
 }
 
 impl LoadError {
-	/// `EXIT_USAGE` for a missing file, `EXIT_CONFIG` otherwise.
 	pub fn exit_code(&self) -> i32 {
 		match self {
 			LoadError::NotFound(_) => classify::EXIT_USAGE,
@@ -55,11 +41,7 @@ impl LoadError {
 	}
 }
 
-/// Read, parse and validate the config file at `path`, attaching the
-/// host's MFA trust token (if bootstrapped via `cloud-authorise`) from
-/// the sibling state file so cloud cameras can clear login
-/// verification. Every entry point (daemon, one-shots, `check-config`,
-/// `cloud-authorise`) loads through here.
+/// Also attaches the MFA trust token that `cloud-authorise` saved next to the config file.
 pub fn load_config(path: &Path) -> Result<Config, LoadError> {
 	let path_buf = || path.to_path_buf();
 	let config_str = std::fs::read_to_string(path).map_err(|source| {
@@ -84,12 +66,7 @@ pub fn load_config(path: &Path) -> Result<Config, LoadError> {
 	Ok(config)
 }
 
-/// Sleep for `delay` or until `cancel` fires, whichever comes first.
-/// Returns `true` if the sleep completed normally and `false` if
-/// cancellation pre-empted it. Shared by every retry / backoff path
-/// (camera reconnect, MQTT broker reconnect, push-listener motion hold)
-/// so the "wait but bail on shutdown" contract lives in exactly one
-/// place.
+/// `false` if `cancel` fired first.
 pub async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> bool {
 	tokio::select! {
 		_ = tokio::time::sleep(delay) => true,
@@ -97,8 +74,6 @@ pub async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> boo
 	}
 }
 
-/// A service listener's bind IP: its own `key` (e.g. `webhook_addr`)
-/// when set, else the top-level `bind`.
 pub fn resolve_bind_ip(
 	key: &str,
 	explicit: Option<&str>,
@@ -114,8 +89,6 @@ pub fn resolve_bind_ip(
 	}
 }
 
-/// Bind a service's TCP listener at startup, so a port conflict halts
-/// the daemon before any "started" log line.
 pub async fn bind_service_listener(
 	name: &str,
 	ip: std::net::IpAddr,
@@ -127,18 +100,12 @@ pub async fn bind_service_listener(
 		.with_context(|| format!("{name} bind failed on {addr}"))
 }
 
-/// The post-signal body: log + cancel the token. Extracted so tests
-/// can exercise the cancel side effect without driving a real signal.
 pub fn on_shutdown_signal(token: &CancellationToken, signal: &str) {
 	tracing::info!(signal, "Shutdown requested, aborting one-shot");
 	token.cancel();
 }
 
-/// Install the shutdown-signal listener (Ctrl+C; plus SIGTERM on Unix)
-/// and spawn a task that fires `token.cancel()` on the first signal.
-/// Handlers are registered before this returns. Returns the
-/// `JoinHandle` so tests can await completion. Used by the one-shot
-/// path.
+/// The signal handlers are installed when this returns.
 pub fn spawn_shutdown_cancel(token: CancellationToken) -> tokio::task::JoinHandle<()> {
 	let requested = crate::shutdown_signal::requested();
 	tokio::spawn(async move {
@@ -148,16 +115,10 @@ pub fn spawn_shutdown_cancel(token: CancellationToken) -> tokio::task::JoinHandl
 	})
 }
 
-/// Pick the camera names list out of a [`Config`]. One-line but
-/// extracted so the allocation order is asserted in tests.
 pub fn camera_names(config: &Config) -> Vec<String> {
 	config.cameras.iter().map(|c| c.name.clone()).collect()
 }
 
-/// Write a success outcome split across the two given writers.
-/// Production passes the real `stdout` + `stderr`; tests pass
-/// `&mut Vec<u8>` for both so they can assert on the bytes without
-/// polluting the test runner output.
 pub fn emit_success_to<W1: std::io::Write, W2: std::io::Write>(
 	mode: Mode,
 	outcome: &Outcome,
@@ -173,9 +134,6 @@ pub fn emit_success_to<W1: std::io::Write, W2: std::io::Write>(
 	}
 }
 
-/// Write a failure payload to one of the two given writers per mode.
-/// - `Mode::Json` → `stdout` (script-readable JSON object).
-/// - `Mode::Human` → `stderr` (tty-reserved for machine bytes on stdout).
 pub fn emit_failure_to<W1: std::io::Write, W2: std::io::Write>(
 	mode: Mode,
 	err: &anyhow::Error,
@@ -194,12 +152,6 @@ pub fn emit_failure_to<W1: std::io::Write, W2: std::io::Write>(
 	}
 }
 
-/// `check-config` body: load the config and walk the validator. On
-/// success write a one-line summary to `stdout`; on failure write a
-/// classified error to either `stdout` (Json) or `stderr` (Human) and
-/// return the matching exit code. Stays sync — no tokio needed.
-/// Production passes real stdout/stderr; tests pass `Vec<u8>` so they
-/// can assert on the bytes without polluting the cargo-test output.
 pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 	cli: &Cli,
 	mode: Mode,
@@ -216,26 +168,17 @@ pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 			return code;
 		}
 	};
-	// Load the MQTT TLS material too: a wrong path or bad PEM is a
-	// config error the daemon would otherwise only hit at startup.
+	// Called for its checks only: it loads the MQTT certificates.
 	if let Err(e) = crate::mqtt_loop::build_broker_config(&config) {
 		let msg = anyhow::anyhow!(format!("validate {}: {:#}", path.display(), e));
 		emit_failure_to(mode, &msg, "config", stdout, stderr);
 		return classify::EXIT_CONFIG;
 	}
-	// Run the same migration-warning helpers the daemon emits at
-	// startup so operators using `check-config` for pre-deploy
-	// validation see the same notes about deprecated neolink fields,
-	// shadowed `pause.timeout`, and idle-disconnect / prune-grace
-	// inversions. Warnings flow through `tracing::warn!` to stderr;
-	// in `--json` mode the JSON success payload still goes to stdout
-	// cleanly, so machine-readable consumers are unaffected.
 	crate::config::warn_deprecated_pause_fields(&config);
 	crate::config::warn_neolink_compat_fields(&config);
 	crate::config::warn_wire_debug_enabled(&config);
 	crate::config::warn_loopback_webhook_advertise(&config);
 	crate::config::warn_idle_timeout_below_prune_floor(&config);
-	// Success — short summary so operators get a quick affirmation.
 	let summary = format!(
 		"config OK: {} camera(s), bind {}:{}\n",
 		config.cameras.len(),
@@ -257,11 +200,6 @@ pub fn run_check_config_to<W1: std::io::Write, W2: std::io::Write>(
 	classify::EXIT_OK
 }
 
-/// End-to-end one-shot bring-up: preflight → load + validate config →
-/// find the named camera → connect + dispatch. Returns a CLI exit code.
-/// `stdout` / `stderr` receive the success / failure payloads per
-/// [`emit_success_to`] / [`emit_failure_to`]; production passes the real
-/// process fds, tests pass `Vec<u8>`.
 pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 	cli: &Cli,
 	stdout: &mut W1,
@@ -271,16 +209,10 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 
 	let mode = cli_output_mode(cli);
 
-	// `check-config` is a no-camera one-shot: load + validate the
-	// config file and exit. Routed here so the same exit-code table
-	// applies (0 OK, 2 missing, 3 parse/validate failure).
 	if cli.is_check_config() {
 		return run_check_config_to(cli, mode, stdout, stderr);
 	}
 
-	// `cloud-authorise` is a no-camera interactive command: read the config,
-	// run the MFA bootstrap (prompts on the real terminal), and write the
-	// trust-token file. It bypasses the structured-output machinery.
 	if cli.is_cloud_authorise() {
 		let method = match &cli.command {
 			crate::cli::Command::CloudAuthorise { method } => method.clone(),
@@ -297,7 +229,6 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		return crate::oneshot::cloud_authorise::run(path, &config, &method).await;
 	}
 
-	// Pre-flight: snapshot --json without --output is a usage error.
 	if let Err(e) = snapshot_json_preflight(cli.json, &cli.command) {
 		emit_failure_to(mode, &e, "usage", stdout, stderr);
 		return classify::EXIT_USAGE;
@@ -309,14 +240,10 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 		let camera_name = cli.camera_name().expect("oneshot without camera name");
 		let cam_cfg = find_camera_config(&config, camera_name)?;
 
-		// Install Ctrl+C / SIGTERM → CancellationToken. Process exits
-		// via std::process::exit after run_oneshot returns.
 		let cancel = CancellationToken::new();
 		spawn_shutdown_cancel(cancel.clone());
 
-		// `talk` needs the camera config (`[cameras.talk_config]`) and a
-		// clip-length op deadline. The WAV is loaded before connecting so
-		// a bad file never wakes the camera.
+		// The WAV is loaded before connecting, so a bad file never wakes the camera.
 		if let Command::Talk { file, volume, .. } = &cli.command {
 			use crate::oneshot::errors::UsageError;
 			crate::talk::check_volume(*volume)
@@ -342,9 +269,7 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 			})
 			.await;
 		}
-		// `--use-stream-raw` needs the concrete `BcCamera`. Everything
-		// else routes through the `CameraDriver` trait seam so the
-		// dispatch match arms stay testable via FakeCamera.
+		// Raw capture needs the concrete `BcCamera`, so it does not go through `dispatch_oneshot`.
 		if let Command::Snapshot {
 			output: out,
 			use_stream,
@@ -398,17 +323,8 @@ pub async fn run_oneshot_to<W1: std::io::Write, W2: std::io::Write>(
 	}
 }
 
-/// Production wrapper: passes the real `stdout` / `stderr` to
-/// [`run_oneshot_to`]. Tests use the `_to` variant with `Vec<u8>`.
-///
-/// Plain handles, NOT `.lock()` guards: this future is driven by
-/// `block_on` on the main thread and parks while camera I/O is in
-/// flight. A `StdoutLock`/`StderrLock` held across those awaits
-/// deadlocks the whole runtime as soon as any spawned task emits a
-/// log record — the tracing fmt writer blocks on the stderr lock
-/// owned by the parked main thread. (Stdio locks are reentrant, so
-/// main-thread logging masks the bug; only worker-thread records
-/// trip it.) The plain handles lock per `write` call instead.
+/// Unlocked handles on purpose: a `StderrLock` held across an await deadlocks the runtime as soon as
+/// a worker thread writes a log record.
 pub async fn run_oneshot(cli: &Cli) -> i32 {
 	run_oneshot_to(cli, &mut std::io::stdout(), &mut std::io::stderr()).await
 }
@@ -523,8 +439,6 @@ discovery = "cloud"
 
 	#[test]
 	fn emit_success_to_routes_snapshot_payload_to_stdout_and_stderr() {
-		// `Outcome::Snapshot` writes the captured JPEG bytes to stdout
-		// and a one-line confirmation to stderr (Human mode).
 		let mut out = Vec::new();
 		let mut err = Vec::new();
 		emit_success_to(
@@ -537,8 +451,6 @@ discovery = "cloud"
 			&mut out,
 			&mut err,
 		);
-		// Either channel may carry content; at least one must, and
-		// neither may be larger than the format helper produced.
 		assert!(!out.is_empty() || !err.is_empty());
 		let (expected_out, expected_err) = format_success(
 			Mode::Human,
@@ -645,12 +557,6 @@ discovery = "cloud"
 		);
 	}
 
-	// `snapshot --json` without `--output` is a usage error. The
-	// preflight logic is covered by `snapshot_json_preflight_*` in
-	// `oneshot/dispatch.rs`; running the same path through
-	// `run_oneshot` here would emit the JSON payload to the real
-	// process stdout, polluting the test runner — no test here.
-
 	#[tokio::test]
 	async fn run_oneshot_missing_config_file_returns_usage_exit() {
 		let cli = cli_from(&[
@@ -668,8 +574,6 @@ discovery = "cloud"
 
 	#[tokio::test]
 	async fn run_oneshot_cloud_authorise_missing_config_is_usage() {
-		// The cloud-authorise dispatch reads the config first; a missing file
-		// short-circuits to EXIT_USAGE before any network/MFA work.
 		let cli = cli_from(&[
 			"bairelay",
 			"cloud-authorise",
@@ -692,7 +596,6 @@ discovery = "cloud"
 
 	#[tokio::test]
 	async fn run_oneshot_unknown_camera_returns_nonzero() {
-		// Valid config with zero cameras → find_camera_config fails.
 		let f = tempfile::NamedTempFile::new().unwrap();
 		let toml = r#"
 bind = "127.0.0.1"
@@ -714,8 +617,6 @@ cameras = []
 		assert_ne!(code, classify::EXIT_OK);
 	}
 
-	/// The `users` password is checked before connecting: an empty one
-	/// is a usage error even though the camera is unreachable.
 	#[tokio::test]
 	async fn run_oneshot_resolves_the_users_password_before_connecting() {
 		let f = tempfile::NamedTempFile::new().unwrap();
@@ -736,14 +637,9 @@ discovery = "local"
 		assert_eq!(code, classify::EXIT_USAGE);
 	}
 
-	/// `run_oneshot` dispatches to `runner::run` for the
-	/// non-`--use-stream-raw` path. The TCP connect fails (no real
-	/// camera at 127.0.0.1:65535), surfacing through `Err(e)` →
-	/// classify → exit code. Covers the dispatch_oneshot bind branch.
 	#[tokio::test]
 	async fn run_oneshot_dispatch_path_returns_nonzero_on_tcp_failure() {
 		let f = tempfile::NamedTempFile::new().unwrap();
-		// Address with `127.0.0.1:65500` — connect refused / times out.
 		let toml = r#"
 bind = "127.0.0.1"
 bind_port = 8554
@@ -758,14 +654,9 @@ discovery = "local"
 		let p = f.path().display().to_string();
 		let cli = cli_from(&["bairelay", "battery", "cam0", "-c", &p]);
 		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		// TCP refused → connection-class exit code, not OK.
 		assert_ne!(code, classify::EXIT_OK);
 	}
 
-	/// `run_oneshot` `--use-stream-raw` branch picks the stream path
-	/// (the `if let Command::Snapshot ... use_stream_raw: true` arm),
-	/// then `runner::run` fails to connect — exit nonzero. Covers
-	/// the snapshot --use-stream-raw branch (lines 161-180).
 	#[tokio::test]
 	async fn run_oneshot_use_stream_raw_path_returns_nonzero_on_tcp_failure() {
 		let f = tempfile::NamedTempFile::new().unwrap();
@@ -797,10 +688,6 @@ discovery = "local"
 		assert_ne!(code, classify::EXIT_OK);
 	}
 
-	/// Sync helper: drive `run_check_config_to` against `Vec<u8>` writers
-	/// so tests assert on the exit code AND the bytes that *would* have
-	/// gone to the process stdout/stderr without leaking them through the
-	/// real fds.
 	fn check_config_capture(cli: &Cli) -> (i32, Vec<u8>, Vec<u8>) {
 		let mode = cli_output_mode(cli);
 		let mut out = Vec::new();
@@ -896,7 +783,7 @@ audio_type = "aac"
 
 	#[test]
 	fn check_config_validation_failure_returns_config() {
-		// bind_port = 0 trips validate_config's first rule.
+		// `bind_port = 0` needs a certificate.
 		let f = tempfile::NamedTempFile::new().unwrap();
 		let toml = r#"
 bind = "127.0.0.1"
@@ -918,13 +805,6 @@ cameras = []
 
 	#[test]
 	fn check_config_runs_neolink_compat_warnings_without_failing() {
-		// A config with a deprecated `pause.timeout` and a neolink-only
-		// `tokio_console` knob must still pass validation AND surface
-		// the same one-line migration warnings the daemon emits. We
-		// can't easily capture tracing output in a unit test without
-		// pulling in `tracing-subscriber-test`; the assertion here is
-		// that the warning helpers run without panic and the overall
-		// exit code stays `EXIT_OK`.
 		let f = tempfile::NamedTempFile::new().unwrap();
 		let toml = r#"
 bind = "127.0.0.1"
@@ -955,11 +835,7 @@ on_motion = true
 
 	#[test]
 	fn check_config_directory_path_classifies_as_config_not_usage() {
-		// `read_to_string` on a directory returns an IO error whose
-		// `kind()` is *not* `NotFound` (it's `IsADirectory` on Linux,
-		// or a generic `Other` elsewhere). Pins the `else` branch in
-		// the kind classifier — without this test only the
-		// `NotFound → EXIT_USAGE` arm was exercised.
+		// Reading a directory gives an error other than `NotFound`.
 		let dir = tempfile::tempdir().unwrap();
 		let cli = cli_from(&[
 			"bairelay",
@@ -999,12 +875,8 @@ cameras = []
 
 	#[tokio::test]
 	async fn spawn_shutdown_cancel_returns_handle() {
-		// The signal path itself is covered by shutdown_signal's SIGTERM
-		// test; here just spawn the handle and abort it to exercise drop.
 		let tok = CancellationToken::new();
 		let handle = spawn_shutdown_cancel(tok.clone());
-		// Cancel externally — the handle's task waits on tokio::signal
-		// so abort it to complete the test cleanly.
 		handle.abort();
 		let _ = handle.await;
 	}

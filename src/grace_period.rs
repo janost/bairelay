@@ -4,8 +4,6 @@ use tokio::time::Instant;
 
 use crate::wake_lock::WakeLockCounter;
 
-// ── GracePeriod ──────────────────────────────────────────────────────
-
 pub struct GracePeriod {
 	wake_lock: WakeLockCounter,
 	duration: Duration,
@@ -19,16 +17,12 @@ impl GracePeriod {
 		}
 	}
 
-	/// Returns once the wake lock has been idle for `duration` in one
-	/// stretch. Any acquire restarts the countdown from its release,
-	/// even a brief acquire+release that falls entirely inside a sleep:
-	/// the deadline is re-derived from `idle_since()` after each wake.
-	/// A lock never acquired counts as idle from the call.
+	/// Returns once the wake lock was idle for `duration` in one stretch; even an acquire+release
+	/// inside a sleep restarts it. A lock never acquired counts as idle from the call.
 	pub async fn run(self) {
 		let started = Instant::now();
 		loop {
-			// Register for notification BEFORE checking state
-			// to avoid TOCTOU race with Notify
+			// A release between the check and the await is not lost: it leaves a permit.
 			let released = self.wake_lock.notify_future();
 			if !self.wake_lock.is_idle() {
 				released.await;

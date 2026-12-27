@@ -7,8 +7,6 @@ use crate::bcmedia_dump::BcMediaDumpConfig;
 use crate::camera::CameraHandle;
 use crate::config::Config;
 
-// ── Orchestrator ──────────────────────────────────────────────────────
-
 pub struct Orchestrator {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
 	cancel: CancellationToken,
@@ -28,9 +26,6 @@ impl Orchestrator {
 		Self::with_bcmedia_dump(config, cancel, mqtt_client, None)
 	}
 
-	/// Constructor variant that forwards a shared [`BcMediaDumpConfig`] to
-	/// every camera handle. Used when the operator passes `--dump-bcmedia`
-	/// on the CLI; prefer [`Orchestrator::new`] for the common case.
 	pub fn with_bcmedia_dump(
 		config: Config,
 		cancel: CancellationToken,
@@ -40,12 +35,6 @@ impl Orchestrator {
 		Self::with_bcmedia_dump_and_discovery(config, cancel, mqtt_client, bcmedia_dump, None)
 	}
 
-	/// Full constructor that also takes an optional
-	/// [`bairelay_mqtt::DiscoveryPublisher`]. Only the binary builds
-	/// this when `[mqtt.discovery]` is present in config; tests and
-	/// the bcmedia-dump variant pass `None`. Cloned into each
-	/// `CameraHandle` so `publish_discovery`/`unpublish_discovery` can
-	/// reach the shared MQTT client without a separate plumbing path.
 	pub fn with_bcmedia_dump_and_discovery(
 		config: Config,
 		cancel: CancellationToken,
@@ -53,30 +42,18 @@ impl Orchestrator {
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
 	) -> Self {
-		// Capture the configured MQTT topic prefix before the config is
-		// moved. Default to "bairelay" when MQTT is disabled — no
-		// CameraHandle task consults this value in that case.
 		let topic_prefix = config
 			.mqtt
 			.as_ref()
 			.map(|m| m.topic_prefix.clone())
 			.unwrap_or_else(|| "bairelay".to_string());
 
-		// Capture the global prune grace before config is moved. Each
-		// CameraHandle gets a copy so its grace-period watcher can
-		// enforce the `idle_disconnect_timeout_secs >= prune_grace`
-		// invariant via the floor in `resolve_idle_disconnect_timeout`.
 		let prune_grace = Duration::from_secs(config.stream_prune_grace_secs);
 
-		// Capture the wake-server block before config.cameras is consumed
-		// below. Validation is deferred to RuntimeConfig::from_block at
-		// spawn time (in main.rs), not at orchestrator construction.
 		let wake_server_config = config.wake_server.clone();
 		let push_listener_config = config.push_listener.clone();
 		let webhook_config = config.webhook.clone();
-		// Where opted-in cameras' webhooks point; resolved once here.
-		// An unparseable address leaves arming off; startup halts on
-		// it anyway when main.rs binds the listener.
+		// An unparseable address only turns arming off here: binding the listener stops startup.
 		let webhook_target = webhook_config.as_ref().filter(|w| w.enable).and_then(|w| {
 			crate::webhook_listener::WebhookTarget::from_config(w, &config.bind_addr)
 				.map_err(|e| tracing::warn!(error = %format!("{e:#}"), "Webhook arming disabled"))
@@ -150,8 +127,6 @@ impl Orchestrator {
 		self.cameras.values()
 	}
 
-	/// Returns a shared reference to the cameras map for use by other
-	/// components (e.g. the watchdog).
 	pub fn cameras_arc(&self) -> Arc<HashMap<String, Arc<CameraHandle>>> {
 		Arc::clone(&self.cameras)
 	}
@@ -160,11 +135,7 @@ impl Orchestrator {
 		&self.cancel
 	}
 
-	/// Spawn per-camera connection loops and return once shutdown is
-	/// requested and every loop has exited. Camera loops end only on
-	/// shutdown (or a panic); waiting for the token too means an early
-	/// end can never stop the daemon with exit 0 behind a supervisor's
-	/// `Restart=on-failure`.
+	/// Returns only after shutdown is requested: an early exit 0 would defeat `Restart=on-failure`.
 	pub async fn run(&self) {
 		let mut set = tokio::task::JoinSet::new();
 
@@ -229,7 +200,6 @@ mod tests {
 		let arc_count = orch.cameras_arc().len();
 		assert_eq!(iter_count, arc_count);
 		assert_eq!(iter_count, 2);
-		// The cancel token round-trips through the accessor.
 		assert!(!orch.cancel_token().is_cancelled());
 		cancel.cancel();
 		assert!(orch.cancel_token().is_cancelled());
@@ -237,12 +207,7 @@ mod tests {
 
 	#[test]
 	fn orchestrator_getters_round_trip() {
-		// Cover the small public getters: wake_server_config /
-		// push_listener_config / mqtt_client / topic_prefix. None of
-		// these are exercised elsewhere because main.rs can't be
-		// unit-tested.
 		let mut cfg = two_camera_config();
-		// Set [mqtt] so topic_prefix flows through.
 		cfg.mqtt = Some(crate::config::MqttServerConfig {
 			broker_addr: "127.0.0.1".to_string(),
 			port: 1883,
@@ -253,8 +218,6 @@ mod tests {
 			topic_prefix: "myprefix".to_string(),
 			discovery: None,
 		});
-		// Set wake_server + push_listener so the optional getters
-		// return Some.
 		cfg.wake_server = Some(bairelay_wake_server::WakeServerConfig {
 			enable: true,
 			..Default::default()
@@ -277,7 +240,6 @@ mod tests {
 		assert!(orch.wake_server_config().unwrap().enable);
 		assert!(orch.push_listener_config().is_some());
 		assert_eq!(orch.push_listener_config().unwrap().push_listener_port, 443);
-		// mqtt_client stays None: orchestrator is built without one.
 		assert!(orch.mqtt_client().is_none());
 		assert_eq!(orch.topic_prefix(), "myprefix");
 	}
@@ -304,8 +266,6 @@ mod tests {
 		}
 	}
 
-	/// With no camera task left to wait on, run() still holds until
-	/// shutdown: returning early would end the daemon with exit 0.
 	#[tokio::test(start_paused = true)]
 	async fn run_with_no_cameras_waits_for_shutdown() {
 		let cancel = CancellationToken::new();
@@ -324,9 +284,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_returns_when_cancel_fires_with_unroutable_cameras() {
-		// Two cameras pointed at loopback port 1 (refused instantly).
-		// Their run loops spin into the Connecting + backoff cycle;
-		// cancel after 200 ms should tear them down and let run() exit.
+		// Loopback port 1 refuses at once.
 		let mut cfg = two_camera_config();
 		for cam in &mut cfg.cameras {
 			cam.address = Some("127.0.0.1:1".to_string());

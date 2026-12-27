@@ -1,31 +1,5 @@
-//! Per-(camera, stream_kind) live media source.
-//!
-//! A [`StreamSource`] owns a single `BcCamera::start_video()` stream and
-//! fans the decoded [`Frame`]s out via a `tokio::sync::broadcast` channel so
-//! that many RTSP sessions can subscribe to the same camera without
-//! opening multiple Baichuan video streams.
-//!
-//! Responsibilities:
-//! 1. Spawn a tokio task that pulls `BcMedia` packets from
-//!    [`bairelay_neolink_core`].
-//! 2. Split Annex-B NAL streams, detect the video codec, and translate
-//!    each packet into [`bairelay_rtsp::provider::Frame`].
-//! 3. Update the shared [`LastFrameBuffer`] on I-frames / P-frames.
-//! 4. Maintain the [`SdpParams`] needed to render the RTSP `DESCRIBE`
-//!    body for this source (codec, SPS/PPS/VPS).
-//! 5. Exit cleanly when the owning `StreamSource` is dropped (or
-//!    [`StreamSource::stop`] is called) — including sending a matching
-//!    `stop_video` command to the camera.
-//!
-//! # Audio + multi-track status
-//!
-//! Audio flows end-to-end: `BcMedia::Aac` passthrough via RFC 3640
-//! AAC-hbr, `BcMedia::Adpcm` transcoded to G.711 µ-law (8 kHz, static
-//! PT 0). `SdpParams.audio` is populated on the first observed audio
-//! packet; `AudioPresence` on the owning `CameraHandle` advances
-//! `Unknown → Present { codec }` at the same time. Dispatch to the
-//! right RTSP transport (video vs. audio track) happens inside
-//! `crates/rtsp/src/server/session_task.rs`.
+//! Live media source per (camera, stream kind): one Baichuan video stream, translated to
+//! [`Frame`]s and broadcast to every RTSP session.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -47,55 +21,31 @@ use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, BcMediaPfram
 
 use crate::bcmedia_dump::{BcMediaDumpConfig, FrameDumper};
 
-/// Capacity of the per-source broadcast channel.
-///
-/// Kept small on purpose: lagging subscribers are dropped by design (the
-/// session task treats `RecvError::Lagged` as fatal for the session), so
-/// a large queue only hides problems. 64 access units is roughly 2 s at
-/// 30 fps — plenty of head-room for a busy writer without masking slow
-/// consumers.
+/// Video and audio frames, 1 to 2 s. Small on purpose: a session ends when it lags, and a longer
+/// queue would only hide a slow client.
 const BROADCAST_CAPACITY: usize = 64;
 
-/// Timeout applied to `BcCamera::stop_video` during graceful shutdown.
 const STOP_VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Poll cadence for the `await_sdp_*` helpers. SDP transitions are
-/// one-shot (video on first I-frame, audio on first audio packet) so
-/// a coarse poll is fine — each helper runs at most once per RTSP
-/// subscription. Re-used by `startup_wake::observe_audio_presence`
-/// so both poll loops share the same cadence.
 pub(crate) const SDP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Tick cadence for the gap-detection loop inside `reader_task`.
-///
-/// Short enough that the `Live → Bridging` transition observed by
-/// downstream RTSP sessions lags the actual upstream silence by at
-/// most this interval; long enough that the ticker itself is cheap
-/// (roughly five wake-ups per second per source).
+/// The most that `Bridging` can lag behind the silence, and the interval of the replay frames.
 const GAP_DETECTION_TICK: Duration = Duration::from_millis(200);
 
-/// How long a source without gap bridging may go without a video frame
-/// before its reader ends; see [`StallGuard`].
+/// Silence after which a [`StallGuard`] ends the reader.
 pub const MEDIA_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Per-source settings the camera handle picks from its config and
-/// power source.
 pub struct SourceTuning {
-	/// Silence before the reader starts bridging; `Duration::MAX` when
-	/// bridging is off.
+	/// `Duration::MAX` turns bridging off. Never add it to an `Instant`: that panics.
 	pub gap_threshold: Duration,
 	/// Pacer startup buffer; zero disables pacing.
 	pub stream_latency: Duration,
-	/// Deadline for the camera's `start_video` reply.
 	pub start_video_timeout: Duration,
-	/// Media-stall restart, armed when gap bridging is off.
 	pub stall: Option<StallGuard>,
 }
 
-/// Ends a reader that has had no video frame for `timeout`, so the
-/// source turns dead, subscribers see the channel close, and the next
-/// SETUP starts a fresh `start_video`. Bridged sources don't need it:
-/// the replay frames keep clients fed through a silence.
+/// Ends a reader without video for `timeout`: subscribers see the channel close, and the next
+/// SETUP calls `start_video` again. With bridging the replays keep the clients fed instead.
 #[derive(Clone)]
 pub struct StallGuard {
 	pub timeout: Duration,
@@ -103,10 +53,8 @@ pub struct StallGuard {
 	pub budget: Arc<StallBudget>,
 }
 
-/// Per-camera cap on stall restarts: at most [`Self::MAX`] in any
-/// [`Self::WINDOW`]. A stalled reader past the cap keeps running until
-/// the oldest restart leaves the window, so a camera whose streams keep
-/// wedging isn't hammered with `start_video` / `stop_video`.
+/// Per-camera cap on stall restarts. Past it a stalled reader keeps running, so that a camera
+/// whose streams keep wedging is not flooded with `start_video` / `stop_video`.
 #[derive(Debug, Default)]
 pub struct StallBudget {
 	restarts: Mutex<std::collections::VecDeque<tokio::time::Instant>>,
@@ -116,7 +64,6 @@ impl StallBudget {
 	pub const MAX: usize = 3;
 	pub const WINDOW: Duration = Duration::from_secs(60);
 
-	/// Spend one restart at `now`, if the cap allows it.
 	pub fn try_take(&self, now: tokio::time::Instant) -> bool {
 		let mut restarts = lock_recover(&self.restarts);
 		while restarts
@@ -133,34 +80,20 @@ impl StallBudget {
 	}
 }
 
-/// Acquire a `Mutex` guard, recovering from poisoning rather than
-/// panicking. `expect("... poisoned")` cascades a single bug across
-/// every other holder (translator panic ⇒ pacer / aggregator / inert-
-/// test-stand-in panic on the next tick). The fields these helpers
-/// guard are small (counters, timestamps, enum, codec verdict) — the
-/// poisoned state is always recoverable, never structurally invalid.
+/// Takes the guard even when poisoned: the values behind these locks stay valid after a panic,
+/// and `expect` would spread one panic to every other holder.
 pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 	m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `RwLock` read-side counterpart to [`lock_recover`]. Same rationale:
-/// the protected `SdpParams` / `AudioPresence` are recoverable on
-/// poison, and a panic in any holder would otherwise propagate to
-/// every reader.
 pub(crate) fn rlock_recover<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 	m.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `RwLock` write-side counterpart to [`lock_recover`].
 pub(crate) fn wlock_recover<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 	m.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Method-shaped poison-recovering accessors for [`RwLock`]. Lets call
-/// sites read like `lock.read_recover()` instead of threading a free
-/// function. Same recovery semantics as [`rlock_recover`] /
-/// [`wlock_recover`] — drop any poisoning, return the guard the holder
-/// would have produced if no panic had run while holding.
 pub(crate) trait RwLockPoisonRecover<T> {
 	fn read_recover(&self) -> std::sync::RwLockReadGuard<'_, T>;
 	fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, T>;
@@ -175,7 +108,6 @@ impl<T> RwLockPoisonRecover<T> for RwLock<T> {
 	}
 }
 
-/// Mutex variant of [`RwLockPoisonRecover`].
 pub(crate) trait MutexPoisonRecover<T> {
 	fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
 }
@@ -186,84 +118,33 @@ impl<T> MutexPoisonRecover<T> for Mutex<T> {
 	}
 }
 
-/// Upstream live-frame presence for a [`StreamSource`], maintained by
-/// `reader_task`.
-///
-/// - `Live` — a real `Frame::Video` arrived from the camera more
-///   recently than `gap_threshold` ago.
-/// - `Bridging` — the reader has been silent for longer than
-///   `gap_threshold`, so Task 6 will start emitting
-///   placeholder frames to keep subscriber pipelines from stalling.
-///
-/// Task 5 only tracks the state; no frames are emitted yet.
+/// `Bridging`: no video from the camera for longer than `gap_threshold`. The reader then replays
+/// the last keyframe and drops live audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapState {
 	Live,
 	Bridging,
 }
 
-/// A live `(camera, stream_kind)` media source. See module docs.
 pub struct StreamSource {
-	/// Weak so the channel closes when the reader and pacers (the only
-	/// strong senders) exit: subscribers then see `RecvError::Closed`
-	/// instead of waiting forever on a dead source.
+	/// Weak, so that the channel closes when the reader and the pacers exit: subscribers then see
+	/// `Closed` instead of waiting on a dead source.
 	tx: broadcast::WeakSender<Frame>,
-	/// Shared last-frame buffer owned by the [`CameraHandle`]. All sources
-	/// for the same camera write into this single buffer so the MQTT
-	/// preview publisher and RTSP placeholder code see one consistent view
-	/// and the buffer outlives any individual source lifetime.
+	/// Owned by the camera, shared by all its sources, and outlives them.
 	last_frame: Arc<LastFrameBuffer>,
-	// Shared with the reader task so SDP updates land in one place and
-	// are observable by every `sdp_params()` caller.
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
-	// Reader task handle, taken out by `stop_and_wait` for synchronous
-	// teardown so callers can ensure the task observed cancel + ran
-	// `stop_video` before the next session attempts `start_video` on
-	// the same camera. Drop of the source still fires `cancel.cancel()`
-	// but doesn't await — so `Drop`-only teardown can leak a still-
-	// running reader holding `Arc<BcCamera>` for the duration of its
-	// `STOP_VIDEO_TIMEOUT` (5 s). `Mutex` is `std::sync::Mutex`; it's
-	// only locked under sync scope inside `stop_and_wait`.
+	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's
+	// `stop_video`. `Drop` only cancels.
 	task: Mutex<Option<JoinHandle<()>>>,
-	/// Tracks when this source last observed zero subscribers, for the
-	/// watchdog prune-grace smoothing. `None` while subscribers > 0 (and
-	/// reset to `None` on every transition back to > 0).
+	/// When the prune sweep first saw no subscribers; `None` while there are any.
 	pub(crate) last_idle_since: Mutex<Option<Instant>>,
-	/// Per-source gap-bridging threshold. If the reader task goes silent
-	/// for longer than this interval, Task 5 will emit a
-	/// placeholder frame so downstream RTSP sessions don't stall. A
-	/// sentinel `Duration::MAX` (set when `PauseConfig::bridge_gaps` is
-	/// false) disables gap emission entirely — the ticker never fires.
 	gap_threshold: Duration,
-	/// Shared upstream-presence state. `reader_task` flips this to
-	/// `Bridging` from its 200 ms gap-detection ticker when the upstream
-	/// has been silent for longer than `gap_threshold`, and flips back
-	/// to `Live` as soon as a real `Frame::Video` is forwarded. Brief
-	/// lock-and-release, never held across `.await`, so `std::sync::Mutex`
-	/// is the right primitive here.
 	gap_state: Arc<Mutex<GapState>>,
 }
 
-/// Shared parts of a [`StreamSource`] that are independent of the
-/// `BcCamera` wiring — built once by `StreamSource::start` (or the
-/// test-inert constructors) and handed to the spawned reader task via
-/// cloned `Arc`s, then to `Arc::new(Self)` at the end.
-///
-/// Extracting this struct lets `start` and `start_inert_for_test_*`
-/// share the same construction code, so the per-field initialization
-/// at this one call site is exercised by both paths.
-///
-/// The reader-only fields:
-/// - `last_live_frame_at`: last time a live `Frame::Video` arrived,
-///   compared against `gap_threshold` by the gap ticker; seeded with
-///   now so the source starts `Live`. A `tokio::time::Instant` so
-///   paused-time tests drive it.
-/// - `last_emitted_pts_90khz`: 90 kHz timestamp of the last video
-///   broadcast, live or replay; `None` until the first. The replay
-///   synth advances from it across `Live → Bridging → Live`.
-/// - `last_emit_wallclock_at`: when that broadcast happened; `None`
-///   until the first, so the first replay's wall-clock delta is 0.
+/// State that a [`StreamSource`] shares with its reader. `last_live_frame_at` starts at now, so a
+/// source begins `Live`; both `last_emit*` fields are `None` until the first broadcast.
 struct StreamSourceParts {
 	tx: broadcast::Sender<Frame>,
 	last_frame: Arc<LastFrameBuffer>,
@@ -320,28 +201,14 @@ impl StreamSourceParts {
 	}
 }
 
-/// Arguments for the spawned reader task. Bundled into a struct because
-/// `reader_task` previously took 16 individual parameters. Bundling keeps
-/// the signature stable when fields are added.
 struct ReaderTaskArgs {
 	camera: Arc<BcCamera>,
 	camera_name: String,
 	rtsp_kind: RtspStreamKind,
 	core_kind: CoreStreamKind,
 	tx: broadcast::Sender<Frame>,
-	/// Production audio pacer. `Some` for `StreamSource::start` unless
-	/// `stream_latency_ms = 0`; `None` also for the test-only
-	/// `start_with_packet_source` and inert constructors. When `None`,
-	/// audio frames bypass the pacer and go straight to `tx` from the
-	/// audio handlers.
+	/// `None` without pacing: frames then go straight to `tx`.
 	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	/// Production video pacer. Same Some/None semantics as
-	/// `audio_pace_tx`. The camera delivers video in network bursts
-	/// (Argus pauses ~1.1 s every 2 s, then bursts ~30 frames in
-	/// ~900 ms); without pacing the receiver's per-frame inter-arrival
-	/// rate doesn't match its PTS-paced playback rate, and the buffer
-	/// drains during each burst gap → mpv reports `(Buffering)` every
-	/// 2 s and the user sees a brief image+sound pause.
 	video_pace_tx: Option<mpsc::Sender<PacedFrame>>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
@@ -358,45 +225,22 @@ struct ReaderTaskArgs {
 	stall: Option<StallGuard>,
 }
 
-/// Mutable state owned by the reader task's translator loop.
-///
-/// Bundles the four `&mut` fields that `apply_bcmedia_packet` previously
-/// took individually:
-///
-/// - `detected_codec` — H.264 vs H.265 verdict: the first I-frame's
-///   BcMedia tag, replaced only by parameter-set evidence.
-/// - `aac_pts_next` — running 90 kHz-clock-independent AAC RTP timestamp
-///   counter; advances by 1024 per AAC-LC AU (2048 for HE-AAC / HE-AACv2).
-/// - `g711_pts_next` — running 8 kHz G.711 µ-law RTP timestamp counter;
-///   advances by output-sample count per transcoded frame.
-/// - `aac_aot` — last observed ADTS AudioObjectType. Gates the one-shot
-///   "unsupported AOT" warn in `handle_aac` so a latched-on-bad-AOT
-///   stream doesn't log per packet.
+/// The `*_pts_next` counters run in samples. `detected_codec` is the first I-frame's tag until a
+/// parameter set says otherwise; `aac_aot` limits the warnings about an AAC type to one.
 #[derive(Debug, Default)]
 pub struct StreamTranslatorState {
 	pub detected_codec: Option<VideoCodec>,
 	pub aac_pts_next: u32,
 	pub g711_pts_next: u32,
 	pub aac_aot: Option<u8>,
-	/// PTS (90 kHz) of the previous Video frame dispatched through the
-	/// pacer. Used by `video_frame_duration` to compute the next pacer
-	/// emission interval. `None` until the first video frame.
 	pub last_video_pts_90khz: Option<u32>,
-	/// Raw `BcMedia` µs timestamp of the previous video frame.
 	last_video_raw_us: Option<u32>,
-	/// The camera's u32 µs clock (wraps every ~71.6 min) extended to a
-	/// monotonic u64; see [`StreamTranslatorState::video_pts_90khz`].
 	video_us: u64,
 }
 
 impl StreamTranslatorState {
-	/// 90 kHz RTP timestamp for a video frame stamped `raw_us` by the
-	/// camera. The raw clock is a u32 of µs, so mapping it directly
-	/// would jump backwards every 2^32 µs; instead each frame advances a
-	/// u64 accumulator by the wrapping delta, and the 90 kHz value is
-	/// truncated to u32 (RTP's own, clean 2^32-tick wrap). A backward
-	/// step (delta above 2^31: reordering or a clock reset) advances by
-	/// zero rather than leaping ahead by most of 2^32.
+	/// The camera's u32 µs clock wraps every 71.6 min, so it is widened before the conversion. A
+	/// step back (reordering, clock reset) holds the time instead of adding most of 2^32.
 	fn video_pts_90khz(&mut self, raw_us: u32) -> u32 {
 		self.video_us = match self.last_video_raw_us {
 			None => u64::from(raw_us),
@@ -412,14 +256,6 @@ impl StreamTranslatorState {
 }
 
 impl StreamSource {
-	/// Start a new source: spawn the reader task and return the handle.
-	///
-	/// `camera` is the connected `BcCamera` to pull video from,
-	/// `camera_name` is the logical name (used in the SDP `s=` line),
-	/// `kind` is the bairelay-side stream kind (mapped to the underlying
-	/// `bairelay_neolink_core::StreamKind` internally), and `last_frame` is the
-	/// camera-scoped buffer shared across all sources for this camera.
-	/// `tuning` carries the per-camera timing; see [`SourceTuning`].
 	pub fn start(
 		camera: Arc<BcCamera>,
 		camera_name: String,
@@ -439,13 +275,6 @@ impl StreamSource {
 			StreamSourceParts::new(&camera_name, kind, Arc::clone(&last_frame), gap_threshold);
 		let core_kind = map_stream_kind(kind);
 
-		// Per-source audio + video pacers on the same broadcast channel as
-		// the rest of the pipeline, so paced frames share ordering and
-		// lifetime with the source. Each exits when `parts.cancel` fires or
-		// its sender drops. The video cushion keeps the queue stocked across
-		// the camera's burst-idle pattern (Argus 4 K HEVC delivers each GOP
-		// in ~900 ms, then idles ~1.1 s); without it mpv flips into
-		// `(Buffering)` every ~2 s.
 		let (audio_pace_tx, video_pace_tx) = match PacerTiming::for_stream_latency(stream_latency) {
 			Some((audio_timing, video_timing)) => {
 				let (audio_tx, audio_rx) = mpsc::channel::<PacedFrame>(AUDIO_PACER_QUEUE);
@@ -495,14 +324,6 @@ impl StreamSource {
 		parts.into_source(task)
 	}
 
-	/// Internal test helper: build a `StreamSource` whose reader task runs
-	/// the translator loop against a caller-supplied
-	/// [`PacketSource`]. Bypasses `BcCamera::start_video` /
-	/// `BcCamera::stop_video`, so tests exercise the same translator
-	/// plumbing production uses without any real camera.
-	///
-	/// Returns the `Arc<StreamSource>` only — the caller drops its own
-	/// `CancellationToken` or the source to terminate.
 	#[cfg(test)]
 	#[allow(private_bounds)]
 	pub(crate) fn start_with_packet_source<S>(
@@ -523,8 +344,6 @@ impl StreamSource {
 			rtsp_kind: kind,
 			core_kind,
 			tx: parts.tx.clone(),
-			// Test entry point: bypass the pacers so direct
-			// `apply_bcmedia_packet` assertions stay synchronous.
 			audio_pace_tx: None,
 			video_pace_tx: None,
 			last_frame: Arc::clone(&parts.last_frame),
@@ -549,8 +368,6 @@ impl StreamSource {
 		parts.into_source(task)
 	}
 
-	/// Subscribe to the broadcast channel. Each RTSP session creates one
-	/// receiver; lagging receivers are dropped per session-task policy.
 	/// On a dead source the receiver is already closed.
 	pub fn subscribe(&self) -> broadcast::Receiver<Frame> {
 		match self.tx.upgrade() {
@@ -559,39 +376,21 @@ impl StreamSource {
 		}
 	}
 
-	/// `false` once the reader has exited or been told to stop: a dead
-	/// source never produces another frame and must be replaced.
+	/// A dead source never produces another frame and must be replaced.
 	pub fn is_alive(&self) -> bool {
 		!self.cancel.is_cancelled()
 	}
 
-	/// Snapshot of the current SDP parameters.
-	///
-	/// Before the first I-frame lands the video/audio fields are `None`;
-	/// callers that need them populated should use [`Self::await_sdp_ready`]
-	/// or retry manually.
+	/// `video` and `audio` are `None` until the first usable packet of each.
 	pub fn sdp_params(&self) -> SdpParams {
 		rlock_recover(&self.sdp_params).clone()
 	}
 
-	/// Access the shared `Arc<RwLock<SdpParams>>`. Used by
-	/// `startup_wake::warm_one` to observe SDP state without taking
-	/// ownership of a full `SubscriptionHandle`. Tests also use this to
-	/// construct ad-hoc observers of the same params the source writes.
 	pub(crate) fn sdp_params_handle(&self) -> Arc<RwLock<SdpParams>> {
 		Arc::clone(&self.sdp_params)
 	}
 
-	/// Await until [`SdpParams::video`] has been populated by the reader
-	/// task (i.e. a first I-frame has arrived and SPS/PPS were extracted),
-	/// then return the snapshot. Polls every 100 ms up to `timeout`.
-	///
-	/// Returns `Err(...)` with a static reason string if the deadline
-	/// expires — callers map that to `StreamError::Unavailable` so the
-	/// RTSP handler can respond with `503 Service Unavailable`.
-	///
-	/// The 15 s default picked by [`crate::camera_provider::CameraProvider`]
-	/// is long enough to cover a cold battery-camera wake + first keyframe.
+	/// Waits for the parameter sets of the first I-frame.
 	pub async fn await_sdp_ready(
 		&self,
 		timeout: std::time::Duration,
@@ -611,9 +410,6 @@ impl StreamSource {
 		}
 	}
 
-	/// Wait until both video and audio SDP params are populated.
-	/// Thin wrapper around [`await_sdp_both`] that uses this source's
-	/// own `sdp_params`. See the free-function docs.
 	pub async fn await_sdp_both_ready(
 		&self,
 		timeout: std::time::Duration,
@@ -621,62 +417,33 @@ impl StreamSource {
 		await_sdp_both(&self.sdp_params, timeout).await
 	}
 
-	/// Wait for audio SDP specifically within `timeout`. See
-	/// [`await_audio_or_deadline`] for details.
 	pub async fn await_audio(&self, timeout: std::time::Duration) -> Result<(), &'static str> {
 		await_audio_or_deadline(&self.sdp_params, timeout).await
 	}
 
-	/// Handle to the shared last-frame buffer. Reads are cheap.
 	pub fn last_frame(&self) -> Arc<LastFrameBuffer> {
 		Arc::clone(&self.last_frame)
 	}
 
-	/// Current broadcast subscriber count (excluding any senders).
 	pub fn subscribers(&self) -> usize {
 		self.tx.upgrade().map_or(0, |tx| tx.receiver_count())
 	}
 
-	/// Configured gap-bridging threshold for this source. Task 5 (Phase
-	/// 2H) reads this from inside the reader loop to drive the
-	/// placeholder-frame ticker. A sentinel `Duration::MAX` means
-	/// `PauseConfig::bridge_gaps = false`, so gap emission is disabled.
-	///
-	/// Compare against `Instant::elapsed()` — do **not** add this to an
-	/// `Instant` (`now + Duration::MAX` overflow-panics).
 	pub fn gap_threshold(&self) -> Duration {
 		self.gap_threshold
 	}
 
-	/// Current upstream-presence state as maintained by `reader_task`'s
-	/// 200 ms gap-detection ticker. See [`GapState`].
 	pub fn gap_state(&self) -> GapState {
 		*lock_recover(&self.gap_state)
 	}
 
-	/// Request the reader task to exit. Idempotent.
-	///
-	/// The task calls `BcCamera::stop_video` during cleanup, so the
-	/// camera is told the stream is over even if the caller drops the
-	/// handle without awaiting a result.
+	/// The reader still sends `stop_video` before it exits.
 	pub fn stop(&self) {
 		self.cancel.cancel();
 	}
 
-	/// Cancel + await the reader task with a hard timeout.
-	///
-	/// Use this from session teardown so the reader's clone of
-	/// `Arc<BcCamera>` is dropped (and its in-flight `stop_video` is
-	/// either complete or aborted) before the next session attempts
-	/// `start_video` on the same camera. `stop()` alone fires the
-	/// cancel token but does not await — a detached reader holding
-	/// the camera Arc for the duration of its `STOP_VIDEO_TIMEOUT`
-	/// (5 s) can race the next session's connect.
-	///
-	/// Returns `Ok(())` when the task exited cleanly within the
-	/// budget, `Err(Elapsed)` when the timeout fired (caller should
-	/// log + move on; the task is detached but cancel has been
-	/// signalled, so it'll exit eventually).
+	/// Waits until the reader has sent `stop_video` and dropped its `Arc<BcCamera>`; otherwise it
+	/// races the next session's `start_video`. After `Err` the reader runs on, detached.
 	pub async fn stop_and_wait(
 		&self,
 		timeout: Duration,
@@ -700,39 +467,16 @@ impl Drop for StreamSource {
 	}
 }
 
-/// Unit-test constructors and pokes.
 #[cfg(test)]
 impl StreamSource {
-	/// Build a `StreamSource` that owns only its broadcast channel and
-	/// translator state — no reader task, no `BcCamera`. Used by the
-	/// prune-grace unit tests in `src/camera.rs` which exercise only the
-	/// `subscribers()` / `last_idle_since` transitions. Defaults the
-	/// gap threshold to 1 s; tests that need a specific value call
-	/// [`Self::start_inert_for_test_with_gap`] instead.
 	pub(crate) fn start_inert_for_test() -> Arc<Self> {
 		Self::start_inert_for_test_with_gap(Duration::from_secs(1))
 	}
 
-	/// Variant of [`Self::start_inert_for_test`] that lets the caller
-	/// pin a specific `gap_threshold` value. Keeps the single-argument
-	/// default for the many prune-grace tests that don't care.
-	///
-	/// Spawns a ticker-only task that runs the same gap-detection loop
-	/// as `reader_task` but without any `BcCamera` dependency — this
-	/// lets Task 5 tests drive the `Live ↔ Bridging` transitions under
-	/// `tokio::test(start_paused = true)`. The injector-less variant
-	/// is sufficient for `Bridging` + `Duration::MAX` assertions; use
-	/// [`Self::start_inert_for_test_with_gap_and_injector`] when you
-	/// also need to simulate a "live frame arrived" event.
 	pub(crate) fn start_inert_for_test_with_gap(gap_threshold: Duration) -> Arc<Self> {
 		Self::start_inert_for_test_with_gap_and_injector(gap_threshold).0
 	}
 
-	/// Same as [`Self::start_inert_for_test_with_gap`] but also returns
-	/// a [`FakeFrameInjector`] handle whose
-	/// [`FakeFrameInjector::inject_fake_video_frame`] method updates the
-	/// shared `last_live_frame_at` / `gap_state` markers exactly as the
-	/// production reader does when a real `Frame::Video` is forwarded.
 	pub(crate) fn start_inert_for_test_with_gap_and_injector(
 		gap_threshold: Duration,
 	) -> (Arc<Self>, FakeFrameInjector) {
@@ -742,12 +486,6 @@ impl StreamSource {
 		)
 	}
 
-	/// test helper: return a [`StreamSource`] + a handle
-	/// to its [`LastFrameBuffer`] so tests can preload a cached
-	/// [`VideoBurst`] and then assert that the Bridging ticker emits
-	/// replay frames derived from it. The returned buffer is the same
-	/// `Arc` stored inside the source — mutations on either side are
-	/// observed by the other.
 	pub(crate) fn start_inert_for_test_with_gap_and_last_frame(
 		gap_threshold: Duration,
 	) -> (Arc<Self>, Arc<LastFrameBuffer>) {
@@ -759,41 +497,23 @@ impl StreamSource {
 		(src, last_frame)
 	}
 
-	/// Test-only subscribe that returns a fresh broadcast receiver, so
-	/// unit tests can drive `receiver_count()` transitions without pulling
-	/// in the full RTSP provider subscription machinery.
 	pub(crate) fn subscribe_for_test(&self) -> broadcast::Receiver<Frame> {
 		self.subscribe()
 	}
 
-	/// Test-only: force this source's [`GapState`] without waiting for
-	/// the reader task's 200 ms ticker. Used by camera-side aggregator
-	/// tests that need to observe "source is bridging" transitions in
-	/// sub-millisecond time.
 	pub(crate) fn set_gap_state_for_test(&self, state: GapState) {
 		*lock_recover(&self.gap_state) = state;
 	}
 }
 
-/// Test constructors shared with the integration tests in `tests/`
-/// (through the `test-util` feature, which only the dev-dependency
-/// self-reference enables).
+/// Public behind `test-util` because `tests/fixture_replay.rs` uses it.
 #[cfg(any(test, feature = "test-util"))]
 impl StreamSource {
-	/// Shared core of the inert-for-test constructors: also accepts a
-	/// caller-provided [`LastFrameBuffer`] so the replay-frame tests can
-	/// preload a burst before the ticker fires.
-	///
-	/// `pub` (not `pub(crate)`) so the Task 11 integration test
-	/// in `tests/fixture_replay.rs` can wire a real `StreamSource` behind
-	/// a `StreamProvider` shim and exercise production's gap-detection
-	/// ticker + `emit_replay_frame_if_bridging` end-to-end.
+	/// A source whose task only runs the gap ticker: no camera and no packets.
 	pub fn start_inert_for_test_with_gap_and_last_frame_and_injector(
 		gap_threshold: Duration,
 		last_frame: Arc<LastFrameBuffer>,
 	) -> (Arc<Self>, FakeFrameInjector) {
-		// Share the Self-construction code with production `start` so
-		// coverage exercises the single parts builder both ways.
 		let parts = StreamSourceParts::new("test", RtspStreamKind::Main, last_frame, gap_threshold);
 
 		let gap_state_task = Arc::clone(&parts.gap_state);
@@ -808,11 +528,6 @@ impl StreamSource {
 			last_live_frame_at: Arc::clone(&parts.last_live_frame_at),
 			tx: parts.tx.clone(),
 		};
-		// Ticker-only stand-in for `reader_task` — enough to exercise
-		// Task 5's Live→Bridging transition and Task 6's replay-frame
-		// emission under virtual time. Shares
-		// `check_gap_and_update_state` / `emit_replay_frame_if_bridging`
-		// with the production path so the two call sites cannot drift.
 		let task = tokio::spawn(async move {
 			let mut ticker = tokio::time::interval(GAP_DETECTION_TICK);
 			ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -839,27 +554,11 @@ impl StreamSource {
 		(parts.into_source(task), injector)
 	}
 
-	/// Test-only: overwrite the SDP parameters on this source. The inert
-	/// constructors leave `SdpParams.video`/`audio` as `None` because
-	/// there's no reader task to populate them from a real IDR; the
-	/// integration test in `tests/fixture_replay.rs`
-	/// needs them populated so the RTSP `DESCRIBE` returns a valid SDP.
-	/// `pub` (not `pub(crate)`) for the same reason as
-	/// [`Self::start_inert_for_test_with_gap_and_last_frame_and_injector`].
 	pub fn set_sdp_params_for_test(&self, params: SdpParams) {
 		*wlock_recover(&self.sdp_params) = params;
 	}
 }
 
-/// Test-only handle for simulating a live `Frame::Video` arrival in
-/// unit tests. See
-/// `StreamSource::start_inert_for_test_with_gap_and_injector`.
-///
-/// `pub` (not `pub(crate)`) so `tests/fixture_replay.rs` can drive
-/// production's gap-detection ticker from an integration test. The
-/// `#[cfg(any(test, feature = "test-util"))]` gate on the struct + impl
-/// keeps this out of release builds; the `test-util` feature is only
-/// pulled in by `bairelay`'s own `[dev-dependencies]` self-reference.
 #[cfg(any(test, feature = "test-util"))]
 pub struct FakeFrameInjector {
 	gap_state: Arc<Mutex<GapState>>,
@@ -869,62 +568,18 @@ pub struct FakeFrameInjector {
 
 #[cfg(any(test, feature = "test-util"))]
 impl FakeFrameInjector {
-	/// Mark the source as having just received a real live video frame.
-	/// Mirrors a SUBSET of the state updates that `reader_task` performs
-	/// after a successful `BcMedia::Iframe` / `Pframe` translation.
-	///
-	/// Of production's four live-frame state mutations, this helper
-	/// replicates two and skips two:
-	///
-	/// Replicated:
-	/// - `last_live_frame_at` — bumped to `Instant::now()` so the gap
-	///   ticker sees a fresh live frame.
-	/// - `gap_state` — forced back to `GapState::Live`.
-	///
-	/// Skipped:
-	/// - `last_emitted_pts_90khz` — real reader advances this from the
-	///   decoded frame's PTS so replay can synthesize continuous
-	///   timestamps; tests that assert PTS continuity must set it
-	///   manually.
-	/// - `last_emit_wallclock_at` — real reader stamps wall-clock per
-	///   emit so the Bridging ticker knows when to fire; tests that
-	///   depend on ticker phase must set it manually.
-	///
-	/// Does NOT broadcast — use [`Self::broadcast_live_video_frame`]
-	/// when a downstream subscriber needs to actually see the frame.
+	/// Unlike the real reader it does not touch the PTS and the time of the last emit.
 	pub fn inject_fake_video_frame(&self) {
 		*lock_recover(&self.last_live_frame_at) = tokio::time::Instant::now();
 		*lock_recover(&self.gap_state) = GapState::Live;
 	}
 
-	/// Near-reader-task-equivalent "live video frame arrived" event:
-	/// broadcast `frame` on the source's tx channel AND update the
-	/// gap-detection markers so the ticker stays in `Live` state.
-	/// Used by the Task 11 integration test in
-	/// `tests/fixture_replay.rs` to drive a real `StreamSource` through
-	/// `Live → Bridging → Live` transitions with frames that actually
-	/// reach attached RTSP subscribers.
-	///
-	/// NOT a full production mock. Delegates to
-	/// [`Self::inject_fake_video_frame`] for state updates, which only
-	/// touches `last_live_frame_at` + `gap_state`. Production's
-	/// `last_emitted_pts_90khz` and `last_emit_wallclock_at` are NOT
-	/// advanced here — a future test author who needs PTS-continuity or
-	/// ticker-phase accuracy must write those directly.
 	pub fn broadcast_live_video_frame(&self, frame: Frame) {
 		let _ = self.tx.send(frame);
 		self.inject_fake_video_frame();
 	}
 }
 
-/// Wait until both `SdpParams.video` and `SdpParams.audio` are populated
-/// (Some), or `timeout` elapses. Returns the snapshot on success; a
-/// static reason string on timeout. Used by `CameraProvider::subscribe`
-/// when the camera's `AudioPresence` is `Present { codec }`.
-///
-/// Polls every 100 ms — cheap because this only runs once per RTSP
-/// subscription, and the SDP state transitions are one-shot (video on
-/// first I-frame, audio on first audio packet).
 pub async fn await_sdp_both(
 	sdp: &Arc<RwLock<SdpParams>>,
 	timeout: std::time::Duration,
@@ -944,14 +599,6 @@ pub async fn await_sdp_both(
 	}
 }
 
-/// Wait for `SdpParams.audio` specifically to become `Some` (video is
-/// assumed populated). Returns `Ok(())` on audio arrival, a static
-/// reason string on timeout. The caller re-reads the SDP snapshot
-/// after.
-///
-/// Used by the `AudioPresence::Unknown` "bonus window" branch in the
-/// subscribe path — gives a cold camera a chance to surface audio
-/// before committing to a video-only SDP response.
 pub async fn await_audio_or_deadline(
 	sdp: &Arc<RwLock<SdpParams>>,
 	timeout: std::time::Duration,
@@ -976,44 +623,25 @@ fn map_stream_kind(kind: RtspStreamKind) -> CoreStreamKind {
 	}
 }
 
-// ── Audio pacer ──────────────────────────────────────────────────────
-
-/// Audio frame queued for paced emission to the broadcast channel.
-///
-/// `duration` is the AU's natural playback time at the codec's sample
-/// rate (e.g. 64 ms for AAC-LC at 16 kHz, 20 ms for a 160-byte G.711
-/// µ-law block at 8 kHz). The pacer task uses it to schedule the next
-/// emission slot so subscribers see a 1-AU-per-AU-duration cadence even
-/// when the camera bursts audio.
+/// `duration` is the time from this frame to the next one.
 #[derive(Debug)]
 pub struct PacedFrame {
 	pub frame: Frame,
 	pub duration: Duration,
 }
 
-/// Pacer timing for one media kind. `initial_latency` delays the first
-/// emission so the queue builds a cushion that absorbs the camera's
-/// bursty delivery; `max_lead` caps how far the emit cursor may drift
-/// into the future under burst pressure before it re-anchors to `now`.
+/// `initial_latency` delays the first frame, so that the queue can absorb the camera's bursts.
+/// Only a single frame longer than `max_lead` moves the schedule back to now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PacerTiming {
 	initial_latency: Duration,
 	max_lead: Duration,
 }
 
-/// How far past its initial latency a pacer cursor may run before it
-/// snaps back to `now`. The cushion may stretch by this much under burst
-/// pressure without the future-cap tripping.
 const PACER_LEAD_HEADROOM: Duration = Duration::from_millis(1500);
 
-/// Cap on the audio pacer's cushion. Camera-side BcMedia decoder bursts
-/// deliver audio 100–500 ms after its natural 64 ms-spaced position (the
-/// same TCP stream carries 4 K HEVC keyframes that take that long to
-/// decode); without a cushion mpv reported `audio end or underrun` on
-/// every late packet, the audible 0.1 s glitches operators heard. 500 ms
-/// covers the worst jitter observed on Argus hardware. Audio jitter is
-/// bounded by those decode bursts, not by the video GOP gap, so a larger
-/// `stream_latency_ms` doesn't raise it.
+/// Audio comes up to 500 ms late behind 4K keyframes on the same connection (Argus), and mpv
+/// underruns without this cushion. Longer video gaps do not matter to it, so it is a cap.
 const AUDIO_PACER_INITIAL_LATENCY: Duration = Duration::from_millis(500);
 
 impl PacerTiming {
@@ -1024,9 +652,7 @@ impl PacerTiming {
 		}
 	}
 
-	/// `(audio, video)` timing for a camera's `stream_latency_ms`, or
-	/// `None` for zero: no pacers, frames reach subscribers as the camera
-	/// delivers them.
+	/// `(audio, video)`; `None` for zero: frames then go out as the camera delivers them.
 	pub(crate) fn for_stream_latency(latency: Duration) -> Option<(Self, Self)> {
 		if latency.is_zero() {
 			return None;
@@ -1038,42 +664,14 @@ impl PacerTiming {
 	}
 }
 
-/// Per-source audio pacing task.
-///
-/// Drains [`PacedFrame`] items from `rx` and forwards each item's
-/// `Frame` to `broadcast` at no faster than one item per `item.duration`.
-/// Producer (`handle_aac` / `handle_adpcm`) uses `try_send` and silently
-/// drops on a full mpsc — the bounded queue (`AUDIO_PACER_QUEUE`) caps
-/// memory and any drop logs as `audio-pacer-overflow` once.
-///
-/// Why pace at all: Reolink Argus delivers AAC in network bursts (the
-/// camera buffers ~150 ms at startup, then re-bursts on each I-frame
-/// boundary). Forwarding bursts straight to subscribers makes the RTP
-/// per-packet arrival rate diverge from `clock_rate`, mpv re-anchors on
-/// every RTCP SR receipt, and the symptom surfaces as "Invalid audio
-/// PTS" jumps every ~5 s. Pacing keeps the broadcast (and therefore
-/// each session's RTP wire output) at exactly the codec rate, so the
-/// receiver's PTS-vs-NTP slope matches `clock_rate` and the warnings
-/// disappear.
 async fn audio_pacer_task(
 	rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
 	cancel: CancellationToken,
 	timing: PacerTiming,
 ) {
-	// `snap_on_past = true` for audio. Argus emits AAC in GOP-aligned
-	// bursts (~30 AUs in 50 ms wallclock, then ~1.9 s of silence
-	// between video keyframes); without snap, the pacer drains each
-	// burst as fast as broadcast::send returns and the receiver's
-	// audio decoder buffer fills→drains→underruns at the GOP cadence.
-	// mpv reports "audio end or underrun" and the user hears 0.1 s
-	// glitches every 2–3 s. Snapping forward on past-cursor turns the
-	// wire output into smooth 64-ms-spaced packets — receiver buffer
-	// stays steady. Trade-off: long-term wallclock-PTS slope is
-	// re-anchored on each silence, so a clock-recovering receiver
-	// (one that uses arrival wallclock to drive playback rate) sees a
-	// small jump per silence; mpv / ffmpeg / HA's wrap all use RTP
-	// timestamps for playback rate so they're unaffected.
+	// Snap: an Argus sends about 30 AUs in 50 ms and then nothing for 1.9 s. If the overdue ones
+	// went out at once, mpv's audio would underrun at every keyframe.
 	media_pacer_task(
 		rx,
 		broadcast,
@@ -1085,21 +683,13 @@ async fn audio_pacer_task(
 	.await
 }
 
-/// Per-source video pacer — same shape as `audio_pacer_task`, with the
-/// camera's full `stream_latency_ms` as its startup latency.
 async fn video_pacer_task(
 	rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
 	cancel: CancellationToken,
 	timing: PacerTiming,
 ) {
-	// `snap_on_past = false` for video — the default 1.5 s initial-latency
-	// pre-buffer combined with the camera's natural 0.9 s GOP burst
-	// rhythm means the cursor lands in the future on the typical
-	// burst-then-idle cycle, never in the past. Burst-draining if it
-	// ever DID land in the past keeps the long-term wallclock-PTS
-	// slope at clock_rate, which matters more for video (per-frame
-	// PTS continuity drives downstream re-muxers' DTS reasoning).
+	// No snap: overdue frames go out at once, so that arrival times keep the slope of the PTS.
 	media_pacer_task(
 		rx,
 		broadcast,
@@ -1111,23 +701,8 @@ async fn video_pacer_task(
 	.await
 }
 
-/// Generic per-source pacer driving emission to a `broadcast` channel
-/// at the rate dictated by each item's `duration`. `max_lead` caps how
-/// far the emit cursor may drift into the future under burst pressure;
-/// `initial_latency` delays the very first emission so the queue
-/// builds up a buffer that the absolute-anchor scheduling can drain
-/// against during upstream silence.
-///
-/// `snap_on_past` controls past-cursor handling. With `false`, when the
-/// cursor falls into the past (queue ran dry while camera was idle),
-/// the pacer emits the next item immediately and lets subsequent items
-/// burst-drain until the cursor catches up to `now`. That preserves
-/// the long-term wallclock-PTS slope at `clock_rate` — important for
-/// muxers that derive playback rate from arrival time. With `true`,
-/// the cursor snaps to `now` and pacing resumes at smooth `duration`
-/// intervals, even if some "owed" emissions get skipped. The
-/// audio path uses `true` because Argus emits AAC in GOP-aligned
-/// bursts and burst-drain causes mpv-side decoder underruns.
+/// Sends each item one `duration` after the last. Argus cameras deliver a 2 s GOP in 0.9 s and
+/// then pause, which players would show as a stall.
 async fn media_pacer_task(
 	mut rx: mpsc::Receiver<PacedFrame>,
 	broadcast: broadcast::Sender<Frame>,
@@ -1148,13 +723,6 @@ async fn media_pacer_task(
 		};
 
 		let now = tokio::time::Instant::now();
-		// Re-anchor in two cases:
-		// 1. Cursor too far in the FUTURE (queue overflow / startup
-		//    burst): always snap to `now`, regardless of `snap_on_past`.
-		// 2. Cursor in the PAST (queue ran dry, camera was idle): snap
-		//    to `now` only when `snap_on_past` is true. False preserves
-		//    the original burst-drain semantics for callers that prefer
-		//    long-term slope correctness over inter-packet smoothness.
 		let target = match next_emit_at {
 			Some(t) if t > now + max_lead => now,
 			Some(t) if snap_on_past && t < now => now,
@@ -1170,43 +738,20 @@ async fn media_pacer_task(
 			}
 		}
 
-		// `broadcast::send` returns `Err` only when there are no
-		// subscribers — that is normal pre-PLAY state and not a pacer
-		// problem; ignore.
+		// Fails only without subscribers.
 		let _ = broadcast.send(item.frame);
 
-		// Schedule next emission *absolutely* from the previous target,
-		// not from `Instant::now()`. Per-iteration scheduler overhead
-		// (1–2 ms in tokio) would otherwise drift the cursor forward by
-		// ~1 ms per packet, accumulating to ~80 ms over a 5 s SR
-		// window. That drift made the SR's NTP↔RTP slope diverge from
-		// `clock_rate` by ~1.6 % and surfaced as the recurring "Invalid
-		// audio PTS" jump every SR_INTERVAL. Absolute scheduling keeps
-		// the long-term slope at exactly `clock_rate`.
+		// From the previous target, not from now: the scheduler's 1 ms per packet would add up.
 		next_emit_at = Some(target.checked_add(item.duration).unwrap_or(target));
 	}
 }
 
-/// Bounded capacity of the per-source audio pacer queue. Sized for ~4 s
-/// of audio at the densest expected rate (G.711 µ-law: 50 packets/s);
-/// for AAC the same buffer is ~13 s. In steady state the queue should
-/// hover near 0; capacity exists only to absorb startup bursts and
-/// brief network hiccups before the pacer's `max_lead` cap kicks in.
+/// 4 s of audio at 50 packets/s.
 const AUDIO_PACER_QUEUE: usize = 200;
 
-/// Bounded capacity of the per-source video pacer queue. Sized for ~10 s
-/// of 30 fps video — roughly 5x the worst observed Argus burst gap
-/// (~1.1 s every 2 s on 4 K HEVC main). Steady state stays small;
-/// capacity covers initial backlog and the occasional long burst.
+/// 10 s of video at 30 fps.
 const VIDEO_PACER_QUEUE: usize = 300;
 
-// ── Reader task ──────────────────────────────────────────────────────
-
-/// Check whether the gap threshold has elapsed since the last live
-/// frame; flip `gap_state` to `Bridging` if so. Called on every
-/// gap-detection tick from both [`reader_task`] and its test stand-in
-/// in `StreamSource::start_inert_for_test_with_gap_and_injector`.
-/// Kept as a free fn so the two call sites cannot drift.
 fn check_gap_and_update_state(
 	last_live_frame_at: &Mutex<tokio::time::Instant>,
 	gap_state: &Mutex<GapState>,
@@ -1218,26 +763,8 @@ fn check_gap_and_update_state(
 	}
 }
 
-/// if `gap_state` is `Bridging` and a cached
-/// [`VideoBurst`] is available, synthesise a replay [`Frame::Video`]
-/// from the burst's `iframe_nals` with a PTS derived from the last
-/// emitted PTS + wall-clock delta. Called on every gap-detection tick
-/// from both [`reader_task`] and its test stand-in — sharing this
-/// helper keeps the two code paths from drifting.
-///
-/// PTS synth: `synth_pts = last_emitted_pts + Δwall × 90_000`. On the
-/// first replay after a Live→Bridging transition, `last_emitted_pts`
-/// carries the last live frame's timestamp; on subsequent replays it
-/// carries the previous replay's synth value, so the counter advances
-/// monotonically through the gap. On return to `Live`, the next live
-/// frame's PTS is typically larger (camera's 90 kHz clock kept
-/// ticking), so the timeline stays monotonic across the resumption.
-///
-/// Parameter sets (VPS/SPS/PPS) are already stripped from cached
-/// `iframe_nals` by [`extract_iframe_parts`] — the SDP `sprop-*` fmtp
-/// attributes carry them out-of-band. We defensively re-filter via
-/// [`is_parameter_set_nal`] here so a future burst-capture change
-/// can't reintroduce in-band parameter sets on the replay path.
+/// Replays the cached keyframe while `Bridging`. Its PTS is the last one sent plus the wall time
+/// since then; parameter sets stay out because the SDP carries them.
 fn emit_replay_frame_if_bridging(
 	tx: &broadcast::Sender<Frame>,
 	last_frame: &Arc<LastFrameBuffer>,
@@ -1248,25 +775,14 @@ fn emit_replay_frame_if_bridging(
 	if *lock_recover(gap_state) != GapState::Bridging {
 		return;
 	}
-	// The snapshot deep-copies the burst (up to 8 MiB), every tick:
-	// skip it when nobody would receive the replay.
+	// The snapshot copies the whole keyframe: skip it when nobody listens.
 	if tx.receiver_count() == 0 {
 		return;
 	}
 	let Some(burst) = last_frame.video_snapshot() else {
-		// No burst ever captured for this source — nothing to replay.
-		// Leave state as `Bridging`; the watchdog/reader will surface
-		// the upstream problem through other paths.
 		return;
 	};
 
-	// Defensive param-set strip ('s `extract_iframe_parts`
-	// already filters these at capture, but replaying anyway costs a
-	// cheap header-byte scan and makes the replay path robust to any
-	// future burst-capture change). Also drop any non-decodable NAL
-	// types (HEVC type 62 / multi-layer) — `extract_iframe_parts`
-	// already only emits IDR slices, but layer the filter so a future
-	// capture change can't reintroduce the breakage.
 	let nals: Vec<Bytes> = burst
 		.iframe_nals
 		.iter()
@@ -1277,17 +793,8 @@ fn emit_replay_frame_if_bridging(
 		return;
 	}
 
-	// Synth PTS: advance from last emitted by Δwall × 90_000. Wrapping
-	// arithmetic matches RTP convention (intentional 2^32 wrap).
-	//
-	// First-emit semantics: when `last_emit_wallclock_at` is `None`, the
-	// wall-clock delta is treated as zero — there's no prior emission to
-	// derive an interval from, and seeding from `now - construction-time`
-	// would inject process-uptime into the receiver's RTP timeline. The
-	// PTS anchor on the same first emit is the burst's
-	// `captured_pts_90khz`, which aligns the ticker-driven replay stream
-	// with `session_task::replay_burst`'s one-shot PLAY-time replay (both
-	// derive their first PTS from the same captured anchor).
+	// Without an earlier send no time has passed: the first replay starts at the keyframe's own
+	// PTS, like the replay at PLAY in `session_task`.
 	let now = tokio::time::Instant::now();
 	let delta_90khz = {
 		let last_at_opt = *lock_recover(last_emit_wallclock_at);
@@ -1318,7 +825,6 @@ fn emit_replay_frame_if_bridging(
 	let _ = tx.send(frame);
 }
 
-/// Reader loop driving one `(camera, stream_kind)` source.
 async fn reader_task(args: ReaderTaskArgs) {
 	let ReaderTaskArgs {
 		camera,
@@ -1342,9 +848,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 		start_video_timeout,
 		stall,
 	} = args;
-	// Every exit path, early return or not, marks the source dead so
-	// `CameraHandle::stream_source` replaces it instead of handing out
-	// a source that will never produce a frame.
+	// Marks the source dead on every exit, so that `CameraHandle::stream_source` replaces it.
 	let _stop_on_exit = cancel.clone().drop_guard();
 	let start_video_future =
 		tokio::time::timeout(start_video_timeout, camera.start_video(core_kind, 0, false));
@@ -1362,11 +866,8 @@ async fn reader_task(args: ReaderTaskArgs) {
 				return;
 			}
 			Err(_) => {
-				// Camera may have processed `start_video` and just not
-				// replied in time — its preview could still be running
-				// on battery. We have no `StreamData` to drive
-				// `stop_video` against, so a follow-up wake / disconnect
-				// from the orchestrator is the recovery path.
+				// The camera may be streaming all the same, and without a `StreamData` nothing here
+				// can stop it. Only the end of the session does.
 				tracing::error!(camera = %camera_name, stream = ?core_kind,
 					"start_video timed out; camera-side preview may still be active (battery drain risk)");
 				return;
@@ -1394,14 +895,7 @@ async fn reader_task(args: ReaderTaskArgs) {
 		last_emit_wallclock_at,
 		stall,
 	};
-	// Run the translator loop on a dedicated task and await its
-	// JoinHandle so a panic inside `drive_translator_loop` (mutex
-	// poison cascade, codec parser bug, future contributor's `unwrap`)
-	// does NOT skip `stop_video` below. Without this isolation a
-	// translator panic unwinds reader_task itself, the spawned
-	// `tokio::spawn` in `StreamSource::start` swallows the panic, and
-	// the camera keeps streaming on its battery — the same class of
-	// shutdown leak Phase 1.5 closed for `listen_on_motion`.
+	// Own task, so that a panic in the translator still reaches `stop_video` below.
 	let translator_camera = camera_name.clone();
 	let translator_kind = core_kind;
 	let translator_handle = tokio::spawn(async move {
@@ -1419,17 +913,10 @@ async fn reader_task(args: ReaderTaskArgs) {
 				"translator task ended unexpectedly");
 		}
 	}
-	// The stream is over however it ended: stop the pacers and mark the
-	// source dead now rather than after `stop_video`.
+	// Now rather than after `stop_video`, which can take 5 s.
 	cancel.cancel();
 
-	// Graceful stop: send the explicit stop_video so the camera tears
-	// down its side of the preview. We cap with STOP_VIDEO_TIMEOUT so a
-	// wedged camera can't stall shutdown indefinitely. We intentionally
-	// do NOT add a cancel arm here — by this point `cancel` is almost
-	// always already fired (that's how we got out of the read loop), and
-	// racing it would skip stop_video entirely, leaving the camera with
-	// its preview still running on the battery path.
+	// No cancel arm: `cancel` has fired by now and would skip `stop_video`.
 	match tokio::time::timeout(STOP_VIDEO_TIMEOUT, camera.stop_video(core_kind)).await {
 		Ok(Ok(())) => {}
 		Ok(Err(e)) => {
@@ -1442,17 +929,12 @@ async fn reader_task(args: ReaderTaskArgs) {
 	}
 }
 
-/// Arguments for [`drive_translator_loop`] — the inner body of
-/// `reader_task` extracted so tests can drive it with a scripted
-/// [`PacketSource`] without constructing a real `BcCamera`.
 struct TranslatorLoopArgs {
 	camera_name: String,
 	rtsp_kind: RtspStreamKind,
 	core_kind: CoreStreamKind,
 	tx: broadcast::Sender<Frame>,
-	/// See [`ReaderTaskArgs::audio_pace_tx`].
 	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	/// See [`ReaderTaskArgs::video_pace_tx`].
 	video_pace_tx: Option<mpsc::Sender<PacedFrame>>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
@@ -1465,12 +947,10 @@ struct TranslatorLoopArgs {
 	last_live_frame_at: Arc<Mutex<tokio::time::Instant>>,
 	last_emitted_pts_90khz: Arc<Mutex<Option<u32>>>,
 	last_emit_wallclock_at: Arc<Mutex<Option<tokio::time::Instant>>>,
-	/// See [`StallGuard`]; `None` disables the stall restart.
 	stall: Option<StallGuard>,
 }
 
-/// Abstract "next packet" source for the translator loop. Production
-/// wraps a `BcCamera` `StreamData`; tests script a queue.
+/// Lets tests script the packets.
 #[async_trait::async_trait]
 trait PacketSource: Send {
 	async fn get_data(
@@ -1481,7 +961,6 @@ trait PacketSource: Send {
 	>;
 }
 
-/// Production adapter wrapping `BcCamera::StreamData`.
 struct StreamDataSource(bairelay_neolink_core::bc_protocol::StreamData);
 
 #[async_trait::async_trait]
@@ -1496,10 +975,6 @@ impl PacketSource for StreamDataSource {
 	}
 }
 
-/// The main translator loop. Pulls packets from `source`, feeds them
-/// through `process_stream_result`, runs the gap-detection ticker, and
-/// exits on cancel, outer error, or source exhaustion. Factored out of
-/// `reader_task` so tests can drive it with a scripted `PacketSource`.
 async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source: &mut S) {
 	let TranslatorLoopArgs {
 		camera_name,
@@ -1526,8 +1001,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 	let mut dumper_init_failed = false;
 	let mut gap_ticker = tokio::time::interval(GAP_DETECTION_TICK);
 	gap_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	// The stall clock starts with the loop, not at source creation:
-	// `start_video` may have taken most of its timeout.
+	// Not from source creation: `start_video` may have taken most of its timeout.
 	let loop_started = tokio::time::Instant::now();
 	let mut stall_cap_logged = false;
 
@@ -1593,26 +1067,12 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 		}
 	}
 
-	// Graceful teardown: flush the capture buffer before returning so a
-	// wedged camera doesn't swallow the last few frames.
 	if let Some(d) = &mut dumper {
 		d.flush();
 	}
 }
 
-/// Handle one `stream_data.get_data()` result from the reader loop.
-///
-/// Returns `true` to continue the loop, `false` to break out (stream
-/// terminated). Extracted from `reader_task` so tests can drive the
-/// per-packet state update without constructing a real `BcCamera`.
-///
-/// Mirrors the production control flow exactly:
-/// - `Ok(Ok(packet))` — mirror to dump, apply via `apply_bcmedia_packet`,
-///   update `last_live_frame_at` / `gap_state` / `last_emitted_pts` on
-///   successful video broadcast. Continue.
-/// - `Ok(Err(_))` — decode error, log at warn, continue.
-/// - `Err(_)` — stream finished (normal on cancel, unexpected otherwise).
-///   Log + break.
+/// Returns `false` when the stream is over.
 #[allow(clippy::too_many_arguments)]
 fn process_stream_result(
 	result: Result<
@@ -1639,8 +1099,7 @@ fn process_stream_result(
 ) -> bool {
 	match result {
 		Ok(Ok(packet)) => {
-			// Mirror raw packet to disk before touching any other per-variant
-			// logic so a serialization bug elsewhere can't drop fixture bytes.
+			// First, so that a bug further down cannot lose fixture bytes.
 			if let Some(dump_cfg) = bcmedia_dump {
 				maybe_capture_packet(
 					dump_cfg,
@@ -1652,14 +1111,8 @@ fn process_stream_result(
 				);
 			}
 
-			// Upstream liveness: any I/P-frame packet from the camera proves
-			// the Baichuan stream is still flowing, even if every NAL inside
-			// it gets filtered out before broadcast (e.g. a packet whose
-			// payload is only Reolink's UNSPEC62 metadata). Track that
-			// arrival here so the gap-bridging detector measures upstream
-			// cadence rather than downstream broadcast cadence; otherwise a
-			// metadata-only packet would fail to refresh `last_live_frame_at`
-			// and Bridging could fire spuriously.
+			// Counts as life even when every NAL in it gets filtered out, as in a packet that holds
+			// only Reolink's metadata.
 			if matches!(packet, BcMedia::Iframe(_) | BcMedia::Pframe(_)) {
 				*lock_recover(last_live_frame_at) = tokio::time::Instant::now();
 			}
@@ -1695,10 +1148,7 @@ fn process_stream_result(
 			true
 		}
 		Err(e) => {
-			// Normal shutdown (global cancel → BcCamera's data stream tears
-			// down) lands here too. Only warn when unexpected; demote to
-			// debug on cancellation so `cargo run` logs don't scream on
-			// every Ctrl+C.
+			// A normal shutdown ends the stream this way too.
 			if cancel.is_cancelled() {
 				tracing::debug!(camera = %camera_name, error = %e,
 					"stream finished (cancel)");
@@ -1711,12 +1161,6 @@ fn process_stream_result(
 	}
 }
 
-// ── Fixture capture ──────────────────────────────────────────────────
-
-/// Lazily initialise the [`FrameDumper`] on first successful packet, then
-/// forward each packet's bytes to it. IO failures are logged and swallowed
-/// inside the dumper — this wrapper only handles the first-time `create`
-/// failure, which is latched into `init_failed` so we don't retry or spam.
 fn maybe_capture_packet(
 	config: &Arc<BcMediaDumpConfig>,
 	camera_name: &str,
@@ -1745,37 +1189,8 @@ fn maybe_capture_packet(
 	}
 }
 
-// ── Frame translators ────────────────────────────────────────────────
-
-/// Apply a decoded `BcMedia` packet to the outbound channels, maintaining
-/// all translator state via `StreamTranslatorState`.
-///
-/// See [`StreamTranslatorState`] for per-field semantics. Callers MUST
-/// reuse the same `&mut state` across every packet in a given stream —
-/// H.264/H.265 detection and monotonic audio PTS both depend on it.
-///
-/// Shared between production (`reader_task`) and the fixture-replay
-/// harness in `tests/fixture_replay.rs`. Side effects: may update
-/// `sdp_params.video` / `sdp_params.audio`, may append to `last_frame`,
-/// may broadcast one `Frame::Video` or `Frame::Audio` on `tx`, and may
-/// upgrade `audio_presence` to `Present { codec }` on first audio
-/// observation.
-/// Returns `Some(pts_90khz)` iff this call broadcast a
-/// [`Frame::Video`] on `tx`; the value is that frame's 90 kHz RTP
-/// timestamp, used by 's replay-frame synth to seed the
-/// next `Bridging` PTS. Audio frames and info-variant drops always
-/// return `None` — they do not count as "upstream video frame
-/// arrived" for gap detection. Callers must gate
-/// `last_live_frame_at` / `gap_state` / `last_emitted_pts` updates
-/// on `Some(_)` so an early-return inside `handle_iframe` /
-/// `handle_pframe` (empty NAL list, P-frame before any I-frame,
-/// undetectable codec) does not spuriously mark the source as
-/// `Live` when subscribers saw nothing.
-///
-/// `gap_state` is the source's current upstream-presence state —
-/// when `Bridging`, live audio frames are dropped silently (SDP
-/// population still happens, so DESCRIBE stays accurate). See the
-/// module-level notes.
+/// Returns the PTS of the video frame that it sent, if any. Use one `state` for all packets of a
+/// stream: codec detection and the audio PTS depend on it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_bcmedia_packet(
 	packet: &BcMedia,
@@ -1821,10 +1236,6 @@ pub fn apply_bcmedia_packet(
 	}
 }
 
-/// Returns `Some(pts_90khz)` iff a [`Frame::Video`] keyframe was
-/// broadcast on `tx`. The two early-return paths (empty NAL list,
-/// undetectable codec) return `None` so the caller's gap marker does
-/// not flip to `Live` when subscribers saw nothing.
 fn handle_iframe(
 	iframe: &BcMediaIframe,
 	tx: &broadcast::Sender<Frame>,
@@ -1838,9 +1249,8 @@ fn handle_iframe(
 		return None;
 	}
 
-	// The BcMedia tag names the codec; only a parameter set overrides
-	// it. Guessing from the first NAL misread an HEVC access unit led by
-	// Reolink's type-62 NAL as H.264 for the whole session.
+	// The first NAL does not tell: an HEVC access unit can start with Reolink's type 62, whose
+	// header byte reads as H.264.
 	let tagged = match iframe.video_type {
 		VideoType::H264 => VideoCodec::H264,
 		VideoType::H265 => VideoCodec::H265,
@@ -1858,16 +1268,6 @@ fn handle_iframe(
 		state.detected_codec = Some(codec);
 	}
 
-	// Filter NALs to the standard single-layer whitelist. Reolink Argus
-	// firmware emits HEVC NAL type 62 (UNSPEC62) inside access units;
-	// ffmpeg's RTP-HEVC depacketizer rejects them with `Unsupported
-	// (HEVC) NAL type (62)` and the resulting decode disruption surfaces
-	// as `Could not find ref with POC N` / `Skipping invalid undecodable
-	// NALU` and visible spinning in mpv / HA. Multi-layer NALs (any
-	// `nuh_layer_id != 0`) trigger ffmpeg's `Multi-layer HEVC coding is
-	// not implemented` for the same reason. The official Reolink app's
-	// proprietary decoder ignores both classes; standard decoders need
-	// us to strip them. See `is_decodable_nal` for the whitelist.
 	let nals: Vec<&[u8]> = nals
 		.into_iter()
 		.filter(|n| is_decodable_nal(n, codec))
@@ -1876,21 +1276,15 @@ fn handle_iframe(
 		return None;
 	}
 
-	// Reorder NALs so non-slice NALs (parameter sets, SEI, AUD, prefix
-	// data) precede slice NALs. The RTP packetizer sets the marker bit on
-	// the last NAL of the access unit; if a camera emits SEI/AUD after
-	// the slice the marker would land on them instead of the slice,
-	// breaking the access-unit boundary signal for strict decoders.
+	// Slices last: the packetizer puts the marker bit on the last NAL, and strict decoders need it
+	// on a slice.
 	let (mut non_slice, mut slice): (Vec<&[u8]>, Vec<&[u8]>) =
 		nals.iter().partition(|n| !is_slice_nal(n, codec));
 	non_slice.append(&mut slice);
 	let reordered: Vec<&[u8]> = non_slice;
 
-	// Extract parameter sets + IDR NALs per codec.
 	let (iframe_nals, sps_bytes, pps_bytes, vps_bytes) = extract_iframe_parts(codec, &reordered);
 
-	// Update SDP params (briefly hold write lock). Only do this if we
-	// have both SPS and PPS; otherwise wait for a future I-frame.
 	if let (Some(sps), Some(pps)) = (sps_bytes.as_ref(), pps_bytes.as_ref()) {
 		let profile_level_id = if sps.len() >= 4 {
 			[sps[1], sps[2], sps[3]]
@@ -1910,11 +1304,6 @@ fn handle_iframe(
 		}
 	}
 
-	// Update last-frame buffer with a fresh burst. We store the already
-	// reordered iframe_nals so that burst replay preserves the same
-	// non-slice-then-slice ordering that marker-bit placement depends on.
-	// captured_pts_90khz lets the session send loop replay with a
-	// timestamp continuous with the live stream — see buffer.rs.
 	let burst_pts = state.video_pts_90khz(iframe.microseconds);
 	let burst = VideoBurst {
 		codec,
@@ -1923,33 +1312,14 @@ fn handle_iframe(
 	};
 	last_frame.replace_video(burst);
 
-	// Build outbound Frame::Video carrying only non-parameter-set NALs
-	// (the iframe slice[s], plus any SEI/AUD). The SDP `sprop-vps/sps/pps`
-	// fmtp attribute carries the parameter sets out-of-band — clients
-	// (VLC, ffmpeg, mpv, gstreamer, HA's stream: component) all consume
-	// those during DESCRIBE and initialize their decoders from them.
-	// Sending VPS/SPS/PPS in-band additionally makes a downstream
-	// `-c copy -f rtsp` re-packer (HA's go2rtc `ffmpeg:` wrap) combine
-	// the three small NALs at the same RTP timestamp into an HEVC RFC
-	// 7798 §4.4.2 AP (Aggregation Packet, NAL type 48). go2rtc's own
-	// RTPDepay does not de-aggregate AP; the raw AP header bytes then
-	// reach its `/api/frame.jpeg` transcoder and ffmpeg exits with
-	// status 183 (invalid input data). Stripping the in-band copies
-	// leaves only the IDR slice on the wire; ffmpeg has nothing to
-	// aggregate and the go2rtc pipeline succeeds.
+	// The parameter sets go out in the SDP only. In-band, Home Assistant's `ffmpeg:` re-publish
+	// packs them into an HEVC AP (type 48), which go2rtc cannot take apart.
 	let nals_bytes: Vec<Bytes> = reordered
 		.iter()
 		.filter(|n| !is_parameter_set_nal(n, codec))
 		.map(|n| Bytes::copy_from_slice(n))
 		.collect();
 	if nals_bytes.is_empty() {
-		// Access unit was made entirely of parameter sets (VPS/SPS/PPS,
-		// no slice). Stripping the parameter sets leaves nothing for
-		// downstream packetization; emitting a zero-NAL `Frame::Video`
-		// would yield a marker-bit-only RTP packet that strict
-		// receivers reject. SDP `sprop-*` fmtp attributes already
-		// carry the parameter sets out-of-band — no information is
-		// lost by dropping this access unit.
 		tracing::debug!(
 			"I-frame access unit had no slice NALs after parameter-set strip; dropping"
 		);
@@ -1964,23 +1334,13 @@ fn handle_iframe(
 		keyframe: true,
 		access_unit_end: true,
 	};
-	// Route through the per-source video pacer when one is wired in
-	// (production). The pacer holds each frame until its natural inter-
-	// PTS wallclock interval elapses since the previous emit, so the
-	// receiver sees a steady frame rate even when the camera bursts
-	// (Argus 4 K HEVC delivers a GOP in ~900 ms then idles ~1.1 s).
-	// Without pacing, mpv reports `(Buffering)` whenever the camera
-	// pauses transmission. See `dispatch_paced_video` for fallback.
 	let duration = video_frame_duration(state, pts_90khz);
 	dispatch_paced_video(video_pace_tx, tx, frame, duration);
 	Some(pts_90khz)
 }
 
-/// The codec a parameter-set NAL belongs to (H.264 SPS/PPS, H.265
-/// VPS/SPS/PPS with a valid second header byte); `None` for any other
-/// NAL. The H.265 types are tested first: their header bytes (0x40,
-/// 0x42, 0x44) never read as an H.264 SPS/PPS, and H.264's (0x67,
-/// 0x68 and kin) never as an H.265 parameter set.
+/// H.265 goes first: its parameter-set header bytes (0x40, 0x42, 0x44) never read as H.264 ones,
+/// and those (0x67, 0x68) never as H.265 ones.
 fn parameter_set_codec(nal: &[u8]) -> Option<VideoCodec> {
 	let &b0 = nal.first()?;
 	if b0 & 0x80 != 0 {
@@ -1996,13 +1356,6 @@ fn parameter_set_codec(nal: &[u8]) -> Option<VideoCodec> {
 	matches!(h264, H264NalType::SPS | H264NalType::PPS).then_some(VideoCodec::H264)
 }
 
-/// Returns true if `nal` is a codec parameter-set NAL (SPS/PPS for
-/// H.264, VPS/SPS/PPS for H.265). Used to strip parameter sets from
-/// the outbound live broadcast — SDP's `sprop-*` fmtp attributes
-/// already carry these out-of-band, and leaving them in-band lets
-/// downstream re-muxers (notably HA's go2rtc `ffmpeg:` wrap)
-/// aggregate them into an HEVC AP that go2rtc can't de-aggregate.
-/// See the call site in `apply_bcmedia_packet` for the full trace.
 fn is_parameter_set_nal(nal: &[u8], codec: VideoCodec) -> bool {
 	if nal.is_empty() {
 		return false;
@@ -2019,11 +1372,6 @@ fn is_parameter_set_nal(nal: &[u8], codec: VideoCodec) -> bool {
 	}
 }
 
-/// Returns true if `nal` is a video-coded slice NAL for the given codec.
-///
-/// Used by the packetizer-feeder so non-slice NALs (SPS/PPS/VPS/SEI/AUD/...)
-/// can be moved ahead of slice NALs, letting the marker bit land on the
-/// trailing slice packet.
 fn is_slice_nal(nal: &[u8], codec: VideoCodec) -> bool {
 	if nal.is_empty() {
 		return false;
@@ -2031,23 +1379,17 @@ fn is_slice_nal(nal: &[u8], codec: VideoCodec) -> bool {
 	match codec {
 		VideoCodec::H264 => {
 			let ty = H264NalType::from_header_byte(nal[0]);
-			// Non-IDR slice (1), IDR slice (5). Also types 2..=4 are
-			// data-partitioned slices (A/B/C); treat them as slice NALs
-			// for completeness, although Reolink doesn't emit them.
+			// 2..=4 are data partitions A to C.
 			matches!(ty, 1..=5)
 		}
 		VideoCodec::H265 => {
 			let ty = H265NalType::from_header_byte(nal[0]);
-			// HEVC VCL NALs: 0..=9 (trailing/TSA/STSA/RADL/RASL),
-			// 16..=21 (BLA/IDR/CRA). Non-VCL starts at 32.
+			// Trailing and leading pictures, then BLA, IDR and CRA.
 			matches!(ty, 0..=9 | 16..=21)
 		}
 	}
 }
 
-/// Extract parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for H.265) and
-/// IDR NALs from a split I-frame NAL sequence, for both
-/// [`LastFrameBuffer`] insertion and SDP generation.
 #[allow(clippy::type_complexity)]
 fn extract_iframe_parts(
 	codec: VideoCodec,
@@ -2081,9 +1423,7 @@ fn extract_iframe_parts(
 					H264NalType::IDR_SLICE => {
 						iframe_nals.push(owned);
 					}
-					_ => {
-						// SEI/AUD/etc — skip for burst contents.
-					}
+					_ => {}
 				}
 			}
 			VideoCodec::H265 => {
@@ -2116,11 +1456,6 @@ fn extract_iframe_parts(
 	(iframe_nals, sps, pps, vps)
 }
 
-/// Returns `Some(pts_90khz)` iff a [`Frame::Video`] P-frame was
-/// broadcast on `tx`. Returns `None` when the P-frame arrives before
-/// any I-frame has been seen (codec undetected) or after NAL
-/// splitting produces an empty list. 's gap marker must not
-/// flip to `Live` in those cases — subscribers saw nothing.
 fn handle_pframe(
 	pframe: &BcMediaPframe,
 	tx: &broadcast::Sender<Frame>,
@@ -2130,8 +1465,7 @@ fn handle_pframe(
 	let codec = match state.detected_codec {
 		Some(c) => c,
 		None => {
-			// Haven't seen an I-frame yet — drop this P-frame. Clients
-			// can't decode without the preceding keyframe anyway.
+			// No I-frame yet, so no client could decode it.
 			return None;
 		}
 	};
@@ -2140,10 +1474,6 @@ fn handle_pframe(
 		return None;
 	}
 
-	// Same NAL whitelist as handle_iframe — Reolink Argus emits proprietary
-	// HEVC NAL type 62 / multi-layer NALs inside P-frame access units
-	// too, and ffmpeg's RTP-HEVC depacketizer rejects them. See
-	// `is_decodable_nal` for the rationale.
 	let nals: Vec<&[u8]> = nals
 		.into_iter()
 		.filter(|n| is_decodable_nal(n, codec))
@@ -2152,8 +1482,7 @@ fn handle_pframe(
 		return None;
 	}
 
-	// Reorder: non-slice NALs first, slice NALs last — same reasoning as
-	// handle_iframe (marker bit must land on the trailing slice packet).
+	// Slices last, as in `handle_iframe`.
 	let (mut non_slice, mut slice): (Vec<&[u8]>, Vec<&[u8]>) =
 		nals.iter().partition(|n| !is_slice_nal(n, codec));
 	non_slice.append(&mut slice);
@@ -2171,27 +1500,12 @@ fn handle_pframe(
 		keyframe: false,
 		access_unit_end: true,
 	};
-	// See handle_iframe for why we route through the video pacer.
 	let duration = video_frame_duration(state, pts_90khz);
 	dispatch_paced_video(video_pace_tx, tx, frame, duration);
 	Some(pts_90khz)
 }
 
-/// Compute the wall-clock duration the video pacer should hold this
-/// frame for, based on the gap to the previously broadcast video PTS.
-/// First frame: 0 (emit immediately). Otherwise: `(pts - last_video_pts)
-/// / 90000` seconds. PTS is at 90 kHz; wrap-safe via `wrapping_sub`.
-///
-/// Anomaly cap: Argus default GOP is ≤2 s; a delta beyond ~5 s of video
-/// time signals one of (a) the camera's PTS clock reset, (b) we missed
-/// an entire GOP and `wrapping_sub` produced a near-`u32::MAX` value
-/// because the previous PTS was numerically larger, or (c) the source
-/// itself paused upstream (the gap-bridging path handles this; the
-/// pacer should not contribute additional delay). In all three cases
-/// "emit immediately" (duration 0) is correct — we don't want the
-/// pacer to stall for hours on a single anomalous frame, and we don't
-/// want to accept a near-full-u32 wait as a legitimate inter-frame
-/// interval.
+/// 5 s. An Argus GOP is 2 s, so a longer step is a clock reset or a pause, not a frame interval.
 const PACER_ANOMALY_CAP_TICKS: u32 = 90_000 * 5;
 fn video_frame_duration(state: &mut StreamTranslatorState, pts_90khz: u32) -> Duration {
 	let dur = match state.last_video_pts_90khz {
@@ -2210,18 +1524,12 @@ fn video_frame_duration(state: &mut StreamTranslatorState, pts_90khz: u32) -> Du
 	dur
 }
 
-/// Window-deduped warn for pacer-queue overflows. The first overflow
-/// in any 60-second window logs verbosely; subsequent drops in the
-/// same window are silent. Counts since the last log surface in the
-/// next emitted line so a sustained overflow run shows the
-/// magnitude. Shared across audio + video so a runaway pacer doesn't
-/// drown the operator regardless of source.
+/// Warns at most once a minute for both pacers, with the number of drops since the last warning.
 fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 	use std::sync::atomic::{AtomicU64, Ordering};
 
 	const WINDOW_NS: u64 = 60 * 1_000_000_000;
 
-	// Process-start anchor for cheap monotonic comparisons.
 	static ANCHOR: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 	static LAST_LOGGED_NS: AtomicU64 = AtomicU64::new(0);
 	static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
@@ -2248,12 +1556,6 @@ fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 	}
 }
 
-/// Send `frame` via the video pacer when present, otherwise via the
-/// broadcast directly. Mirrors `dispatch_paced_audio` so video and
-/// audio share the same routing semantics. Pacer-queue overflow logs
-/// at most once per 60 s via `record_pacer_overflow` — the first drop
-/// in any window logs verbosely with the suppressed-count from the
-/// prior window.
 fn dispatch_paced_video(
 	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
 	tx: &broadcast::Sender<Frame>,
@@ -2275,18 +1577,8 @@ fn dispatch_paced_video(
 	let _ = tx.send(frame);
 }
 
-/// Sample count per AAC access unit, keyed on ADTS AudioObjectType.
-///
-/// AAC-LC (AOT=2) is 1024 samples/AU (RFC 3640 / ISO 14496-3). HE-AAC
-/// (AOT=5) and HE-AACv2 (AOT=29) carry 2048 samples/AU because of the
-/// SBR doubling. Any other AOT is unsupported by this translator —
-/// callers MUST drop the frame rather than guess a step, otherwise the
-/// AAC RTP timestamp counter drifts and downstream muxers reject the
-/// stream with "DTS N >= N" style errors.
-///
-/// Pure helper so the branch is unit-testable without ADTS synthesis
-/// (ADTS only encodes the lower 2 bits of `aot - 1`, i.e. AOT values
-/// 1..=4, so AOT=5/29 can't be reached via `parse_adts` in production).
+/// `None` means drop the frame: a guessed step makes the RTP clock drift. ADTS can only name types
+/// 1 to 4, so HE-AAC (5 and 29) does not get here today.
 pub(crate) fn aac_samples_per_au(aot: u8) -> Option<u32> {
 	match aot {
 		2 => Some(1024),
@@ -2295,23 +1587,6 @@ pub(crate) fn aac_samples_per_au(aot: u8) -> Option<u32> {
 	}
 }
 
-/// Translate a `BcMedia::Aac` packet to a `Frame::Audio { Aac { .. } }`
-/// and populate `SdpParams.audio` on first observation.
-///
-/// The packet carries ADTS-framed AAC audio (sync 0xFFF, profile,
-/// sr_idx, channels, frame_length, body). We parse the ADTS header
-/// via `bairelay_rtsp::codec::aac::parse_adts` and strip it before
-/// broadcasting — the RTP packetizer wraps raw AU data in the RFC 3640
-/// AU-hbr payload itself. SDP population is one-shot: subsequent
-/// packets skip the SDP write because `sdp_params.audio` is already
-/// `Some`.
-///
-/// Also upgrades `audio_presence` from `Unknown`/`Absent` to
-/// `Present { codec: Aac }` via `AudioPresence::observed`.
-///
-/// Silently drops the packet when `gap_state` reads `Bridging`; see body for
-/// invariant details (SDP populates first, `audio_presence` untouched, PTS
-/// counter held so Live resume continues cleanly).
 fn handle_aac(
 	aac: &bairelay_neolink_core::bcmedia::model::BcMediaAac,
 	tx: &broadcast::Sender<Frame>,
@@ -2333,13 +1608,8 @@ fn handle_aac(
 		return;
 	};
 
-	// `channels == 0` means the channel configuration is carried in
-	// the program config element inside the AAC body (MPEG-4 §1.6.1.1).
-	// Bairelay's SDP / packetizer pipeline can't parse the PCE, so the
-	// downstream RTP players would render "0 channels" — silence. Drop
-	// rather than emit a no-audio Frame::Audio that confuses receivers.
-	// One-shot warn keyed on `state.aac_aot` to match the unsupported-
-	// AOT branch's chatter discipline.
+	// The channel layout is inside the AAC body (a PCE), which nothing here can parse, and players
+	// would show 0 channels.
 	if header.channels == 0 {
 		if state.aac_aot != Some(header.aot) {
 			tracing::warn!(
@@ -2351,14 +1621,10 @@ fn handle_aac(
 		return;
 	}
 
-	// Small helpers so the three sdp-lock sites read uniformly. Use
-	// poison-recovering accessors so a panic elsewhere holding the
-	// SDP lock doesn't cascade through the audio handler.
 	let read_sdp = || rlock_recover(sdp_params);
 	let write_sdp = || wlock_recover(sdp_params);
 
-	// Populate SDP audio on first observation. Read-check first so the
-	// hot path doesn't grab the write lock on every packet.
+	// Read first, to keep the write lock off the hot path.
 	let needs_sdp_write = read_sdp().audio.is_none();
 	if needs_sdp_write {
 		if let Some(asc) =
@@ -2383,9 +1649,6 @@ fn handle_aac(
 		}
 	}
 
-	// Strip ADTS header (7 bytes, 9 with CRC); body is what the AU-hbr
-	// packetizer expects. Defend against a malformed frame_length
-	// that's still < header length.
 	let header_len = header.header_len;
 	if aac.data.len() < header_len || header.frame_length < header_len {
 		tracing::debug!(
@@ -2396,46 +1659,18 @@ fn handle_aac(
 		return;
 	}
 	let payload = &aac.data[header_len..];
-	// Clamp to the ADTS header's declared frame_length — trailing
-	// bytes beyond it can appear on some firmwares.
+	// Some firmwares send bytes past `frame_length`.
 	let au_bytes_len = header
 		.frame_length
 		.saturating_sub(header_len)
 		.min(payload.len());
 	if au_bytes_len == 0 {
-		// Empty AAC body (truncated packet, or frame_length exactly
-		// equal to the header length). Dropping is preferable to emitting
-		// a zero-length AU that would become a malformed RTP packet
-		// downstream (build_au_hbr_payload on an empty slice would
-		// produce a header with size=0 and no body).
-		//
-		// We also do NOT upgrade audio_presence here: a subscriber
-		// waiting for Frame::Audio on the broadcast would observe
-		// nothing, so "Present" would lie. Treat this as if we hadn't
-		// seen a usable AAC packet yet. SDP audio may already be
-		// populated by the code above (the write happens before this
-		// guard) — that's fine, DESCRIBE advertising audio before any
-		// audio reaches the broadcast is already the pre-SETUP reality.
+		// Presence stays as it is: a client that waits for audio would get none.
 		tracing::debug!("AAC packet with empty body; dropping");
 		return;
 	}
 	let au_data = bytes::Bytes::copy_from_slice(&payload[..au_bytes_len]);
 
-	// Monotonic RTP timestamp. AAC-LC carries 1024 samples per access
-	// unit (RFC 3640 / ISO 14496-3); HE-AAC / HE-AACv2 carry 2048. The
-	// RTP clock rate equals the audio sample rate, so each emitted AU
-	// advances the counter by the per-AU sample count. The packetizer
-	// forwards this `pts` verbatim into the RTP header (see
-	// crates/rtsp/src/server/packetizer.rs dispatch_audio). Zero-PTS
-	// audio caused ffmpeg/mpv/gst-launch to reject streams with
-	// "DTS N >= N" on the 4K HEVC camera; monotonic increments fix the
-	// root cause. Wrap with `wrapping_add` — RTP timestamps intentionally
-	// wrap at 2^32.
-	//
-	// Unsupported AOTs (1/3/4/...) have no confirmed per-AU sample count,
-	// so we drop the frame rather than guess a step and drift. Warn
-	// once per new AOT via `state.aac_aot` so a latched-on-bad-AOT
-	// stream doesn't log per packet.
 	let samples_per_au = match aac_samples_per_au(header.aot) {
 		Some(n) => n,
 		None => {
@@ -2450,10 +1685,6 @@ fn handle_aac(
 		}
 	};
 	if state.aac_aot != Some(header.aot) {
-		// One-shot per-AOT trace so operators can see the cadence
-		// parameters bairelay is using for this stream when debugging.
-		// Kept at debug level — every camera connect logs once per
-		// stream, which is too chatty for INFO.
 		tracing::debug!(
 			aot = header.aot,
 			sample_rate = header.sample_rate,
@@ -2464,27 +1695,14 @@ fn handle_aac(
 		);
 		state.aac_aot = Some(header.aot);
 	}
-	// ADTS may pack 1..=4 AAC frames per packet (RFC 7798 / ISO 13818-7
-	// §6.2 `number_of_raw_data_blocks_in_frame`). The RTP timestamp must
-	// advance by every contained frame, not just one. Argus firmwares
-	// observed in the field have packed audio across packets, so this
-	// matters: a fixed-1024 step against a multi-frame packet leaves the
-	// PTS-vs-NTP slope below clock_rate and surfaces as `Invalid audio
-	// PTS` jumps in mpv every few seconds.
+	// One ADTS packet can hold up to 4 AAC frames, and the RTP time must cover all of them.
 	let pts_step = samples_per_au.saturating_mul(header.aac_frames as u32);
 
-	// Advance the PTS counter BEFORE the Bridging gate. The camera's
-	// audio cadence is the only wallclock proxy we have during a gap.
+	// Before the bridging gate, so that dropped packets still count as time.
 	let pts = state.aac_pts_next;
 	state.aac_pts_next = state.aac_pts_next.wrapping_add(pts_step);
 
-	// drop live audio while `Bridging`. Video is frozen
-	// (replay frames only), so forwarding audio would produce
-	// nonsensical A/V correlation downstream. Keep the drop silent —
-	// it fires on every audio packet during a gap, so a log line
-	// would spam. SDP and presence state are untouched: we already
-	// did the SDP write above (DESCRIBE stays accurate), and presence
-	// should reflect frames that actually reached subscribers.
+	// No sound over a frozen picture.
 	if *lock_recover(gap_state) == GapState::Bridging {
 		return;
 	}
@@ -2498,27 +1716,14 @@ fn handle_aac(
 		pts,
 	};
 
-	// Route through the audio pacer when one is wired in (production).
-	// The pacer holds each frame until the codec-natural slot
-	// (`pts_step / sample_rate`) elapses, capping accumulated lead time
-	// at the pacer's `max_lead`. When the pacer is absent
-	// (`stream_latency_ms = 0`, or test paths calling
-	// `apply_bcmedia_packet` directly), broadcast immediately.
 	let duration = paced_audio_duration(pts_step, header.sample_rate);
 	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
 
-	// Upgrade audio_presence regardless of the dispatch outcome.
-	// SendError just means no subscribers (or pacer back-pressure); the
-	// frame was still "emitted" from the translator's perspective and
-	// presence reflects what we produced, not what anyone read. The
-	// empty-body drop above is the one case where we skip the upgrade.
+	// Presence means that the camera sends audio, whether or not anybody listens.
 	let mut p = wlock_recover(audio_presence);
 	*p = p.observed(AudioCodec::Aac);
 }
 
-/// Convert a per-AU sample count + sample rate to the corresponding
-/// wall-clock duration. Used by the audio pacer to schedule the next
-/// emission slot.
 fn paced_audio_duration(samples: u32, sample_rate: u32) -> Duration {
 	if sample_rate == 0 {
 		return Duration::ZERO;
@@ -2527,12 +1732,6 @@ fn paced_audio_duration(samples: u32, sample_rate: u32) -> Duration {
 	Duration::from_micros(micros)
 }
 
-/// Send `frame` via the audio pacer when present, otherwise via the
-/// broadcast directly. Centralises the production-vs-test choice so
-/// `handle_aac` and `handle_adpcm` can't drift on it. Pacer-queue
-/// overflow goes through `record_pacer_overflow` so at most one warn
-/// per 60 s lands per process — sustained back-pressure surfaces the
-/// suppressed-count on the next emitted line.
 fn dispatch_paced_audio(
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
 	tx: &broadcast::Sender<Frame>,
@@ -2543,15 +1742,9 @@ fn dispatch_paced_audio(
 		match pace_tx.try_send(PacedFrame { frame, duration }) {
 			Ok(()) => {}
 			Err(mpsc::error::TrySendError::Full(item)) => {
-				// Queue is at capacity — pacer cannot keep up. Drop the
-				// new packet (oldest stays paced); the dedupe in
-				// `record_pacer_overflow` keeps the warn rate at
-				// 1/min/process even under pathological back-pressure.
 				record_pacer_overflow("audio", item.duration);
 			}
 			Err(mpsc::error::TrySendError::Closed(item)) => {
-				// Pacer task has exited (typically on cancel) — nothing
-				// to do. Drop silently.
 				let _ = item;
 			}
 		}
@@ -2560,26 +1753,7 @@ fn dispatch_paced_audio(
 	let _ = tx.send(frame);
 }
 
-/// Translate a `BcMedia::Adpcm` packet to a `Frame::Audio { G711Ulaw }`
-/// by decoding ADPCM → PCM16 (16 kHz) → PCM16 (8 kHz) → µ-law.
-///
-/// Populates `SdpParams.audio` with G.711 µ-law params (static RTP PT 0
-/// per RFC 3551, 8 kHz mono) on first observation. Subsequent packets
-/// skip the SDP write via the same read-check-then-write-lock pattern
-/// `handle_aac` uses.
-///
-/// Also upgrades `audio_presence` from `Unknown`/`Absent` to
-/// `Present { codec: G711Ulaw }` via `AudioPresence::observed`, but
-/// only after a frame actually reaches the broadcast channel — dropped
-/// packets (decode failures, empty blocks) leave presence untouched.
-///
-/// Reolink ADPCM packets carry the full predictor+step header at the
-/// start of every block, so a per-packet decoder with fresh state is
-/// correct — no cross-packet continuation is needed.
-///
-/// Silently drops the packet when `gap_state` reads `Bridging`; see body for
-/// invariant details (SDP populates first, `audio_presence` untouched, PTS
-/// counter held so Live resume continues cleanly).
+/// Every block starts with its own predictor and step index, so a new decoder per packet is right.
 fn handle_adpcm(
 	adpcm: &bairelay_neolink_core::bcmedia::model::BcMediaAdpcm,
 	tx: &broadcast::Sender<Frame>,
@@ -2617,9 +1791,6 @@ fn handle_adpcm(
 
 	let ulaw = bytes::Bytes::from(g711_encode(&pcm_8k));
 
-	// Populate SDP audio on first observation (read-then-write-lock
-	// pattern matches handle_aac). Poison-recovering accessors so a
-	// panic elsewhere holding the SDP lock doesn't cascade.
 	let read_sdp = || rlock_recover(sdp_params);
 	let write_sdp = || wlock_recover(sdp_params);
 	if read_sdp().audio.is_none() {
@@ -2635,31 +1806,18 @@ fn handle_adpcm(
 		}
 	}
 
-	// Advance the PTS counter BEFORE the Bridging gate — same rationale
-	// as handle_aac: the transcoded output sample count is the wallclock
-	// proxy we use to keep A/V aligned on Live resume. G.711 (µ-law,
-	// RFC 3551 PT 0) uses a static 8 kHz clock with one RTP tick per
-	// output sample, so `ulaw.len()` is the natural step.
 	let sample_count = ulaw.len() as u32;
 	let pts = state.g711_pts_next;
 	state.g711_pts_next = state.g711_pts_next.wrapping_add(sample_count);
 
-	// drop live audio while `Bridging`. See `handle_aac` for
-	// the full reasoning — same invariants apply (silent drop, SDP
-	// already populated, presence untouched).
 	if *lock_recover(gap_state) == GapState::Bridging {
 		return;
 	}
 
-	// Route through the audio pacer when present (production); fall back
-	// to direct broadcast in test paths. Same dispatch helper that
-	// `handle_aac` uses, so test setup stays consistent across codecs.
 	let frame = Frame::Audio {
 		payload: AudioPayload::G711Ulaw { samples: ulaw },
 		pts,
 	};
-	// G.711 µ-law is 1 byte per sample at 8 kHz, so the produced ulaw
-	// length is also the sample count for pacing purposes.
 	let duration = paced_audio_duration(sample_count, 8_000);
 	dispatch_paced_audio(audio_pace_tx, tx, frame, duration);
 
@@ -2672,17 +1830,10 @@ mod tests {
 	use super::*;
 	use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, BcMediaPframe, VideoType};
 
-	/// Bench helper: a fresh `Mutex<GapState::Live>` for unit tests that
-	/// don't care about gap-bridging. 's audio-drop gate uses
-	/// this to represent "live upstream"; tests that specifically want
-	/// to exercise the Bridging drop construct their own mutex inline.
 	fn live_gap_state() -> Mutex<GapState> {
 		Mutex::new(GapState::Live)
 	}
 
-	/// Compile-time check that `Arc<StreamSource>` is `Send + Sync` so it
-	/// can be shared across tokio tasks (and stored in the per-camera
-	/// stream registry in Task 19).
 	#[test]
 	fn arc_stream_source_is_send_sync() {
 		fn assert_send_sync<T: Send + Sync>() {}
@@ -2710,11 +1861,6 @@ mod tests {
 		assert_eq!(paced_audio_duration(1024, 0), Duration::ZERO);
 	}
 
-	/// The pacer holds back queued frames until each item's `duration`
-	/// has elapsed since the previous emission. Bursty senders see a
-	/// codec-natural cadence at the broadcast. After the
-	/// `AUDIO_PACER_INITIAL_LATENCY` cushion (500 ms), subsequent
-	/// frames pace at exactly one per AU duration.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn audio_pacer_drains_at_codec_rate() {
 		use bairelay_rtsp::provider::AudioPayload;
@@ -2728,7 +1874,6 @@ mod tests {
 			PacerTiming::new(AUDIO_PACER_INITIAL_LATENCY),
 		));
 
-		// Push 4 frames bursty — all within the same ms in paused time.
 		for i in 0..4u32 {
 			pace_tx
 				.send(PacedFrame {
@@ -2746,8 +1891,6 @@ mod tests {
 				.expect("send to pacer");
 		}
 
-		// First frame waits for the audio pacer's initial-latency
-		// cushion (500 ms) before emitting.
 		tokio::task::yield_now().await;
 		tokio::task::yield_now().await;
 		assert!(broadcast_rx.try_recv().is_err());
@@ -2757,14 +1900,12 @@ mod tests {
 		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
 		assert!(broadcast_rx.try_recv().is_err());
 
-		// After advancing by one AU duration, the second frame appears.
 		tokio::time::advance(Duration::from_millis(64)).await;
 		tokio::task::yield_now().await;
 		tokio::task::yield_now().await;
 		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Audio { .. })));
 		assert!(broadcast_rx.try_recv().is_err());
 
-		// And again for the third.
 		tokio::time::advance(Duration::from_millis(64)).await;
 		tokio::task::yield_now().await;
 		tokio::task::yield_now().await;
@@ -2775,9 +1916,6 @@ mod tests {
 		let _ = tokio::time::timeout(Duration::from_millis(100), pacer).await;
 	}
 
-	/// The default 1500 ms reproduces the original fixed cushions (audio
-	/// 500 ms / 2 s lead, video 1.5 s / 3 s lead); lower values shrink
-	/// both; zero disables pacing.
 	#[test]
 	fn pacer_timing_follows_stream_latency() {
 		let ms = Duration::from_millis;
@@ -2796,8 +1934,6 @@ mod tests {
 		assert_eq!(PacerTiming::for_stream_latency(Duration::ZERO), None);
 	}
 
-	/// `cancel` must terminate the pacer task within one scheduler tick
-	/// regardless of whether items are in flight.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn audio_pacer_exits_on_cancel() {
 		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(4);
@@ -2817,32 +1953,22 @@ mod tests {
 			.expect("pacer task panicked");
 	}
 
-	/// the `gap_threshold` supplied at construction
-	/// time must round-trip through the public accessor so Task 5's
-	/// reader_task can read it back via the shared `Arc<StreamSource>`.
 	#[tokio::test(flavor = "current_thread")]
 	async fn stream_source_start_stores_gap_threshold() {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(2500));
 		assert_eq!(src.gap_threshold(), Duration::from_millis(2500));
 	}
 
-	/// with a short threshold and no injected frames,
-	/// the ticker must flip `Live → Bridging` once the elapsed silence
-	/// exceeds `gap_threshold`.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn reader_task_marks_bridging_after_gap_threshold() {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::from_millis(200));
 		assert_eq!(src.gap_state(), GapState::Live);
-		// Advance past threshold + one full ticker interval so at least
-		// one tick fires while elapsed > threshold.
+		// Past the threshold plus one tick.
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
 		assert_eq!(src.gap_state(), GapState::Bridging);
 	}
 
-	/// once `Bridging`, the arrival of a real live
-	/// frame must flip the state back to `Live`. The injector stands in
-	/// for `reader_task`'s post-translation state update.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn reader_task_returns_to_live_on_new_frame() {
 		let (src, inject) =
@@ -2852,17 +1978,12 @@ mod tests {
 		assert_eq!(src.gap_state(), GapState::Bridging);
 
 		inject.inject_fake_video_frame();
-		// Let the ticker observe the fresh timestamp. Stay well under
-		// the 200 ms threshold so the next tick doesn't re-flip to
-		// `Bridging` before the assertion lands.
+		// Less than the threshold, so that it does not bridge again.
 		tokio::time::advance(Duration::from_millis(50)).await;
 		tokio::task::yield_now().await;
 		assert_eq!(src.gap_state(), GapState::Live);
 	}
 
-	/// `Duration::MAX` is the `bridge_gaps = false`
-	/// sentinel — the ticker still fires but `elapsed > Duration::MAX`
-	/// is always false, so the state stays `Live` forever.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn reader_task_never_bridges_when_gap_threshold_is_max() {
 		let src = StreamSource::start_inert_for_test_with_gap(Duration::MAX);
@@ -2871,12 +1992,6 @@ mod tests {
 		assert_eq!(src.gap_state(), GapState::Live);
 	}
 
-	/// Build a minimal H.265 [`VideoBurst`] whose `iframe_nals` hold a
-	/// single IDR_W_RADL NAL (the same synthesis `synthetic_h265_*`
-	/// helpers use). Parameter sets are intentionally left out of
-	/// `iframe_nals` — 's production capture path strips them
-	/// at capture, so the replay path should receive nals already free
-	/// of VPS/SPS/PPS.
 	fn fake_burst_with_pts_90khz(pts: u32) -> VideoBurst {
 		VideoBurst {
 			codec: VideoCodec::H265,
@@ -2885,9 +2000,6 @@ mod tests {
 		}
 	}
 
-	/// Await the next [`Frame::Video`] on `rx` under a short deadline,
-	/// returning its `pts_90khz`. Panics on timeout or wrong variant —
-	/// these are test-only assertions, not runtime errors.
 	async fn must_recv_video(rx: &mut broadcast::Receiver<Frame>) -> u32 {
 		let frame = tokio::time::timeout(Duration::from_millis(50), rx.recv())
 			.await
@@ -2906,8 +2018,6 @@ mod tests {
 		}
 	}
 
-	/// With no subscriber a bridging tick does nothing: no burst copy, no
-	/// synth state advanced. A subscriber gets the replay.
 	#[tokio::test]
 	async fn bridging_replay_skips_without_subscribers() {
 		let (tx, _) = broadcast::channel::<Frame>(4);
@@ -2929,45 +2039,21 @@ mod tests {
 		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
 	}
 
-	/// once `Bridging`, every ticker fire must push a
-	/// synthesised replay [`Frame::Video`] onto the broadcast channel,
-	/// derived from the cached [`VideoBurst`]. PTS must advance past
-	/// the burst's capture anchor so downstream RTP timestamps stay
-	/// monotonic across the Live→Bridging boundary.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_emits_replay_frames_on_broadcast() {
 		let (src, last_frame) =
 			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
 		last_frame.replace_video(fake_burst_with_pts_90khz(90_000));
 		let mut rx = src.subscribe_for_test();
-		// Advance past threshold so at least one tick fires while in
-		// `Bridging`. 500 ms covers the threshold + two full ticker
-		// intervals (200 ms each) with margin.
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
 		let pts = must_recv_video(&mut rx).await;
-		// The replay synth starts from `last_emitted_pts = 0` at
-		// construction (we never injected a live frame in this test),
-		// then advances by Δwall × 90_000. Asserting `pts > 0` is
-		// enough to show the synth ran; monotonic advancement is
-		// pinned by the twin test below.
 		assert!(
 			pts > 0,
 			"replay PTS must advance from its zero anchor, got {pts}"
 		);
 	}
 
-	/// follow-up: when the cached burst carries a
-	/// non-zero `captured_pts_90khz` anchor and no live frame has
-	/// seeded `last_emitted_pts_90khz` yet, the first replay emission
-	/// must start at *exactly* that anchor — not at "anchor + wall-clock
-	/// since source construction × 90 kHz". The pre-C1 implementation
-	/// initialised `last_emit_wallclock_at` to construction time, so a
-	/// source that lived 30 s before its first replay would inject 30 s
-	/// of wall-clock into the receiver's RTP timeline and surface as a
-	/// huge backward DTS jump on the first live-resume frame.
-	/// `Option<Instant>` semantics fix this: first emit's wall delta is
-	/// 0 by definition.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_first_replay_seeds_from_burst_captured_pts_when_no_live_frame() {
 		let (src, last_frame) =
@@ -2983,27 +2069,14 @@ mod tests {
 		);
 	}
 
-	/// C1 regression guard: even when the source has been alive for a
-	/// long time before the first replay (ticker-virtual time, not real
-	/// time), the first replay PTS must NOT include the
-	/// time-since-construction. Pre-C1 this test would have observed
-	/// `pts == captured_pts + 30_000 ms × 90 kHz = 2_707_500_000` —
-	/// exactly the unbounded jump the auditor flagged.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_first_replay_pts_independent_of_source_age() {
-		// Construct the source, then let virtual time pass for 30 s with
-		// no burst available. The Bridging state may fire earlier (at
-		// gap_threshold), but `emit_replay_frame_if_bridging` returns
-		// early when `video_snapshot()` is None, so no PTS is allocated.
 		let (src, last_frame) =
 			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
 		let mut rx = src.subscribe_for_test();
-		// Drain anything the ticker emits before we install the burst
-		// (should be nothing — empty burst yields no replay).
 		tokio::time::advance(Duration::from_secs(30)).await;
 		tokio::task::yield_now().await;
 		while rx.try_recv().is_ok() {}
-		// Now install the burst and let the next tick emit.
 		last_frame.replace_video(fake_burst_with_pts_90khz(1_000_000));
 		tokio::time::advance(Duration::from_millis(250)).await;
 		tokio::task::yield_now().await;
@@ -3014,22 +2087,16 @@ mod tests {
 		);
 	}
 
-	/// consecutive replay frames must carry
-	/// strictly increasing PTS values so downstream RTP consumers
-	/// don't see duplicate or backward DTS across a long gap.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_replay_pts_advances_monotonically() {
 		let (src, last_frame) =
 			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
 		last_frame.replace_video(fake_burst_with_pts_90khz(0));
 		let mut rx = src.subscribe_for_test();
-		// First replay arrives shortly after the threshold elapses.
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
 		let a = must_recv_video(&mut rx).await;
-		// Drain any backlog from earlier ticks in the same 500 ms
-		// window so we measure the PTS delta across an additional
-		// 300 ms gap, not across the combined 500 ms + 300 ms span.
+		// Drop the replays of the first 500 ms.
 		while rx.try_recv().is_ok() {}
 		tokio::time::advance(Duration::from_millis(300)).await;
 		tokio::task::yield_now().await;
@@ -3037,16 +2104,10 @@ mod tests {
 		assert!(b > a, "PTS must advance: {a} -> {b}");
 	}
 
-	/// when a cached burst has no iframe NALs (e.g.
-	/// the buffer was primed via `append_pframe` alone), the replay
-	/// helper must not broadcast a zero-NAL `Frame::Video` — that
-	/// would immediately fail downstream packetization.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn bridging_skips_emit_when_burst_has_no_iframe_nals() {
 		let (src, last_frame) =
 			StreamSource::start_inert_for_test_with_gap_and_last_frame(Duration::from_millis(200));
-		// Burst with empty iframe_nals — the param-set filter leaves
-		// nothing to replay.
 		last_frame.replace_video(VideoBurst {
 			codec: VideoCodec::H265,
 			iframe_nals: Vec::new(),
@@ -3064,11 +2125,6 @@ mod tests {
 		);
 	}
 
-	/// when in `Bridging`, [`handle_aac`] must drop
-	/// the packet silently — no broadcast, no PTS advance, no
-	/// presence upgrade. SDP is allowed to populate on the first
-	/// observation so DESCRIBE stays accurate (the check happens
-	/// after the SDP write by design).
 	#[test]
 	fn handle_aac_drops_frame_during_bridging() {
 		use crate::audio_presence::AudioPresence;
@@ -3085,7 +2141,6 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// Valid AOT=2 ADTS fixture matching the existing AAC tests.
 		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
 		data.extend_from_slice(&[0xAA; 9]);
 		let packet = BcMedia::Aac(BcMediaAac { data });
@@ -3103,25 +2158,17 @@ mod tests {
 			&gap_state,
 		);
 
-		// No audio frame reached the broadcast.
 		assert!(
 			rx.try_recv().is_err(),
 			"Bridging gate must drop the AAC frame",
 		);
-		// PTS counter DOES advance — the camera's audio cadence is our
-		// wallclock proxy during Bridging, so Live resume emits RTP at
-		// a timestamp consistent with video (which also advanced via
-		// synth replay). 1024 samples/AU for AOT=2 (AAC-LC).
 		assert_eq!(
 			state.aac_pts_next, 1024,
 			"PTS must advance through Bridging to keep A/V in sync on resume",
 		);
-		// Presence must stay Unknown — we emitted nothing.
 		assert_eq!(*presence.read().unwrap(), AudioPresence::Unknown);
 	}
 
-	/// mirror: [`handle_adpcm`] must honour the same
-	/// Bridging drop contract as [`handle_aac`].
 	#[test]
 	fn handle_adpcm_drops_frame_during_bridging() {
 		use crate::audio_presence::AudioPresence;
@@ -3138,8 +2185,6 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// Same ADPCM fixture as existing ADPCM tests: 4-byte header
-		// + 16 nibble bytes (silent).
 		let data = vec![0u8; 4 + 16];
 		let packet = BcMedia::Adpcm(BcMediaAdpcm { data });
 
@@ -3160,11 +2205,6 @@ mod tests {
 			rx.try_recv().is_err(),
 			"Bridging gate must drop the ADPCM frame",
 		);
-		// PTS advances by the transcoded output sample count — same
-		// A/V-sync rationale as the AAC case. ADPCM 4-byte header +
-		// 16 nibble bytes yields 33 PCM16 samples at 16 kHz (the 1
-		// predictor sample plus 2 samples/nibble-byte × 16), decimated
-		// to 16 samples at 8 kHz, one µ-law byte per sample.
 		assert!(
 			state.g711_pts_next > 0,
 			"PTS must advance through Bridging to keep A/V in sync on resume; got {}",
@@ -3173,11 +2213,6 @@ mod tests {
 		assert_eq!(*presence.read().unwrap(), AudioPresence::Unknown);
 	}
 
-	/// follow-up: confirm the AAC PTS counter tracks the
-	/// camera's audio cadence end-to-end through a Bridging→Live
-	/// transition, so the first post-gap live audio frame carries a
-	/// timestamp consistent with video (which advanced via synth replay
-	/// during the gap).
 	#[test]
 	fn handle_aac_pts_advances_through_bridging_and_resumes_in_live() {
 		use crate::audio_presence::AudioPresence;
@@ -3200,7 +2235,6 @@ mod tests {
 			BcMedia::Aac(BcMediaAac { data })
 		};
 
-		// Two Live frames (expect 2 × 1024 PTS advance + 2 broadcasts).
 		let live = Mutex::new(GapState::Live);
 		apply_bcmedia_packet(
 			&build_packet(),
@@ -3229,8 +2263,6 @@ mod tests {
 			assert!(matches!(rx.try_recv(), Ok(Frame::Audio { .. })));
 		}
 
-		// Three Bridging frames — dropped, but counter keeps advancing
-		// (3 × 1024 = 3072 ticks more, for 5120 total).
 		let bridging = Mutex::new(GapState::Bridging);
 		for _ in 0..3 {
 			apply_bcmedia_packet(
@@ -3252,8 +2284,6 @@ mod tests {
 		);
 		assert!(rx.try_recv().is_err(), "no audio during Bridging");
 
-		// Resume Live: next frame's PTS carries the post-gap counter
-		// and reaches the broadcast.
 		apply_bcmedia_packet(
 			&build_packet(),
 			&tx,
@@ -3282,9 +2312,6 @@ mod tests {
 		assert_eq!(pts(100), 9);
 	}
 
-	/// The camera's u32 µs clock wraps every ~71.6 min. Across the wrap
-	/// the 90 kHz timestamp keeps advancing by the real interval instead
-	/// of jumping back to near zero.
 	#[test]
 	fn video_pts_stays_monotonic_across_the_micros_wrap() {
 		let mut s = StreamTranslatorState::default();
@@ -3293,12 +2320,9 @@ mod tests {
 		let after = s.video_pts_90khz((u32::MAX - 10_000).wrapping_add(frame_us));
 		// 33 333 µs is 2 999.97 ticks; integer division lands on either side.
 		assert!((2_999..=3_000).contains(&after.wrapping_sub(before)));
-		// The pre-fix mapping restarted near zero here.
 		assert!(after > before);
 	}
 
-	/// A backward step (reordered frame, clock reset) holds the
-	/// timestamp instead of leaping ahead by most of 2^32 µs.
 	#[test]
 	fn video_pts_holds_on_a_backward_step() {
 		let mut s = StreamTranslatorState::default();
@@ -3307,10 +2331,6 @@ mod tests {
 		assert_eq!(s.video_pts_90khz(9_100_000), t + 9_000);
 	}
 
-	/// Build a minimal H.265 Annex-B access unit containing VPS + SPS +
-	/// PPS + IDR NALs. NAL header bytes are the two-byte HEVC form — the
-	/// first byte carries the NAL type in bits 1..=6 and the second byte
-	/// is `nuh_layer_id (0) | nuh_temporal_id_plus1 (1) = 0x01`.
 	fn synthetic_h265_iframe_bytes() -> Vec<u8> {
 		let mut out = Vec::new();
 		// VPS (type 32) → byte0 = 0x40.
@@ -3328,7 +2348,6 @@ mod tests {
 		out
 	}
 
-	/// Detected codec after one I-frame tagged `tag` carrying `data`.
 	fn codec_after_iframe(tag: VideoType, data: Vec<u8>) -> Option<VideoCodec> {
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
@@ -3356,8 +2375,7 @@ mod tests {
 		state.detected_codec
 	}
 
-	/// An HEVC access unit led by Reolink's type-62 NAL (whose header
-	/// byte reads as an H.264 NAL) keeps the BcMedia tag's H.265.
+	/// The header byte of type 62 reads as an H.264 NAL.
 	#[test]
 	fn codec_follows_the_tag_when_a_type_62_nal_leads() {
 		let mut data = vec![0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0xAB, 0xCD];
@@ -3368,7 +2386,6 @@ mod tests {
 		);
 	}
 
-	/// Parameter sets outrank a contradicting tag.
 	#[test]
 	fn codec_follows_parameter_sets_over_the_tag() {
 		assert_eq!(
@@ -3385,11 +2402,6 @@ mod tests {
 		out
 	}
 
-	/// follow-up: a P-frame that arrives before any
-	/// I-frame has set the detected codec must early-return inside
-	/// `handle_pframe` and report `false` from `apply_bcmedia_packet`
-	/// so `reader_task` does NOT flip `gap_state` to `Live`.
-	/// Subscribers saw nothing; the source must stay `Bridging`.
 	#[test]
 	fn apply_bcmedia_packet_pframe_before_iframe_returns_false() {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
@@ -3432,14 +2444,9 @@ mod tests {
 			),
 			"no Frame::Video should reach the broadcast"
 		);
-		// Codec must still be undetected — we cannot latch from a
-		// slice-only P-frame.
 		assert_eq!(state.detected_codec, None);
 	}
 
-	/// follow-up: an I-frame whose payload splits into
-	/// zero NALs (empty Annex-B body) must early-return and report
-	/// `false`. Same contract as the P-frame case above.
 	#[test]
 	fn apply_bcmedia_packet_iframe_with_empty_nals_returns_false() {
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
@@ -3454,7 +2461,6 @@ mod tests {
 		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// Empty `data` → `split_annex_b` yields no NALs.
 		let iframe = BcMedia::Iframe(BcMediaIframe {
 			video_type: VideoType::H265,
 			microseconds: 0,
@@ -3488,8 +2494,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_translates_iframe_then_pframe() {
-		// Shared unit test for the production-path translator used by
-		// both `reader_task` and the Task 3 fixture-replay harness.
 		let (tx, mut rx) = broadcast::channel::<Frame>(16);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
@@ -3537,12 +2541,8 @@ mod tests {
 			&live_gap_state(),
 		);
 
-		// Codec detection must have latched H.265 on the first NAL.
 		assert_eq!(state.detected_codec, Some(VideoCodec::H265));
 
-		// SdpParams.video must be populated with VPS/SPS/PPS from the
-		// I-frame. This is the exact signal the empty-SDP race broke on
-		// real cameras — asserting it here locks the contract in place.
 		let v = sdp_params
 			.read()
 			.expect("sdp lock poisoned")
@@ -3554,8 +2554,6 @@ mod tests {
 		assert!(!v.sps.is_empty(), "SPS must be captured");
 		assert!(!v.pps.is_empty(), "PPS must be captured");
 
-		// Broadcast channel must have delivered an I-frame followed by a
-		// P-frame, in that order.
 		let f1 = rx.try_recv().expect("I-frame broadcast");
 		match f1 {
 			Frame::Video {
@@ -3584,12 +2582,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_ignores_info_variants() {
-		// Both InfoV1 and InfoV2 must be silently dropped: no allocation,
-		// no broadcast, no mutation of SDP/codec/last-frame state. (AAC
-		// and ADPCM are now translated to Frame::Audio — see their
-		// dedicated tests.) Both info variants share the same ignore arm
-		// today, but covering both pins the contract in case the match
-		// arm ever splits.
 		use bairelay_neolink_core::bcmedia::model::{BcMediaInfoV1, BcMediaInfoV2};
 
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
@@ -3689,13 +2681,7 @@ mod tests {
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// ADTS frame: sync=0xFFF, MPEG-4 no-CRC, profile=1 (AAC-LC),
-		// sr_idx=8 (16000), channels=1, frame_length=16 (7-byte header + 9-byte body).
-		// byte2=0x60: profile=01 sr_idx=1000 private=0 ch_high=0
-		// byte3=0x40: ch_low=01 orig/home=00 cpyid=00 frame_len_hi=00
-		// byte4=0x02: frame_len_mid
-		// byte5=0x00: frame_len_lo=000 buf_full_hi=00000
-		// byte6=0xFC: buf_full_lo=11111100 nrawblk=00
+		// ADTS: AAC-LC, 16 kHz, mono, frame_length 16 (7-byte header, 9-byte body).
 		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
 		data.extend_from_slice(&[0xAA; 9]);
 		let aac = BcMedia::Aac(BcMediaAac { data });
@@ -3712,7 +2698,6 @@ mod tests {
 			&live_gap_state(),
 		);
 
-		// SDP populated with AAC params.
 		let sdp = sdp_params.read().unwrap();
 		let audio = sdp.audio.as_ref().expect("audio SDP populated");
 		assert_eq!(audio.codec, AudioCodec::Aac);
@@ -3721,7 +2706,6 @@ mod tests {
 		assert_eq!(audio.payload_type, 97);
 		assert_eq!(audio.asc_hex.as_deref(), Some("1408"));
 
-		// Frame::Audio::Aac broadcast with ADTS header stripped.
 		match rx.try_recv().expect("audio frame broadcast") {
 			Frame::Audio {
 				payload: AudioPayload::Aac {
@@ -3738,7 +2722,6 @@ mod tests {
 			other => panic!("expected AAC audio frame, got {other:?}"),
 		}
 
-		// AudioPresence upgraded from Unknown to Present{Aac}.
 		assert_eq!(
 			*presence.read().unwrap(),
 			AudioPresence::Present {
@@ -3766,10 +2749,6 @@ mod tests {
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// ADPCM block: 4-byte header (predictor=0, step_index=0, reserved=0)
-		// + 16 bytes of nibbles (zero-packed → silent). The AdpcmDecoder
-		// emits 32 nibble-samples + the header predictor; decimating to
-		// 8 kHz halves that count; µ-law silence is 0xFF for PCM 0.
 		let data = vec![0u8; 4 + 16];
 		let pkt = BcMedia::Adpcm(BcMediaAdpcm { data });
 
@@ -3785,7 +2764,6 @@ mod tests {
 			&live_gap_state(),
 		);
 
-		// SDP populated with G.711 µ-law.
 		let sdp = sdp_params.read().unwrap();
 		let audio = sdp.audio.as_ref().expect("audio SDP populated");
 		assert_eq!(audio.codec, AudioCodec::G711Ulaw);
@@ -3794,7 +2772,6 @@ mod tests {
 		assert_eq!(audio.payload_type, 0);
 		assert!(audio.asc_hex.is_none());
 
-		// Frame broadcast with µ-law silence samples (0xFF).
 		match rx.try_recv().expect("audio frame broadcast") {
 			Frame::Audio {
 				payload: AudioPayload::G711Ulaw { samples },
@@ -3811,7 +2788,6 @@ mod tests {
 			other => panic!("expected G.711 audio frame, got {other:?}"),
 		}
 
-		// Presence upgraded.
 		assert_eq!(
 			*presence.read().unwrap(),
 			AudioPresence::Present {
@@ -3822,15 +2798,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_drops_empty_aac_body_without_upgrading_presence() {
-		// Regression: a 7-byte AAC packet is header-only (frame_length = 7,
-		// zero-byte body). We must:
-		//   1. Not broadcast a Frame::Audio (would produce a malformed RTP
-		//      packet downstream via build_au_hbr_payload on an empty
-		//      slice).
-		//   2. Still populate SDP.audio — the SDP write happens before the
-		//      body-length guard and reflects "we saw AAC", which is true.
-		//   3. NOT upgrade audio_presence — presence tracks frames that
-		//      actually reached the broadcast; we dropped this one.
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 
@@ -3846,9 +2813,7 @@ mod tests {
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// ADTS header with frame_length = 7 (= ADTS_HEADER_LEN). See
-		// parse_adts bit-packing: frame_length bits are in bytes 3..5;
-		// byte5 = 0xE0 sets the low 3 bits to 0b111 = 7, others zero.
+		// An ADTS header alone: frame_length 7.
 		let data = vec![0xFF, 0xF9, 0x60, 0x40, 0x00, 0xE0, 0xFC];
 		assert_eq!(data.len(), 7, "test presumes header-only packet");
 		let aac = BcMedia::Aac(BcMediaAac { data });
@@ -3865,28 +2830,19 @@ mod tests {
 			&live_gap_state(),
 		);
 
-		// (1) No audio frame broadcast.
 		assert!(
 			rx.try_recv().is_err(),
 			"empty-body AAC packet must not broadcast a Frame::Audio",
 		);
-		// (2) SDP.audio still populated — the SDP write happens before
-		// the body-length guard by design.
 		assert!(
 			sdp_params.read().expect("sdp lock").audio.is_some(),
 			"SDP audio must be populated from header even on empty body",
 		);
-		// (3) Presence stays Unknown — we emitted nothing, so advertising
-		// "Present" would lie to any future subscriber.
 		assert_eq!(
 			*presence.read().unwrap(),
 			AudioPresence::Unknown,
 			"dropped empty-body AAC must not upgrade audio presence",
 		);
-		// (4) PTS counter must NOT advance on the dropped frame —
-		// otherwise the next-emitted frame would start at 1024 instead
-		// of 0 and RTP consumers would still see a gap (better than
-		// duplicate DTS, but still wrong).
 		assert_eq!(
 			state.aac_pts_next, 0,
 			"dropped empty-body AAC must not advance the PTS counter",
@@ -3895,13 +2851,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_assigns_monotonic_aac_pts() {
-		// Regression: handle_aac previously emitted `pts: 0` on every
-		// frame, which the packetizer forwarded verbatim into the RTP
-		// header. ffmpeg/mpv/gst-launch rejected the resulting stream on
-		// the 4K HEVC camera with "DTS N >= N" errors. Fix: AAC-LC
-		// access units carry 1024 samples each; the RTP clock equals the
-		// audio sample rate; so each emitted frame must advance the
-		// counter by exactly 1024 ticks. This test pins the contract.
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
@@ -3916,7 +2865,6 @@ mod tests {
 		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// Build three identical ADTS AAC frames.
 		let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
 		data.extend_from_slice(&[0xAA; 9]);
 		let frame = BcMedia::Aac(BcMediaAac { data });
@@ -3951,10 +2899,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_assigns_monotonic_g711_pts() {
-		// Regression (see twin AAC test): handle_adpcm previously emitted
-		// `pts: 0` on every frame. G.711 uses a static 8 kHz RTP clock
-		// (RFC 3551 PT 0) and encodes one tick per output sample, so the
-		// counter must advance by the per-frame sample count.
 		use bairelay_neolink_core::bcmedia::model::BcMediaAdpcm;
 
 		let (tx, mut rx) = broadcast::channel::<Frame>(8);
@@ -3969,8 +2913,6 @@ mod tests {
 		let presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// 4-byte predictor header + 16 nibble bytes → 32 samples @ 16 kHz
-		// → 16 samples @ 8 kHz after decimation.
 		let data = vec![0u8; 4 + 16];
 		let frame = BcMedia::Adpcm(BcMediaAdpcm { data });
 
@@ -4000,9 +2942,6 @@ mod tests {
 			}
 		}
 
-		// Each frame's PTS should equal the cumulative sample count of
-		// all previous frames — strictly monotonic, increments by
-		// per-frame sample count.
 		let mut expected: u32 = 0;
 		for (i, pts) in observed_pts.iter().enumerate() {
 			assert_eq!(*pts, expected, "frame {i} pts");
@@ -4062,7 +3001,6 @@ mod tests {
 		use bairelay_rtsp::sdp::VideoParams;
 		use std::time::Duration;
 
-		// Video populated, audio never. Must Err.
 		let sdp = Arc::new(RwLock::new(SdpParams {
 			server_ip: "0".into(),
 			session_id: "0".into(),
@@ -4098,8 +3036,6 @@ mod tests {
 
 	#[test]
 	fn apply_bcmedia_packet_takes_state_struct() {
-		// Compile-time check: the new signature accepts a single &mut
-		// StreamTranslatorState.
 		fn _assert_signature(
 			packet: &BcMedia,
 			tx: &broadcast::Sender<Frame>,
@@ -4125,23 +3061,6 @@ mod tests {
 
 	#[test]
 	fn translator_state_pts_survives_simulated_reader_respawn() {
-		// Regression: a mid-probe Baichuan reconnect
-		// re-spawns `reader_task`. Before this fix the reader's
-		// stack-local PTS counters reset to 0, so the first audio RTP
-		// packet after reconnect landed at timestamp 0 — which ffmpeg's
-		// muxer saw as a large backward DTS jump (4K-Terrace tail-drain
-		// in 2D.1 live-verify).
-		//
-		// Simulate the reconnect by running two separate
-		// `apply_bcmedia_packet` sequences against the *same*
-		// `StreamTranslatorState` (via the shared Arc<Mutex<_>> hoist
-		// from A3). The second sequence must see PTS continue from the
-		// first's ending value, not restart at 0.
-		//
-		// Note: this exercises the Arc<Mutex<_>> reuse invariant, which
-		// is the capability A3 added. The actual reader_task re-spawn
-		// wiring (if any is needed for the production path) is verified
-		// empirically by V2 live-verify on the Argus fleet.
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 
 		let (tx, _rx) = broadcast::channel::<Frame>(16);
@@ -4155,13 +3074,8 @@ mod tests {
 		}));
 		let audio_presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
 
-		// Shared state across the "reconnect".
 		let state_arc = Arc::new(std::sync::Mutex::new(StreamTranslatorState::default()));
 
-		// Build three identical ADTS AAC frames. Mirrors the synthesis
-		// used by `apply_bcmedia_packet_assigns_monotonic_aac_pts`:
-		// 7-byte ADTS header + 9-byte body (non-empty so the frame is
-		// actually broadcast and the PTS counter advances).
 		let aac_packets: Vec<BcMedia> = (0..3)
 			.map(|_| {
 				let mut data = vec![0xFF, 0xF9, 0x60, 0x40, 0x02, 0x00, 0xFC];
@@ -4170,7 +3084,6 @@ mod tests {
 			})
 			.collect();
 
-		// First sequence: three AAC frames.
 		{
 			let mut s = state_arc.lock().unwrap();
 			for p in &aac_packets {
@@ -4189,13 +3102,8 @@ mod tests {
 			assert_eq!(s.aac_pts_next, 3 * 1024, "three AAC-LC frames → 3072 ticks");
 		}
 
-		// Simulate reader_task re-spawn: new local binding, same Arc.
-		// The original state is released at the end of the previous
-		// block; the second block acquires the same Arc and should
-		// observe the counter intact.
 		let state_arc_after = Arc::clone(&state_arc);
 
-		// Second sequence: two more AAC frames.
 		{
 			let mut s = state_arc_after.lock().unwrap();
 			for p in &aac_packets[..2] {
@@ -4221,13 +3129,11 @@ mod tests {
 
 	#[test]
 	fn aac_samples_per_au_branches_on_aot() {
-		// AAC-LC → 1024 samples/AU.
+		// AAC-LC.
 		assert_eq!(aac_samples_per_au(2), Some(1024));
-		// HE-AAC (SBR) and HE-AACv2 (PS) both double to 2048/AU.
+		// HE-AAC and HE-AACv2.
 		assert_eq!(aac_samples_per_au(5), Some(2048));
 		assert_eq!(aac_samples_per_au(29), Some(2048));
-		// Unsupported AOTs: we have no confirmed sample count, so the
-		// helper reports None and the caller drops the frame.
 		assert_eq!(aac_samples_per_au(1), None);
 		assert_eq!(aac_samples_per_au(3), None);
 		assert_eq!(aac_samples_per_au(4), None);
@@ -4237,14 +3143,6 @@ mod tests {
 
 	#[test]
 	fn handle_aac_drops_unsupported_aot_and_leaves_pts() {
-		// AOT=1 (AAC Main) — unsupported on Reolink and we have no
-		// confirmed sample-per-AU count, so handle_aac must drop the
-		// frame rather than advance the PTS counter by a guessed step.
-		//
-		// ADTS profile field is 2 bits (byte[2] bits 6..7) encoding
-		// `aot - 1`. AOT=1 → profile=0 → byte2 top two bits cleared.
-		// Copying the AOT=2 fixture ADTS header and flipping those two
-		// bits keeps sr_idx / channels / frame_length unchanged.
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
@@ -4259,8 +3157,7 @@ mod tests {
 		let audio_presence = Arc::new(RwLock::new(crate::audio_presence::AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
 
-		// AOT=1 packet: byte2 = 0x20 (profile=00, sr_idx=1000, ch_high=0).
-		// Rest matches the AOT=2 fixture used elsewhere in this module.
+		// AOT 1 (AAC Main): the two top bits of byte 2 are 0.
 		let mut data = vec![0xFF, 0xF9, 0x20, 0x40, 0x02, 0x00, 0xFC];
 		data.extend_from_slice(&[0xAA; 9]);
 		let packet = BcMedia::Aac(BcMediaAac { data });
@@ -4277,25 +3174,20 @@ mod tests {
 			&live_gap_state(),
 		);
 
-		// PTS counter must NOT advance on an unsupported AOT.
 		assert_eq!(
 			state.aac_pts_next, 0,
 			"unsupported AOT must not advance PTS"
 		);
-		// One-shot warn latches the AOT so repeated frames don't
-		// log again.
 		assert_eq!(
 			state.aac_aot,
 			Some(1),
 			"state.aac_aot must latch the unsupported AOT for one-shot warn gating"
 		);
-		// AudioPresence must stay Unknown — we never produced a frame.
 		assert_eq!(
 			*audio_presence.read().unwrap(),
 			crate::audio_presence::AudioPresence::Unknown,
 			"unsupported AOT must not upgrade AudioPresence"
 		);
-		// No Frame::Audio broadcast.
 		assert!(
 			matches!(
 				rx.try_recv(),
@@ -4304,8 +3196,6 @@ mod tests {
 			"unsupported AOT must not broadcast a Frame::Audio"
 		);
 
-		// A second identical packet must remain idempotent — aac_aot
-		// already latched, PTS still zero, presence still Unknown.
 		apply_bcmedia_packet(
 			&packet,
 			&tx,
@@ -4325,8 +3215,6 @@ mod tests {
 		);
 	}
 
-	// ── Edge-case drops: handle_aac / handle_adpcm reject paths ──────
-
 	#[test]
 	fn handle_aac_drops_on_malformed_adts_header() {
 		use crate::audio_presence::AudioPresence;
@@ -4342,7 +3230,6 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// 3 bytes is below the ADTS minimum — parse_adts returns None.
 		let packet = BcMedia::Aac(BcMediaAac {
 			data: vec![0x00, 0x00, 0x00],
 		});
@@ -4377,7 +3264,6 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// Empty ADPCM block — decoder rejects.
 		let packet = BcMedia::Adpcm(BcMediaAdpcm { data: vec![] });
 		apply_bcmedia_packet(
 			&packet,
@@ -4393,8 +3279,6 @@ mod tests {
 		assert!(rx.try_recv().is_err());
 		assert_eq!(state.g711_pts_next, 0);
 	}
-
-	// ── Pure helpers ─────────────────────────────────────────────────
 
 	#[test]
 	fn map_stream_kind_maps_all_variants() {
@@ -4427,7 +3311,6 @@ mod tests {
 				asc_hex: None,
 			}),
 		}));
-		// Audio already populated → immediate Ok(()).
 		await_audio_or_deadline(&sdp_params, Duration::from_millis(10))
 			.await
 			.expect("populated audio");
@@ -4445,8 +3328,6 @@ mod tests {
 		let result = await_audio_or_deadline(&sdp_params, Duration::from_millis(50)).await;
 		assert!(result.is_err());
 	}
-
-	// ── StreamSource SDP wait helpers (instance methods) ─────────────
 
 	#[tokio::test]
 	async fn stream_source_await_sdp_ready_returns_when_video_set() {
@@ -4483,7 +3364,6 @@ mod tests {
 	#[tokio::test]
 	async fn stream_source_await_sdp_both_ready_times_out_without_audio() {
 		let src = StreamSource::start_inert_for_test();
-		// Even if we seed video, no audio → timeout.
 		src.set_sdp_params_for_test(SdpParams {
 			server_ip: "0.0.0.0".to_string(),
 			session_id: "0".to_string(),
@@ -4508,16 +3388,12 @@ mod tests {
 	#[tokio::test]
 	async fn stream_source_await_audio_forwards_to_free_fn() {
 		let src = StreamSource::start_inert_for_test();
-		// No audio seeded → timeout. The method is a thin wrapper over
-		// the free fn already tested above; this exercises the method
-		// surface explicitly.
 		assert!(src.await_audio(Duration::from_millis(30)).await.is_err());
 	}
 
 	#[tokio::test]
 	async fn stream_source_accessors_are_wired_correctly() {
 		let src = StreamSource::start_inert_for_test();
-		// All accessors return something usable without panicking.
 		let _ = src.sdp_params();
 		let _ = src.sdp_params_handle();
 		let _ = src.last_frame();
@@ -4526,8 +3402,6 @@ mod tests {
 		assert_eq!(src.subscribers(), 0, "no subscribers at rest");
 		assert_eq!(src.gap_state(), GapState::Live);
 	}
-
-	// ── NAL classification helpers ───────────────────────────────────
 
 	#[test]
 	fn is_parameter_set_nal_empty_returns_false() {
@@ -4659,8 +3533,6 @@ mod tests {
 
 	#[test]
 	fn handle_iframe_returns_none_when_codec_undetectable() {
-		// An Annex-B stream with a single NAL whose forbidden_zero_bit is
-		// set: detect_codec returns None → the match arm None returns None.
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
@@ -4670,7 +3542,7 @@ mod tests {
 			video: None,
 			audio: None,
 		}));
-		// 0x80: forbidden_zero_bit set → detect_codec returns None.
+		// 0x80 is NAL type 0, which `is_decodable_nal` drops.
 		let iframe = bairelay_neolink_core::bcmedia::model::BcMediaIframe {
 			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
 			microseconds: 0,
@@ -4684,12 +3556,6 @@ mod tests {
 
 	#[test]
 	fn handle_iframe_drops_h265_unspec62_and_multilayer_nals() {
-		// Argus emits HEVC NAL type 62 (UNSPEC62) inside its access units
-		// and ffmpeg's RTP-HEVC depacketizer rejects them. Verify both
-		// type-62 and a synthetic multi-layer NAL are stripped before
-		// the outbound `Frame::Video` is built. Parameter sets (VPS, SPS,
-		// PPS) and the IDR slice survive; the IDR is the only NAL on the
-		// wire after the in-band parameter-set strip.
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
@@ -4735,8 +3601,6 @@ mod tests {
 				assert_eq!(codec, VideoCodec::H265);
 				assert!(keyframe);
 				assert_eq!(pts_90khz, pts);
-				// Exactly one NAL on the wire: the standard IDR. Both
-				// the UNSPEC62 NAL and the multi-layer IDR were dropped.
 				assert_eq!(
 					nals.len(),
 					1,
@@ -4792,8 +3656,6 @@ mod tests {
 
 	#[test]
 	fn handle_pframe_returns_none_when_only_nonstandard_nals() {
-		// A P-frame containing exclusively non-decodable NALs is
-		// dropped (no broadcast, no `last_live_frame_at` update upstream).
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let pframe = bairelay_neolink_core::bcmedia::model::BcMediaPframe {
 			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H265,
@@ -4811,7 +3673,6 @@ mod tests {
 
 	#[test]
 	fn handle_iframe_short_sps_populates_zero_profile_level_id() {
-		// SPS with len < 4 → profile_level_id falls back to [0u8; 3].
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let sdp_params = Arc::new(RwLock::new(SdpParams {
@@ -4821,8 +3682,6 @@ mod tests {
 			video: None,
 			audio: None,
 		}));
-		// SPS NAL (type 7) 2 bytes + PPS NAL (type 8) 2 bytes + IDR slice.
-		// 0x67 = SPS; only 2 bytes (short). 0x68 = PPS; 0x65 = IDR.
 		let iframe = bairelay_neolink_core::bcmedia::model::BcMediaIframe {
 			video_type: bairelay_neolink_core::bcmedia::model::VideoType::H264,
 			microseconds: 0,
@@ -4842,9 +3701,6 @@ mod tests {
 
 	#[test]
 	fn extract_iframe_parts_h265_skips_empty_nal_and_non_parameter() {
-		// Empty NAL in H.265 hits the `continue` at line 1336.
-		// A TRAIL (type 1 = H.265 non-VCL non-parameter) slice hits the
-		// default `_ => {}` at line 1358.
 		let empty: &[u8] = &[];
 		let trail = [0x02u8, 0x01, 0x00]; // type=1 (TRAIL_N)
 		let vps = [0x40u8, 0x01, 0xaa];
@@ -4857,22 +3713,6 @@ mod tests {
 
 	#[test]
 	fn handle_aac_warns_on_unsupported_channel_config() {
-		// Drive build_audio_specific_config_hex into the None branch
-		// (line 1539). Channels > 7 → None. ADTS packs channels as
-		// ch_high (1 bit) | ch_low (2 bits) → max 7 through normal
-		// paths. We construct bytes explicitly to pack ch=8-15.
-		// byte[2] bit 0 = ch_high bit 2 (1 << 2 = 4).
-		// byte[3] bits 7..6 = ch_low.
-		// For channels=8: ch_high=4 (bit 2 of 8), ch_low=0.
-		// Wait — channels is 3 bits in the ADTS config: channel_high is
-		// bit 0 of byte[2] (1 bit) and channel_low is bits 7..6 of byte[3]
-		// (2 bits). Channels_high << 2 | channels_low → max = 4|3 = 7.
-		// So actually ADTS can only encode 0..7. The `> 7` check is
-		// defensive against a future parse_adts extension — we can't hit
-		// it from ADTS bytes. This test then just documents that channel
-		// 7 is accepted (the limit value). Hitting line 1539 would need
-		// parse_adts to hand back >7 — structurally impossible today.
-		// So skip the line-1539 attempt; see the test-as-doc below.
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
@@ -4886,12 +3726,8 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// ADTS header: profile=1 (AOT=2), sr_idx=0 (96 kHz), ch=7 (max).
-		// byte[2] = (profile<<6) | (sr_idx<<2) | ch_high_bit = 0x40 | 0x04 = 0x44.
-		// byte[3] = (ch_low_bits<<6) | ... = 0xC0 | high-frame-length.
-		// frame_length=16 → bits high: 0, mid: 2, low high: 0.
-		// byte[3] = 0xC0 | 0 = 0xC0.
-		// byte[4] = 2; byte[5] = 0; byte[6] = 0xFC.
+		// 96 kHz, frame_length 16, channel configuration 7. ADTS cannot name a higher one, so this is
+		// accepted without a warning.
 		let mut data = vec![0xFF, 0xF9, 0x44, 0xC0, 0x02, 0x00, 0xFC];
 		data.extend_from_slice(&[0xAA; 9]);
 		let packet = BcMedia::Aac(BcMediaAac { data });
@@ -4906,18 +3742,10 @@ mod tests {
 			&mut state,
 			&live_gap_state(),
 		);
-		// ch=7 is accepted; SDP audio gets populated.
-		// (If ASC-None branch existed for this config, audio would stay None.)
-		// Don't assert specific behaviour — this is the fixture boundary.
 	}
 
 	#[test]
 	fn handle_aac_warns_on_unsupported_sample_rate_but_still_drops_body() {
-		// Drive build_audio_specific_config_hex into the None branch
-		// (line 1501). `parse_adts` gets a valid header but an unsupported
-		// sample rate index should yield None on ASC build. Sample-rate
-		// index 12-14 are reserved/invalid → build_audio_specific_config_hex
-		// should return None. Let's use sr_idx=13 (reserved).
 		use crate::audio_presence::AudioPresence;
 		use bairelay_neolink_core::bcmedia::model::BcMediaAac;
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
@@ -4931,16 +3759,7 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// Build ADTS with sr_idx=13 (reserved). Bits: syncword FFF, id=1,
-		// layer=00, prot_absent=1 → FFF9. profile=1 (aot=2), sr_idx=13
-		// (1101), ch_high=0 → byte2 = 01_1101_0_0 = 0x74, byte3: ch_low=1
-		// (1000000) etc.
-		// Simpler: byte[2] = (profile << 6) | (sr_idx << 2) | ch_high.
-		// profile=1 → 01; sr_idx=13 → 1101; ch_high=0 → 0: 01_1101_0 0 = 0x74.
-		// byte[3] = (ch_low << 6) | ... frame_length bits. ch=1 → ch_low=1
-		// so byte3 = 01_000000_xx = 0x40 | frame_length high bits.
-		// Pick frame_length = 10 (0x00A): frame_length bits: we'll set via
-		// lsb in byte3 & byte4.
+		// Sample-rate index 13 is reserved, so `parse_adts` returns `None`.
 		let mut data = vec![0xFF, 0xF9, 0x74, 0x40, 0x02, 0x80, 0xFC];
 		data.extend_from_slice(&[0xAA; 5]);
 		let packet = BcMedia::Aac(BcMediaAac { data });
@@ -4955,8 +3774,6 @@ mod tests {
 			&mut state,
 			&live_gap_state(),
 		);
-		// Regardless of ASC outcome: the body that comes after is still
-		// processed — the function logs a warning but continues.
 	}
 
 	#[test]
@@ -4974,12 +3791,7 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// ADTS header: profile=1 (AOT=2), sr_idx=3 (48 kHz), ch_high=0,
-		// ch_low=1 → mono. frame_length=5 (below 7-byte ADTS header).
-		// byte[2] = (1<<6) | (3<<2) | 0 = 0x40 | 0x0c = 0x4c.
-		// byte[3] = (1<<6) | frame_length_bits_high(5 >> 11) = 0x40.
-		// byte[4] = (frame_length >> 3) & 0xff = 0. byte[5] high 3 bits
-		// = frame_length << 5 = 5<<5 = 0xA0.
+		// 48 kHz, mono, frame_length 5: less than the header.
 		let mut data = vec![0xFF, 0xF9, 0x4c, 0x40, 0x00, 0xA0, 0xFC];
 		data.extend_from_slice(&[0xAA; 10]);
 		let packet = BcMedia::Aac(BcMediaAac { data });
@@ -4994,15 +3806,11 @@ mod tests {
 			&mut state,
 			&live_gap_state(),
 		);
-		// No audio frame emitted because frame_length < ADTS header.
 		assert!(rx.try_recv().is_err());
 	}
 
 	#[test]
 	fn process_stream_result_ok_video_updates_live_markers() {
-		// Build a minimal iframe packet and feed it through the helper.
-		// After the call, gap_state should be Live and last_emitted_pts
-		// should match the packet's 90kHz ts.
 		use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, VideoType};
 		let (tx, mut rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
@@ -5061,7 +3869,6 @@ mod tests {
 		assert!(keep_going);
 		assert!(rx.try_recv().is_ok());
 		assert_eq!(*gap_state.lock().unwrap(), GapState::Live);
-		// Expected pts = 1_000_000 * 9 / 100 = 90_000.
 		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(90_000));
 	}
 
@@ -5088,7 +3895,6 @@ mod tests {
 		let mut dumper: Option<FrameDumper> = None;
 		let mut dumper_init_failed = false;
 		let cancel = CancellationToken::new();
-		// Empty ADPCM (handle_adpcm returns None) — gap_state stays Bridging.
 		let packet = BcMedia::Adpcm(BcMediaAdpcm { data: vec![] });
 		let result: Result<
 			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
@@ -5115,7 +3921,6 @@ mod tests {
 			&cancel,
 		);
 		assert!(keep);
-		// Bridging preserved because no video frame broadcast.
 		assert_eq!(*gap_state.lock().unwrap(), GapState::Bridging);
 		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(12345));
 	}
@@ -5141,7 +3946,6 @@ mod tests {
 		let mut dumper: Option<FrameDumper> = None;
 		let mut dumper_init_failed = false;
 		let cancel = CancellationToken::new();
-		// Inner Err — decode error.
 		let result: Result<
 			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
 			bairelay_neolink_core::Error,
@@ -5190,7 +3994,6 @@ mod tests {
 		let mut dumper: Option<FrameDumper> = None;
 		let mut dumper_init_failed = false;
 		let cancel = CancellationToken::new();
-		// Outer Err — stream finished unexpectedly.
 		let result: Result<
 			std::result::Result<BcMedia, bairelay_neolink_core::Error>,
 			bairelay_neolink_core::Error,
@@ -5220,8 +4023,6 @@ mod tests {
 
 	#[test]
 	fn process_stream_result_outer_error_on_cancel_is_quiet() {
-		// Same as above but with cancel.is_cancelled() = true, hitting the
-		// debug-level log path instead of warn.
 		use bairelay_neolink_core::Error;
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
@@ -5284,17 +4085,7 @@ mod tests {
 		}));
 		let presence = Arc::new(RwLock::new(AudioPresence::Unknown));
 		let mut state = StreamTranslatorState::default();
-		// A minimal valid ADPCM block: 4-byte "00 01" magic + 4-byte predictor
-		// + 0 body nibbles. This passes decode_block but yields a very
-		// short pcm_16k that may survive or not depending on codec. If it
-		// produces ≥1 sample but <2, decimation yields zero.
-		// Build a block header: magic "00 01" + sample count (big-endian) +
-		// ... actually the Reolink format is non-trivial. Construct
-		// something that decode_block accepts but has few samples.
-		// Looking at adpcm.rs, header is 4 bytes: magic 0x00 0x01 + 2-byte
-		// predictor. Body is nibble stream. We want 1 sample output → body
-		// length 0 gives 0 samples + initial predictor. Actually initial
-		// predictor IS sample 0. Let's try magic + 2 bytes + no body:
+		// A header without data: the decoder rejects anything under 5 bytes.
 		let packet = BcMedia::Adpcm(BcMediaAdpcm {
 			data: vec![0x00, 0x01, 0x00, 0x00],
 		});
@@ -5309,14 +4100,9 @@ mod tests {
 			&mut state,
 			&live_gap_state(),
 		);
-		// Either the decoder rejected it OR it produced <2 samples and
-		// decimation yielded zero — either way, no audio frame.
 		assert!(rx.try_recv().is_err());
 	}
 
-	// ====== drive_translator_loop coverage ======
-
-	/// Scripted [`PacketSource`] backed by a `VecDeque` of results.
 	struct ScriptedSource {
 		queue: std::collections::VecDeque<
 			Result<
@@ -5336,8 +4122,7 @@ mod tests {
 		> {
 			match self.queue.pop_front() {
 				Some(r) => r,
-				// Pending forever once script exhausted — the test drives
-				// exit via `cancel`.
+				// Only `cancel` ends the loop now.
 				None => std::future::pending().await,
 			}
 		}
@@ -5377,9 +4162,6 @@ mod tests {
 		}
 	}
 
-	/// A source without gap bridging ends its reader after
-	/// `MEDIA_STALL_TIMEOUT` with no video, and past the per-camera cap
-	/// it waits for the oldest restart to leave the window.
 	#[tokio::test(start_paused = true)]
 	async fn drive_translator_loop_ends_on_media_stall_within_budget() {
 		let budget = Arc::new(StallBudget::default());
@@ -5444,7 +4226,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn drive_translator_loop_exits_on_outer_error() {
-		// Feeding an outer `Err(_)` drives the loop to `break`.
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let cancel = CancellationToken::new();
 		let args = translator_args(
@@ -5466,8 +4247,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn drive_translator_loop_continues_on_inner_error_then_cancel() {
-		// Feeding an inner `Err(_)` must NOT break the loop; the test
-		// follows up with cancel to terminate.
 		let (tx, _rx) = broadcast::channel::<Frame>(4);
 		let cancel = CancellationToken::new();
 		let args = translator_args(
@@ -5494,10 +4273,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn start_with_packet_source_end_to_end() {
-		// Exercise the real StreamSourceParts::new + into_source +
-		// translator loop plumbing with a scripted PacketSource. This
-		// covers the Self-construction code path in production's
-		// `start` without needing a real BcCamera.
 		use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, VideoType};
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let packet = BcMedia::Iframe(BcMediaIframe {
@@ -5520,19 +4295,13 @@ mod tests {
 			source,
 		);
 		let mut rx = src.subscribe_for_test();
-		// Wait for the task to process the packet.
 		tokio::time::sleep(Duration::from_millis(50)).await;
 		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
-		// last_frame captures a burst on IDR.
 		assert!(last_frame.has_video());
-		// SDP video is populated.
 		let sdp = src.sdp_params();
 		assert!(sdp.video.is_some());
 	}
 
-	/// A stream that ends on its own leaves a dead source: it reports
-	/// it, and its subscribers see `Closed` instead of waiting forever
-	/// (the source itself holds only a weak sender).
 	#[tokio::test]
 	async fn ended_stream_marks_the_source_dead_and_closes_subscribers() {
 		let mut queue = std::collections::VecDeque::new();
@@ -5569,7 +4338,6 @@ mod tests {
 		);
 		let gap_state = Arc::clone(&args.gap_state);
 		let last_emitted_pts = Arc::clone(&args.last_emitted_pts_90khz);
-		// Flip gap_state to Bridging so we can verify it flips back.
 		*gap_state.lock().unwrap() = GapState::Bridging;
 
 		let packet = BcMedia::Iframe(BcMediaIframe {
@@ -5597,18 +4365,10 @@ mod tests {
 		.await
 		.expect("loop must exit on cancel after frame");
 
-		// A Frame::Video was broadcast.
 		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
-		// gap_state flipped back to Live.
 		assert_eq!(*gap_state.lock().unwrap(), GapState::Live);
-		// last_emitted_pts reflects the broadcast frame.
 		assert_eq!(*last_emitted_pts.lock().unwrap(), Some(90_000));
 	}
-
-	// dispatch_paced_video / dispatch_paced_audio: pacer back-pressure
-	// branches. These fire when the downstream pacer falls behind
-	// (Full) or has exited (Closed). Cover both arms by setting up
-	// channels in those exact states.
 
 	fn dummy_video_frame() -> Frame {
 		Frame::Video {
@@ -5631,17 +4391,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_paced_video_full_queue_logs_and_drops() {
-		// Capacity-1 channel; fill it so the next try_send returns Full.
 		let (pace_tx, _pace_rx) = mpsc::channel::<PacedFrame>(1);
 		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
-		// Saturate the queue.
 		pace_tx
 			.try_send(PacedFrame {
 				frame: dummy_video_frame(),
 				duration: Duration::ZERO,
 			})
 			.unwrap();
-		// Now the next dispatch must hit the Full branch and not panic.
 		dispatch_paced_video(
 			Some(&pace_tx),
 			&broadcast_tx,
@@ -5652,7 +4409,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_paced_video_closed_queue_drops_silently() {
-		// Drop the receiver so try_send returns Closed.
 		let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(1);
 		drop(pace_rx);
 		let (broadcast_tx, _broadcast_rx) = broadcast::channel::<Frame>(1);
@@ -5666,8 +4422,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_paced_video_no_pacer_falls_through_to_broadcast() {
-		// `None` for video_pace_tx → falls through to the direct
-		// broadcast send (covers the trailing `let _ = tx.send(frame);`).
 		let (broadcast_tx, mut broadcast_rx) = broadcast::channel::<Frame>(4);
 		dispatch_paced_video(None, &broadcast_tx, dummy_video_frame(), Duration::ZERO);
 		assert!(matches!(broadcast_rx.try_recv(), Ok(Frame::Video { .. })));

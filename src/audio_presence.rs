@@ -1,37 +1,19 @@
-//! Per-camera audio presence state. Written by the stream-source reader
-//! task and by `startup_wake::warm_one`; read by `CameraProvider::subscribe`
-//! to decide whether to wait for an audio track's SDP params before
-//! returning a subscription to the RTSP server.
-//!
-//! The state is monotonic per observation:
-//!
-//! - `Unknown` → `Present { codec }` on the first observed audio packet.
-//! - `Unknown` → `Absent` when the startup-wake audio window expires.
-//! - `Absent` → `Present { codec }` is permitted: a camera may start
-//!   emitting audio mid-run (mic enabled via control path).
-//! - `Present` never downgrades; transient audio drops are expected.
+//! Whether a camera sends audio, so that a subscribe knows if it must wait for the audio SDP.
 
 use bairelay_rtsp::codec::AudioCodec;
 
-/// Per-camera audio presence state. See module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioPresence {
-	/// Never observed. Subscribe path waits a bounded bonus window.
+	/// Nothing known yet: a subscribe waits a short extra time for audio.
 	Unknown,
-	/// Observed at least one audio packet. Subscribe waits for
-	/// `SdpParams.audio.is_some()` in addition to video.
+	/// A subscribe waits for the audio SDP as well as the video.
 	Present { codec: AudioCodec },
-	/// Observation window expired without audio. Subscribe skips the
-	/// audio wait entirely — saves startup latency on video-only hardware.
+	/// None came in the startup window: a subscribe does not wait for audio.
 	Absent,
 }
 
 impl AudioPresence {
-	/// Fold a newly-observed codec into the current state.
-	///
-	/// `Unknown` or `Absent` → `Present { codec }`.
-	/// `Present { old }` stays `Present { old }` (first-observation wins;
-	/// mid-run codec changes are not expected on Reolink firmware).
+	/// `Present` stays: audio may pause, and Reolink firmware does not change the codec mid-run.
 	pub fn observed(self, codec: AudioCodec) -> Self {
 		match self {
 			AudioPresence::Unknown | AudioPresence::Absent => AudioPresence::Present { codec },

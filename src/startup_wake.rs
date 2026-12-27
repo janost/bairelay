@@ -1,15 +1,5 @@
-//! Startup wake cycle: warm each camera's last-frame buffer at boot.
-//!
-//! For every configured camera we briefly hold a wake lock, pull the Main
-//! stream long enough to capture an I-frame, then ask the camera for a JPEG
-//! snapshot and stash it in the shared [`LastFrameBuffer`](bairelay_rtsp::buffer::LastFrameBuffer). When the wake
-//! lock guard drops at the end of the per-camera task the normal grace
-//! period kicks in, so battery cameras can return to sleep without any
-//! special-casing.
-//!
-//! Runs concurrently across cameras and tolerates per-camera failures: a
-//! camera that cannot be reached at boot simply ends up with an empty
-//! buffer until the next real client request.
+//! At boot, connects every camera once to fill its last-frame buffer with a keyframe and a JPEG.
+//! A camera that cannot be reached starts with an empty buffer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,39 +10,16 @@ use tokio_util::sync::CancellationToken;
 use crate::camera::CameraHandle;
 use crate::camera_tasks::SNAPSHOT_TIMEOUT;
 
-/// Maximum total time spent warming a single camera (acquire wake lock,
-/// wait for connect, pull I-frame, capture snapshot).
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum time to wait for the first I-frame after the stream source has
-/// been requested.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Poll interval while waiting for the first I-frame.
 const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Window during which startup wake watches for a first audio packet
-/// after the first I-frame has landed. Whatever arrives (or doesn't)
-/// commits the camera's `AudioPresence` — so subsequent RTSP subscribes
-/// see `Present { codec }` or `Absent` rather than `Unknown`.
-///
-/// 2 s is a reasonable fixed value for the observed Argus firmware; no
-/// config knob yet — introduce one only if a future model needs longer.
+/// A camera that sends no audio in this time after its first keyframe counts as `Absent`.
+/// Enough for the Argus firmware seen so far.
 const AUDIO_OBSERVE_WINDOW: Duration = Duration::from_secs(2);
 
-/// Warm the last-frame buffer for every camera in `cameras`.
-///
-/// Each camera is processed concurrently in its own spawned task and capped
-/// by `PER_CAMERA_TIMEOUT`. Returns once every per-camera task has
-/// finished (success or failure). This is a mandatory part of boot: the
-/// last-frame buffer backs the RTSP placeholder during wake, the MQTT
-/// preview topic, and HA discovery's capability-gated entities (PTZ
-/// detection happens during the brief connect that this cycle triggers).
-///
-/// `cancel` is the global shutdown token. If it fires during the warm cycle
-/// each in-flight camera task bails out on the next poll so Ctrl+C during
-/// startup doesn't stall up to `PER_CAMERA_TIMEOUT` per camera waiting on
-/// a dead network.
 pub async fn warm_last_frame_buffers(
 	cameras: &Arc<HashMap<String, Arc<CameraHandle>>>,
 	cancel: CancellationToken,
@@ -69,8 +36,7 @@ pub async fn warm_last_frame_buffers(
 		let name = name.clone();
 		let cancel_task = cancel.clone();
 		set.spawn(async move {
-			// Hold a wake lock for the lifetime of this task. The drop at
-			// end of scope kicks off the normal grace-period countdown.
+			// The drop at the end of the task starts the normal grace period.
 			let _guard = handle.wake_lock().acquire();
 			tokio::select! {
 				_ = cancel_task.cancelled() => {
@@ -100,11 +66,6 @@ pub async fn warm_last_frame_buffers(
 	tracing::info!("Startup wake cycle complete");
 }
 
-/// Warm a single camera: wait for Connected, pull an I-frame, capture and
-/// store a JPEG snapshot. The caller owns the wake-lock guard.
-///
-/// Every awaited step is raced against `cancel` so Ctrl+C during startup
-/// returns immediately rather than waiting for per-step timeouts.
 async fn warm_one(
 	handle: &CameraHandle,
 	name: &str,
@@ -114,7 +75,6 @@ async fn warm_one(
 
 	tracing::info!(camera = %name, "Warming last-frame buffer");
 
-	// 1) Get the Main stream source (this internally waits for Connected).
 	let source = tokio::select! {
 		_ = cancel.cancelled() => anyhow::bail!("cancelled"),
 		r = handle.stream_source(StreamKind::Main) => {
@@ -122,8 +82,6 @@ async fn warm_one(
 		}
 	};
 
-	// 2) Wait up to FIRST_FRAME_TIMEOUT for the buffer to receive at least
-	//    one I-frame so SDP params are populated and the burst is real.
 	let last_frame = source.last_frame();
 	let start = std::time::Instant::now();
 	while !last_frame.has_video() {
@@ -136,11 +94,8 @@ async fn warm_one(
 		}
 	}
 
-	// 3) Observe audio for a bounded window. Whatever arrives (or doesn't)
-	//    commits the camera's AudioPresence so the next subscribe skips its
-	//    own Unknown bonus window. If `cancel` fires mid-window we settle
-	//    for Absent; later mid-session observations can still upgrade
-	//    Absent → Present via AudioPresence::observed.
+	// Tells the next subscribe whether to wait for audio. `Absent` is not final: audio seen later
+	// still changes it to `Present`.
 	let sdp_handle = source.sdp_params_handle();
 	let observed = tokio::select! {
 		_ = cancel.cancelled() => None,
@@ -160,32 +115,19 @@ async fn warm_one(
 		"audio presence observed at startup"
 	);
 
-	// 4) Request a JPEG snapshot from the camera and stash it.
 	if let Some(camera) = handle.bc_camera() {
 		capture_snapshot_into_buffer(&camera, name, &last_frame, &cancel).await;
 	} else {
 		tracing::warn!(camera = %name, "bc_camera unavailable for snapshot");
 	}
 
-	// 5) Release our own Arc<StreamSource>, but leave the source registered
-	//    on the CameraHandle. An RTSP client that connects during or just
-	//    after the warm cycle reuses the live source instead of triggering
-	//    a fresh `start_video` — which is important because a concurrent
-	//    teardown here would race with the client's SETUP/PLAY path and
-	//    strand the client waiting for RTP on a dead broadcast receiver.
-	//    Normal teardown happens via the wake-lock release → grace period
-	//    on `CameraHandle` (the `_guard` dropped at the end of the spawned
-	//    task in `warm_last_frame_buffers`), at which point the handle's
-	//    `stop_all_stream_sources` runs.
+	// The source stays registered: an RTSP client that connects now uses it. Stopping it here
+	// would race with that client's SETUP and leave it without RTP.
 	drop(source);
 
 	Ok(())
 }
 
-/// Request a JPEG snapshot via [`CameraDriver::get_snapshot`] (retrying the wake-time 400 and bounded per attempt by [`SNAPSHOT_TIMEOUT`]) and push successful bytes into
-/// `last_frame`. Errors / timeouts log at warn and leave the buffer
-/// untouched. Lifted out of [`warm_one`] so behaviour tests can drive
-/// it against a `FakeCamera` without the stream / audio dependencies.
 pub(crate) async fn capture_snapshot_into_buffer(
 	camera: &std::sync::Arc<dyn bairelay_neolink_core::bc_protocol::CameraDriver>,
 	name: &str,
@@ -215,16 +157,7 @@ pub(crate) async fn capture_snapshot_into_buffer(
 	}
 }
 
-/// Poll `sdp.audio` for up to `deadline`. Returns the detected codec
-/// on arrival, or `None` on timeout. The caller then updates
-/// `AudioPresence`:
-///   - `Some(codec)` → `AudioPresence::Present { codec }`.
-///   - `None`        → `AudioPresence::Absent`.
-///
-/// Lives in startup_wake (not stream_source) because only the
-/// startup-wake path makes the `Absent` decision; during normal
-/// streaming the reader task only upgrades on observation, never
-/// closes the window.
+/// `None` if no audio came within `deadline`.
 pub(crate) async fn observe_audio_presence(
 	sdp: &std::sync::Arc<std::sync::RwLock<bairelay_rtsp::sdp::SdpParams>>,
 	deadline: std::time::Duration,
@@ -284,9 +217,6 @@ mod tests {
 		assert_eq!(r, None);
 	}
 
-	/// Happy-path snapshot capture: the `FakeCamera`'s closure returns
-	/// a known byte blob, and `capture_snapshot_into_buffer` pushes
-	/// those exact bytes into the shared `LastFrameBuffer`.
 	#[tokio::test]
 	async fn capture_snapshot_into_buffer_warms_last_frame() {
 		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};
@@ -308,9 +238,6 @@ mod tests {
 		assert_eq!(got.as_ref(), expected.as_slice());
 	}
 
-	/// If the camera returns `Err` on snapshot, the buffer stays
-	/// empty — the warn-and-move-on path. Guards against a regression
-	/// where an error path silently writes garbage into the buffer.
 	#[tokio::test]
 	async fn capture_snapshot_into_buffer_leaves_buffer_empty_on_error() {
 		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};
@@ -334,16 +261,12 @@ mod tests {
 		);
 	}
 
-	/// `warm_last_frame_buffers` on an empty map returns immediately —
-	/// the early-return guard on line 62.
 	#[tokio::test]
 	async fn warm_last_frame_buffers_empty_map_returns_instantly() {
 		use std::collections::HashMap;
 		let cameras: Arc<HashMap<String, Arc<crate::camera::CameraHandle>>> =
 			Arc::new(HashMap::new());
 		let cancel = CancellationToken::new();
-		// Any non-trivial budget is fine — the function should return
-		// almost immediately on an empty map.
 		tokio::time::timeout(
 			Duration::from_millis(200),
 			warm_last_frame_buffers(&cameras, cancel),
@@ -352,11 +275,6 @@ mod tests {
 		.expect("warm on empty map should return well under 200ms");
 	}
 
-	/// `warm_last_frame_buffers` with a single camera whose handle
-	/// never connects — `warm_one` fails on the `stream_source()` wait
-	/// branch, is timed out at `PER_CAMERA_TIMEOUT`, and the outer
-	/// function still returns. The camera task respects `cancel` so
-	/// we shut it down immediately rather than waiting 30 s.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn warm_last_frame_buffers_propagates_cancel() {
 		use crate::camera::CameraHandle;
@@ -373,9 +291,6 @@ mod tests {
 		map.insert("cam-nc".to_string(), handle);
 		let cameras = Arc::new(map);
 
-		// Cancel slightly after launch so every per-camera task exits
-		// on the cancellation arm of the select rather than the
-		// 30 s per-camera timeout.
 		let cancel_task = cancel.clone();
 		let canceller = tokio::spawn(async move {
 			tokio::time::sleep(Duration::from_millis(10)).await;
@@ -386,11 +301,6 @@ mod tests {
 		let _ = canceller.await;
 	}
 
-	/// `warm_last_frame_buffers` surfaces a per-camera failure (warm_one
-	/// returned Err because state never reached Connected and the outer
-	/// timeout fired) without propagating the error to the caller. Uses
-	/// paused time to advance past `PER_CAMERA_TIMEOUT` virtually —
-	/// real wall time stays sub-millisecond.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn warm_last_frame_buffers_times_out_per_camera() {
 		use crate::camera::CameraHandle;
@@ -407,18 +317,10 @@ mod tests {
 		map.insert("cam-to".to_string(), handle);
 		let cameras = Arc::new(map);
 
-		// Drive the full warm cycle: `warm_one` polls for Connected
-		// (max 30s) and the outer wrapper times out at PER_CAMERA_TIMEOUT
-		// (30s). Paused time means the whole thing completes in a single
-		// scheduler tick once we advance enough virtual seconds.
 		warm_last_frame_buffers(&cameras, cancel).await;
 	}
 
-	/// Drive `warm_one` through the frame-wait loop to its timeout
-	/// branch: Connected state + pre-registered inert `StreamSource`
-	/// lets `stream_source()` succeed via the fast path, then the
-	/// `has_video()` polling loop runs until `FIRST_FRAME_TIMEOUT`
-	/// expires and the fn bails out.
+	/// `stream_source()` succeeds with the inert source, but no frame ever comes.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn warm_last_frame_buffers_completes_with_inert_source() {
 		use crate::camera::CameraHandle;
@@ -434,8 +336,6 @@ mod tests {
 		let fake = FakeCameraBuilder::new()
 			.with_snapshot(move || Ok(jpeg_clone.clone()))
 			.build();
-		// Prove the fake is dyn-compatible (same pattern the driver
-		// uses elsewhere).
 		let _: StdArc<dyn bairelay_neolink_core::bc_protocol::CameraDriver> = fake.clone();
 
 		let cancel = CancellationToken::new();
@@ -444,9 +344,6 @@ mod tests {
 			cancel.clone(),
 			None,
 		));
-		// Make `stream_source()` take the fast path by registering an
-		// inert source up front. Flip state to Connected + install the
-		// driver so `bc_camera()` also resolves.
 		handle
 			.insert_stream_source_for_test(StreamKind::Main, StreamSource::start_inert_for_test());
 		handle.set_driver_for_test(fake);
@@ -457,11 +354,6 @@ mod tests {
 		warm_last_frame_buffers(&cameras, cancel).await;
 	}
 
-	/// Drive `warm_last_frame_buffers` through the happy path of
-	/// `warm_one`: Connected + pre-seeded `VideoBurst` so `has_video()`
-	/// returns true immediately, `observe_audio_presence` runs its 2 s
-	/// window and commits `Absent`, then `capture_snapshot_into_buffer`
-	/// stashes the JPEG. Covers warm_one lines 129-187.
 	#[tokio::test]
 	async fn warm_last_frame_buffers_exercises_full_warm_one_happy_path() {
 		use crate::camera::CameraHandle;
@@ -502,9 +394,7 @@ mod tests {
 
 		warm_last_frame_buffers(&cameras, cancel).await;
 
-		// warm_one writes the snapshot JPEG into the source's
-		// `LastFrameBuffer` (returned by `source.last_frame()`), not
-		// the camera handle's top-level buffer.
+		// The JPEG goes into the source's buffer, not the camera handle's.
 		let got = source
 			.last_frame()
 			.jpeg()
@@ -515,8 +405,6 @@ mod tests {
 		assert_eq!(presence, crate::audio_presence::AudioPresence::Absent);
 	}
 
-	/// `observe_audio_presence` short-circuits when the SDP already
-	/// carries audio — covers the fast-path `read().audio.is_some()`.
 	#[tokio::test(flavor = "current_thread")]
 	async fn observe_audio_short_circuits_when_sdp_already_has_audio() {
 		let sdp = Arc::new(RwLock::new(SdpParams {
@@ -536,11 +424,6 @@ mod tests {
 		assert_eq!(r, Some(AudioCodec::Aac));
 	}
 
-	/// If the buffer already holds good bytes (e.g. from a prior
-	/// successful poll) and a *subsequent* snapshot fails, the prior
-	/// bytes must stay intact — an error path must never clobber the
-	/// last-known-good frame. Stronger contract than the empty-buffer
-	/// case above.
 	#[tokio::test]
 	async fn capture_snapshot_error_does_not_clobber_prior_frame() {
 		use bairelay_neolink_core::bc_protocol::{CameraDriver, FakeCameraBuilder};

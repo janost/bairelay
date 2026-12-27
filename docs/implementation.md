@@ -14,7 +14,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 
 | Method                                | Notes                                                     |
 |---------------------------------------|-----------------------------------------------------------|
-| `BcCamera::new(&BcCameraOpt)`         | Connects via discovery. Local/direct: 2–15 s. Remote/relay registration retries 5 rounds w/ backoff, up to ~80 s for an asleep cam. |
+| `BcCamera::new(&BcCameraOpt)`         | Connects via discovery. Local/direct: 2–15 s. Remote/relay registration retries 5 times w/ backoff, up to ~80 s for an asleep cam. |
 | `login_with_maxenc(MaxEncryption)`    | MD5 challenge-response auth.                              |
 | `logout()`                            | Concrete-only (not on `CameraDriver`); call with 5 s timeout. |
 | `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |

@@ -1,34 +1,14 @@
-//! Resolve the password value for `bairelay users add` /
-//! `bairelay users password`.
-//!
-//! Operators can pass the password as a positional argv (legacy /
-//! drop-in compat) or omit it, in which case bairelay prompts on a
-//! TTY (no-echo, like `passwd`) or reads a single line from stdin
-//! when stdin is piped (CI / vault integrations).
-//!
-//! Keeping the secret out of `ps auxww`, shell history, and
-//! supervisor argv-capture logs is the only goal — this file
-//! intentionally has no other policy (no double-confirm, no
-//! complexity rules, no env-var fallback). Add those if a real
-//! deployment needs them; today bairelay is single-operator.
+//! A password in argv shows in `ps` and in the shell history, so it can be left out and is then read
+//! from the terminal or from stdin.
 
 use anyhow::{Context, Result};
 use std::io::IsTerminal;
 
 use crate::oneshot::errors::UsageError;
 
-/// Default prompt for `users add`.
 pub const PROMPT_ADD: &str = "New user password: ";
-/// Default prompt for `users password`.
 pub const PROMPT_PASSWORD: &str = "New password: ";
 
-/// Resolve the operator's password. If `provided` is `Some`, validate
-/// non-empty and return it as-is (legacy positional path). If `None`,
-/// prompt on a TTY or read one line from stdin.
-///
-/// Errors are typed as [`UsageError`] so the exit-code classifier
-/// maps them to `EXIT_USAGE = 2` — empty / blank input is operator
-/// pilot error, not a programmer bug.
 pub fn resolve(provided: Option<String>, prompt: &str) -> Result<String> {
 	if let Some(p) = provided {
 		if p.is_empty() {
@@ -48,10 +28,7 @@ pub fn resolve(provided: Option<String>, prompt: &str) -> Result<String> {
 	finalize_read_password(&raw)
 }
 
-/// Resolve an omitted `users add` / `users password` password in
-/// `cmd`. The one-shot path calls this before connecting, so the
-/// blocking prompt never runs while a camera session (and its op
-/// timeout) is live.
+/// Called before connecting: the prompt must not run against the operation timeout of a session.
 pub fn resolve_command(cmd: &mut crate::cli::Command) -> Result<()> {
 	use crate::cli::{Command, UserAction};
 	let (password, prompt) = match cmd {
@@ -69,10 +46,6 @@ pub fn resolve_command(cmd: &mut crate::cli::Command) -> Result<()> {
 	Ok(())
 }
 
-/// Strip the trailing CR/LF that `read_line` and tty-no-echo readers
-/// leave on the input, then reject an empty result as a usage error.
-/// Extracted so the post-read transform is unit-testable without
-/// faking stdin/TTY.
 pub(crate) fn finalize_read_password(raw: &str) -> Result<String> {
 	let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
 	if trimmed.is_empty() {
@@ -129,17 +102,9 @@ mod tests {
 			password: Some(String::new()),
 		});
 		assert!(resolve_command(&mut empty).is_err());
-		// No password involved: nothing to prompt for.
 		resolve_command(&mut users(UserAction::List)).unwrap();
 		resolve_command(&mut Command::CheckConfig).unwrap();
 	}
-
-	// `provided = None` triggers TTY/stdin reads which are environment-
-	// dependent (cargo test typically pipes stdin from `/dev/null`).
-	// Direct integration coverage of the prompt path lives in the
-	// oneshot CLI subprocess tests in tests/cli_oneshot_test.rs, where
-	// stdin can be controlled. The pure post-read transform is exercised
-	// directly via `finalize_read_password` below.
 
 	#[test]
 	fn finalize_strips_trailing_crlf_and_returns_value() {
@@ -150,8 +115,6 @@ mod tests {
 
 	#[test]
 	fn finalize_keeps_internal_whitespace() {
-		// Only CR/LF at the *end* are stripped; an operator who pastes
-		// a password with a space in the middle keeps it.
 		assert_eq!(finalize_read_password("hun ter2\n").unwrap(), "hun ter2");
 	}
 

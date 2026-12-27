@@ -33,12 +33,10 @@ pub mod wake_lock;
 pub mod watchdog;
 pub mod webhook_listener;
 
-/// Log capture for tests that assert on what is (and is not) logged.
 #[cfg(test)]
 pub(crate) mod test_logs {
 	use std::sync::{Arc, Mutex};
 
-	/// A `tracing` writer into a shared buffer.
 	struct LogSink(Arc<Mutex<Vec<u8>>>);
 
 	impl std::io::Write for LogSink {
@@ -52,21 +50,18 @@ pub(crate) mod test_logs {
 		}
 	}
 
-	/// This thread's log output, captured while it lives.
 	pub(crate) struct Captured {
 		buf: Arc<Mutex<Vec<u8>>>,
 		_guard: tracing::subscriber::DefaultGuard,
 	}
 
 	impl Captured {
-		/// Everything captured so far.
 		pub(crate) fn text(&self) -> String {
 			String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
 		}
 	}
 
-	/// Capture this thread's events at `level` and above, without ANSI
-	/// or timestamps. Use a current-thread runtime.
+	/// Sees only this thread: use a current-thread runtime.
 	pub(crate) fn capture_at(level: tracing::Level) -> Captured {
 		let buf = Arc::new(Mutex::new(Vec::new()));
 		let sink = Arc::clone(&buf);
