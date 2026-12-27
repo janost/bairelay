@@ -111,6 +111,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - Digest accepts the RFC 2069 no-qop form (VLC, openRTSP); constant-time credential compares; Basic is only offered over TLS
 - VLC and other live555 players can log in: a SETUP signed with the URL of the stream was refused with 403
 - RTSPS refuses UDP with 461, so players use TCP inside the TLS connection; the video went out unencrypted over UDP
+- a TLS proxy (stunnel, HAProxy, nginx) can stand in front of the plain RTSP port, for players over TCP; each `rtsps://` address got a 400 there
 - when a stream ends on the server (camera reconnect, slow player, failed write), the RTSP connection closes with it, so players over TCP reconnect at once; they showed a frozen picture for up to 30 s or for ever
 - each refused player leaves a log line with the reason: login, camera name, path, permission, transport, UDP ports
 - a wrong password gets 401 with a new challenge after a pause of 1 s (was 403 at once); a user outside `permitted_users` gets 403 on DESCRIBE (was 503)

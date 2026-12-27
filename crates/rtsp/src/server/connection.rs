@@ -285,13 +285,6 @@ pub(crate) async fn dispatch_request(
 		}
 	};
 
-	// The plain and the TLS listener run side by side. A URI with the other scheme comes from a
-	// confused or hostile client.
-	if !scheme_matches_transport(&parsed.uri, state.is_tls) {
-		tracing::warn!(uri = %parsed.uri, is_tls = state.is_tls, "scheme/transport mismatch");
-		return respond(state, parsed.cseq, StatusCode::BadRequest, &[], None).await;
-	}
-
 	if let Some(sid) = parsed.session.as_deref() {
 		state.sessions.touch(sid);
 	}
@@ -453,16 +446,6 @@ fn generate_session_id_for_sdp() -> String {
 		.map(|d| d.as_secs())
 		.unwrap_or(1);
 	format!("{secs}")
-}
-
-pub(crate) fn scheme_matches_transport(uri: &str, is_tls: bool) -> bool {
-	if uri.starts_with("rtsp://") {
-		!is_tls
-	} else if uri.starts_with("rtsps://") {
-		is_tls
-	} else {
-		true
-	}
 }
 
 /// Shortens text from the client for the log.
@@ -1526,16 +1509,20 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn describe_happy_path_returns_200_with_sdp() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 4\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, body) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
-		assert!(head.contains("application/sdp"));
-		assert!(head.contains("Content-Base:"));
-		assert!(!body.is_empty());
+	async fn describe_answers_with_sdp_also_behind_a_tls_proxy() {
+		for uri in ["rtsp://x/cam1/main", "rtsps://x/cam1/main"] {
+			let (state, mut client) = make_state(MockProv::with_cameras(&["cam1"]));
+			let req = format!("DESCRIBE {uri} RTSP/1.0\r\nCSeq: 4\r\n\r\n");
+			dispatch_request(&state, req.as_bytes()).await.unwrap();
+			let (head, body) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 200, "{uri}");
+			assert!(head.contains("application/sdp"), "{head}");
+			assert!(
+				head.contains(&format!("Content-Base: {uri}/\r\n")),
+				"{head}"
+			);
+			assert!(!body.is_empty(), "{uri}");
+		}
 	}
 
 	#[tokio::test]
@@ -1662,38 +1649,6 @@ mod tests {
 				assert!(head.contains(&fresh), "{case}: {head}");
 			}
 		}
-	}
-
-	#[test]
-	fn scheme_matches_transport_table() {
-		use super::scheme_matches_transport;
-		assert!(scheme_matches_transport("rtsp://h/c", false));
-		assert!(scheme_matches_transport("rtsps://h/c", true));
-		assert!(!scheme_matches_transport("rtsp://h/c", true));
-		assert!(!scheme_matches_transport("rtsps://h/c", false));
-		assert!(scheme_matches_transport("file:///etc/passwd", false));
-	}
-
-	#[tokio::test]
-	async fn rtsps_uri_on_plain_connection_returns_400() {
-		use tokio::io::AsyncWriteExt;
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"DESCRIBE rtsps://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n";
-		client.write_all(req).await.unwrap();
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 400, "got: {head}");
-	}
-
-	#[tokio::test]
-	async fn rtsp_uri_on_plain_connection_dispatches_normally() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state(provider);
-		let req = b"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 7\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 200);
 	}
 
 	#[tokio::test]
