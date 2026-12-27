@@ -69,6 +69,7 @@ impl StreamProvider for MockCamera {
 		}
 		Ok(SubscriptionHandle {
 			frames: self.frames.subscribe(),
+			outdated: Default::default(),
 			sdp_params: SdpParams {
 				session_name: "cam1".to_string(),
 				video: Some(VideoParams {

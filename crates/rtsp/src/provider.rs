@@ -4,6 +4,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use thiserror::Error;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::buffer::LastFrameBuffer;
 use crate::codec::VideoCodec;
@@ -43,6 +44,9 @@ pub enum AudioPayload {
 
 pub struct SubscriptionHandle {
 	pub frames: broadcast::Receiver<Frame>,
+	/// Cancelled when `sdp_params` turns out wrong. The session then ends, so that the player connects
+	/// again.
+	pub outdated: CancellationToken,
 	pub sdp_params: SdpParams,
 	pub last_frame: Arc<LastFrameBuffer>,
 	pub guard: SessionGuard,

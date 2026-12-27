@@ -132,6 +132,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - ADPCM camera audio is decoded high nibble first; the wrong order distorted it
 - a camera whose audio was switched off serves its video without sound; every viewer got a 503 until bairelay was restarted
 - a stream without sound is waited for once, for 3 s after its first keyframe; each DESCRIBE and each SETUP waited 3 s, also of a stream that had run for hours
+- a new stream of a camera starts with the sound format of the last one, or without sound when that had none; an Argus with sound took up to 2 s longer for each start, and a camera without sound that was not reached at startup, or whose sound was switched off later, 3 s. After the sound of a camera is switched off, the players of the first stream are disconnected once, after 4 s of video
 - main and sub each keep their own last keyframe; with both open, a new viewer could first get the keyframe of the other stream, in the wrong codec
 - a stream that the camera refuses or ends is reported at once; DESCRIBE and SETUP waited out the 15 s (5 s on mains) for the first keyframe
 - demux client interleaved data (RTCP RR over TCP) and pipelined requests instead of replying 400 and closing

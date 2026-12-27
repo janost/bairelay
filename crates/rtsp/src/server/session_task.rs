@@ -98,6 +98,7 @@ async fn send_until_the_end(
 	tokio::select! {
 		biased;
 		_ = shared.cancel.cancelled() => {}
+		_ = shared.outdated.cancelled() => connection.cancel(),
 		ended = joinset.join_next() => {
 			if let Some(Ok(Err(e))) = ended {
 				tracing::info!(error = %e, "cannot write to the player; its session ends");

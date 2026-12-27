@@ -31,6 +31,8 @@ pub struct TrackEntry {
 #[derive(Default)]
 pub struct SessionShared {
 	pub cancel: CancellationToken,
+	/// See [`crate::provider::SubscriptionHandle::outdated`].
+	pub outdated: CancellationToken,
 	/// One of each kind. The send loops see the tracks that a later SETUP adds.
 	pub tracks: Mutex<Vec<TrackEntry>>,
 	pub paused: AtomicBool,

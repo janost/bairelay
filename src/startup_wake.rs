@@ -9,9 +9,7 @@ use bairelay_rtsp::url::StreamKind;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
-use crate::locks::RwLockPoisonRecover as _;
 use crate::wake_lock::Linger;
 
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,20 +91,8 @@ async fn warm_one(
 		.await
 		.map_err(anyhow::Error::msg)?;
 
-	let has_audio = source.await_audio().await;
-	// A stream that ended says nothing about audio, and another stream may have sent some.
-	let presence = handle.audio_presence();
-	if !has_audio && source.is_alive() {
-		let mut presence = presence.write_recover();
-		if *presence == AudioPresence::Unknown {
-			*presence = AudioPresence::Absent;
-		}
-	}
-	tracing::info!(
-		camera = %name,
-		presence = ?*presence.read_recover(),
-		"audio presence observed at startup"
-	);
+	let audio = source.await_audio().await;
+	tracing::info!(camera = %name, audio, "keyframe stored at startup");
 	Ok(())
 }
 
@@ -114,8 +100,6 @@ async fn warm_one(
 mod tests {
 	use super::*;
 	use crate::config::StreamConfig;
-	use bairelay_rtsp::codec::VideoCodec;
-	use bairelay_rtsp::sdp::{SdpParams, VideoParams};
 
 	/// Its stream delivers no frame. It has its own cancel token.
 	fn silent_camera() -> (Arc<CameraHandle>, Arc<crate::stream_source::StreamSource>) {
@@ -269,39 +253,6 @@ mod tests {
 			let warm = seconds_to_warm(&handle, true, CancellationToken::new());
 			let (took, ()) = tokio::join!(warm, after_1_s);
 			assert_eq!(took, gives_up_after_secs);
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn warm_stores_whether_audio_came() {
-		for (before, stream_ends, after) in [
-			(AudioPresence::Unknown, false, AudioPresence::Absent),
-			(AudioPresence::Unknown, true, AudioPresence::Unknown),
-			(AudioPresence::Present, false, AudioPresence::Present),
-		] {
-			let (handle, source) = silent_camera();
-			source.set_sdp_params_for_test(SdpParams {
-				session_name: "cam".into(),
-				video: Some(VideoParams {
-					codec: VideoCodec::H264,
-					sps: vec![0x67],
-					pps: vec![0x68],
-					vps: None,
-				}),
-				audio: None,
-			});
-			handle.set_driver_for_test(driver());
-			*handle.audio_presence().write().unwrap() = before;
-			if stream_ends {
-				tokio::spawn(async move {
-					tokio::time::sleep(Duration::from_secs(1)).await;
-					source.stop();
-				});
-			}
-
-			seconds_to_warm(&handle, true, CancellationToken::new()).await;
-
-			assert_eq!(*handle.audio_presence().read().unwrap(), after);
 		}
 	}
 }

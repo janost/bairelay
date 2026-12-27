@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, BcMediaPframe};
+use bairelay_rtsp::codec::AudioCodec;
 use bairelay_rtsp::codec::nal::{H264NalType, H265NalType};
+use bairelay_rtsp::sdp::AudioParams;
 use bairelay_rtsp::server::{RtspServer, ServerConfig};
 use bairelay_rtsp::url::StreamKind;
 use bytes::BytesMut;
@@ -346,4 +348,38 @@ async fn a_gap_is_filled_and_the_stream_goes_on_with_a_keyframe() {
 		.collect::<Vec<_>>();
 	types.dedup_by(|a, b| (*a, *b) == (IDR, IDR));
 	assert_eq!(types, [IDR, TRAIL_R, IDR, TRAIL_R, TRAIL_R, TRAIL_R]);
+}
+
+#[tokio::test]
+async fn a_player_that_waits_for_a_sound_that_is_gone_is_disconnected() {
+	let [keyframe, BcMedia::Pframe(pframe), _] = &argus_capture()[..] else {
+		panic!("not a keyframe, a P-frame and a sound packet");
+	};
+	let (source, camera) = StreamSource::start_fed_for_test(Duration::from_secs(60));
+	camera.send(keyframe.clone()).unwrap();
+	source
+		.await_sdp_ready(Duration::from_secs(1))
+		.await
+		.unwrap();
+	let mut remembered = source.sdp_params();
+	remembered.audio = Some(AudioParams {
+		codec: AudioCodec::Aac,
+		sample_rate: 16_000,
+		channels: 1,
+		asc_hex: Some("1408".to_string()),
+	});
+	source.set_sdp_params_for_test(remembered);
+	let mut client = Client::connect(&source).await;
+	assert!(client.play(&source).await.contains("m=audio"));
+
+	for step in 0..=40 {
+		let mut pframe = pframe.clone();
+		pframe.microseconds += step * 100_000;
+		camera.send(BcMedia::Pframe(pframe)).unwrap();
+	}
+	let mut rest = vec![];
+	let end = client.stream.read_to_end(&mut rest);
+	timeout(Duration::from_secs(5), end).await.unwrap().unwrap();
+	assert!(source.is_alive(), "the camera's stream goes on for others");
+	assert!(source.sdp_params().audio.is_none());
 }

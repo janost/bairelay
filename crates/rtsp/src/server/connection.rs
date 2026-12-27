@@ -721,6 +721,7 @@ async fn handle_setup(
 	// The entry must not keep `frames`: a receiver that nobody reads holds the last 64 frames.
 	if let Some(SubscriptionHandle {
 		frames,
+		outdated,
 		sdp_params,
 		last_frame,
 		guard,
@@ -728,6 +729,7 @@ async fn handle_setup(
 	{
 		let audio_rate = sdp_params.audio.as_ref().map_or(0, |a| a.sample_rate);
 		let shared = Arc::new(SessionShared {
+			outdated,
 			tracks: std::sync::Mutex::new(vec![track]),
 			clock: std::sync::Mutex::new(SessionClock::new(audio_rate)),
 			..Default::default()
@@ -1035,6 +1037,7 @@ mod tests {
 			self.streams.lock().unwrap().push(tx);
 			Ok(SubscriptionHandle {
 				frames: rx,
+				outdated: CancellationToken::new(),
 				sdp_params: SdpParams {
 					session_name: camera.to_string(),
 					video: Some(VideoParams {

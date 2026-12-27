@@ -24,7 +24,7 @@ pub struct VideoParams {
 	pub vps: Option<Vec<u8>>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioParams {
 	pub codec: AudioCodec,
 	pub sample_rate: u32,

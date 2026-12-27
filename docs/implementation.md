@@ -43,7 +43,7 @@ A command sends its requests through `BcCamera::request` (`bc_protocol/request.r
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s), then 30 s for the login (`bc_opts::connect`, `bc_opts::login`). The question for the abilities comes after these 30 s and ends by itself after 24 s at most, so it cannot undo a login |
 | Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
-| SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |
+| SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when an earlier stream of the same kind had audio or, after 4 s of video, none (`AudioPresence`). A session whose SDP named a remembered sound that does not come, or comes in another format, ends (`SubscriptionHandle::outdated`), because ffmpeg and mpv show no picture until it has come; the camera's stream goes on. The last two end with the stream |
 | Media stall       | 60 s without video ends the reader, 30 s when gap bridging is off; also when the camera does not answer `start_video` |
 | Stop of a stream  | 2 s for the reply, inside `StreamData` |
 | Control commands  | 30 s; the wait for `Connected` before it 30 s, 15 s for mains, 120 s for `control/wakeup` |

@@ -204,6 +204,7 @@ mod tests {
 			let (_tx, rx) = tokio::sync::broadcast::channel::<Frame>(1);
 			Ok(SubscriptionHandle {
 				frames: rx,
+				outdated: CancellationToken::new(),
 				sdp_params: SdpParams {
 					session_name: camera.to_string(),
 					video: Some(VideoParams {

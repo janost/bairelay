@@ -119,7 +119,7 @@ pub struct CameraHandle {
 	/// The last snapshot, published while the camera sleeps.
 	preview_jpeg: RwLock<Option<Bytes>>,
 	bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
-	audio_presence: Arc<RwLock<AudioPresence>>,
+	audio_presence: Mutex<HashMap<RtspStreamKind, Arc<RwLock<AudioPresence>>>>,
 	/// `None` until a `<Support>` reply has arrived.
 	capabilities: std::sync::RwLock<Option<CameraCapabilities>>,
 	/// `(id, name)`, `None` until the first answer. A failed query keeps the last list.
@@ -199,7 +199,7 @@ impl CameraHandle {
 			stream_source_create_lock: tokio::sync::Mutex::new(()),
 			preview_jpeg: RwLock::new(None),
 			bcmedia_dump,
-			audio_presence: Arc::new(RwLock::new(AudioPresence::Unknown)),
+			audio_presence: Mutex::default(),
 			capabilities: std::sync::RwLock::new(None),
 			preset_cache: std::sync::RwLock::new(None),
 			discovery_publisher: None,
@@ -259,8 +259,8 @@ impl CameraHandle {
 		}
 	}
 
-	pub fn audio_presence(&self) -> Arc<RwLock<AudioPresence>> {
-		Arc::clone(&self.audio_presence)
+	pub fn audio_presence(&self, kind: RtspStreamKind) -> Arc<RwLock<AudioPresence>> {
+		Arc::clone(self.audio_presence.lock_recover().entry(kind).or_default())
 	}
 
 	/// `None` until the camera has answered `<Support>`.
@@ -681,7 +681,7 @@ impl CameraHandle {
 			self.config.name.clone(),
 			kind,
 			self.bcmedia_dump.clone(),
-			self.audio_presence(),
+			self.audio_presence(kind),
 			self.stream_tuning.subscribe(),
 		);
 
@@ -3080,8 +3080,20 @@ mod tests {
 		let camera = Arc::new(camera);
 		*handle.bc_camera_concrete.write_recover() = Some(Arc::clone(&camera));
 		handle.set_driver_for_test(camera);
+		let sound = bairelay_rtsp::sdp::AudioParams {
+			codec: bairelay_rtsp::codec::AudioCodec::G711Ulaw,
+			sample_rate: 8_000,
+			channels: 1,
+			asc_hex: None,
+		};
+		*handle.audio_presence(RtspStreamKind::Main).write_recover() =
+			AudioPresence::Present(sound.clone());
 
 		let source = handle.stream_source(RtspStreamKind::Main).await.unwrap();
+		assert_eq!(source.sdp_params().audio, Some(sound));
+		let sub = handle.audio_presence(RtspStreamKind::Sub);
+		assert_eq!(*sub.read_recover(), AudioPresence::Unknown);
+		assert!(source.await_audio().await);
 		tokio::time::sleep(Duration::from_secs(9)).await;
 		assert!(source.is_alive());
 		tokio::time::sleep(Duration::from_secs(2)).await;

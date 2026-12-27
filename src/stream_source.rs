@@ -14,7 +14,7 @@ use bairelay_rtsp::buffer::{LastFrameBuffer, VideoBurst};
 use bairelay_rtsp::codec::VideoCodec;
 use bairelay_rtsp::codec::nal::{H264NalType, H265NalType, is_decodable_nal, split_annex_b};
 use bairelay_rtsp::provider::Frame;
-use bairelay_rtsp::sdp::{SdpParams, VideoParams};
+use bairelay_rtsp::sdp::{AudioParams, SdpParams, VideoParams};
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
 
 use bairelay_neolink_core::Error as CoreError;
@@ -23,7 +23,7 @@ use bairelay_neolink_core::bcmedia::model::{
 	BcMedia, BcMediaAac, BcMediaAdpcm, BcMediaIframe, BcMediaPframe, VideoType,
 };
 
-use crate::audio_presence::AudioPresence;
+use crate::audio_presence::{AUDIO_WAIT, AudioPresence, VIDEO_WITHOUT_AUDIO};
 use crate::bcmedia_dump::{BcMediaDumpConfig, FrameDumper};
 use crate::locks::{MutexPoisonRecover as _, RwLockPoisonRecover as _};
 
@@ -107,6 +107,8 @@ pub struct StreamSource {
 	tx: broadcast::WeakSender<Frame>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
+	/// See [`Self::outdated`].
+	outdated: Arc<Mutex<CancellationToken>>,
 	/// The first `await_audio` sets it, right after the first keyframe.
 	audio_deadline: std::sync::OnceLock<tokio::time::Instant>,
 	cancel: CancellationToken,
@@ -126,6 +128,7 @@ struct Translator {
 	video_pace_tx: Option<PaceQueue>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
+	outdated: Arc<Mutex<CancellationToken>>,
 	cancel: CancellationToken,
 	/// The first packet turns it into `dumper`.
 	bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
@@ -151,10 +154,15 @@ impl Translator {
 		let cancel = CancellationToken::new();
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		let (audio_pace_tx, video_pace_tx) = spawn_pacers(&tx, &last_frame, &cancel, &tuning);
+		let audio = audio_presence.read_recover().params();
+		let state = StreamTranslatorState {
+			audio_rate: audio.as_ref().map_or(0, |audio| audio.sample_rate),
+			..Default::default()
+		};
 		let sdp_params = SdpParams {
 			session_name: format!("{camera_name}/{rtsp_kind}"),
 			video: None,
-			audio: None,
+			audio,
 		};
 		Self {
 			camera_name,
@@ -164,15 +172,35 @@ impl Translator {
 			video_pace_tx,
 			last_frame,
 			sdp_params: Arc::new(RwLock::new(sdp_params)),
+			outdated: Arc::default(),
 			cancel,
 			bcmedia_dump,
 			dumper: None,
 			audio_presence,
-			state: StreamTranslatorState::default(),
+			state,
 			tuning,
 			gap_state: GapState::Live,
 			last_live_frame_at: tokio::time::Instant::now(),
 			last_emitted: None,
+		}
+	}
+
+	/// For the next SETUP of this stream and for the next stream. `None` when the camera sends none.
+	fn set_audio(&self, audio: Option<AudioParams>) {
+		let known = self.sdp_params.read_recover().audio.clone();
+		if known != audio {
+			self.sdp_params.write_recover().audio = audio.clone();
+			// ffmpeg and mpv show no picture until the sound that the SDP promised has come.
+			if known.is_some() && !self.state.has_audio {
+				tracing::info!(
+					"the sound of the camera has changed; players that wait for the old one are disconnected"
+				);
+				std::mem::take(&mut *self.outdated.lock_recover()).cancel();
+			}
+		}
+		let presence = audio.map_or(AudioPresence::Absent, AudioPresence::Present);
+		if *self.audio_presence.read_recover() != presence {
+			*self.audio_presence.write_recover() = presence;
 		}
 	}
 }
@@ -186,6 +214,8 @@ struct StreamTranslatorState {
 	audio_pts_next: u32,
 	audio_rate: u32,
 	audio_since_video: Duration,
+	has_audio: bool,
+	video_without_audio: Duration,
 	aac_aot: Option<u8>,
 	last_video_raw_us: Option<u32>,
 	video_us: u64,
@@ -243,6 +273,8 @@ impl StreamTranslatorState {
 				let step = Duration::from_micros(delta.into());
 				if step > MEDIA_HOLE {
 					self.skip_audio(step.saturating_sub(self.audio_since_video));
+				} else if !self.has_audio {
+					self.video_without_audio += step;
 				}
 				self.video_us.wrapping_add(u64::from(delta))
 			}
@@ -272,6 +304,7 @@ impl StreamTranslatorState {
 
 	/// The PTS of an audio packet. Call it for dropped packets too, they count as time.
 	fn audio_pts(&mut self, samples: u32, rate: u32) -> u32 {
+		self.has_audio = true;
 		self.audio_rate = rate;
 		self.audio_since_video += media_time(samples, rate);
 		let pts = self.audio_pts_next;
@@ -308,6 +341,7 @@ impl StreamSource {
 		let (tx, cancel) = (translator.tx.downgrade(), translator.cancel.clone());
 		let last_frame = Arc::clone(&translator.last_frame);
 		let sdp_params = Arc::clone(&translator.sdp_params);
+		let outdated = Arc::clone(&translator.outdated);
 		// No parent: the viewer that opens the stream would be named on its lines to the end.
 		let span = tracing::error_span!(
 			parent: None,
@@ -320,6 +354,7 @@ impl StreamSource {
 			tx,
 			last_frame,
 			sdp_params,
+			outdated,
 			audio_deadline: std::sync::OnceLock::new(),
 			cancel,
 			task: Mutex::new(Some(task)),
@@ -357,9 +392,15 @@ impl StreamSource {
 		!self.cancel.is_cancelled()
 	}
 
-	/// `video` and `audio` are `None` until the first usable packet of each.
+	/// `video` is `None` until the first keyframe. `audio` is that of the last stream until the first
+	/// usable packet of this one.
 	pub fn sdp_params(&self) -> SdpParams {
 		self.sdp_params.read_recover().clone()
+	}
+
+	/// Cancelled when the audio of the SDP turns out wrong. Take it before you read the SDP.
+	pub fn outdated(&self) -> CancellationToken {
+		self.outdated.lock_recover().clone()
 	}
 
 	/// Waits for the parameter sets of the first I-frame.
@@ -376,9 +417,7 @@ impl StreamSource {
 	/// `false` when no audio came or the stream ended. All calls together wait `AUDIO_WAIT`.
 	pub async fn await_audio(&self) -> bool {
 		let now = tokio::time::Instant::now();
-		let deadline = *self
-			.audio_deadline
-			.get_or_init(|| now + crate::audio_presence::AUDIO_WAIT);
+		let deadline = *self.audio_deadline.get_or_init(|| now + AUDIO_WAIT);
 		self.await_sdp(deadline.saturating_duration_since(now), |p| {
 			p.audio.is_some()
 		})
@@ -949,7 +988,7 @@ fn maybe_capture_packet(t: &mut Translator, packet: &BcMedia) {
 
 /// Returns the PTS of the video frame that it sent, if any.
 fn apply_bcmedia_packet(t: &mut Translator, packet: &BcMedia) -> Option<u32> {
-	match packet {
+	let sent = match packet {
 		BcMedia::Iframe(iframe) => handle_iframe(t, iframe),
 		BcMedia::Pframe(pframe) => handle_pframe(t, pframe),
 		BcMedia::Aac(aac) => {
@@ -961,7 +1000,11 @@ fn apply_bcmedia_packet(t: &mut Translator, packet: &BcMedia) -> Option<u32> {
 			None
 		}
 		BcMedia::InfoV1(_) | BcMedia::InfoV2(_) => None,
+	};
+	if !t.state.has_audio && t.state.video_without_audio >= VIDEO_WITHOUT_AUDIO {
+		t.set_audio(None);
 	}
+	sent
 }
 
 fn handle_iframe(t: &mut Translator, iframe: &BcMediaIframe) -> Option<u32> {
@@ -1221,7 +1264,6 @@ fn handle_aac(t: &mut Translator, aac: &BcMediaAac) {
 	use bairelay_rtsp::codec::AudioCodec;
 	use bairelay_rtsp::codec::aac::{build_audio_specific_config_hex, parse_adts};
 	use bairelay_rtsp::provider::AudioPayload;
-	use bairelay_rtsp::sdp::AudioParams;
 
 	/// Audio Object Type of ADTS profile 1.
 	const AAC_LC: u8 = 2;
@@ -1254,23 +1296,12 @@ fn handle_aac(t: &mut Translator, aac: &BcMediaAac) {
 		return;
 	}
 
-	// Read first, to keep the write lock off the hot path.
-	let needs_sdp_write = t.sdp_params.read_recover().audio.is_none();
-	if needs_sdp_write {
-		let mut w = t.sdp_params.write_recover();
-		if w.audio.is_none() {
-			w.audio = Some(AudioParams {
-				codec: AudioCodec::Aac,
-				sample_rate: header.sample_rate,
-				channels: header.channels,
-				asc_hex: build_audio_specific_config_hex(
-					header.aot,
-					header.sample_rate,
-					header.channels,
-				),
-			});
-		}
-	}
+	t.set_audio(Some(AudioParams {
+		codec: AudioCodec::Aac,
+		sample_rate: header.sample_rate,
+		channels: header.channels,
+		asc_hex: build_audio_specific_config_hex(header.aot, header.sample_rate, header.channels),
+	}));
 
 	if t.state.aac_aot != Some(header.aot) {
 		tracing::debug!(
@@ -1302,9 +1333,6 @@ fn handle_aac(t: &mut Translator, aac: &BcMediaAac) {
 	if !dispatch_paced(t.audio_pace_tx.as_ref(), &t.tx, frame) {
 		t.state.audio_drops.record("audio");
 	}
-
-	// Presence means that the camera sends audio, whether or not anybody listens.
-	*t.audio_presence.write_recover() = AudioPresence::Present;
 }
 
 /// Every block starts with its own predictor and step index, so a new decoder per packet is right.
@@ -1312,7 +1340,6 @@ fn handle_adpcm(t: &mut Translator, adpcm: &BcMediaAdpcm) {
 	use bairelay_rtsp::codec::AudioCodec;
 	use bairelay_rtsp::codec::g711::encode as g711_encode;
 	use bairelay_rtsp::provider::AudioPayload;
-	use bairelay_rtsp::sdp::AudioParams;
 	use bairelay_rtsp::transcode::{adpcm::AdpcmDecoder, resample::decimate_16_to_8};
 
 	let mut dec = AdpcmDecoder::new();
@@ -1337,18 +1364,12 @@ fn handle_adpcm(t: &mut Translator, adpcm: &BcMediaAdpcm) {
 
 	let ulaw = bytes::Bytes::from(g711_encode(&pcm_8k));
 
-	let needs_sdp_write = t.sdp_params.read_recover().audio.is_none();
-	if needs_sdp_write {
-		let mut w = t.sdp_params.write_recover();
-		if w.audio.is_none() {
-			w.audio = Some(AudioParams {
-				codec: AudioCodec::G711Ulaw,
-				sample_rate: 8_000,
-				channels: 1,
-				asc_hex: None,
-			});
-		}
-	}
+	t.set_audio(Some(AudioParams {
+		codec: AudioCodec::G711Ulaw,
+		sample_rate: 8_000,
+		channels: 1,
+		asc_hex: None,
+	}));
 
 	let sample_count = ulaw.len() as u32;
 	let pts = t.state.audio_pts(sample_count, 8_000);
@@ -1364,8 +1385,6 @@ fn handle_adpcm(t: &mut Translator, adpcm: &BcMediaAdpcm) {
 	if !dispatch_paced(t.audio_pace_tx.as_ref(), &t.tx, frame) {
 		t.state.audio_drops.record("audio");
 	}
-
-	*t.audio_presence.write_recover() = AudioPresence::Present;
 }
 
 #[cfg(test)]
@@ -1753,7 +1772,6 @@ mod tests {
 	fn audio_pts_counts_the_packets_dropped_while_bridging() {
 		for (packet, step) in [(aac_packet(), 1024), (adpcm_packet(), 16)] {
 			let (mut t, mut rx) = translator();
-			let presence = Arc::clone(&t.audio_presence);
 			let mut send = |state| {
 				t.gap_state = state;
 				apply_bcmedia_packet(&mut t, &packet);
@@ -1767,8 +1785,6 @@ mod tests {
 			};
 			let (live, bridging) = (GapState::Live, GapState::Bridging);
 			assert_eq!(send(bridging), None, "{packet:?}");
-			let presence = *presence.read().unwrap();
-			assert_eq!(presence, AudioPresence::Unknown, "{packet:?}");
 			let sent = [live, live, bridging, bridging, live].map(send);
 			let expected = [Some(step), Some(2 * step), None, None, Some(5 * step)];
 			assert_eq!(sent, expected, "{packet:?}");
@@ -1995,8 +2011,8 @@ mod tests {
 		}
 
 		assert_eq!(t.state.audio_pts_next, 2 * 1024);
-		let presence = *t.audio_presence.read().unwrap();
-		assert_eq!(presence, AudioPresence::Present);
+		let presence = AudioPresence::Present(audio.clone());
+		assert_eq!(*t.audio_presence.read().unwrap(), presence);
 	}
 
 	#[test]
@@ -2035,8 +2051,97 @@ mod tests {
 			other => panic!("expected G.711 audio frame, got {other:?}"),
 		}
 
-		let presence = *t.audio_presence.read().unwrap();
-		assert_eq!(presence, AudioPresence::Present);
+		let presence = AudioPresence::Present(audio.clone());
+		assert_eq!(*t.audio_presence.read().unwrap(), presence);
+	}
+
+	#[test]
+	fn a_stream_starts_with_the_sound_of_the_last_one_and_corrects_it() {
+		use AudioPresence::{Absent, Present, Unknown};
+
+		let sound = |packet| {
+			let (mut t, _) = translator();
+			apply_bcmedia_packet(&mut t, &packet);
+			t.sdp_params.read().unwrap().audio.clone().unwrap()
+		};
+		let (aac, g711) = (sound(aac_packet()), sound(adpcm_packet()));
+		let video = |secs: u32| (1..=secs * 25).map(|n| h264_pframe(n * 40_000)).collect();
+		let less_than_4_s = || (1..100).map(|n| h264_pframe(n * 40_000)).collect();
+		for (case, before, packets, after, disconnects) in [
+			(
+				"too early to tell",
+				Unknown,
+				less_than_4_s(),
+				Unknown,
+				false,
+			),
+			("no sound", Unknown, video(4), Absent, false),
+			(
+				"sound switched off",
+				Present(aac.clone()),
+				video(4),
+				Absent,
+				true,
+			),
+			(
+				"lost media does not count",
+				Present(aac.clone()),
+				vec![h264_pframe(10_000_000)],
+				Present(aac.clone()),
+				false,
+			),
+			(
+				"sound switched on",
+				Absent,
+				vec![aac_packet()],
+				Present(aac.clone()),
+				false,
+			),
+			(
+				"another format",
+				Present(aac.clone()),
+				vec![adpcm_packet()],
+				Present(g711.clone()),
+				true,
+			),
+			(
+				"another format in the middle",
+				Present(aac.clone()),
+				vec![aac_packet(), adpcm_packet()],
+				Present(g711),
+				false,
+			),
+			(
+				"sound that pauses",
+				Unknown,
+				[vec![aac_packet()], video(10)].concat(),
+				Present(aac.clone()),
+				false,
+			),
+		] {
+			let tuning = SourceTuning::for_test(Duration::MAX, Duration::ZERO).subscribe();
+			let known = Arc::new(RwLock::new(before));
+			let stream = RtspStreamKind::Main;
+			let mut t = Translator::new("test".into(), stream, None, Arc::clone(&known), tuning);
+			let in_sdp = |t: &Translator| t.sdp_params.read().unwrap().audio.clone();
+			assert_eq!(in_sdp(&t), known.read().unwrap().params(), "{case}");
+			let outdated = t.outdated.lock().unwrap().clone();
+			apply_bcmedia_packet(&mut t, &h264_iframe(0));
+			for packet in packets {
+				apply_bcmedia_packet(&mut t, &packet);
+			}
+			assert_eq!(outdated.is_cancelled(), disconnects, "{case}");
+			assert!(!t.outdated.lock().unwrap().is_cancelled(), "{case}");
+			assert_eq!(*known.read().unwrap(), after, "{case}");
+			assert_eq!(in_sdp(&t), after.params(), "{case}");
+			if case == "lost media does not count" {
+				assert_eq!(
+					t.state.audio_pts_next,
+					10 * 16_000,
+					"the sound was lost too"
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -2066,8 +2171,11 @@ mod tests {
 			assert_eq!(apply_bcmedia_packet(&mut t, &packet), None, "{case}");
 			assert!(rx.try_recv().is_err(), "{case}");
 			assert_eq!(t.state.audio_pts_next, 0, "{case}");
-			let presence = *t.audio_presence.read().unwrap();
-			assert_eq!(presence, AudioPresence::Unknown, "{case}");
+			assert_eq!(
+				*t.audio_presence.read().unwrap(),
+				AudioPresence::Unknown,
+				"{case}"
+			);
 			assert!(t.sdp_params.read().unwrap().audio.is_none(), "{case}");
 		}
 	}

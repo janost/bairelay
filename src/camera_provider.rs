@@ -74,14 +74,14 @@ impl StreamProvider for CameraProvider {
 			.await
 			.map_err(|e| StreamError::Unavailable(e.to_string()))?;
 
-		let presence = *handle.audio_presence().read_recover();
-		if presence != AudioPresence::Absent {
+		if *handle.audio_presence(kind).read_recover() != AudioPresence::Absent {
 			source.await_audio().await;
 		}
 
 		Ok(SubscriptionHandle {
 			// Not `_in_use`: it can be more frames behind than the channel holds.
 			frames: source.subscribe(),
+			outdated: source.outdated(),
 			sdp_params: source.sdp_params(),
 			last_frame: source.last_frame(),
 			guard: Box::new(guard),
@@ -139,16 +139,15 @@ mod tests {
 		for (presence, audio_comes, audio_served, waited) in [
 			(AudioPresence::Absent, true, false, 0.0..0.2),
 			(AudioPresence::Unknown, true, true, 2.0..2.5),
-			(AudioPresence::Present, true, true, 2.0..2.5),
 			(AudioPresence::Unknown, false, false, 2.9..3.2),
-			(AudioPresence::Present, false, false, 2.9..3.2),
 		] {
 			let (provider, handle) = provider_for(minimal_camera_config("cam"));
 			let source = StreamSource::start_inert_for_test();
 			source.set_sdp_params_for_test(sdp(true, false));
 			handle.insert_stream_source_for_test(StreamKind::Main, Arc::clone(&source));
 			handle.set_driver_for_test(FakeCameraBuilder::new().build());
-			*handle.audio_presence().write().unwrap() = presence;
+			let known = handle.audio_presence(StreamKind::Main);
+			*known.write().unwrap() = presence.clone();
 			tokio::spawn(async move {
 				tokio::time::sleep(Duration::from_millis(2200)).await;
 				source.set_sdp_params_for_test(sdp(true, audio_comes));
