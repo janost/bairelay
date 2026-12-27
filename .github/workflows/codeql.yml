@@ -6,8 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly Monday 05:17 UTC. Catches advisory-database additions
-    # against unchanged code between active development bursts.
+    # Weekly Monday 05:17 UTC. Runs new CodeQL queries against unchanged code.
     - cron: '17 5 * * 1'
 
 permissions:
