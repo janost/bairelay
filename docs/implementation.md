@@ -311,7 +311,7 @@ In addition to the whitelist, outbound `Frame::Video` strips VPS / SPS / PPS (H.
 
 Pacer contract:
 
-- Items are `PacedFrame { frame: Frame, duration: Duration }` pushed via bounded `mpsc::Sender::try_send` from the audio / video handlers (overflow logs once and drops the new packet — preserves recent audio).
+- Items are `PacedFrame { frame: Frame, duration: Duration }` pushed via bounded `mpsc::Sender::try_send` from the audio / video handlers (overflow logs once and drops the new packet — preserves recent audio). The video queue also has a budget of 32 MiB per source: a frame that does not fit is dropped like one that finds the queue full.
 - The pacer maintains an absolute emit cursor `next_emit_at`. Each iteration:
   - Receives an item.
   - Computes `target = next_emit_at`. Re-anchor on two conditions: (1) `target > now + max_lead` (cursor too far in the future — queue overflow / startup burst) — always snap to `now`; (2) `target < now` AND `snap_on_past = true` (cursor in the past — queue ran dry while upstream was idle) — snap to `now`.

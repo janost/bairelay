@@ -1,7 +1,11 @@
 use super::VideoCodec;
 
-/// Returns the NAL units without their start codes.
-pub fn split_annex_b(stream: &[u8]) -> Vec<&[u8]> {
+/// H.265 allows 600 slice segments in a picture, and Reolink cameras send fewer than ten NALs.
+pub const MAX_NALS_PER_ACCESS_UNIT: usize = 1024;
+
+/// Returns the NAL units without their start codes, or `None` for more than
+/// [`MAX_NALS_PER_ACCESS_UNIT`]: every NAL costs far more memory than its 4 bytes on the wire.
+pub fn split_annex_b(stream: &[u8]) -> Option<Vec<&[u8]>> {
 	let mut nals = Vec::new();
 	let mut i = 0;
 	let mut nal_start: Option<usize> = None;
@@ -13,32 +17,31 @@ pub fn split_annex_b(stream: &[u8]) -> Vec<&[u8]> {
 			&& stream[i + 1] == 0
 			&& stream[i + 2] == 0
 			&& stream[i + 3] == 1;
-		if four_byte {
-			if let Some(start) = nal_start
-				&& i > start
-			{
-				nals.push(&stream[start..i]);
+		let start_code_len = match (four_byte, three_byte) {
+			(true, _) => 4,
+			(_, true) => 3,
+			_ => {
+				i += 1;
+				continue;
 			}
-			nal_start = Some(i + 4);
-			i += 4;
-		} else if three_byte {
-			if let Some(start) = nal_start
-				&& i > start
-			{
-				nals.push(&stream[start..i]);
+		};
+		if let Some(start) = nal_start
+			&& i > start
+		{
+			if nals.len() == MAX_NALS_PER_ACCESS_UNIT {
+				return None;
 			}
-			nal_start = Some(i + 3);
-			i += 3;
-		} else {
-			i += 1;
+			nals.push(&stream[start..i]);
 		}
+		nal_start = Some(i + start_code_len);
+		i += start_code_len;
 	}
 	if let Some(start) = nal_start
 		&& start < stream.len()
 	{
 		nals.push(&stream[start..]);
 	}
-	nals
+	(nals.len() <= MAX_NALS_PER_ACCESS_UNIT).then_some(nals)
 }
 
 pub struct H264NalType;
@@ -168,7 +171,7 @@ mod tests {
 	#[test]
 	fn split_single_nal_three_byte_start() {
 		let stream = &[0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f];
-		let nals = split_annex_b(stream);
+		let nals = split_annex_b(stream).unwrap();
 		assert_eq!(nals.len(), 1);
 		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
 	}
@@ -176,7 +179,7 @@ mod tests {
 	#[test]
 	fn split_single_nal_four_byte_start() {
 		let stream = &[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f];
-		let nals = split_annex_b(stream);
+		let nals = split_annex_b(stream).unwrap();
 		assert_eq!(nals.len(), 1);
 		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
 	}
@@ -187,7 +190,7 @@ mod tests {
 			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x68, 0xce, 0x38,
 			0x80,
 		];
-		let nals = split_annex_b(stream);
+		let nals = split_annex_b(stream).unwrap();
 		assert_eq!(nals.len(), 2);
 		assert_eq!(nals[0], &[0x67, 0x42, 0x00, 0x1f]);
 		assert_eq!(nals[1], &[0x68, 0xce, 0x38, 0x80]);
@@ -195,7 +198,7 @@ mod tests {
 
 	#[test]
 	fn split_empty() {
-		assert!(split_annex_b(&[]).is_empty());
+		assert!(split_annex_b(&[]).unwrap().is_empty());
 	}
 
 	#[test]
@@ -243,21 +246,31 @@ mod tests {
 	#[test]
 	fn split_skips_empty_nal_for_back_to_back_start_codes() {
 		let stream = &[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x67, 0x42];
-		let nals = split_annex_b(stream);
+		let nals = split_annex_b(stream).unwrap();
 		assert_eq!(nals.len(), 1);
 		assert_eq!(nals[0], &[0x67, 0x42]);
 	}
 
 	#[test]
+	fn split_refuses_more_nals_than_the_limit() {
+		let nal = [0x00, 0x00, 0x01, 0x65];
+		let at_limit = nal.repeat(MAX_NALS_PER_ACCESS_UNIT);
+		assert_eq!(split_annex_b(&at_limit).unwrap().len(), 1024);
+		for too_many in [1025, 1026, 100_000] {
+			assert_eq!(split_annex_b(&nal.repeat(too_many)), None, "{too_many}");
+		}
+	}
+
+	#[test]
 	fn split_no_start_code_returns_empty() {
 		let stream = &[0xAA, 0xBB, 0xCC];
-		assert!(split_annex_b(stream).is_empty());
+		assert!(split_annex_b(stream).unwrap().is_empty());
 	}
 
 	#[test]
 	fn split_tail_only_start_code_returns_empty() {
 		let stream = &[0x00, 0x00, 0x01];
-		assert!(split_annex_b(stream).is_empty());
+		assert!(split_annex_b(stream).unwrap().is_empty());
 	}
 
 	#[test]
@@ -451,7 +464,7 @@ mod tests {
 		let stream = &[
 			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce,
 		];
-		let nals = split_annex_b(stream);
+		let nals = split_annex_b(stream).unwrap();
 		assert_eq!(nals.len(), 2);
 		assert_eq!(nals[0], &[0x67, 0x42]);
 		assert_eq!(nals[1], &[0x68, 0xce]);

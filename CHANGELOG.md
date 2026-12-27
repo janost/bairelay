@@ -67,6 +67,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - FullAes: keep the clear tail of binary payloads past `encryptLen`
 - TCP: a clean EOF fails subscribers immediately; a stalled subscriber no longer blocks routing for the whole connection
 - BcMedia: cap frame size fields, resync on the next magic instead of clearing the buffer, reject AAC frames with mismatched size fields
+- BcMedia: drop a video frame with more than 1024 NAL units and limit the video that waits in the pacer to 32 MiB per stream; a hostile camera could use up the host's memory
 - an XML payload that fails to parse no longer ends the connection; legacy frames consume their body; binary mode keyed by (msg_id, msg_num)
 - an empty ability map (account cameras) no longer fails every gated command
 - snapshot subscribes before sending the request; PTZ zoom no longer panics on an inverted range

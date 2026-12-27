@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -209,7 +209,7 @@ struct ReaderTaskArgs {
 	tx: broadcast::Sender<Frame>,
 	/// `None` without pacing: frames then go straight to `tx`.
 	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<VideoPaceQueue>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
@@ -284,14 +284,14 @@ impl StreamSource {
 					parts.cancel.clone(),
 					audio_timing,
 				));
-				let (video_tx, video_rx) = mpsc::channel::<PacedFrame>(VIDEO_PACER_QUEUE);
+				let (video_queue, video_rx) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
 				tokio::spawn(video_pacer_task(
 					video_rx,
 					parts.tx.clone(),
 					parts.cancel.clone(),
 					video_timing,
 				));
-				(Some(audio_tx), Some(video_tx))
+				(Some(audio_tx), Some(video_queue))
 			}
 			None => (None, None),
 		};
@@ -628,6 +628,23 @@ fn map_stream_kind(kind: RtspStreamKind) -> CoreStreamKind {
 pub struct PacedFrame {
 	pub frame: Frame,
 	pub duration: Duration,
+	/// The frame's share of the video budget, free again when the frame is sent or dropped.
+	_budget: Option<OwnedSemaphorePermit>,
+}
+
+/// Sender of the video pacer. `budget` holds one permit per byte: 300 frames of the largest size
+/// that the parser accepts would take 4.8 GB.
+pub struct VideoPaceQueue {
+	tx: mpsc::Sender<PacedFrame>,
+	budget: Arc<Semaphore>,
+}
+
+impl VideoPaceQueue {
+	fn new(slots: usize) -> (Self, mpsc::Receiver<PacedFrame>) {
+		let (tx, rx) = mpsc::channel(slots);
+		let budget = Arc::new(Semaphore::new(VIDEO_PACER_BYTES));
+		(Self { tx, budget }, rx)
+	}
 }
 
 /// `initial_latency` delays the first frame, so that the queue can absorb the camera's bursts.
@@ -751,6 +768,9 @@ const AUDIO_PACER_QUEUE: usize = 200;
 
 /// 10 s of video at 30 fps.
 const VIDEO_PACER_QUEUE: usize = 300;
+
+/// Two frames of the largest size that the parser accepts; 5 s of video at 50 Mbit/s.
+const VIDEO_PACER_BYTES: usize = 32 * 1024 * 1024;
 
 fn check_gap_and_update_state(
 	last_live_frame_at: &Mutex<tokio::time::Instant>,
@@ -935,7 +955,7 @@ struct TranslatorLoopArgs {
 	core_kind: CoreStreamKind,
 	tx: broadcast::Sender<Frame>,
 	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<VideoPaceQueue>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
@@ -1083,7 +1103,7 @@ fn process_stream_result(
 	rtsp_kind: RtspStreamKind,
 	tx: &broadcast::Sender<Frame>,
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<&VideoPaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
@@ -1196,7 +1216,7 @@ pub fn apply_bcmedia_packet(
 	packet: &BcMedia,
 	tx: &broadcast::Sender<Frame>,
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<&VideoPaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
@@ -1239,12 +1259,15 @@ pub fn apply_bcmedia_packet(
 fn handle_iframe(
 	iframe: &BcMediaIframe,
 	tx: &broadcast::Sender<Frame>,
-	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<&VideoPaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	state: &mut StreamTranslatorState,
 ) -> Option<u32> {
-	let nals = split_annex_b(&iframe.data);
+	let Some(nals) = split_annex_b(&iframe.data) else {
+		tracing::debug!("I-frame has too many NAL units; dropping");
+		return None;
+	};
 	if nals.is_empty() {
 		return None;
 	}
@@ -1459,7 +1482,7 @@ fn extract_iframe_parts(
 fn handle_pframe(
 	pframe: &BcMediaPframe,
 	tx: &broadcast::Sender<Frame>,
-	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<&VideoPaceQueue>,
 	state: &mut StreamTranslatorState,
 ) -> Option<u32> {
 	let codec = match state.detected_codec {
@@ -1469,7 +1492,10 @@ fn handle_pframe(
 			return None;
 		}
 	};
-	let nals = split_annex_b(&pframe.data);
+	let Some(nals) = split_annex_b(&pframe.data) else {
+		tracing::debug!("P-frame has too many NAL units; dropping");
+		return None;
+	};
 	if nals.is_empty() {
 		return None;
 	}
@@ -1557,13 +1583,25 @@ fn record_pacer_overflow(kind: &'static str, duration: Duration) {
 }
 
 fn dispatch_paced_video(
-	video_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	video_pace_tx: Option<&VideoPaceQueue>,
 	tx: &broadcast::Sender<Frame>,
 	frame: Frame,
 	duration: Duration,
 ) {
-	if let Some(pace_tx) = video_pace_tx {
-		match pace_tx.try_send(PacedFrame { frame, duration }) {
+	if let Some(queue) = video_pace_tx {
+		let bytes = match &frame {
+			Frame::Video { nals, .. } => nals.iter().map(|n| n.len()).sum::<usize>(),
+			Frame::Audio { .. } => 0,
+		};
+		let Ok(permit) = Arc::clone(&queue.budget).try_acquire_many_owned(bytes as u32) else {
+			record_pacer_overflow("video", duration);
+			return;
+		};
+		match queue.tx.try_send(PacedFrame {
+			frame,
+			duration,
+			_budget: Some(permit),
+		}) {
 			Ok(()) => {}
 			Err(mpsc::error::TrySendError::Full(item)) => {
 				record_pacer_overflow("video", item.duration);
@@ -1739,7 +1777,11 @@ fn dispatch_paced_audio(
 	duration: Duration,
 ) {
 	if let Some(pace_tx) = audio_pace_tx {
-		match pace_tx.try_send(PacedFrame { frame, duration }) {
+		match pace_tx.try_send(PacedFrame {
+			frame,
+			duration,
+			_budget: None,
+		}) {
 			Ok(()) => {}
 			Err(mpsc::error::TrySendError::Full(item)) => {
 				record_pacer_overflow("audio", item.duration);
@@ -1886,6 +1928,7 @@ mod tests {
 						pts: i.wrapping_mul(1024),
 					},
 					duration: Duration::from_millis(64),
+					_budget: None,
 				})
 				.await
 				.expect("send to pacer");
@@ -4326,29 +4369,51 @@ mod tests {
 
 	#[test]
 	fn a_paced_frame_reaches_the_broadcast_only_without_a_pacer() {
-		type Dispatch =
-			fn(Option<&mpsc::Sender<PacedFrame>>, &broadcast::Sender<Frame>, Frame, Duration);
-		let kinds: [(Dispatch, fn() -> Frame); 2] = [
-			(dispatch_paced_video, dummy_video_frame),
-			(dispatch_paced_audio, dummy_audio_frame),
-		];
-		for (dispatch, frame) in kinds {
-			let (full, _full_rx) = mpsc::channel(1);
-			full.try_send(PacedFrame {
-				frame: frame(),
+		let (audio_full, _audio_rx) = mpsc::channel(1);
+		audio_full
+			.try_send(PacedFrame {
+				frame: dummy_audio_frame(),
 				duration: Duration::ZERO,
+				_budget: None,
 			})
 			.unwrap();
-			let (closed, _) = mpsc::channel(1);
-			for (queue, pacer, sent) in [
-				("full", Some(&full), false),
-				("closed", Some(&closed), false),
-				("none", None, true),
-			] {
-				let (tx, mut rx) = broadcast::channel(1);
-				dispatch(pacer, &tx, frame(), Duration::ZERO);
-				assert_eq!(rx.try_recv().is_ok(), sent, "queue {queue}: {:?}", frame());
+		let (video_full, _video_rx) = VideoPaceQueue::new(1);
+		let (tx, _) = broadcast::channel(1);
+		dispatch_paced_video(Some(&video_full), &tx, dummy_video_frame(), Duration::ZERO);
+		let (audio_closed, _) = mpsc::channel(1);
+		let (video_closed, _) = VideoPaceQueue::new(1);
+		for (queue, audio, video, sent) in [
+			("full", Some(&audio_full), Some(&video_full), false),
+			("closed", Some(&audio_closed), Some(&video_closed), false),
+			("none", None, None, true),
+		] {
+			let (tx, mut rx) = broadcast::channel(1);
+			dispatch_paced_audio(audio, &tx, dummy_audio_frame(), Duration::ZERO);
+			assert_eq!(rx.try_recv().is_ok(), sent, "audio, queue {queue}");
+			dispatch_paced_video(video, &tx, dummy_video_frame(), Duration::ZERO);
+			assert_eq!(rx.try_recv().is_ok(), sent, "video, queue {queue}");
+		}
+	}
+
+	#[tokio::test]
+	async fn dispatch_paced_video_drops_when_slots_or_bytes_run_out() {
+		let (broadcast_tx, _) = broadcast::channel::<Frame>(1);
+		for (slots, bytes_per_frame) in [(2, 0), (300, VIDEO_PACER_BYTES / 2)] {
+			let (queue, mut rx) = VideoPaceQueue::new(slots);
+			let frame = Frame::Video {
+				codec: VideoCodec::H264,
+				nals: vec![Bytes::from(vec![0; bytes_per_frame])],
+				pts_90khz: 0,
+				keyframe: false,
+				access_unit_end: true,
+			};
+			for _ in 0..3 {
+				dispatch_paced_video(Some(&queue), &broadcast_tx, frame.clone(), Duration::ZERO);
 			}
+			assert_eq!(rx.len(), 2, "the third frame of {bytes_per_frame} bytes");
+			drop(rx.recv().await);
+			dispatch_paced_video(Some(&queue), &broadcast_tx, frame, Duration::ZERO);
+			assert_eq!(rx.len(), 2, "a frame that left the queue frees its share");
 		}
 	}
 }
