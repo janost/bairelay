@@ -270,7 +270,7 @@ HA fixes an entity's ID the first time it sees the entity, so existing installs 
 
 ### TLS (RTSPS)
 
-Set `certificate = "/path/to/fullchain-and-key.pem"` at the top level to enable parallel RTSPS on `tls_bind_port` (default 8555). Plain RTSP keeps running on `bind_port`; set `bind_port = 0` for TLS-only. `tls_client_auth = "none" | "request" | "require"` gates client-cert mTLS, with `tls_client_ca` pointing at the CA bundle.
+Set `certificate = "/path/to/fullchain-and-key.pem"` at the top level to enable parallel RTSPS on `tls_bind_port` (default 8555). Plain RTSP keeps running on `bind_port`; set `bind_port = 0` for TLS-only. `tls_client_auth = "none" | "request" | "require"` gates client-cert mTLS, with `tls_client_ca` pointing at the CA bundle. RTSPS carries the media only inside the TLS connection: a player that asks for UDP is refused and has to use TCP.
 
 `tests/scripts/gen-test-certs.sh` produces a self-signed CA + leaf for local testing.
 

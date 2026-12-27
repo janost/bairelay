@@ -69,6 +69,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - TCP writes time out after 5 s; one write per interleaved packet
 - Digest accepts the RFC 2069 no-qop form (VLC, openRTSP); constant-time credential compares; Basic is only offered over TLS
 - VLC and other live555 players can log in: a SETUP signed with the URL of the stream was refused with 403
+- RTSPS refuses UDP with 461, so players use TCP inside the TLS connection; the video went out unencrypted over UDP
 - 501 for unsupported methods, 454 for SETUP on an unknown session, SET_PARAMETER keepalive
 - SDP uses `IN IP6` for IPv6; AAC track omitted without a config; H.264 FU-A keeps the F bit; no marker on every PCMU packet; CRC-protected ADTS headers stripped correctly
 - remove the unused P-frame buffer, RTCP sender reports and session state machine

@@ -771,6 +771,10 @@ async fn build_transport(
 			let response = transport_mod::build_tcp_response(channel_rtp, channel_rtcp, track_ssrc);
 			Ok((Arc::new(t), response))
 		}
+		// The packets would leave the TLS connection in clear text. Players try TCP after a 461.
+		transport_mod::TransportSpec::UdpUnicast { .. } if state.is_tls => {
+			Err(rtsp_types::StatusCode::UnsupportedTransport)
+		}
 		transport_mod::TransportSpec::UdpUnicast {
 			client_rtp_port,
 			client_rtcp_port,
@@ -2082,5 +2086,15 @@ mod tests {
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
 		assert!(head.contains("server_port="));
+	}
+
+	#[tokio::test]
+	async fn setup_udp_over_tls_returns_461() {
+		let provider = MockProv::with_cameras(&["cam1"]);
+		let (state, mut client) = make_state_full(provider, vec![], true);
+		let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
+		dispatch_request(&state, req).await.unwrap();
+		let (head, _) = read_response(&mut client).await;
+		assert_eq!(status_of(&head), 461);
 	}
 }
