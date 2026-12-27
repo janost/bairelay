@@ -26,8 +26,8 @@ pub enum WakeServerError {
 	#[error("BcUdp framing error: {0}")]
 	Frame(#[from] bairelay_neolink_core::Error),
 
-	#[error("invalid wake-server config: {0}")]
-	Config(String),
+	#[error("wake server loop crashed: {0}")]
+	Crashed(#[from] tokio::task::JoinError),
 
 	#[error("wake server received unexpected BcUdp packet kind: {kind}")]
 	UnexpectedPacketKind { kind: &'static str },
@@ -48,6 +48,8 @@ pub async fn run_with_sockets(
 	register_sock: UdpSocket,
 	cancel: CancellationToken,
 ) -> Result<(), WakeServerError> {
+	// The caller's token stops the whole process.
+	let cancel = cancel.child_token();
 	let middleman_sock = Arc::new(middleman_sock);
 	let register_sock = Arc::new(register_sock);
 
@@ -77,18 +79,12 @@ pub async fn run_with_sockets(
 		tokio::spawn(async move { register::run(sock, registry, anchors, cfg, cancel).await })
 	};
 
-	let res: Result<(), WakeServerError> = tokio::select! {
-		r = mid => match r {
-			Ok(inner) => inner,
-			Err(join_err) => Err(WakeServerError::Config(format!("middleman join: {join_err}"))),
-		},
-		r = reg => match r {
-			Ok(inner) => inner,
-			Err(join_err) => Err(WakeServerError::Config(format!("register join: {join_err}"))),
-		},
+	let res = tokio::select! {
+		r = mid => r,
+		r = reg => r,
 	};
 	cancel.cancel();
-	res
+	res?
 }
 
 pub async fn run(
