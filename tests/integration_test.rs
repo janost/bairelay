@@ -33,17 +33,6 @@ async fn full_lifecycle_smoke_test() {
 	cancel.cancel();
 }
 
-#[test]
-fn mqtt_control_round_trip() {
-	use bairelay_mqtt::control::parse_control_message;
-	use bairelay_mqtt::topics;
-
-	let prefix = "bairelay";
-	let topic = topics::control_floodlight(prefix, "garden");
-	let cmd = parse_control_message(prefix, &topic, b"on");
-	assert!(cmd.is_some());
-}
-
 #[tokio::test]
 async fn camera_handle_starts_with_no_bc_camera() {
 	let config = bairelay::config::test_helpers::minimal_camera_config("test");
@@ -101,46 +90,6 @@ fn camera_state_enum_helpers() {
 	assert!(!connected.is_disconnected());
 	assert!(!connected.is_connecting());
 	assert!(connected.is_connected());
-}
-
-#[test]
-fn wakeup_cap_rejected_above_1440() {
-	let cmd = bairelay_mqtt::control::parse_control_message(
-		"bairelay",
-		"bairelay/cam/control/wakeup",
-		b"1441",
-	);
-	assert!(cmd.is_none(), "1441 minutes should be rejected");
-}
-
-#[test]
-fn wakeup_max_accepted() {
-	let cmd = bairelay_mqtt::control::parse_control_message(
-		"bairelay",
-		"bairelay/cam/control/wakeup",
-		b"1440",
-	);
-	assert!(cmd.is_some(), "1440 minutes should be accepted");
-}
-
-#[test]
-fn wakeup_zero_rejected() {
-	let cmd = bairelay_mqtt::control::parse_control_message(
-		"bairelay",
-		"bairelay/cam/control/wakeup",
-		b"0",
-	);
-	assert!(cmd.is_none(), "0 minutes should be rejected");
-}
-
-#[test]
-fn wakeup_one_accepted() {
-	let cmd = bairelay_mqtt::control::parse_control_message(
-		"bairelay",
-		"bairelay/cam/control/wakeup",
-		b"1",
-	);
-	assert!(cmd.is_some(), "1 minute should be accepted");
 }
 
 fn dummy_discovery_publisher() -> bairelay_mqtt::DiscoveryPublisher {

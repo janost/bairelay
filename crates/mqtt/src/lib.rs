@@ -19,5 +19,6 @@ pub use status::StatusPublisher;
 pub use system_ca::system_ca_bundle;
 
 pub use rumqttc::{
-	ConnAck, ConnectReturnCode, ConnectionError, Event, Outgoing, Packet, Publish, QoS,
+	ConnAck, ConnectReturnCode, ConnectionError, Event, Packet, Publish, QoS, SubAck,
+	SubscribeReasonCode,
 };

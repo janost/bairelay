@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use bairelay_mqtt::control::{ControlCommand, IrMode, PtzDirection, parse_control_message};
+use bairelay_mqtt::control::{
+	BadPayload, ControlCommand, IrMode, PtzDirection, parse_control_message,
+};
 use bairelay_mqtt::topics::subscribe_topics;
 
 #[test]
@@ -167,7 +169,7 @@ fn parses_every_command() {
 		for (leaf, payload, want) in &rows {
 			let topic = format!("{prefix}/cam1/{leaf}");
 			let cmd = parse_control_message(prefix, &topic, payload.as_bytes());
-			assert_eq!(cmd.as_ref(), Some(want), "{topic} {payload:?}");
+			assert_eq!(cmd, Ok(Some(want.clone())), "{topic} {payload:?}");
 			assert_eq!(want.camera_name(), "cam1");
 			assert_eq!(want.control_topic(prefix), topic);
 			tested.insert(topic);
@@ -179,16 +181,15 @@ fn parses_every_command() {
 #[test]
 fn rejects_bad_payloads() {
 	let rows: [(&str, &[&[u8]]); 12] = [
-		("floodlight", &[b"", b"  ", b"toggle", b"\xff"]),
-		("floodlight_tasks", &[b"", b"{\"key\":\"val\"}"]),
-		("led", &[b"", b" \t "]),
-		("pir", &[b""]),
-		("siren", &[b""]),
-		("ir", &[b"", b"blink"]),
+		("floodlight", &[b"  ", b"toggle", b"\xff"]),
+		("floodlight_tasks", &[b"{\"key\":\"val\"}"]),
+		("led", &[b" \t "]),
+		("pir", &[b"maybe"]),
+		("siren", &[b"stop"]),
+		("ir", &[b"blink"]),
 		(
 			"ptz",
 			&[
-				b"",
 				b"  ",
 				b"stop",
 				"üp".as_bytes(),
@@ -198,24 +199,19 @@ fn rejects_bad_payloads() {
 				b"up far",
 			],
 		),
-		("ptz/preset", &[b""]),
-		("ptz/assign", &[b"", b"7", b"7 ", b"999 name"]),
-		("zoom", &[b"", b"-1", b"abc", b"nan", b"inf"]),
-		(
-			"wakeup",
-			&[b"", b"0", b"1441", b"not_a_number", b"99999999999"],
-		),
-		("talk", &[b"", b"chime.wav", b"/a\0.wav"]),
+		("ptz/preset", &[b"  "]),
+		("ptz/assign", &[b"7", b"7 ", b"999 name"]),
+		("zoom", &[b"-1", b"abc", b"nan", b"inf"]),
+		("wakeup", &[b"0", b"1441", b"not_a_number", b"99999999999"]),
+		("talk", &[b"chime.wav", b"/a\0.wav"]),
 	];
 	for (leaf, payloads) in rows {
+		let topic = format!("neolink/cam1/control/{leaf}");
+		let parse = |payload| parse_control_message("neolink", &topic, payload);
+		assert_eq!(parse(b""), Ok(None), "{topic}: an empty payload clears it");
 		for payload in payloads {
-			let topic = format!("neolink/cam1/control/{leaf}");
-			assert_eq!(
-				parse_control_message("neolink", &topic, payload),
-				None,
-				"{topic} {:?}",
-				payload.escape_ascii().to_string()
-			);
+			let shown = payload.escape_ascii();
+			assert_eq!(parse(payload), Err(BadPayload), "{topic} {shown}");
 		}
 	}
 }
@@ -226,7 +222,7 @@ fn reply_tokens_never_parse() {
 	for topic in subscribe_topics("neolink", "cam1") {
 		for token in ["OK", "ok", "Ok", "FAIL", "fail", "Fail"] {
 			let cmd = parse_control_message("neolink", &topic, token.as_bytes());
-			assert_eq!(cmd, None, "{topic} {token}");
+			assert_eq!(cmd, Ok(None), "{topic} {token}");
 		}
 	}
 }
@@ -246,7 +242,7 @@ fn rejects_bad_topics() {
 	] {
 		assert_eq!(
 			parse_control_message("neolink", topic, b"1"),
-			None,
+			Ok(None),
 			"{topic}"
 		);
 	}
@@ -258,7 +254,7 @@ fn rejects_bad_camera_names() {
 		let topic = format!("neolink/{camera}/control/reboot");
 		assert_eq!(
 			parse_control_message("neolink", &topic, b"1"),
-			None,
+			Ok(None),
 			"{camera:?}"
 		);
 	}

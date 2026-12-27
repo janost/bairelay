@@ -34,7 +34,7 @@ Owns the application lifecycle:
 - Wake-lock counter with Drop-based RAII guards.
 - Watchdog: 30 s sweep reconciling camera state vs. active wake locks.
 - `Supervisor` (`src/supervisor.rs`) — named-spawn + cancel-on-shutdown for the long-running services (RTSP plain, RTSPS, wake server, push listener, webhook listener, watchdog, startup-wake). MQTT lives outside the supervisor: its event loop has a distinct cancel token because per-camera teardown publishes its final `disconnected` status via MQTT, so MQTT must outlive the orchestrator.
-- `MqttBackoff` (`src/mqtt_loop.rs`) — exponential backoff (1, 2, 4, 8, 16, 30 s) with log dedupe + 60 s relog window for the broker reconnect path.
+- `run_event_loop` (`src/mqtt_loop.rs`) — polls the MQTT event loop, reconnects to the broker after 1, 2, 4, 8, 16, then every 30 s, and logs one connection error a minute. Only a connection that lasted 60 s restarts at 1 s.
 - `sleep_or_cancel` (`src/run_support.rs`) — shared sleep+cancel primitive used by every retry / backoff path.
 - All listener sockets bind synchronously in `main.rs` before any "started" log line; bind failures halt startup.
 - RTSP `max_connections` semaphore (default 256 in the binary) caps concurrent client handlers.

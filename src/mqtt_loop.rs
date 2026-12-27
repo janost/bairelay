@@ -4,12 +4,15 @@ use std::time::Duration;
 
 use bairelay_mqtt::{
 	ConnectionError, Event, MqttEventLoop, Packet, SharedMqttClient, StatusPublisher,
+	SubscribeReasonCode,
 	client::{BRIDGE_OFFLINE, BRIDGE_ONLINE},
+	control::BadPayload,
 	parse_control_message, topics,
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::camera::CameraHandle;
+use crate::camera::{CameraHandle, ReconnectBackoff, STABLE_SESSION_UPTIME};
 use crate::config::Config;
 use crate::mqtt_dispatch::dispatch_control;
 
@@ -76,32 +79,6 @@ pub async fn publish_shutdown_fanout(
 
 pub const SHUTDOWN_FANOUT_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug)]
-pub enum EventAction<'a> {
-	Publish {
-		topic: &'a str,
-		payload: &'a [u8],
-		/// A replayed retained message, not a live one.
-		retain: bool,
-	},
-	ConnAck,
-	LogError,
-	Ignore,
-}
-
-pub fn classify_event<'a, E>(event: &'a Result<Event, E>) -> EventAction<'a> {
-	match event {
-		Ok(Event::Incoming(Packet::Publish(msg))) => EventAction::Publish {
-			topic: &msg.topic,
-			payload: &msg.payload,
-			retain: msg.retain,
-		},
-		Ok(Event::Incoming(Packet::ConnAck(_))) => EventAction::ConnAck,
-		Err(_) => EventAction::LogError,
-		Ok(_) => EventAction::Ignore,
-	}
-}
-
 /// The broker replays retained messages on every subscribe: a retained `control/reboot` would reboot
 /// the camera on every reconnect.
 #[derive(Debug, Default)]
@@ -110,8 +87,14 @@ pub struct RetainedFilter {
 }
 
 impl RetainedFilter {
-	pub fn admit(&mut self, topic: &str, retain: bool) -> bool {
+	pub fn admit(&mut self, topic: &str, payload: &[u8], retain: bool) -> bool {
 		if !retain {
+			// The broker passes the empty retained payload on as a live message: `reboot` and the
+			// queries would take it as a command.
+			if payload.is_empty() && self.warned.remove(topic) {
+				tracing::info!(topic = %topic, "The retained MQTT control message is cleared");
+				return false;
+			}
 			return true;
 		}
 		if !self.warned.contains(topic) {
@@ -123,64 +106,10 @@ impl RetainedFilter {
 		}
 		false
 	}
-
-	#[cfg(test)]
-	fn warned_topics(&self) -> usize {
-		self.warned.len()
-	}
 }
 
-/// `rumqttc::EventLoop::poll()` retries without a pause: a missing broker gives hundreds of errors per
-/// second.
-#[derive(Debug)]
-pub struct MqttBackoff {
-	consecutive: u32,
-	last_logged_at: Option<std::time::Instant>,
-	relog_period: Duration,
-}
-
-impl Default for MqttBackoff {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl MqttBackoff {
-	pub const RELOG_PERIOD: Duration = Duration::from_secs(60);
-
-	pub fn new() -> Self {
-		Self {
-			consecutive: 0,
-			last_logged_at: None,
-			relog_period: Self::RELOG_PERIOD,
-		}
-	}
-
-	pub fn record_error(&mut self, _msg: &str) -> (Duration, bool) {
-		self.record_error_at(_msg, tokio::time::Instant::now().into_std())
-	}
-
-	pub fn record_error_at(&mut self, _msg: &str, now: std::time::Instant) -> (Duration, bool) {
-		// Not keyed on the text: a flapping broker alternates between errors.
-		let should_log = self
-			.last_logged_at
-			.is_none_or(|t| now.duration_since(t) >= self.relog_period);
-		if should_log {
-			self.last_logged_at = Some(now);
-		}
-		// 1, 2, 4, 8, 16, 30, 30, ... s
-		let exp = self.consecutive.min(5);
-		let raw = 1u64 << exp;
-		let delay = Duration::from_secs(raw.min(30));
-		self.consecutive = self.consecutive.saturating_add(1);
-		(delay, should_log)
-	}
-
-	pub fn reset(&mut self) {
-		self.consecutive = 0;
-		self.last_logged_at = None;
-	}
-}
+/// A flapping broker alternates between errors, so all of them share one warning in this time.
+const ERROR_LOG_PERIOD: Duration = Duration::from_secs(60);
 
 pub async fn handle_connack(
 	cameras: &HashMap<String, Arc<CameraHandle>>,
@@ -319,54 +248,84 @@ pub async fn run_event_loop<S: EventSource>(
 	cancel: CancellationToken,
 	shutdown: CancellationToken,
 ) {
-	let mut backoff = MqttBackoff::new();
+	// `poll` retries without a pause: a missing broker gives hundreds of errors per second.
+	let mut backoff = ReconnectBackoff::new(Duration::from_secs(1), Duration::from_secs(30));
+	let mut error_logged_at: Option<Instant> = None;
+	let mut connected_at: Option<Instant> = None;
+	let mut refusal_logged = false;
 	let bridge_status = topics::bridge_status(&topic_prefix);
 	let mut connack = ConnAckTask::new(shutdown.clone());
 	let mut retained = RetainedFilter::default();
 	loop {
-		tokio::select! {
+		let event = tokio::select! {
 			_ = cancel.cancelled() => break,
-			event = event_loop.poll() => {
-				match classify_event(&event) {
-					EventAction::Publish { topic, payload, retain } => {
-						backoff.reset();
-						if topic == bridge_status {
-							if payload == BRIDGE_OFFLINE.as_bytes() && !shutdown.is_cancelled() {
-								tokio::spawn(take_bridge_status_back(mqtt.clone(), bridge_status.clone()));
-							}
-							continue;
-						}
-						if !retained.admit(topic, retain) {
-							continue;
-						}
-						let payload_str = String::from_utf8_lossy(payload);
-						tracing::debug!(topic = %topic, payload = %payload_str, "MQTT message received");
-						if let Some(cmd) = parse_control_message(&topic_prefix, topic, payload) {
-							let cameras = Arc::clone(&cameras);
-							let mqtt = mqtt.clone();
-							let prefix = topic_prefix.clone();
-							tokio::spawn(async move {
-								dispatch_control(cmd, &cameras, &mqtt, &prefix).await;
-							});
-						}
+			event = event_loop.poll() => event,
+		};
+		match event {
+			Ok(Event::Incoming(Packet::Publish(msg))) => {
+				if msg.topic == bridge_status {
+					if msg.payload == BRIDGE_OFFLINE.as_bytes() && !shutdown.is_cancelled() {
+						tokio::spawn(take_bridge_status_back(mqtt.clone(), bridge_status.clone()));
 					}
-					EventAction::ConnAck => {
-						backoff.reset();
-						connack.restart(&cameras, &mqtt, &topic_prefix);
+					continue;
+				}
+				if !retained.admit(&msg.topic, &msg.payload, msg.retain) {
+					continue;
+				}
+				let payload = String::from_utf8_lossy(&msg.payload);
+				tracing::debug!(topic = %msg.topic, payload = %payload, "MQTT message received");
+				let mqtt = mqtt.clone();
+				match parse_control_message(&topic_prefix, &msg.topic, &msg.payload) {
+					Ok(Some(cmd)) => {
+						let cameras = Arc::clone(&cameras);
+						let prefix = topic_prefix.clone();
+						tokio::spawn(async move {
+							dispatch_control(cmd, &cameras, &mqtt, &prefix).await;
+						});
 					}
-					EventAction::LogError => {
-						if let Err(ref e) = event {
-							let msg = e.to_string();
-							let (delay, should_log) = backoff.record_error(&msg);
-							if should_log {
-								tracing::warn!(error = %msg, "MQTT event loop error; retrying with backoff");
-							}
-							if !crate::run_support::sleep_or_cancel(delay, &cancel).await {
-								break;
-							}
-						}
+					Ok(None) => {}
+					Err(BadPayload) => {
+						let payload: String = payload.chars().take(64).collect();
+						tracing::warn!(
+							topic = %msg.topic,
+							payload = ?payload,
+							"This MQTT command does not take such a payload; replying FAIL"
+						);
+						tokio::spawn(async move { mqtt.publish(&msg.topic, b"FAIL").await });
 					}
-					EventAction::Ignore => {}
+				}
+			}
+			Ok(Event::Incoming(Packet::ConnAck(_))) => {
+				connected_at = Some(Instant::now());
+				refusal_logged = false;
+				// The broker sends again what it still retains; the rest was cleared meanwhile.
+				retained = RetainedFilter::default();
+				connack.restart(&cameras, &mqtt, &topic_prefix);
+			}
+			Ok(Event::Incoming(Packet::SubAck(ack)))
+				if !refusal_logged && ack.return_codes.contains(&SubscribeReasonCode::Failure) =>
+			{
+				refusal_logged = true;
+				tracing::warn!(
+					"The broker refused a subscription, so MQTT commands may not work. Allow this user to subscribe to {topic_prefix}/+/control/#, {topic_prefix}/+/query/# and {bridge_status}"
+				);
+			}
+			Ok(_) => {}
+			Err(e) => {
+				let now = Instant::now();
+				// A broker that accepts and then drops must not get a new attempt every second.
+				if connected_at
+					.take()
+					.is_some_and(|at| now - at >= STABLE_SESSION_UPTIME)
+				{
+					backoff.reset();
+				}
+				if error_logged_at.is_none_or(|at| now - at >= ERROR_LOG_PERIOD) {
+					error_logged_at = Some(now);
+					tracing::warn!(error = %e, "MQTT event loop error; retrying with backoff");
+				}
+				if !backoff.sleep_with_cancel(&cancel).await {
+					break;
 				}
 			}
 		}
@@ -376,7 +335,7 @@ pub async fn run_event_loop<S: EventSource>(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bairelay_mqtt::{ConnAck, ConnectReturnCode, Publish, QoS};
+	use bairelay_mqtt::{ConnAck, ConnectReturnCode, Publish, QoS, SubAck};
 
 	fn connack_event() -> Result<Event, &'static str> {
 		Ok(Event::Incoming(Packet::ConnAck(ConnAck {
@@ -385,145 +344,27 @@ mod tests {
 		})))
 	}
 
-	fn publish_event() -> Result<Event, &'static str> {
-		Ok(Event::Incoming(Packet::Publish(Publish::new(
-			"bairelay/cam/control/reboot",
-			QoS::AtLeastOnce,
-			"1",
-		))))
-	}
-
 	fn pingresp_event() -> Result<Event, &'static str> {
 		Ok(Event::Incoming(Packet::PingResp))
 	}
 
 	#[test]
-	fn classify_publish_returns_publish_action() {
-		let ev = publish_event();
-		match classify_event(&ev) {
-			EventAction::Publish {
-				topic,
-				payload,
-				retain,
-			} => {
-				assert_eq!(topic, "bairelay/cam/control/reboot");
-				assert_eq!(payload, b"1");
-				assert!(!retain);
-			}
-			_ => panic!("expected Publish action"),
-		}
-	}
-
-	#[test]
-	fn classify_publish_carries_retain_flag() {
-		let mut msg = Publish::new("bairelay/cam/control/reboot", QoS::AtLeastOnce, "1");
-		msg.retain = true;
-		let ev: Result<Event, &'static str> = Ok(Event::Incoming(Packet::Publish(msg)));
-		assert!(matches!(
-			classify_event(&ev),
-			EventAction::Publish { retain: true, .. }
-		));
-	}
-
-	#[test]
 	fn retained_filter_drops_retained_and_warns_once_per_topic() {
 		let mut f = RetainedFilter::default();
-		assert!(f.admit("bairelay/cam/control/reboot", false));
-		assert!(!f.admit("bairelay/cam/control/reboot", true));
-		assert!(!f.admit("bairelay/cam/control/reboot", true));
-		assert!(!f.admit("bairelay/cam/control/siren", true));
-		assert_eq!(f.warned_topics(), 2);
-	}
-
-	#[test]
-	fn classify_connack_returns_connack_action() {
-		let ev = connack_event();
-		assert!(matches!(classify_event(&ev), EventAction::ConnAck));
-	}
-
-	#[test]
-	fn classify_error_returns_log_error() {
-		let ev: Result<Event, &'static str> = Err("broker disconnected");
-		assert!(matches!(classify_event(&ev), EventAction::LogError));
-	}
-
-	#[test]
-	fn classify_other_packet_returns_ignore() {
-		let ev = pingresp_event();
-		assert!(matches!(classify_event(&ev), EventAction::Ignore));
-
-		let ev: Result<Event, &'static str> = Ok(Event::Outgoing(bairelay_mqtt::Outgoing::PingReq));
-		assert!(matches!(classify_event(&ev), EventAction::Ignore));
-	}
-
-	#[test]
-	fn mqtt_backoff_first_error_logs_and_starts_at_one_second() {
-		let mut bo = MqttBackoff::new();
-		let (delay, log) = bo.record_error("Connection refused");
-		assert_eq!(delay, Duration::from_secs(1));
-		assert!(log, "first occurrence must log");
-	}
-
-	#[test]
-	fn mqtt_backoff_consecutive_same_error_suppresses_log() {
-		let mut bo = MqttBackoff::new();
-		let t0 = std::time::Instant::now();
-		bo.record_error_at("Connection refused", t0);
-		let (_, log) = bo.record_error_at("Connection refused", t0 + Duration::from_secs(1));
-		assert!(!log, "identical repeat within relog window must suppress");
-	}
-
-	#[test]
-	fn mqtt_backoff_delay_is_exponential_then_capped() {
-		let mut bo = MqttBackoff::new();
-		let t0 = std::time::Instant::now();
-		let mut delays = Vec::new();
-		for _ in 0..8 {
-			let (d, _) = bo.record_error_at("err", t0);
-			delays.push(d.as_secs());
+		for (topic, payload, retain, admitted, warned) in [
+			("reboot", "", false, true, 0),
+			("reboot", "", true, false, 1),
+			("reboot", "", true, false, 1),
+			("siren", "on", true, false, 2),
+			("siren", "on", false, true, 2),
+			// The operator clears the topic; the next empty payload is a command again.
+			("reboot", "", false, false, 1),
+			("reboot", "", false, true, 1),
+		] {
+			let got = f.admit(topic, payload.as_bytes(), retain);
+			let row = format!("{topic} {payload:?} {retain}");
+			assert_eq!((got, f.warned.len()), (admitted, warned), "{row}");
 		}
-		assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30, 30]);
-	}
-
-	#[test]
-	fn mqtt_backoff_alternating_messages_stay_suppressed() {
-		let mut bo = MqttBackoff::new();
-		let t0 = std::time::Instant::now();
-		bo.record_error_at("Connection refused", t0);
-		let (_, log_a) = bo.record_error_at("Broken pipe", t0 + Duration::from_secs(1));
-		let (_, log_b) = bo.record_error_at("Connection refused", t0 + Duration::from_secs(2));
-		let (_, log_c) = bo.record_error_at("Broken pipe", t0 + Duration::from_secs(3));
-		assert!(
-			!log_a && !log_b && !log_c,
-			"alternating messages within the relog window must stay quiet (got {log_a},{log_b},{log_c})"
-		);
-	}
-
-	#[test]
-	fn mqtt_backoff_relog_after_period_even_for_same_message() {
-		let mut bo = MqttBackoff::new();
-		let t0 = std::time::Instant::now();
-		bo.record_error_at("Connection refused", t0);
-		let after = t0 + MqttBackoff::RELOG_PERIOD + Duration::from_secs(1);
-		let (_, log) = bo.record_error_at("Connection refused", after);
-		assert!(log, "stale window must relog even when message identical");
-	}
-
-	#[test]
-	fn mqtt_backoff_reset_restores_first_error_behaviour() {
-		let mut bo = MqttBackoff::new();
-		let t0 = std::time::Instant::now();
-		for _ in 0..3 {
-			bo.record_error_at("Connection refused", t0);
-		}
-		bo.reset();
-		let (delay, log) = bo.record_error_at("Connection refused", t0);
-		assert_eq!(
-			delay,
-			Duration::from_secs(1),
-			"reset must restart the ladder"
-		);
-		assert!(log, "reset must clear the suppression cache");
 	}
 
 	use crate::config::{Config, MqttServerConfig, UserConfig};
@@ -717,7 +558,7 @@ mod tests {
 		);
 	}
 
-	type Polls = Arc<std::sync::atomic::AtomicUsize>;
+	type Polls = Arc<std::sync::Mutex<Vec<Instant>>>;
 
 	/// Pends forever once the script runs dry.
 	struct ScriptedEvents {
@@ -728,7 +569,7 @@ mod tests {
 	impl EventSource for ScriptedEvents {
 		type Error = &'static str;
 		fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send {
-			self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			self.polls.lock().unwrap().push(Instant::now());
 			async move {
 				match self.rx.recv().await {
 					Some(event) => event,
@@ -809,12 +650,30 @@ mod tests {
 
 		async fn await_polls(&self, n: usize, why: &str) {
 			tokio::time::timeout(Duration::from_secs(1), async {
-				while self.polls.load(std::sync::atomic::Ordering::SeqCst) < n {
+				while self.polls.lock().unwrap().len() < n {
 					tokio::time::sleep(Duration::from_millis(1)).await;
 				}
 			})
 			.await
 			.unwrap_or_else(|_| panic!("{why}"));
+		}
+
+		fn error(&self, error: &'static str) {
+			self.tx.send(Err(error)).unwrap();
+		}
+
+		async fn publish(&self, topic: &str, payload: &str) {
+			let msg = Publish::new(topic, QoS::AtLeastOnce, payload);
+			self.tx
+				.send(Ok(Event::Incoming(Packet::Publish(msg))))
+				.unwrap();
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+
+		/// The whole seconds between one poll and the next.
+		fn gaps(&self) -> Vec<u64> {
+			let polls = self.polls.lock().unwrap();
+			polls.windows(2).map(|p| (p[1] - p[0]).as_secs()).collect()
 		}
 
 		fn publishes_under(&self, prefix: &str) -> usize {
@@ -972,6 +831,89 @@ mod tests {
 		drop(guard);
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		assert_eq!(rig.ai_publishes(), 0, "aborted handler must not replay");
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn event_loop_slows_down_and_warns_once_a_minute() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let rig = LoopRig::spawn();
+		for _ in 0..4 {
+			rig.error("Connection refused");
+			rig.error("Broken pipe");
+		}
+		tokio::time::sleep(Duration::from_secs(130)).await;
+
+		assert_eq!(rig.gaps(), [1, 2, 4, 8, 16, 30, 30, 30]);
+		// The errors came after 0, 1, 3, 7, 15, 31, 61 and 91 s.
+		assert_eq!(logs.text().matches("MQTT event loop error").count(), 2);
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn only_a_stable_connection_restarts_the_backoff() {
+		for (uptime, delay, warnings) in [(1, 2, 1), (59, 2, 2), (60, 1, 2)] {
+			let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+			let rig = LoopRig::spawn();
+			rig.error("Connection refused");
+			// Polled after the pause of 1 s.
+			rig.tx.send(connack_event()).unwrap();
+			tokio::time::sleep(Duration::from_secs(1 + uptime)).await;
+			rig.error("Connection reset");
+			tokio::time::sleep(Duration::from_secs(5)).await;
+
+			assert_eq!(rig.gaps(), [1, 0, uptime + delay], "up for {uptime} s");
+			let logged = logs.text().matches("MQTT event loop error").count();
+			assert_eq!(logged, warnings, "up for {uptime} s");
+			rig.stop().await;
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn event_loop_names_a_payload_that_it_cannot_read() {
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let rig = LoopRig::spawn();
+		let topic = "bairelay/cam1/control/ptz";
+		rig.publish(topic, &format!("stop{}", "x".repeat(100)))
+			.await;
+		let fail = [(topic.to_string(), b"FAIL".to_vec(), false)];
+		assert_eq!(rig.mock.published(), fail);
+		let shown = format!("payload=\"stop{}\"", "x".repeat(60));
+		assert!(logs.text().contains(&shown), "{}", logs.text());
+
+		// The broker sends the reply back to us; the empty payload clears a retained one.
+		rig.publish(topic, "FAIL").await;
+		rig.publish(topic, "").await;
+		assert_eq!(rig.mock.published(), fail);
+		assert_eq!(logs.text().lines().count(), 1, "{}", logs.text());
+		rig.stop().await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn event_loop_names_a_refused_subscription_once_per_connection() {
+		use SubscribeReasonCode::{Failure, Success};
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let rig = LoopRig::spawn();
+		for (codes, warnings) in [
+			(vec![Success(QoS::AtLeastOnce)], 0),
+			(vec![Success(QoS::AtLeastOnce), Failure], 1),
+			(vec![Failure], 1),
+		] {
+			let ack = SubAck::new(1, codes);
+			rig.tx
+				.send(Ok(Event::Incoming(Packet::SubAck(ack))))
+				.unwrap();
+			tokio::time::sleep(Duration::from_millis(10)).await;
+			let text = logs.text();
+			assert_eq!(text.matches("bairelay/+/control/#").count(), warnings);
+		}
+		rig.tx.send(connack_event()).unwrap();
+		let ack = SubAck::new(1, vec![Failure]);
+		rig.tx
+			.send(Ok(Event::Incoming(Packet::SubAck(ack))))
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		assert_eq!(logs.text().matches("bairelay/+/control/#").count(), 2);
 		rig.stop().await;
 	}
 

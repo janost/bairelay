@@ -155,12 +155,22 @@ impl ControlCommand {
 	}
 }
 
-pub fn parse_control_message(prefix: &str, topic: &str, payload: &[u8]) -> Option<ControlCommand> {
+/// The command topic does not take this payload.
+#[derive(Debug, PartialEq)]
+pub struct BadPayload;
+
+/// `Ok(None)` for a topic that is no command, for our own `OK`/`FAIL` reply, and for an empty payload
+/// that the command does not take: the empty one clears a retained message.
+pub fn parse_control_message(
+	prefix: &str,
+	topic: &str,
+	payload: &[u8],
+) -> Result<Option<ControlCommand>, BadPayload> {
 	let parts: Vec<&str> = topic.split('/').collect();
 
 	// {prefix}/{cam}/{control|query}/{action}[/{sub}]
 	if parts.len() < 3 || parts[0] != prefix {
-		return None;
+		return Ok(None);
 	}
 
 	let camera = parts[1].to_string();
@@ -170,235 +180,173 @@ pub fn parse_control_message(prefix: &str, topic: &str, payload: &[u8]) -> Optio
 			.chars()
 			.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 	{
-		return None;
+		return Ok(None);
 	}
 
-	let payload_str = str::from_utf8(payload).ok()?;
+	let payload_str = str::from_utf8(payload).map_err(|_| BadPayload)?;
 	let payload_trimmed = payload_str.trim();
 
-	if parts.len() == 5 && parts[2] == "control" && parts[3] == "ptz" {
-		let sub = parts[4];
-		parse_control_ptz_sub(&camera, sub, payload_trimmed)
-	} else if parts.len() == 5 && parts[2] == "query" && parts[3] == "ptz" {
-		// Our `OK`/`FAIL` reply goes out on this topic too: read as a query, it would loop.
-		if is_reserved_reply_token(payload_trimmed) {
-			return None;
-		}
-		let sub = parts[4];
-		parse_query_ptz_sub(&camera, sub)
-	} else if parts.len() == 4 && parts[2] == "control" {
-		let action = parts[3];
-		parse_control_action(&camera, action, payload_trimmed)
-	} else if parts.len() == 4 && parts[2] == "query" {
-		if is_reserved_reply_token(payload_trimmed) {
-			return None;
-		}
-		let action = parts[3];
-		parse_query_action(&camera, action)
-	} else {
-		None
+	// Our reply goes out on the topic of the command: read as a command, it would loop.
+	if is_reserved_reply_token(payload_trimmed) {
+		return Ok(None);
 	}
+
+	let parsed = if parts.len() == 5 && parts[2] == "control" && parts[3] == "ptz" {
+		parse_control_ptz_sub(camera, parts[4], payload_trimmed)
+	} else if parts.len() == 5 && parts[2] == "query" && parts[3] == "ptz" {
+		Ok(parse_query_ptz_sub(camera, parts[4]))
+	} else if parts.len() == 4 && parts[2] == "control" {
+		parse_control_action(camera, parts[3], payload_trimmed)
+	} else if parts.len() == 4 && parts[2] == "query" {
+		Ok(parse_query_action(camera, parts[3]))
+	} else {
+		Ok(None)
+	};
+	if payload.is_empty() {
+		return parsed.or(Ok(None));
+	}
+	parsed
 }
 
 fn is_reserved_reply_token(payload: &str) -> bool {
 	payload.eq_ignore_ascii_case("OK") || payload.eq_ignore_ascii_case("FAIL")
 }
 
-fn parse_on_off(payload: &str) -> Option<bool> {
+fn parse_on_off(payload: &str) -> Result<bool, BadPayload> {
 	match payload.to_lowercase().as_str() {
-		"on" | "true" | "1" => Some(true),
-		"off" | "false" | "0" => Some(false),
-		_ => None,
+		"on" | "true" | "1" => Ok(true),
+		"off" | "false" | "0" => Ok(false),
+		_ => Err(BadPayload),
 	}
 }
 
-fn parse_ir_mode(payload: &str) -> Option<IrMode> {
+fn parse_ir_mode(payload: &str) -> Result<IrMode, BadPayload> {
 	match payload.to_lowercase().as_str() {
-		"on" | "true" | "1" => Some(IrMode::On),
-		"off" | "false" | "0" => Some(IrMode::Off),
-		"auto" => Some(IrMode::Auto),
-		_ => None,
+		"on" | "true" | "1" => Ok(IrMode::On),
+		"off" | "false" | "0" => Ok(IrMode::Off),
+		"auto" => Ok(IrMode::Auto),
+		_ => Err(BadPayload),
 	}
 }
 
-fn parse_ptz_direction(s: &str) -> Option<PtzDirection> {
+fn parse_ptz_direction(s: &str) -> Result<PtzDirection, BadPayload> {
 	match s.to_lowercase().as_str() {
-		"up" => Some(PtzDirection::Up),
-		"down" => Some(PtzDirection::Down),
-		"left" => Some(PtzDirection::Left),
-		"right" => Some(PtzDirection::Right),
-		_ => None,
+		"up" => Ok(PtzDirection::Up),
+		"down" => Ok(PtzDirection::Down),
+		"left" => Ok(PtzDirection::Left),
+		"right" => Ok(PtzDirection::Right),
+		_ => Err(BadPayload),
 	}
 }
 
-fn parse_control_action(camera: &str, action: &str, payload: &str) -> Option<ControlCommand> {
-	// Our own `OK`/`FAIL` reply arrives here too. `reboot` takes any payload, so it would loop.
-	if is_reserved_reply_token(payload) {
-		return None;
+fn parse_amount(payload: &str) -> Result<f32, BadPayload> {
+	match payload.parse::<f32>() {
+		Ok(amount) if amount.is_finite() && amount >= 0.0 => Ok(amount),
+		_ => Err(BadPayload),
 	}
-	match action {
-		"floodlight" => {
-			let state = parse_on_off(payload)?;
-			Some(ControlCommand::Floodlight {
-				camera: camera.to_string(),
-				state,
-			})
-		}
-		"floodlight_tasks" => {
-			let state = parse_on_off(payload)?;
-			Some(ControlCommand::FloodlightTasks {
-				camera: camera.to_string(),
-				state,
-			})
-		}
-		"led" => {
-			let state = parse_on_off(payload)?;
-			Some(ControlCommand::Led {
-				camera: camera.to_string(),
-				state,
-			})
-		}
-		"ir" => {
-			let mode = parse_ir_mode(payload)?;
-			Some(ControlCommand::Ir {
-				camera: camera.to_string(),
-				mode,
-			})
-		}
-		"pir" => {
-			let state = parse_on_off(payload)?;
-			Some(ControlCommand::Pir {
-				camera: camera.to_string(),
-				state,
-			})
-		}
-		"reboot" => Some(ControlCommand::Reboot {
-			camera: camera.to_string(),
-		}),
+}
+
+fn parse_control_action(
+	camera: String,
+	action: &str,
+	payload: &str,
+) -> Result<Option<ControlCommand>, BadPayload> {
+	let cmd = match action {
+		"floodlight" => ControlCommand::Floodlight {
+			camera,
+			state: parse_on_off(payload)?,
+		},
+		"floodlight_tasks" => ControlCommand::FloodlightTasks {
+			camera,
+			state: parse_on_off(payload)?,
+		},
+		"led" => ControlCommand::Led {
+			camera,
+			state: parse_on_off(payload)?,
+		},
+		"ir" => ControlCommand::Ir {
+			camera,
+			mode: parse_ir_mode(payload)?,
+		},
+		"pir" => ControlCommand::Pir {
+			camera,
+			state: parse_on_off(payload)?,
+		},
+		"reboot" => ControlCommand::Reboot { camera },
 		"ptz" => {
 			// Payload format: "{direction}" or "{direction} {amount}"
-			let parts: Vec<&str> = payload.split_whitespace().collect();
-			if parts.is_empty() {
-				return None;
+			let mut parts = payload.split_whitespace();
+			ControlCommand::Ptz {
+				camera,
+				direction: parse_ptz_direction(parts.next().unwrap_or_default())?,
+				amount: parts.next().map_or(Ok(32.0), parse_amount)?,
 			}
-			let direction = parse_ptz_direction(parts[0])?;
-			let amount = if parts.len() >= 2 {
-				parts[1].parse::<f32>().ok()?
-			} else {
-				32.0 // default amount
-			};
-			if !amount.is_finite() || amount < 0.0 {
-				return None;
-			}
-			Some(ControlCommand::Ptz {
-				camera: camera.to_string(),
-				direction,
-				amount,
-			})
 		}
-		"zoom" => {
-			let level = payload.parse::<f32>().ok()?;
-			if !level.is_finite() || level < 0.0 {
-				return None;
-			}
-			Some(ControlCommand::Zoom {
-				camera: camera.to_string(),
-				level,
-			})
-		}
-		"siren" => {
-			let state = parse_on_off(payload)?;
-			Some(ControlCommand::Siren {
-				camera: camera.to_string(),
-				state,
-			})
-		}
-		"talk" => {
-			// A relative path would resolve against the service's working directory.
-			let path = payload.trim();
-			if !path.starts_with('/') || path.contains('\0') {
-				return None;
-			}
-			Some(ControlCommand::Talk {
-				camera: camera.to_string(),
-				path: path.to_string(),
-			})
-		}
-		"wakeup" => {
-			let minutes = payload.parse::<u32>().ok()?;
-			if minutes == 0 || minutes > 1440 {
-				return None;
-			}
-			Some(ControlCommand::Wakeup {
-				camera: camera.to_string(),
-				minutes,
-			})
-		}
-		_ => None,
-	}
+		"zoom" => ControlCommand::Zoom {
+			camera,
+			level: parse_amount(payload)?,
+		},
+		"siren" => ControlCommand::Siren {
+			camera,
+			state: parse_on_off(payload)?,
+		},
+		// A relative path would resolve against the service's working directory.
+		"talk" if payload.starts_with('/') && !payload.contains('\0') => ControlCommand::Talk {
+			camera,
+			path: payload.to_string(),
+		},
+		"talk" => return Err(BadPayload),
+		"wakeup" => match payload.parse() {
+			Ok(minutes @ 1..=1440) => ControlCommand::Wakeup { camera, minutes },
+			_ => return Err(BadPayload),
+		},
+		_ => return Ok(None),
+	};
+	Ok(Some(cmd))
 }
 
-fn parse_query_action(camera: &str, action: &str) -> Option<ControlCommand> {
+fn parse_query_action(camera: String, action: &str) -> Option<ControlCommand> {
 	match action {
-		"battery" => Some(ControlCommand::QueryBattery {
-			camera: camera.to_string(),
-		}),
-		"preview" => Some(ControlCommand::QueryPreview {
-			camera: camera.to_string(),
-		}),
-		"pir" => Some(ControlCommand::QueryPir {
-			camera: camera.to_string(),
-		}),
+		"battery" => Some(ControlCommand::QueryBattery { camera }),
+		"preview" => Some(ControlCommand::QueryPreview { camera }),
+		"pir" => Some(ControlCommand::QueryPir { camera }),
 		_ => None,
 	}
 }
 
-fn parse_control_ptz_sub(camera: &str, sub: &str, payload: &str) -> Option<ControlCommand> {
-	match sub {
+fn parse_control_ptz_sub(
+	camera: String,
+	sub: &str,
+	payload: &str,
+) -> Result<Option<ControlCommand>, BadPayload> {
+	let cmd = match sub {
 		"preset" => {
+			if payload.is_empty() {
+				return Err(BadPayload);
+			}
 			// A number is a preset id (neolink's form). HA's `select` sends the option label.
-			if let Ok(preset_id) = payload.parse::<u8>() {
-				return Some(ControlCommand::PtzPreset {
-					camera: camera.to_string(),
-					preset_id,
-				});
+			match payload.parse::<u8>() {
+				Ok(preset_id) => ControlCommand::PtzPreset { camera, preset_id },
+				Err(_) => ControlCommand::PtzPresetByName {
+					camera,
+					name: payload.to_string(),
+				},
 			}
-			let name = payload.trim();
-			if name.is_empty() {
-				return None;
-			}
-			// Our own `OK`/`FAIL` reply arrives here too; no preset of that name can be selected.
-			if is_reserved_reply_token(name) {
-				return None;
-			}
-			Some(ControlCommand::PtzPresetByName {
-				camera: camera.to_string(),
-				name: name.to_string(),
-			})
 		}
 		"assign" => {
 			// Payload format: "{id} {name}" (space-separated)
-			let (id_str, name) = payload.split_once(' ')?;
-			let preset_id = id_str.parse::<u8>().ok()?;
-			let name = name.trim();
-			if name.is_empty() {
-				return None;
+			let (id, name) = payload.split_once(' ').ok_or(BadPayload)?;
+			ControlCommand::PtzAssign {
+				camera,
+				preset_id: id.parse().map_err(|_| BadPayload)?,
+				name: name.trim().to_string(),
 			}
-			Some(ControlCommand::PtzAssign {
-				camera: camera.to_string(),
-				preset_id,
-				name: name.to_string(),
-			})
 		}
-		_ => None,
-	}
+		_ => return Ok(None),
+	};
+	Ok(Some(cmd))
 }
 
-fn parse_query_ptz_sub(camera: &str, sub: &str) -> Option<ControlCommand> {
-	match sub {
-		"preset" => Some(ControlCommand::QueryPtzPreset {
-			camera: camera.to_string(),
-		}),
-		_ => None,
-	}
+fn parse_query_ptz_sub(camera: String, sub: &str) -> Option<ControlCommand> {
+	(sub == "preset").then_some(ControlCommand::QueryPtzPreset { camera })
 }

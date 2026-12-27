@@ -28,6 +28,7 @@ async fn dispatch_unknown_camera_does_not_panic() {
 	let mqtt = dummy_mqtt_client();
 
 	let cmd = parse_control_message(PREFIX, "bairelay/nonexistent/control/floodlight", b"on")
+		.unwrap()
 		.expect("valid control message");
 
 	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
@@ -45,6 +46,7 @@ async fn dispatch_disconnected_camera_does_not_panic() {
 	let mqtt = dummy_mqtt_client();
 
 	let cmd = parse_control_message(PREFIX, "bairelay/garden/control/floodlight", b"on")
+		.unwrap()
 		.expect("valid control message");
 
 	// Cancelled first, or dispatch waits 15 s for a connection.
@@ -58,6 +60,7 @@ async fn dispatch_to_unknown_does_not_leak_wake_lock() {
 	let mqtt = dummy_mqtt_client();
 
 	let cmd = parse_control_message(PREFIX, "bairelay/ghost/control/siren", b"on")
+		.unwrap()
 		.expect("valid control message");
 
 	dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
@@ -91,6 +94,7 @@ async fn dispatch_multiple_commands_to_disconnected() {
 	cancel.cancel();
 	for (topic, payload) in &topics_and_payloads {
 		let cmd = parse_control_message(PREFIX, topic, payload)
+			.unwrap()
 			.unwrap_or_else(|| panic!("valid control message for {topic}"));
 		dispatch_control(cmd, &cameras, &mqtt, PREFIX).await;
 	}

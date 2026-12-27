@@ -1439,7 +1439,7 @@ impl ReconnectBackoff {
 }
 
 /// A session that lasted this long restarts the connect ladder.
-const STABLE_SESSION_UPTIME: Duration = Duration::from_secs(60);
+pub(crate) const STABLE_SESSION_UPTIME: Duration = Duration::from_secs(60);
 
 /// Login failures climb their own ladder of 5 to 30 min: more tries can lock the account, and
 /// corrected credentials must work without a restart.
