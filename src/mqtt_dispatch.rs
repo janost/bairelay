@@ -13,9 +13,7 @@ use bairelay_mqtt::{SharedMqttClient, StatusPublisher, topics};
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction, Error as CoreError, LightState};
 
 use crate::camera::CameraHandle;
-use crate::camera_tasks::{
-	LedWrite, battery_info_with_retry, publish_after_led_write, snapshot_with_retry,
-};
+use crate::camera_tasks::{LedWrite, battery_info_with_retry, publish_after_led_write};
 use crate::orchestrator::camera_span;
 use crate::preview_state::PreviewState;
 use crate::status_cache::SentPreview;
@@ -378,10 +376,7 @@ async fn query_battery(
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) -> Result<(), CoreError> {
-	let reply = battery_info_with_retry(bc, cam.name(), cam.cancel_token())
-		.await
-		.ok_or(CoreError::Other("cancelled"))?;
-	let info = timeout_to_result(reply)?;
+	let info = timeout_to_result(timeout(CMD_TIMEOUT, battery_info_with_retry(bc)).await)?;
 	let topic = topics::status_battery(topic_prefix, cam.name());
 	if let Ok(xml) = serialize_xml(&info) {
 		let _ = mqtt.publish(&topic, xml.as_bytes()).await;
@@ -395,10 +390,8 @@ async fn query_preview(
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) -> Result<(), CoreError> {
-	let snapshot = snapshot_with_retry(bc, cam.name(), cam.cancel_token())
-		.await
-		.ok_or(CoreError::Other("cancelled"))?;
-	let jpeg = bytes::Bytes::from(timeout_to_result(snapshot)?);
+	let snapshot = timeout_to_result(timeout(CMD_TIMEOUT, bc.get_snapshot()).await)?;
+	let jpeg = bytes::Bytes::from(snapshot);
 	// Otherwise the preview poller publishes its older picture over this one.
 	cam.set_preview_jpeg(jpeg.clone());
 
@@ -573,7 +566,8 @@ mod tests {
 			Option<u64>,
 			Answer,
 			&'static [u8],
-			u64,
+			// Seconds until the reply and requests to the camera, for the query and the talk.
+			[(u64, usize); 2],
 		);
 		let rows: [Row; 5] = [
 			(
@@ -582,7 +576,7 @@ mod tests {
 				None,
 				|| Ok(()),
 				b"FAIL",
-				30,
+				[(30, 0); 2],
 			),
 			(
 				"battery, waking",
@@ -590,7 +584,7 @@ mod tests {
 				Some(20),
 				waking,
 				b"FAIL",
-				20,
+				[(32, 7), (20, 1)],
 			),
 			(
 				"mains, connected",
@@ -598,7 +592,7 @@ mod tests {
 				Some(0),
 				|| Ok(()),
 				b"OK",
-				0,
+				[(0, 1); 2],
 			),
 			(
 				"mains, link dropped",
@@ -606,12 +600,19 @@ mod tests {
 				None,
 				|| Ok(()),
 				b"FAIL",
-				15,
+				[(15, 0); 2],
 			),
-			("power unknown", None, Some(29), || Ok(()), b"OK", 29),
+			(
+				"power unknown",
+				None,
+				Some(29),
+				|| Ok(()),
+				b"OK",
+				[(29, 1); 2],
+			),
 		];
-		for (name, power, connects_after, answer, reply, secs) in rows {
-			for talk in [false, true] {
+		for (name, power, connects_after, answer, reply, ends) in rows {
+			for (talk, (secs, asked_for)) in [false, true].into_iter().zip(ends) {
 				let mut cfg = minimal_camera_config("cam");
 				cfg.power = power;
 				cfg.talk_dir = Some(dir.path().to_path_buf());
@@ -652,8 +653,7 @@ mod tests {
 				let row = format!("{name}, talk {talk}");
 				assert_eq!(start.elapsed().as_secs(), secs, "{row}");
 				assert_eq!(mock.on(topic), [(reply.to_vec(), false)], "{row}");
-				let want = usize::from(connects_after.is_some());
-				assert_eq!(asked.load(Ordering::Relaxed), want, "{row}");
+				assert_eq!(asked.load(Ordering::Relaxed), asked_for, "{row}");
 				let sleeps = Instant::now() + Duration::from_secs(15);
 				assert_eq!(cam.wake_lock().idle_deadline(), Some(sleeps), "{row}");
 			}
@@ -702,6 +702,7 @@ mod tests {
 		for (query, fake) in [
 			("battery", fake().with_battery_info_pending()),
 			("preview", fake().with_snapshot_pending()),
+			("preview", fake().with_snapshot(move || Err(refused()))),
 			("pir", fake().with_pirstate_pending()),
 			("pir", fake().with_pirstate(move || Err(refused()))),
 			("ptz/preset", fake().with_ptz_preset_pending()),
@@ -1278,58 +1279,37 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn dispatch_query_waits_for_a_waking_camera_and_reports_failure() {
+	async fn query_battery_waits_for_a_waking_camera_and_reports_failure() {
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
-		use bairelay_neolink_core::bc_protocol::Error;
 		use std::sync::atomic::{AtomicUsize, Ordering};
-		let jpeg = fake_jpeg(32, 32).to_vec();
-		let waking = |id| Error::CameraServiceUnavailable { id, code: 400 };
-		type Row = (&'static str, usize, fn(u32) -> Error, usize, bool);
+		type Row = (&'static str, usize, fn() -> CoreError, usize, bool);
+		let waking = || CoreError::CameraServiceUnavailable { id: 253, code: 400 };
+		let dropped = || CoreError::DroppedConnection;
 		let rows: [Row; 4] = [
 			("ready", 0, waking, 1, true),
 			("still waking", 1, waking, 2, true),
 			("never ready", usize::MAX, waking, 7, false),
-			(
-				"link dropped",
-				usize::MAX,
-				|_| Error::DroppedConnection,
-				1,
-				false,
-			),
+			("link dropped", usize::MAX, dropped, 1, false),
 		];
 		for (name, failures, error, asked, ok) in rows {
-			for query in ["preview", "battery"] {
-				let calls = StdArc::new(AtomicUsize::new(0));
-				let count = StdArc::clone(&calls);
-				let answer = move |id| {
-					if count.fetch_add(1, Ordering::Relaxed) < failures {
-						return Err(error(id));
-					}
-					Ok(())
-				};
-				let fake = FakeCameraBuilder::new();
-				let fake = if query == "preview" {
-					let picture = jpeg.clone();
-					fake.with_snapshot(move || answer(109).map(|()| picture.clone()))
-				} else {
-					fake.with_battery_info(move || answer(253).map(|()| BatteryInfo::default()))
-				};
-				let (cameras, _fake) = test_cameras_with_fake("cam", fake.build());
-				let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-				let topic = format!("bairelay/cam/query/{query}");
-				send(&topic, "", &cameras, &mqtt).await;
+			let calls = StdArc::new(AtomicUsize::new(0));
+			let count = StdArc::clone(&calls);
+			let fake = FakeCameraBuilder::new().with_battery_info(move || {
+				if count.fetch_add(1, Ordering::Relaxed) < failures {
+					return Err(error());
+				}
+				Ok(BatteryInfo::default())
+			});
+			let (cameras, _fake) = test_cameras_with_fake("cam", fake.build());
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			send("bairelay/cam/query/battery", "", &cameras, &mqtt).await;
 
-				assert_eq!(calls.load(Ordering::Relaxed), asked, "{query}, {name}");
-				let status = mock.on(&format!("bairelay/cam/status/{query}"));
-				assert_eq!(status.len(), usize::from(ok), "{query}, {name}");
-				let want: &[u8] = if ok { b"OK" } else { b"FAIL" };
-				assert_eq!(mock.on(&topic), [(want.to_vec(), false)], "{query}, {name}");
-				assert_eq!(
-					cameras["cam"].preview_jpeg().is_some(),
-					ok && query == "preview",
-					"{query}, {name}: the preview poller's picture"
-				);
-			}
+			assert_eq!(calls.load(Ordering::Relaxed), asked, "{name}");
+			let status = mock.on("bairelay/cam/status/battery");
+			assert_eq!(status.len(), usize::from(ok), "{name}");
+			let want: &[u8] = if ok { b"OK" } else { b"FAIL" };
+			let reply = mock.on("bairelay/cam/query/battery");
+			assert_eq!(reply, [(want.to_vec(), false)], "{name}");
 		}
 	}
 
@@ -1344,6 +1324,10 @@ mod tests {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 		send("bairelay/cam/query/preview", "", &cameras, &mqtt).await;
 
+		let ok = [(b"OK".to_vec(), false)];
+		assert_eq!(mock.on("bairelay/cam/query/preview"), ok);
+		// Otherwise the preview poller publishes its older picture over this one.
+		assert_eq!(cameras["cam"].preview_jpeg().as_ref(), Some(&jpeg));
 		let published = mock.on("bairelay/cam/status/preview");
 		assert_eq!(published, preview_rows(&jpeg).await);
 		let cache = cameras["cam"].status_cache();

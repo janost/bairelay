@@ -3,12 +3,18 @@
 use super::{BcCamera, Error, Result, connection::BcSubscription};
 use crate::bc::{model::*, xml::*};
 use std::{sync::Arc, time::Duration};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cameras that answer a SET at all do so within tens of ms; the rest is for slow replies on a
 /// busy session.
 const SET_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long after the first attempt a retry may still start.
+const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
+const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
+/// The reply code of an Argus that finishes waking up. For some requests it can also mean that the
+/// camera lacks the feature.
+pub const NOT_READY_CODE: u16 = 400;
 
 impl BcCamera {
 	/// The reply to one request. A code other than 200 is [`Error::CameraServiceUnavailable`], no
@@ -89,6 +95,29 @@ impl BcCamera {
 	}
 }
 
+/// Repeats a read that an Argus refuses for 6 to 20 s after it woke. A camera that lacks the feature
+/// takes the whole 12 s to say so.
+pub async fn retry_while_waking<T, F>(mut attempt: impl FnMut() -> F) -> Result<T>
+where
+	F: Future<Output = Result<T>>,
+{
+	let started = Instant::now();
+	loop {
+		match attempt().await {
+			Err(
+				e @ Error::CameraServiceUnavailable {
+					code: NOT_READY_CODE,
+					..
+				},
+			) if started.elapsed() + NOT_READY_BACKOFF <= NOT_READY_WINDOW => {
+				log::debug!("{e}; asking again");
+			}
+			result => return result,
+		}
+		sleep(NOT_READY_BACKOFF).await;
+	}
+}
+
 fn accepted(reply: Bc) -> Result<Bc> {
 	match reply.meta.response_code {
 		200 => Ok(reply),
@@ -96,5 +125,41 @@ fn accepted(reply: Bc) -> Result<Bc> {
 			id: reply.meta.msg_id,
 			code,
 		}),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::cell::Cell;
+
+	#[tokio::test(start_paused = true)]
+	async fn only_a_waking_camera_is_asked_again() {
+		let refused = |code| Error::CameraServiceUnavailable { id: 1, code };
+		type Row = (&'static str, u64, u16, usize, u64);
+		let rows: [Row; 4] = [
+			("ready", 0, 400, 1, 0),
+			("ready after 7 s", 7, 400, 5, 8),
+			("never ready", 60, 400, 7, 12),
+			("another refusal", 60, 500, 1, 0),
+		];
+		for (name, ready_after, code, asked, secs) in rows {
+			let start = Instant::now();
+			let count = Cell::new(0);
+			let result = retry_while_waking(async || {
+				count.set(count.get() + 1);
+				if start.elapsed().as_secs() < ready_after {
+					return Err(refused(code));
+				}
+				Ok(())
+			})
+			.await;
+			assert_eq!(result.is_ok(), ready_after < 12, "{name}");
+			assert_eq!(
+				(count.get(), start.elapsed().as_secs()),
+				(asked, secs),
+				"{name}"
+			);
+		}
 	}
 }

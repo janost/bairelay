@@ -1,11 +1,8 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Result, retry_while_waking};
 use crate::bc::{model::*, xml::*};
-use tokio::time::{Duration, interval};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_block, reply_err_code, settings_camera,
-};
+use crate::bc_protocol::connection::mock::settings_camera;
 
 impl BcCamera {
 	/// Get the [RfAlarmCfg] xml which contains the PIR status of the camera
@@ -15,24 +12,16 @@ impl BcCamera {
 
 	async fn pir_settings(&self) -> Result<Settings> {
 		self.has_ability_ro("rfAlarm").await?;
-		let mut reties: usize = 0;
-		let mut retry_interval = interval(Duration::from_millis(500));
-		loop {
-			retry_interval.tick().await;
-			let why = "Expected PirState xml but it was not received";
-			let reply = self
-				.request_xml(
-					MSG_ID_GET_PIR_ALARM,
-					Some(self.pir_extension()),
-					|xml| xml.rf_alarm_cfg.take(),
-					why,
-				)
-				.await;
-			match reply {
-				Err(Error::CameraServiceUnavailable { code: 400, .. }) if reties < 5 => reties += 1,
-				reply => return reply,
-			}
-		}
+		let why = "Expected PirState xml but it was not received";
+		retry_while_waking(|| {
+			self.request_xml(
+				MSG_ID_GET_PIR_ALARM,
+				Some(self.pir_extension()),
+				|xml| xml.rf_alarm_cfg.take(),
+				why,
+			)
+		})
+		.await
 	}
 
 	async fn set_pir_settings(&self, rf_alarm_cfg: Settings) -> Result<()> {
@@ -79,54 +68,5 @@ mod tests {
 			let done = cam.pir_set(on).await;
 			done.unwrap_or_else(|e| panic!("{on}: {e}"));
 		}
-	}
-
-	#[tokio::test]
-	async fn get_pirstate_retries_on_400_then_succeeds() {
-		tokio::time::pause();
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| reply_err_code(req, 400))
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| reply_200_block(req, PIR_ON))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", false).await;
-		let task = tokio::spawn(async move { cam.get_pirstate().await });
-		for _ in 0..3 {
-			tokio::time::advance(Duration::from_millis(600)).await;
-			tokio::task::yield_now().await;
-		}
-		let pir = task.await.expect("join").expect("returns Ok");
-		assert_eq!((pir.enable, pir.sensiValue), (1, Some(11)));
-	}
-
-	#[tokio::test]
-	async fn get_pirstate_400_exhausts_retries() {
-		// One reply more than the retry budget of 5.
-		tokio::time::pause();
-		let mut mock = MockConnection::new();
-		for _ in 0..6 {
-			mock = mock
-				.expect_msg(MSG_ID_GET_PIR_ALARM)
-				.reply_with(|req| reply_err_code(req, 400));
-		}
-		let mock = mock.build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", false).await;
-		let task = tokio::spawn(async move { cam.get_pirstate().await });
-		for _ in 0..6 {
-			tokio::time::advance(Duration::from_millis(600)).await;
-			tokio::task::yield_now().await;
-		}
-		let err = task
-			.await
-			.expect("join")
-			.expect_err("retries exhausted → err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 400, .. }
-		));
 	}
 }

@@ -1,4 +1,4 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Error, Result, retry_while_waking};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
@@ -18,8 +18,11 @@ impl BcCamera {
 	}
 
 	async fn ha_cfg_settings(&self) -> Result<Option<Settings>> {
-		let channel = Some(self.channel_extension());
-		let reply = self.request(MSG_ID_GET_HA_CFG, channel, None).await?;
+		let reply = retry_while_waking(|| {
+			let channel = Some(self.channel_extension());
+			self.request(MSG_ID_GET_HA_CFG, channel, None)
+		})
+		.await?;
 		Ok(match reply.body {
 			BcBody::ModernMsg(ModernMsg {
 				payload: Some(BcPayloads::BcXml(BcXml { ha_cfg, .. })),

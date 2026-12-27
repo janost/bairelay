@@ -61,6 +61,7 @@ pub use ledstate::LightState;
 pub use login::MaxEncryption;
 pub use motion::{MotionData, MotionStatus};
 pub use ptz::Direction;
+pub use request::{NOT_READY_CODE, retry_while_waking};
 pub use resolution::*;
 use std::sync::Arc;
 pub use stream::{StreamData, StreamKind, VideoStream};

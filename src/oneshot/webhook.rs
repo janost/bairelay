@@ -8,8 +8,7 @@ use super::output::Outcome;
 use crate::camera_tasks::HaCfgSupport;
 
 pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
-	let support =
-		crate::camera_tasks::ha_cfg_support(cam, "oneshot", &CancellationToken::new()).await?;
+	let support = crate::camera_tasks::ha_cfg_support(cam, &CancellationToken::new()).await?;
 	Ok(match support {
 		HaCfgSupport::Supported(c) => Outcome::Webhook {
 			supported: true,

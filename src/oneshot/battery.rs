@@ -1,22 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Error};
-use tokio_util::sync::CancellationToken;
 
 use super::output::Outcome;
 use crate::camera_tasks::battery_info_with_retry;
 
 pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
-	let info = battery_info_with_retry(cam, "oneshot", &CancellationToken::new())
-		.await
-		.context("cancelled")?
-		.context("battery_info timed out")?
-		.map_err(|e| {
-			let hint = match e {
-				Error::CameraServiceUnavailable { .. } => " (maybe no battery)",
-				_ => "",
-			};
-			anyhow::Error::new(e).context(format!("battery_info failed{hint}"))
-		})?;
+	let info = battery_info_with_retry(cam).await.map_err(|e| {
+		let hint = match e {
+			Error::CameraServiceUnavailable { .. } => " (maybe no battery)",
+			_ => "",
+		};
+		anyhow::Error::new(e).context(format!("battery_info failed{hint}"))
+	})?;
 	// Some Argus firmwares briefly report 101 % on a warm boot.
 	Ok(Outcome::Battery {
 		percent: info.battery_percent.min(100),

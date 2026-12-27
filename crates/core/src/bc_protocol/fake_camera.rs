@@ -16,7 +16,9 @@ use crate::bc::xml::{
 };
 
 use super::camera_driver::CameraDriver;
-use super::{BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath};
+use super::{
+	BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath, retry_while_waking,
+};
 
 type BoxFn<T> = Box<dyn Fn() -> Result<T> + Send + Sync>;
 type CheckTcpFn = Box<dyn Fn(&BcCameraOpt) -> Result<()> + Send + Sync>;
@@ -126,7 +128,8 @@ struct FakeState {
 	calls: FakeCalls,
 }
 
-/// A scripted [`CameraDriver`]. A read or stream method that the test did not set panics.
+/// A scripted [`CameraDriver`]. A read or stream method that the test did not set panics. The PIR,
+/// snapshot and webhook reads wait for a waking camera, as in `BcCamera`.
 pub struct FakeCamera {
 	inner: Arc<FakeState>,
 }
@@ -544,7 +547,7 @@ impl CameraDriver for FakeCamera {
 			unreachable!()
 		}
 		match self.inner.get_pirstate.as_ref() {
-			Some(f) => f(),
+			Some(f) => retry_while_waking(async || f()).await,
 			None => unset("get_pirstate"),
 		}
 	}
@@ -643,7 +646,7 @@ impl CameraDriver for FakeCamera {
 			unreachable!()
 		}
 		match self.inner.get_snapshot.as_ref() {
-			Some(f) => f(),
+			Some(f) => retry_while_waking(async || f()).await,
 			None => unset("get_snapshot"),
 		}
 	}
@@ -720,7 +723,7 @@ impl CameraDriver for FakeCamera {
 			unreachable!()
 		}
 		match self.inner.get_ha_cfg.as_ref() {
-			Some(f) => f(),
+			Some(f) => retry_while_waking(async || f()).await,
 			None => unset("get_ha_cfg"),
 		}
 	}

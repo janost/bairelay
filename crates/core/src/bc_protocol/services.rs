@@ -1,9 +1,8 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Error, Result, retry_while_waking};
 use crate::bc::{model::*, xml::*};
-use tokio::time::{Duration, interval};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_err_code};
+use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
 	async fn set_services(&self, bcxml: BcXml) -> Result<()> {
@@ -14,24 +13,16 @@ impl BcCamera {
 
 	async fn get_services(&self) -> Result<BcXml> {
 		self.has_ability_ro("port").await?;
-		let mut reties: usize = 0;
-		let mut retry_interval = interval(Duration::from_millis(500));
-		loop {
-			retry_interval.tick().await;
-			let why = "Expected ModernMsg payload but it was not received";
-			let reply = self
-				.request_xml(
-					MSG_ID_GET_SERVICE_PORTS,
-					None,
-					|xml| Some(std::mem::take(xml)),
-					why,
-				)
-				.await;
-			match reply {
-				Err(Error::CameraServiceUnavailable { code: 400, .. }) if reties < 5 => reties += 1,
-				reply => return reply,
-			}
-		}
+		let why = "Expected ModernMsg payload but it was not received";
+		retry_while_waking(|| {
+			self.request_xml(
+				MSG_ID_GET_SERVICE_PORTS,
+				None,
+				|xml| Some(std::mem::take(xml)),
+				why,
+			)
+		})
+		.await
 	}
 
 	/// Get the [`ServerPort`] XML
@@ -391,32 +382,6 @@ mod tests {
 			}
 			.unwrap_or_else(|e| panic!("{service}: {e}"));
 		}
-	}
-
-	#[tokio::test]
-	async fn get_services_400_retries_then_fails() {
-		// One reply more than the retry budget of 5.
-		tokio::time::pause();
-		let mut mock = MockConnection::new();
-		for _ in 0..6 {
-			mock = mock
-				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-				.reply_with(|req| reply_err_code(req, 400));
-		}
-		let mock = mock.build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-
-		let task = tokio::spawn(async move { cam.get_http().await });
-		for _ in 0..6 {
-			tokio::time::advance(Duration::from_millis(600)).await;
-			tokio::task::yield_now().await;
-		}
-		let err = task.await.expect("join").expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 400, .. }
-		));
 	}
 
 	#[tokio::test]

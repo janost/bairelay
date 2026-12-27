@@ -8,7 +8,9 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use bairelay_neolink_core::bc_protocol::{BcCamera, BcCameraOpt, CameraDriver, SessionPath};
+use bairelay_neolink_core::bc_protocol::{
+	BcCamera, BcCameraOpt, CameraDriver, NOT_READY_CODE, SessionPath,
+};
 use bairelay_neolink_core::cloud::CloudLogin;
 use bairelay_rtsp::provider::StreamError;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
@@ -1533,9 +1535,7 @@ struct ConnectFailure {
 fn is_login_failure(err: &anyhow::Error) -> bool {
 	use bairelay_neolink_core::Error as CoreError;
 	err.chain().any(|cause| match cause.downcast_ref() {
-		Some(CoreError::CameraLoginFail { code, .. }) => {
-			*code != Some(camera_tasks::NOT_READY_CODE)
-		}
+		Some(CoreError::CameraLoginFail { code, .. }) => *code != Some(NOT_READY_CODE),
 		Some(
 			CoreError::AuthFailed | CoreError::CloudRefused(_) | CoreError::CloudRateLimited(_),
 		) => true,
@@ -1655,7 +1655,7 @@ impl ReconnectPolicy {
 			matches!(
 				cause.downcast_ref(),
 				Some(CoreError::CameraLoginFail {
-					code: Some(camera_tasks::NOT_READY_CODE),
+					code: Some(NOT_READY_CODE),
 					..
 				})
 			)
@@ -3021,7 +3021,7 @@ mod tests {
 			Row {
 				name: "waking battery camera",
 				ready_after: Duration::from_secs(8),
-				asked: [2, 2, 3, 3, 3],
+				asked: [2, 2, 5, 3, 3],
 				..base
 			},
 			Row {
@@ -3043,7 +3043,7 @@ mod tests {
 				name: "power unknown, never an answer",
 				battery: None,
 				ready_after: Duration::MAX,
-				asked: [0, 4, 13, 13, 13],
+				asked: [0, 4, 70, 13, 13],
 				session: None,
 				..base
 			},

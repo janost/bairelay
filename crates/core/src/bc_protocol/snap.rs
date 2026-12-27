@@ -1,14 +1,22 @@
-use super::{BcCamera, Error, Result};
+use super::{BcCamera, Error, Result, retry_while_waking};
 use crate::bc::{model::*, xml::*};
+use tokio::time::{Duration, timeout};
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
 
+/// Without a message from the camera. A 4K picture takes longer over a slow link.
+const SNAPSHOT_SILENCE: Duration = Duration::from_secs(10);
+
 impl BcCamera {
-	/// Take a snapshot; returns a JPEG
+	/// Take a snapshot; returns a JPEG. Waits up to 12 s for a camera that has just woken up.
 	pub async fn get_snapshot(&self) -> Result<Vec<u8>> {
 		// Cameras with snapshots advertise `preview`. Without it the error would be a protocol error.
 		self.has_ability_ro("preview").await?;
+		retry_while_waking(|| self.snapshot()).await
+	}
+
+	async fn snapshot(&self) -> Result<Vec<u8>> {
 		let _one_at_a_time = self.snapshot_lock.lock().await;
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -26,10 +34,7 @@ impl BcCamera {
 				class: 0x6414,
 			},
 			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
+				extension: Some(self.channel_extension()),
 				payload: Some(BcPayloads::BcXml(BcXml {
 					snap: Some(Snap {
 						version: "1.1".to_string(),
@@ -46,7 +51,7 @@ impl BcCamera {
 		};
 
 		sub_get.send(get).await?;
-		let msg = sub_get.recv().await?;
+		let msg = timeout(SNAPSHOT_SILENCE, sub_get.recv()).await??;
 		if msg.meta.response_code != 200 {
 			return Err(Error::CameraServiceUnavailable {
 				id: msg.meta.msg_id,
@@ -82,7 +87,7 @@ impl BcCamera {
 
 			let mut result: Vec<u8> = Vec::with_capacity(expected_size);
 			log::trace!("Waiting for packets on {}", msg_num);
-			let mut msg = chunk_sub.recv().await?;
+			let mut msg = timeout(SNAPSHOT_SILENCE, chunk_sub.recv()).await??;
 
 			while msg.meta.response_code == 200 {
 				// 200 while more is to come, 201 when finished.
@@ -114,7 +119,7 @@ impl BcCamera {
 					result.len(),
 					expected_size
 				);
-				msg = chunk_sub.recv().await?;
+				msg = timeout(SNAPSHOT_SILENCE, chunk_sub.recv()).await??;
 			}
 
 			if msg.meta.response_code == 201 {
@@ -295,6 +300,34 @@ mod tests {
 				_ => panic!("{name}: {err:?}"),
 			};
 			assert_eq!(got, want, "{name}: {err:?}");
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_picture_arrives_and_a_stalled_one_fails() {
+		let chunks = [(200, 1), (200, 2), (201, 3)];
+		for (sent, secs) in [(3, 24), (2, 26), (0, 10)] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_SNAP)
+				.reply_with(|req| snap_reply(req, 3))
+				.build()
+				.await;
+			let injector = mock.injector();
+			let cam = BcCamera::from_mock_connection(mock).await;
+			let start = tokio::time::Instant::now();
+			let camera = async {
+				for (code, byte) in &chunks[..sent] {
+					tokio::time::sleep(Duration::from_secs(8)).await;
+					injector.push(binary_chunk(42, *code, vec![*byte])).await;
+				}
+			};
+			let (picture, ()) = tokio::join!(cam.get_snapshot(), camera);
+			match picture {
+				Ok(bytes) if sent == 3 => assert_eq!(bytes, [1, 2, 3]),
+				Err(Error::Timeout(_)) if sent < 3 => {}
+				other => panic!("{sent} chunks: {other:?}"),
+			}
+			assert_eq!(start.elapsed().as_secs(), secs, "{sent} chunks");
 		}
 	}
 

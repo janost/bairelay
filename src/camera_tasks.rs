@@ -7,11 +7,10 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use bairelay_neolink_core::bc::model::MSG_ID_BATTERY_INFO;
 use bairelay_neolink_core::bc::xml::BatteryInfo;
 use bairelay_neolink_core::bc_protocol::{
 	AiObject as CoreAiObject, AiObjects, AlarmUpdate, CameraDriver, Error as CoreError,
-	MotionStatus, VisitorEdge,
+	MotionStatus, VisitorEdge, retry_while_waking,
 };
 
 use bairelay_mqtt::control::IrMode;
@@ -428,9 +427,6 @@ impl PollTimer {
 	}
 }
 
-pub(crate) type TickResult<T> =
-	std::result::Result<std::result::Result<T, CoreError>, tokio::time::error::Elapsed>;
-
 #[expect(clippy::disallowed_methods, reason = "the next poll is the retry")]
 pub async fn battery_poller(
 	camera_name: String,
@@ -509,20 +505,18 @@ pub async fn preview_poller(
 			if !due {
 				continue;
 			}
-			let Some(snapshot) = snapshot_with_retry(bc.as_ref(), &camera_name, &cancel).await
-			else {
+			let Some(snapshot) = cancel.run_until_cancelled(bc.get_snapshot()).await else {
 				break;
 			};
 			match snapshot {
-				Ok(Ok(bytes)) => {
+				Ok(bytes) => {
 					failing = false;
 					fresh = true;
 					camera.set_preview_jpeg(bytes::Bytes::from(bytes));
 				}
 				// The end of the session broke it off.
 				_ if !camera.state().is_connected() => {}
-				Ok(Err(e)) => log_preview_failure(&mut failing, &camera_name, &e),
-				Err(_) => log_preview_failure(&mut failing, &camera_name, &"timed out"),
+				Err(e) => log_preview_failure(&mut failing, &camera_name, &e),
 			}
 			timer.polled(fresh);
 		} else {
@@ -708,19 +702,6 @@ pub(crate) async fn pause_since(started: tokio::time::Instant, cancel: &Cancella
 	crate::run_support::sleep_or_cancel(pause, cancel).await
 }
 
-/// `None` when `cancel` fires: teardown must not wait out the timeout of a request in flight.
-pub(crate) async fn cancellable<F: std::future::Future>(
-	cancel: &CancellationToken,
-	limit: Duration,
-	request: F,
-) -> Option<Result<F::Output, tokio::time::error::Elapsed>> {
-	tokio::select! {
-		biased;
-		_ = cancel.cancelled() => None,
-		result = tokio::time::timeout(limit, request) => Some(result),
-	}
-}
-
 fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Display) {
 	if *failing {
 		tracing::debug!(camera = %camera, error = %why, "preview snapshot still failing");
@@ -730,91 +711,15 @@ fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Dis
 	*failing = true;
 }
 
-pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
-const BATTERY_INFO_TIMEOUT: Duration = Duration::from_secs(10);
-const HA_CFG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Covers a read, the write and the read-back.
 const HA_CFG_SET_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long after the first attempt a retry may still start.
-const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
-const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
-const SNAPSHOT_MSG_ID: u32 = 109;
-const HA_CFG_MSG_ID: u32 = 806;
-/// Reply code an Argus returns while it finishes waking ("not yet ready").
-pub(crate) const NOT_READY_CODE: u16 = 400;
 
-fn is_not_ready(e: &bairelay_neolink_core::Error, msg_id: u32) -> bool {
-	matches!(
-		e,
-		bairelay_neolink_core::Error::CameraServiceUnavailable { id, code }
-			if *id == msg_id && *code == NOT_READY_CODE
-	)
-}
-
-/// Retries only the 400 that an Argus answers while it wakes. `None` when `cancel` fires.
-async fn retry_while_waking<T, Fut>(
-	msg_id: u32,
-	name: &str,
-	cancel: &CancellationToken,
-	limit: Duration,
-	mut attempt_fn: impl FnMut() -> Fut,
-) -> Option<Result<Result<T, bairelay_neolink_core::Error>, tokio::time::error::Elapsed>>
-where
-	Fut: std::future::Future<Output = Result<T, bairelay_neolink_core::Error>>,
-{
-	let started = tokio::time::Instant::now();
-	let mut attempt = 1;
-	loop {
-		let result = cancellable(cancel, limit, attempt_fn()).await?;
-		match &result {
-			Ok(Err(e))
-				if is_not_ready(e, msg_id)
-					&& started.elapsed() + NOT_READY_BACKOFF <= NOT_READY_WINDOW =>
-			{
-				tracing::debug!(
-					camera = %name, msg_id, attempt, error = %e,
-					"camera not ready, retrying"
-				);
-			}
-			_ => return Some(result),
-		}
-		tokio::select! {
-			biased;
-			_ = cancel.cancelled() => return None,
-			_ = tokio::time::sleep(NOT_READY_BACKOFF) => {}
-		}
-		attempt += 1;
-	}
-}
-
-/// Attempts at 0, 2, ... 12 s; the last one ends within 22 s.
-#[expect(clippy::disallowed_methods, reason = "the one place that retries")]
-pub(crate) async fn snapshot_with_retry(
-	camera: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
-	name: &str,
-	cancel: &CancellationToken,
-) -> Option<Result<Result<Vec<u8>, bairelay_neolink_core::Error>, tokio::time::error::Elapsed>> {
-	retry_while_waking(SNAPSHOT_MSG_ID, name, cancel, SNAPSHOT_TIMEOUT, || {
-		camera.get_snapshot()
-	})
-	.await
-}
-
-/// Also ends within 22 s. A mains camera refuses with the same 400, so it takes the whole window.
+/// A mains camera refuses like a waking one, so it takes the whole 12 s.
 #[expect(clippy::disallowed_methods, reason = "the one place that retries")]
 pub(crate) async fn battery_info_with_retry(
 	camera: &dyn CameraDriver,
-	name: &str,
-	cancel: &CancellationToken,
-) -> Option<TickResult<BatteryInfo>> {
-	retry_while_waking(
-		MSG_ID_BATTERY_INFO,
-		name,
-		cancel,
-		BATTERY_INFO_TIMEOUT,
-		|| camera.battery_info(),
-	)
-	.await
+) -> Result<BatteryInfo, CoreError> {
+	retry_while_waking(|| camera.battery_info()).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -838,24 +743,18 @@ impl HaCfgSupport {
 /// are `Err`.
 pub(crate) async fn ha_cfg_support(
 	camera: &dyn bairelay_neolink_core::bc_protocol::CameraDriver,
-	name: &str,
 	cancel: &CancellationToken,
 ) -> anyhow::Result<HaCfgSupport> {
 	use bairelay_neolink_core::Error;
-	let outcome = retry_while_waking(HA_CFG_MSG_ID, name, cancel, HA_CFG_TIMEOUT, || {
-		camera.get_ha_cfg()
-	})
-	.await
-	.ok_or_else(|| anyhow::anyhow!("cancelled"))?;
-	match outcome {
-		Ok(Ok(Some(cfg))) => Ok(HaCfgSupport::Supported(cfg)),
-		Ok(Ok(None)) => Ok(HaCfgSupport::EmptyReply),
-		Ok(Err(Error::CameraServiceUnavailable { code, .. })) => Ok(HaCfgSupport::ErrorReply(code)),
-		Ok(Err(e)) => Err(anyhow::Error::new(e).context("get_ha_cfg failed")),
-		Err(_) => Err(anyhow::anyhow!(
-			"get_ha_cfg failed: timed out after {}s",
-			HA_CFG_TIMEOUT.as_secs()
-		)),
+	let answer = cancel
+		.run_until_cancelled(camera.get_ha_cfg())
+		.await
+		.ok_or_else(|| anyhow::anyhow!("cancelled"))?;
+	match answer {
+		Ok(Some(cfg)) => Ok(HaCfgSupport::Supported(cfg)),
+		Ok(None) => Ok(HaCfgSupport::EmptyReply),
+		Err(Error::CameraServiceUnavailable { code, .. }) => Ok(HaCfgSupport::ErrorReply(code)),
+		Err(e) => Err(anyhow::Error::new(e).context("get_ha_cfg failed")),
 	}
 }
 
@@ -919,7 +818,7 @@ pub(crate) async fn arm_webhook(
 	cancel: &CancellationToken,
 ) -> ArmOutcome {
 	use bairelay_neolink_core::bc::xml::HaCfg;
-	let stored = match ha_cfg_support(camera, name, cancel).await {
+	let stored = match ha_cfg_support(camera, cancel).await {
 		Ok(HaCfgSupport::Supported(cfg)) => cfg,
 		Ok(unsupported) => {
 			if !memo.unsupported_logged.swap(true, Ordering::Relaxed) {
@@ -962,7 +861,8 @@ pub(crate) async fn arm_webhook(
 		url: url.to_string(),
 		verify_cert: 0,
 	};
-	let back = match cancellable(cancel, HA_CFG_SET_TIMEOUT, camera.set_ha_cfg(&want)).await {
+	let write = tokio::time::timeout(HA_CFG_SET_TIMEOUT, camera.set_ha_cfg(&want));
+	let back = match cancel.run_until_cancelled(write).await {
 		None => return ArmOutcome::Cancelled,
 		Some(Err(_)) => {
 			let secs = HA_CFG_SET_TIMEOUT.as_secs();
@@ -1135,10 +1035,7 @@ pub async fn publish_led_state(
 /// What `BcCamera::battery_info` returns when the camera refuses the command.
 #[cfg(test)]
 pub(crate) fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
-	bairelay_neolink_core::bc_protocol::Error::CameraServiceUnavailable {
-		id: MSG_ID_BATTERY_INFO,
-		code: 400,
-	}
+	bairelay_neolink_core::bc_protocol::Error::CameraServiceUnavailable { id: 253, code: 400 }
 }
 
 #[cfg(test)]
@@ -1499,10 +1396,7 @@ mod tests {
 					move || {
 						let at = start.elapsed().as_secs();
 						if row.waking.contains(&at) {
-							return Err(CoreError::CameraServiceUnavailable {
-								id: SNAPSHOT_MSG_ID,
-								code: NOT_READY_CODE,
-							});
+							return Err(CoreError::CameraServiceUnavailable { id: 109, code: 400 });
 						}
 						pictures.lock().unwrap().push(at);
 						Ok(vec![0xFF, 0xD8])
@@ -2552,24 +2446,12 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn ha_cfg_support_persistent_400_is_none_after_window() {
-		let (cam, calls) = scripted_ha_cfg(vec![|| unavailable(806); 30]);
-		let t0 = tokio::time::Instant::now();
-		let got = ha_cfg_support(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.unwrap();
-		assert_eq!(got, HaCfgSupport::ErrorReply(400));
-		assert_eq!(calls.load(Ordering::SeqCst), 7);
-		assert_eq!(t0.elapsed(), NOT_READY_WINDOW);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn ha_cfg_support_other_error_code_is_none_immediately() {
 		let (cam, calls) = scripted_ha_cfg(vec![|| {
 			bairelay_neolink_core::Error::CameraServiceUnavailable { id: 806, code: 404 }
 		}]);
 		let t0 = tokio::time::Instant::now();
-		let got = ha_cfg_support(cam.as_ref(), "cam1", &CancellationToken::new())
+		let got = ha_cfg_support(cam.as_ref(), &CancellationToken::new())
 			.await
 			.unwrap();
 		assert_eq!(got, HaCfgSupport::ErrorReply(404));
@@ -2581,7 +2463,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn ha_cfg_support_empty_reply_has_no_code() {
 		let fake = FakeCameraBuilder::new().with_ha_cfg(|| Ok(None)).build();
-		let got = ha_cfg_support(fake.as_ref(), "cam1", &CancellationToken::new())
+		let got = ha_cfg_support(fake.as_ref(), &CancellationToken::new())
 			.await
 			.unwrap();
 		assert_eq!(got, HaCfgSupport::EmptyReply);
@@ -2591,19 +2473,14 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn ha_cfg_support_without_an_answer_is_an_error() {
 		let pending =
-			|| FakeCameraBuilder::new().with_ha_cfg_pending().build() as Arc<dyn CameraDriver>;
+			FakeCameraBuilder::new().with_ha_cfg_pending().build() as Arc<dyn CameraDriver>;
 		let (broken, reads) = scripted_ha_cfg(vec![|| bairelay_neolink_core::Error::Other("boom")]);
 		let live = CancellationToken::new();
 		let cancelled = CancellationToken::new();
 		cancelled.cancel();
-		for (camera, cancel, want) in [
-			(broken, &live, "boom"),
-			(pending(), &live, "timed out"),
-			(pending(), &cancelled, "cancelled"),
-		] {
-			let err = ha_cfg_support(camera.as_ref(), "cam1", cancel)
-				.await
-				.unwrap_err();
+		for (camera, cancel, want) in [(broken, &live, "boom"), (pending, &cancelled, "cancelled")]
+		{
+			let err = ha_cfg_support(camera.as_ref(), cancel).await.unwrap_err();
 			assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
 		}
 		assert_eq!(reads.load(Ordering::SeqCst), 1, "not a refusal: no retry");
@@ -2968,91 +2845,6 @@ mod tests {
 		}
 		let long = format!("http://{}/x", "a".repeat(300));
 		assert_eq!(url_host(&long), None);
-	}
-
-	fn unavailable(id: u32) -> bairelay_neolink_core::Error {
-		bairelay_neolink_core::Error::CameraServiceUnavailable { id, code: 400 }
-	}
-
-	fn scripted_snapshot(
-		errs: Vec<fn() -> bairelay_neolink_core::Error>,
-	) -> (Arc<dyn CameraDriver>, Arc<std::sync::atomic::AtomicUsize>) {
-		let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-		let c = Arc::clone(&calls);
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || {
-				let n = c.fetch_add(1, Ordering::SeqCst);
-				match errs.get(n) {
-					Some(f) => Err(f()),
-					None => Ok(b"JPEG".to_vec()),
-				}
-			})
-			.build();
-		(fake, calls)
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_succeeds_once_camera_is_ready_after_8s() {
-		let t0 = tokio::time::Instant::now();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(move || {
-				if t0.elapsed() < Duration::from_secs(8) {
-					Err(unavailable(109))
-				} else {
-					Ok(b"JPEG".to_vec())
-				}
-			})
-			.build();
-		let got = snapshot_with_retry(fake.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert_eq!(got.unwrap().unwrap(), b"JPEG");
-		assert_eq!(t0.elapsed(), Duration::from_secs(8));
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_gives_up_after_the_window() {
-		let (cam, calls) = scripted_snapshot(vec![|| unavailable(109); 30]);
-		let t0 = tokio::time::Instant::now();
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-			.await
-			.expect("not cancelled");
-		assert!(got.unwrap().is_err());
-		assert_eq!(calls.load(Ordering::SeqCst), 7);
-		assert_eq!(t0.elapsed(), NOT_READY_WINDOW);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_does_not_retry_other_errors() {
-		let errors: [fn() -> bairelay_neolink_core::Error; 3] = [
-			|| bairelay_neolink_core::Error::Other("boom"),
-			|| unavailable(33),
-			|| bairelay_neolink_core::Error::CameraServiceUnavailable { id: 109, code: 200 },
-		];
-		for error in errors {
-			let (cam, calls) = scripted_snapshot(vec![error]);
-			let got = snapshot_with_retry(cam.as_ref(), "cam1", &CancellationToken::new())
-				.await
-				.expect("not cancelled");
-			assert!(got.unwrap().is_err(), "{:?}", error());
-			assert_eq!(calls.load(Ordering::SeqCst), 1, "{:?}", error());
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn snapshot_retry_cancel_during_backoff_returns_promptly() {
-		let (cam, calls) = scripted_snapshot(vec![|| unavailable(109); 3]);
-		let cancel = CancellationToken::new();
-		let c = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(500)).await;
-			c.cancel();
-		});
-		let start = tokio::time::Instant::now();
-		let got = snapshot_with_retry(cam.as_ref(), "cam1", &cancel).await;
-		assert!(got.is_none());
-		assert!(start.elapsed() < Duration::from_secs(1));
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
 	}
 
 	#[test]

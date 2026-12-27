@@ -223,6 +223,8 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 
 - snapshot, mqtt: `bairelay snapshot` and `query/preview` wait for a battery camera that has just woken up; `query/preview` replies `FAIL` when no picture was published
 - battery, mqtt: `bairelay battery` and `query/battery` wait for a battery camera that has just woken up; a camera without a battery now takes 12 s to fail, and `query/battery` then replies `FAIL`
+- pir, services, mqtt: `bairelay pir`, `bairelay services`, `control/pir` and `query/pir` wait up to 12 s for a battery camera that has just woken up, as a snapshot does; they gave up after 2.5 s. A camera without PIR now takes 12 s to fail
+- snapshot: a large picture over a slow link is no longer cut off after 10 s. A snapshot fails when the camera sends nothing for 10 s
 - snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
 - wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
 - wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
