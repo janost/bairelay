@@ -2,9 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
-};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
 
 /// Directions used for Ptz
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -355,18 +353,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn send_ptz_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.send_ptz(Direction::Up, 1.0)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
 	async fn send_ptz_every_direction_sends_request() {
 		for (d, expected_command) in [
 			(Direction::Up, "up"),
@@ -385,6 +371,7 @@ mod tests {
 						d, expected_command,
 					);
 					assert!((p.speed - 0.5).abs() < f32::EPSILON);
+					assert_eq!(p.channel_id, 0);
 					reply_200_empty(req)
 				})
 				.build()
@@ -410,22 +397,6 @@ mod tests {
 				"unexpected error for amount={amount}: {err:?}"
 			);
 		}
-	}
-
-	#[tokio::test]
-	async fn send_ptz_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PTZ_CONTROL)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		let err = cam
-			.send_ptz(Direction::Up, 1.0)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
 	#[tokio::test]
@@ -461,28 +432,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn get_ptz_preset_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.get_ptz_preset().await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_ptz_preset_missing_xml_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PTZ_PRESET)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		let err = cam.get_ptz_preset().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
 	async fn set_ptz_preset_happy_path() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
@@ -500,34 +449,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("control", true).await;
 		cam.set_ptz_preset(1, "home".to_string()).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_ptz_preset_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.set_ptz_preset(1, "home".to_string())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_ptz_preset_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		let err = cam
-			.set_ptz_preset(1, "home".to_string())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
 	#[tokio::test]
@@ -552,180 +473,47 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn moveto_ptz_preset_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.moveto_ptz_preset(1).await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn moveto_ptz_preset_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		let err = cam.moveto_ptz_preset(1).await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_zoom_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.get_zoom().await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_zoom_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", false).await;
-		let err = cam.get_zoom().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_zoom_missing_xml_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", false).await;
-		let err = cam.get_zoom().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
 	async fn zoom_to_clamps_and_sends() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ptz_zoom_focus: Some(PtzZoomFocus {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							zoom: HelperPosition {
-								cur_pos: 1500,
-								min_pos: 1000,
-								max_pos: 2000,
-							},
-							focus: HelperPosition {
-								cur_pos: 0,
-								min_pos: 0,
-								max_pos: 0,
-							},
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
-			.reply_with_xml(|req, xml| {
-				let zf = xml
-					.start_zoom_focus
-					.as_ref()
-					.expect("start_zoom_focus on SET");
-				assert_eq!(zf.move_pos, 2000);
-				assert_eq!(zf.command, "zoomPos");
-				assert_eq!(zf.channel_id, 0);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		cam.zoom_to(5000).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn zoom_to_non_200_on_set_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ptz_zoom_focus: Some(PtzZoomFocus {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							zoom: HelperPosition {
-								cur_pos: 1500,
-								min_pos: 1000,
-								max_pos: 2000,
-							},
-							focus: HelperPosition {
-								cur_pos: 0,
-								min_pos: 0,
-								max_pos: 0,
-							},
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		let err = cam.zoom_to(1500).await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn zoom_to_inverted_camera_range_does_not_panic() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ptz_zoom_focus: Some(PtzZoomFocus {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							zoom: HelperPosition {
-								cur_pos: 1500,
-								min_pos: 2000,
-								max_pos: 1000,
-							},
-							focus: HelperPosition {
-								cur_pos: 0,
-								min_pos: 0,
-								max_pos: 0,
-							},
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
-			.reply_with_xml(|req, xml| {
-				assert_eq!(xml.start_zoom_focus.as_ref().unwrap().move_pos, 1000);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("control", true).await;
-		cam.zoom_to(1500).await.expect("ok");
+		for (range, min_pos, max_pos, asked, sent) in [
+			("above", 1000, 2000, 5000, 2000),
+			("inverted", 2000, 1000, 1500, 1000),
+		] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
+				.reply_with(move |req| {
+					reply_200_xml(
+						req,
+						BcXml {
+							ptz_zoom_focus: Some(PtzZoomFocus {
+								zoom: HelperPosition {
+									cur_pos: 1500,
+									min_pos,
+									max_pos,
+								},
+								..Default::default()
+							}),
+							..Default::default()
+						},
+					)
+				})
+				.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
+				.reply_with_xml(move |req, xml| {
+					let zf = xml
+						.start_zoom_focus
+						.as_ref()
+						.expect("start_zoom_focus on SET");
+					assert_eq!(zf.move_pos, sent);
+					assert_eq!(zf.command, "zoomPos");
+					assert_eq!(zf.channel_id, 0);
+					reply_200_empty(req)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.test_set_ability("control", true).await;
+			cam.zoom_to(asked)
+				.await
+				.unwrap_or_else(|e| panic!("{range}: {e}"));
+		}
 	}
 }

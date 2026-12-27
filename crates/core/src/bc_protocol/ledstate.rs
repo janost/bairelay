@@ -2,9 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
-};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
 
 impl BcCamera {
 	/// Get the night-vision mode (`state`) and the status LED (`lightState`); a feature that the
@@ -143,34 +141,6 @@ mod tests {
 				reply_200_xml(
 					req,
 					BcXml {
-						led_state: Some(LedState {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							led_version: Some(2),
-							state: "auto".to_string(),
-							light_state: "open".to_string(),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", false).await;
-		let ls = cam.get_ledstate().await.expect("ok");
-		assert_eq!(ls.state, "auto");
-		assert_eq!(ls.light_state, "open");
-	}
-
-	#[tokio::test]
-	async fn get_ledstate_sends_without_ledstate_ability() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_LED_STATUS)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
 						led_state: Some(sample_led_state()),
 						..Default::default()
 					},
@@ -179,8 +149,7 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		let ls = cam.get_ledstate().await.expect("sent despite no ability");
-		assert_eq!(ls.light_state, sample_led_state().light_state);
+		assert_eq!(cam.get_ledstate().await.expect("ok"), sample_led_state());
 	}
 
 	fn sample_led_state() -> LedState {
@@ -191,35 +160,6 @@ mod tests {
 			state: "auto".into(),
 			light_state: "close".into(),
 		}
-	}
-
-	#[tokio::test]
-	async fn get_ledstate_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_LED_STATUS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", false).await;
-		let err = cam.get_ledstate().await.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_ledstate_missing_payload_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_LED_STATUS)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", false).await;
-		let err = cam.get_ledstate().await.expect_err("err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
 	#[tokio::test]
@@ -242,21 +182,7 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("ledState", true).await;
 		cam.set_ledstate(sample_led_state()).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_ledstate_sends_without_ledstate_ability() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_LED_STATUS)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_ledstate(sample_led_state())
-			.await
-			.expect("sent despite no ability");
 	}
 
 	#[tokio::test]

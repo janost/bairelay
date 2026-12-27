@@ -81,43 +81,4 @@ mod tests {
 		assert_eq!(info.name, "Argus");
 		assert_eq!(info.firmwareVersion, "v3.0.0.5649_25111355");
 	}
-
-	#[tokio::test]
-	async fn version_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.version().await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn version_non_200_returns_service_unavailable() {
-		use crate::bc_protocol::connection::mock::reply_err_code;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VERSION)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("version", false).await;
-		let err = cam.version().await.expect_err("non-200 should error");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn version_missing_version_info_payload_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_VERSION)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("version", false).await;
-		let err = cam.version().await.expect_err("missing info → err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
 }

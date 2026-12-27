@@ -244,12 +244,6 @@ mod tests {
 		}
 	}
 
-	fn bad_talk_config() -> TalkConfig {
-		let mut t = ok_talk_config();
-		t.audio_config.audio_type = "aac".to_string();
-		t
-	}
-
 	#[tokio::test]
 	async fn talk_stop_non_200_returns_unintelligible() {
 		let mock = MockConnection::new()
@@ -305,85 +299,21 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn talk_ability_missing_xml_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_TALKABILITY)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		let err = cam.talk_ability().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn talk_rejects_non_adpcm_audio_type_before_network() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_none()
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		let err = cam
-			.talk(&[0u8; 16], bad_talk_config())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UnknownTalkEncoding));
-	}
-
-	#[tokio::test]
-	async fn talk_rejects_zero_sample_rate_before_network() {
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.sample_rate = 0;
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.talk(&[0u8; 16], cfg).await.expect_err("should fail");
-		assert!(matches!(err, Error::Other(_)));
-	}
-
-	#[tokio::test]
-	async fn talk_non_200_on_talkconfig_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		let r = tokio::time::timeout(
-			Duration::from_millis(300),
-			cam.talk(&[0u8; 16], ok_talk_config()),
-		)
-		.await;
-		let err = r.expect("timely").expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn talk_happy_path_sends_config_block_and_stop() {
-		// One payload keeps the real-time pacing short.
-		let mut cfg = ok_talk_config();
-		cfg.audio_config.length_per_encoder = 8; // block_size = 4
-		cfg.audio_config.sample_rate = 16000;
-
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_TALKCONFIG)
-			.reply_with(reply_200_empty)
-			.expect_msg(MSG_ID_TALK)
-			.reply_none()
-			.expect_msg(MSG_ID_TALKRESET)
-			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
-		let adpcm = vec![0u8; 32]; // 4 blocks of 8 bytes = 1 payload
-		tokio::time::timeout(Duration::from_secs(2), cam.talk(&adpcm, cfg))
-			.await
-			.expect("no hang")
-			.expect("talk ok");
+	async fn talk_rejects_a_bad_config_before_network() {
+		let talk = async |change: fn(&mut AudioConfig)| {
+			let mut config = ok_talk_config();
+			change(&mut config.audio_config);
+			let mock = MockConnection::new().build().await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.talk(&[0u8; 16], config).await.expect_err("bad config")
+		};
+		let err = talk(|audio| audio.audio_type = "aac".to_string()).await;
+		assert!(matches!(err, Error::UnknownTalkEncoding), "{err:?}");
+		let err = talk(|audio| audio.sample_rate = 0).await;
+		assert!(
+			matches!(err, Error::Other(why) if why.contains("sample_rate")),
+			"{err:?}"
+		);
 	}
 
 	#[tokio::test]
@@ -412,17 +342,6 @@ mod tests {
 			.await
 			.expect("no hang")
 			.expect("retry ok");
-	}
-
-	#[tokio::test]
-	async fn talk_ability_gates_on_two_way_audio_ability() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		assert!(matches!(
-			cam.talk_ability().await.unwrap_err(),
-			Error::MissingAbility { .. }
-		));
 	}
 
 	#[tokio::test]

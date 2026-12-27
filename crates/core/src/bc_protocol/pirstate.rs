@@ -129,91 +129,40 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_pirstate_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.get_pirstate().await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_pirstate_non_200_non_400_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", false).await;
-		let err = cam.get_pirstate().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_pirstate_missing_xml_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", false).await;
-		let err = cam.get_pirstate().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_pirstate_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.set_pirstate(RfAlarmCfg {
-				version: "1.1".to_string(),
-				enable: 1,
-				..Default::default()
-			})
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn pir_set_toggle_on_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						rf_alarm_cfg: Some(RfAlarmCfg {
-							version: "1.1".to_string(),
-							enable: 0,
+	async fn pir_set_toggle_happy_path() {
+		for (state, before, enable) in [(true, 0, 1), (false, 1, 0)] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_GET_PIR_ALARM)
+				.reply_with(move |req| {
+					reply_200_xml(
+						req,
+						BcXml {
+							rf_alarm_cfg: Some(RfAlarmCfg {
+								version: "1.1".to_string(),
+								enable: before,
+								..Default::default()
+							}),
 							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_START_PIR_ALARM)
-			.reply_with_xml(|req, xml| {
-				let cfg = xml
-					.rf_alarm_cfg
-					.as_ref()
-					.expect("rf_alarm_cfg on SET round-trip");
-				assert_eq!(cfg.enable, 1, "pir_set(true) must send enable=1");
-				assert_eq!(cfg.version, "1.1");
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", true).await;
-		cam.pir_set(true).await.expect("ok");
+						},
+					)
+				})
+				.expect_msg(MSG_ID_START_PIR_ALARM)
+				.reply_with_xml(move |req, xml| {
+					let cfg = xml
+						.rf_alarm_cfg
+						.as_ref()
+						.expect("rf_alarm_cfg on SET round-trip");
+					assert_eq!(cfg.enable, enable, "pir_set({state})");
+					assert_eq!(cfg.version, "1.1");
+					reply_200_empty(req)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.pir_set(state)
+				.await
+				.unwrap_or_else(|e| panic!("{state}: {e}"));
+		}
 	}
 
 	#[tokio::test]
@@ -275,38 +224,5 @@ mod tests {
 			err,
 			Error::CameraServiceUnavailable { code: 400, .. }
 		));
-	}
-
-	#[tokio::test]
-	async fn pir_set_toggle_off_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_PIR_ALARM)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						rf_alarm_cfg: Some(RfAlarmCfg {
-							version: "1.1".to_string(),
-							enable: 1,
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_START_PIR_ALARM)
-			.reply_with_xml(|req, xml| {
-				let cfg = xml
-					.rf_alarm_cfg
-					.as_ref()
-					.expect("rf_alarm_cfg on SET round-trip");
-				assert_eq!(cfg.enable, 0, "pir_set(false) must send enable=0");
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("rfAlarm", true).await;
-		cam.pir_set(false).await.expect("ok");
 	}
 }

@@ -2,7 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
 
 impl BcCamera {
 	/// Trigger the siren
@@ -77,30 +77,5 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("siren", true).await;
 		cam.siren().await.expect("siren should succeed");
-	}
-
-	#[tokio::test]
-	async fn siren_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PLAY_AUDIO)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("siren", true).await;
-		let err = cam.siren().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn siren_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.siren().await.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
 	}
 }

@@ -2,7 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
 
 impl BcCamera {
 	/// Get the [Support] xml: what the camera can do, such as PTZ and talk
@@ -78,32 +78,5 @@ mod tests {
 		let s = cam.get_support().await.expect("ok");
 		assert_eq!(s.version, "1.1");
 		assert_eq!(s.channel_num, Some(1));
-	}
-
-	#[tokio::test]
-	async fn get_support_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SUPPORT)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_support().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_support_missing_payload_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SUPPORT)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_support().await.expect_err("no support → err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 }

@@ -280,60 +280,43 @@ mod tests {
 	fn test_bc_modern_login() {
 		init();
 
-		let sample = include_bytes!("samples/model_sample_modern_login.bin");
+		for (sample, body_len, response_code, nonce) in [
+			(
+				&include_bytes!("samples/model_sample_modern_login.bin")[..],
+				145,
+				0xdd01,
+				"9E6D1FCB9E69846D",
+			),
+			// From an Argus 2.
+			(
+				&include_bytes!("samples/battery_enc.bin")[..],
+				175,
+				0xdd03,
+				"0-AhnEZyUg6eKrJFIWgXPF",
+			),
+		] {
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
 
-		let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
-
-		let (buf, header) = bc_header(&sample[..]).unwrap();
-		let (_, body) = bc_body(&context, &header, buf).unwrap();
-		assert_eq!(header.msg_id, 1);
-		assert_eq!(header.body_len, 145);
-		assert_eq!(header.channel_id, 0);
-		assert_eq!(header.stream_type, 0);
-		assert_eq!(header.payload_offset, None);
-		assert_eq!(header.response_code, 0xdd01);
-		assert_eq!(header.class, 0x6614);
-		match body {
-			BcBody::ModernMsg(ModernMsg {
-				payload:
-					Some(BcPayloads::BcXml(BcXml {
-						encryption: Some(encryption),
-						..
-					})),
-				..
-			}) => assert_eq!(encryption.nonce, "9E6D1FCB9E69846D"),
-			_ => panic!(),
-		}
-	}
-
-	#[test]
-	// This is an 0xdd03 encryption from an Argus 2
-	fn test_03_enc_login() {
-		init();
-
-		let sample = include_bytes!("samples/battery_enc.bin");
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
-
-		let (buf, header) = bc_header(&sample[..]).unwrap();
-		let (_, body) = bc_body(&context, &header, buf).unwrap();
-		assert_eq!(header.msg_id, 1);
-		assert_eq!(header.body_len, 175);
-		assert_eq!(header.channel_id, 0);
-		assert_eq!(header.stream_type, 0);
-		assert_eq!(header.payload_offset, None);
-		assert_eq!(header.response_code, 0xdd03);
-		assert_eq!(header.class, 0x6614);
-		match body {
-			BcBody::ModernMsg(ModernMsg {
-				payload:
-					Some(BcPayloads::BcXml(BcXml {
-						encryption: Some(encryption),
-						..
-					})),
-				..
-			}) => assert_eq!(encryption.nonce, "0-AhnEZyUg6eKrJFIWgXPF"),
-			_ => panic!(),
+			let (buf, header) = bc_header(sample).unwrap();
+			let (_, body) = bc_body(&context, &header, buf).unwrap();
+			assert_eq!(header.msg_id, 1);
+			assert_eq!(header.body_len, body_len);
+			assert_eq!(header.channel_id, 0);
+			assert_eq!(header.stream_type, 0);
+			assert_eq!(header.payload_offset, None);
+			assert_eq!(header.response_code, response_code);
+			assert_eq!(header.class, 0x6614);
+			match body {
+				BcBody::ModernMsg(ModernMsg {
+					payload:
+						Some(BcPayloads::BcXml(BcXml {
+							encryption: Some(encryption),
+							..
+						})),
+					..
+				}) => assert_eq!(encryption.nonce, nonce),
+				_ => panic!("{response_code:#x}: {body:?}"),
+			}
 		}
 	}
 
@@ -455,126 +438,55 @@ mod tests {
 		}
 	}
 
+	/// From the official client with a B800: `stream_type` and `msg_num` stay 0, and each stream has
+	/// its own channel id.
 	#[test]
-	// From the official client with a B800: `stream_type` and `msg_num` stay 0, and each stream has its
-	// own channel id.
-	fn test_bc_b800_externstream() {
+	fn test_bc_b800_streams() {
 		init();
 
-		let sample = include_bytes!("samples/xml_externstream_b800.bin");
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
-
-		let e = Bc::deserialize(&context, &mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(Bc {
-				meta:
-					BcMeta {
-						msg_id: 3,
-						channel_id: 0x8c,
-						stream_type: 0,
-						response_code: 0,
-						msg_num: 0,
-						class: 0x6414,
-					},
-				body:
-					BcBody::ModernMsg(ModernMsg {
-						extension: None,
-						payload:
-							Some(BcPayloads::BcXml(BcXml {
-								preview:
-									Some(Preview {
-										version,
-										channel_id: 0,
-										handle: 1024,
-										stream_type,
-									}),
-								..
-							})),
+		for (name, sample, channel_id, handle) in [
+			(
+				"mainStream",
+				&include_bytes!("samples/xml_mainstream_b800.bin")[..],
+				138,
+				0,
+			),
+			(
+				"subStream",
+				&include_bytes!("samples/xml_substream_b800.bin")[..],
+				143,
+				256,
+			),
+			(
+				"externStream",
+				&include_bytes!("samples/xml_externstream_b800.bin")[..],
+				0x8c,
+				1024,
+			),
+		] {
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
+			let got = Bc::deserialize(&context, &mut BytesMut::from(sample)).expect(name);
+			let want = Bc::new_from_xml(
+				BcMeta {
+					msg_id: 3,
+					channel_id,
+					stream_type: 0,
+					response_code: 0,
+					msg_num: 0,
+					class: 0x6414,
+				},
+				BcXml {
+					preview: Some(Preview {
+						version: "1.1".to_string(),
+						channel_id: 0,
+						handle,
+						stream_type: Some(name.to_string()),
 					}),
-			}) if version == "1.1" && stream_type == Some("externStream".to_string())
-		);
-	}
-
-	#[test]
-	fn test_bc_b800_substream() {
-		init();
-
-		let sample = include_bytes!("samples/xml_substream_b800.bin");
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
-
-		let e = Bc::deserialize(&context, &mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(Bc {
-				meta:
-					BcMeta {
-						msg_id: 3,
-						channel_id: 143,
-						stream_type: 0,
-						response_code: 0,
-						msg_num: 0,
-						class: 0x6414,
-					},
-				body:
-					BcBody::ModernMsg(ModernMsg {
-						extension: None,
-						payload:
-							Some(BcPayloads::BcXml(BcXml {
-								preview:
-									Some(Preview {
-										version,
-										channel_id: 0,
-										handle: 256,
-										stream_type,
-									}),
-								..
-							})),
-					}),
-			}) if version == "1.1" && stream_type == Some("subStream".to_string())
-		);
-	}
-
-	#[test]
-	fn test_bc_b800_mainstream() {
-		init();
-
-		let sample = include_bytes!("samples/xml_mainstream_b800.bin");
-
-		let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
-
-		let e = Bc::deserialize(&context, &mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(Bc {
-				meta:
-					BcMeta {
-						msg_id: 3,
-						channel_id: 138,
-						stream_type: 0,
-						response_code: 0,
-						msg_num: 0,
-						class: 0x6414,
-					},
-				body:
-					BcBody::ModernMsg(ModernMsg {
-						extension: None,
-						payload:
-							Some(BcPayloads::BcXml(BcXml {
-								preview:
-									Some(Preview {
-										version,
-										channel_id: 0,
-										handle: 0,
-										stream_type,
-									}),
-								..
-							})),
-					}),
-			}) if version == "1.1" && stream_type == Some("mainStream".to_string())
-		);
+					..Default::default()
+				},
+			);
+			assert_eq!(got, want);
+		}
 	}
 
 	#[test]

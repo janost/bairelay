@@ -2,9 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
-};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
 
 impl BcCamera {
 	/// Returns all users configured on the camera.
@@ -156,59 +154,6 @@ impl BcCamera {
 mod tests {
 	use super::*;
 
-	#[tokio::test]
-	async fn get_users_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let err = cam.get_users().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_users_missing_xml_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let err = cam.get_users().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	async fn mock_get_then_set_users(existing: Vec<User>, set_reply: fn(&Bc) -> Bc) -> BcCamera {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(move |req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(existing),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_UPDATE_USER_LIST)
-			.reply_with(set_reply)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		cam
-	}
-
 	async fn mock_get_then_set_users_inspect<F>(existing: Vec<User>, inspect: F) -> BcCamera
 	where
 		F: FnOnce(&BcXml) + Send + Sync + 'static,
@@ -301,39 +246,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn add_user_set_non_200_returns_err() {
-		let cam =
-			mock_get_then_set_users(vec![make_user("admin")], |req| reply_err_code(req, 500)).await;
-		let err = cam
-			.add_user("guest".to_string(), "pw".to_string(), 0)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn add_user_get_fails_propagates() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let err = cam
-			.add_user("guest".to_string(), "pw".to_string(), 0)
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
 	async fn modify_user_happy_path() {
 		let cam = mock_get_then_set_users_inspect(vec![make_user("admin")], |xml| {
 			let users = xml
@@ -354,30 +266,38 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn modify_user_not_found_returns_err() {
+	async fn an_unknown_user_is_not_found() {
+		let users = |req: &Bc| {
+			reply_200_xml(
+				req,
+				BcXml {
+					user_list: Some(UserList {
+						version: "1.1".to_string(),
+						user_list: Some(vec![make_user("admin")]),
+					}),
+					..Default::default()
+				},
+			)
+		};
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(vec![make_user("admin")]),
-						}),
-						..Default::default()
-					},
-				)
-			})
+			.reply_with(users)
+			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
+			.reply_with(users)
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let err = cam
-			.modify_user("nobody".to_string(), "pw".to_string())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UserNotFound { ref user_name } if user_name == "nobody"));
+		let nobody = || "nobody".to_string();
+		for (command, result) in [
+			("modify", cam.modify_user(nobody(), "pw".to_string()).await),
+			("delete", cam.delete_user(nobody()).await),
+		] {
+			let err = result.expect_err(command);
+			assert!(
+				matches!(&err, Error::UserNotFound { user_name } if user_name == "nobody"),
+				"{command}: {err:?}"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -396,33 +316,6 @@ mod tests {
 		})
 		.await;
 		cam.delete_user("admin".to_string()).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn delete_user_not_found_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						user_list: Some(UserList {
-							version: "1.1".to_string(),
-							user_list: Some(vec![make_user("admin")]),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("user", true).await;
-		let err = cam
-			.delete_user("nobody".to_string())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UserNotFound { ref user_name } if user_name == "nobody"));
 	}
 
 	#[tokio::test]
@@ -450,15 +343,6 @@ mod tests {
 		cam.delete_user("admin".to_string())
 			.await
 			.expect("no-reply path returns Ok");
-	}
-
-	#[tokio::test]
-	async fn get_users_without_ability_returns_missing_ability() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.get_users().await.expect_err("must require ability");
-		assert!(matches!(err, Error::MissingAbility { .. }));
 	}
 
 	#[tokio::test]

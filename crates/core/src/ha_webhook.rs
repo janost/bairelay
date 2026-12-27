@@ -696,6 +696,8 @@ mod tests {
 
 	#[test]
 	fn webhook_body_table() {
+		let long = "a".repeat(MAX_REASON_LEN * 3);
+		let long = format!(r#"{{"event":"wake","reason":"{long}"}}"#);
 		let alarm = |xml: &str| {
 			Ok(Some(WebhookEvent::Alarm {
 				xml: xml.to_string(),
@@ -738,6 +740,7 @@ mod tests {
 				r#"{"event":"wake","reason":"low_battery-2"}"#,
 				other("low_battery-2"),
 			),
+			(&long, other(&"a".repeat(MAX_REASON_LEN))),
 			// A non-object `data` leaves the top level as the envelope.
 			(r#"{"data":"x","event":"sleep"}"#, SLEEP),
 			(r#"{"data":{"event":"reboot"}}"#, IGNORED),
@@ -790,16 +793,6 @@ mod tests {
 		assert_eq!(parse_webhook_body(over.as_bytes()), MALFORMED);
 	}
 
-	#[test]
-	fn wake_reason_truncates_to_the_limit() {
-		let long = "a".repeat(MAX_REASON_LEN * 3);
-		let body = format!(r#"{{"event":"wake","reason":"{long}"}}"#);
-		assert_eq!(
-			parse_webhook_body(body.as_bytes()),
-			other(&"a".repeat(MAX_REASON_LEN))
-		);
-	}
-
 	const ALARM_LIST: &str = "<AlarmEventList version=\"1.1\">\
 		<AlarmEvent version=\"1.1\"><channelId>0</channelId>\
 		<status>visitor,MD</status><AItype>people</AItype>\
@@ -818,6 +811,7 @@ mod tests {
 			assert_eq!(events[0].status, "visitor,MD");
 			assert_eq!(events[0].ai_type.as_deref(), Some("people"));
 		}
+		assert_eq!(alarm_events_from_xml("<AlarmEventList/>"), Some(vec![]));
 	}
 
 	#[test]
@@ -835,10 +829,5 @@ mod tests {
 		assert_eq!(alarm_events_from_xml("<AlarmEventList><AlarmEvent>"), None);
 		let over = format!("{ALARM_LIST}{}", " ".repeat(MAX_BODY_BYTES));
 		assert_eq!(alarm_events_from_xml(&over), None);
-	}
-
-	#[test]
-	fn alarm_xml_without_events_is_empty() {
-		assert_eq!(alarm_events_from_xml("<AlarmEventList/>"), Some(vec![]));
 	}
 }

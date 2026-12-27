@@ -365,391 +365,173 @@ impl BcCamera {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::bc_protocol::CameraDriver;
 	use crate::bc_protocol::connection::mock::reply_200_empty;
 
-	#[tokio::test]
-	async fn get_serverport_without_ability_returns_missing_ability() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.get_serverport()
-			.await
-			.expect_err("must require ability");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	async fn mock_get_services(bcxml: BcXml) -> BcCamera {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(move |req| reply_200_xml(req, bcxml))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-		cam
-	}
-
-	#[tokio::test]
-	async fn get_serverport_happy_path_parses_reply() {
-		let cam = mock_get_services(BcXml {
+	/// What the camera answers: all six services, each with its own port
+	fn services() -> BcXml {
+		BcXml {
 			server_port: Some(ServerPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 9000,
-				enable: Some(1),
+				enable: Some(0),
 			}),
-			..Default::default()
-		})
-		.await;
-		let sp = cam.get_serverport().await.expect("ok");
-		assert_eq!(sp.port, 9000);
-		assert_eq!(sp.enable, Some(1));
-	}
-
-	#[tokio::test]
-	async fn get_http_non_200_returns_err() {
-		// 500 (not 400) is non-retryable -> CameraServiceUnavailable.
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-		let err = cam.get_http().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_serverport_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		let err = cam.get_serverport().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleXml { .. }));
-	}
-
-	#[tokio::test]
-	async fn get_http_happy_path_parses_reply() {
-		let cam = mock_get_services(BcXml {
 			http_port: Some(HttpPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 80,
 				enable: Some(1),
 			}),
-			..Default::default()
-		})
-		.await;
-		let p = cam.get_http().await.expect("ok");
-		assert_eq!(p.port, 80);
-	}
-
-	#[tokio::test]
-	async fn get_https_happy_path() {
-		let cam = mock_get_services(BcXml {
 			https_port: Some(HttpsPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 443,
 				enable: Some(1),
 			}),
-			..Default::default()
-		})
-		.await;
-		assert_eq!(cam.get_https().await.expect("ok").port, 443);
-	}
-
-	#[tokio::test]
-	async fn get_rtsp_happy_path() {
-		let cam = mock_get_services(BcXml {
 			rtsp_port: Some(RtspPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 554,
-				enable: Some(1),
+				enable: Some(0),
 			}),
-			..Default::default()
-		})
-		.await;
-		assert_eq!(cam.get_rtsp().await.expect("ok").port, 554);
-	}
-
-	#[tokio::test]
-	async fn get_rtmp_happy_path() {
-		let cam = mock_get_services(BcXml {
 			rtmp_port: Some(RtmpPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 1935,
-				enable: Some(1),
+				enable: Some(0),
 			}),
-			..Default::default()
-		})
-		.await;
-		assert_eq!(cam.get_rtmp().await.expect("ok").port, 1935);
-	}
-
-	#[tokio::test]
-	async fn get_onvif_happy_path() {
-		let cam = mock_get_services(BcXml {
 			onvif_port: Some(OnvifPort {
-				version: "1.1".to_string(),
+				version: xml_ver(),
 				port: 8000,
 				enable: Some(1),
 			}),
 			..Default::default()
-		})
-		.await;
-		assert_eq!(cam.get_onvif().await.expect("ok").port, 8000);
+		}
 	}
 
 	#[tokio::test]
-	async fn get_http_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.get_http().await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
+	async fn each_getter_returns_its_own_service() {
+		let mut mock = MockConnection::new();
+		for _ in 0..6 {
+			mock = mock
+				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
+				.reply_with(|req| reply_200_xml(req, services()));
+		}
+		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let cam: &dyn CameraDriver = &cam;
+		let got = BcXml {
+			server_port: cam.get_serverport().await.ok(),
+			http_port: cam.get_http().await.ok(),
+			https_port: cam.get_https().await.ok(),
+			rtsp_port: cam.get_rtsp().await.ok(),
+			rtmp_port: cam.get_rtmp().await.ok(),
+			onvif_port: cam.get_onvif().await.ok(),
+			..Default::default()
+		};
+		assert_eq!(got, services());
 	}
 
 	#[tokio::test]
-	async fn get_https_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.get_https().await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_rtsp_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.get_rtsp().await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_rtmp_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.get_rtmp().await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_onvif_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.get_onvif().await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	async fn mock_get_then_set_inspect<F>(bcxml: BcXml, inspect: F) -> BcCamera
-	where
-		F: FnOnce(&BcXml) + Send + Sync + 'static,
-	{
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
-			.reply_with(move |req| reply_200_xml(req, bcxml))
-			.expect_msg(MSG_ID_SET_SERVICE_PORTS)
-			.reply_with_xml(move |req, xml| {
-				inspect(xml);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("port", true).await;
-		cam
-	}
-
-	#[tokio::test]
-	async fn set_serverport_updates_port_and_enable() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				server_port: Some(ServerPort {
-					version: "1.1".to_string(),
-					port: 9000,
-					enable: Some(0),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let sp = xml.server_port.as_ref().expect("server_port on SET");
-				assert_eq!(sp.port, 9001);
-				assert_eq!(sp.enable, Some(1));
-				// The SET must carry only the block that changes.
-				assert!(xml.http_port.is_none());
-				assert!(xml.https_port.is_none());
-			},
-		)
-		.await;
-		cam.set_serverport(Some(true), Some(9001))
-			.await
-			.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_http_disable_only() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				http_port: Some(HttpPort {
-					version: "1.1".to_string(),
-					port: 80,
-					enable: Some(1),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let p = xml.http_port.as_ref().expect("http_port on SET");
-				assert_eq!(p.enable, Some(0));
-				assert_eq!(p.port, 80);
-			},
-		)
-		.await;
-		cam.set_http(Some(false), None).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_https_port_only() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				https_port: Some(HttpsPort {
-					version: "1.1".to_string(),
-					port: 443,
-					enable: Some(1),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let p = xml.https_port.as_ref().expect("https_port on SET");
-				assert_eq!(p.port, 8443);
-				assert_eq!(p.enable, Some(1));
-			},
-		)
-		.await;
-		cam.set_https(None, Some(8443)).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_rtsp_both_fields() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				rtsp_port: Some(RtspPort {
-					version: "1.1".to_string(),
-					port: 554,
-					enable: Some(0),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let p = xml.rtsp_port.as_ref().expect("rtsp_port on SET");
-				assert_eq!(p.port, 10554);
-				assert_eq!(p.enable, Some(1));
-			},
-		)
-		.await;
-		cam.set_rtsp(Some(true), Some(10554)).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_rtmp_enable_only() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				rtmp_port: Some(RtmpPort {
-					version: "1.1".to_string(),
-					port: 1935,
-					enable: Some(0),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let p = xml.rtmp_port.as_ref().expect("rtmp_port on SET");
-				assert_eq!(p.enable, Some(1));
-				assert_eq!(p.port, 1935);
-			},
-		)
-		.await;
-		cam.set_rtmp(Some(true), None).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_onvif_port_only() {
-		let cam = mock_get_then_set_inspect(
-			BcXml {
-				onvif_port: Some(OnvifPort {
-					version: "1.1".to_string(),
-					port: 8000,
-					enable: Some(1),
-				}),
-				..Default::default()
-			},
-			|xml| {
-				let p = xml.onvif_port.as_ref().expect("onvif_port on SET");
-				assert_eq!(p.port, 8080);
-				assert_eq!(p.enable, Some(1));
-			},
-		)
-		.await;
-		cam.set_onvif(None, Some(8080)).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_serverport_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_serverport(Some(true), None)
-				.await
-				.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_http_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_http(Some(true), None).await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_https_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_https(Some(true), None).await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_rtsp_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_rtsp(Some(true), None).await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_rtmp_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_rtmp(Some(true), None).await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_onvif_missing_xml_returns_err() {
-		let cam = mock_get_services(BcXml::default()).await;
-		assert!(matches!(
-			cam.set_onvif(Some(true), None).await.expect_err("fail"),
-			Error::UnintelligibleXml { .. }
-		));
+	async fn each_setter_sends_only_its_own_service() {
+		let cases = [
+			(
+				"server",
+				Some(true),
+				Some(9001),
+				BcXml {
+					server_port: Some(ServerPort {
+						version: xml_ver(),
+						port: 9001,
+						enable: Some(1),
+					}),
+					..Default::default()
+				},
+			),
+			(
+				"http",
+				Some(false),
+				None,
+				BcXml {
+					http_port: Some(HttpPort {
+						version: xml_ver(),
+						port: 80,
+						enable: Some(0),
+					}),
+					..Default::default()
+				},
+			),
+			(
+				"https",
+				None,
+				Some(8443),
+				BcXml {
+					https_port: Some(HttpsPort {
+						version: xml_ver(),
+						port: 8443,
+						enable: Some(1),
+					}),
+					..Default::default()
+				},
+			),
+			(
+				"rtsp",
+				Some(true),
+				Some(10554),
+				BcXml {
+					rtsp_port: Some(RtspPort {
+						version: xml_ver(),
+						port: 10554,
+						enable: Some(1),
+					}),
+					..Default::default()
+				},
+			),
+			(
+				"rtmp",
+				Some(true),
+				None,
+				BcXml {
+					rtmp_port: Some(RtmpPort {
+						version: xml_ver(),
+						port: 1935,
+						enable: Some(1),
+					}),
+					..Default::default()
+				},
+			),
+			(
+				"onvif",
+				None,
+				Some(8080),
+				BcXml {
+					onvif_port: Some(OnvifPort {
+						version: xml_ver(),
+						port: 8080,
+						enable: Some(1),
+					}),
+					..Default::default()
+				},
+			),
+		];
+		for (service, on, port, sent) in cases {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_GET_SERVICE_PORTS)
+				.reply_with(|req| reply_200_xml(req, services()))
+				.expect_msg(MSG_ID_SET_SERVICE_PORTS)
+				.reply_with_xml(move |req, xml| {
+					assert_eq!(*xml, sent);
+					reply_200_empty(req)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			let cam: &dyn CameraDriver = &cam;
+			match service {
+				"server" => cam.set_serverport(on, port).await,
+				"http" => cam.set_http(on, port).await,
+				"https" => cam.set_https(on, port).await,
+				"rtsp" => cam.set_rtsp(on, port).await,
+				"rtmp" => cam.set_rtmp(on, port).await,
+				_ => cam.set_onvif(on, port).await,
+			}
+			.unwrap_or_else(|e| panic!("{service}: {e}"));
+		}
 	}
 
 	#[tokio::test]

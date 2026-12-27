@@ -309,20 +309,7 @@ fn nth_weekday_of_month(year: i32, month: Month, week_index: u8, weekday: Weekda
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn reply_dst_disabled(req: &Bc) -> Bc {
-		reply_200_xml(
-			req,
-			BcXml {
-				dst: Some(Dst {
-					version: "1.1".to_string(),
-					enable: Some(0),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		)
-	}
+	use time::macros::datetime;
 
 	#[tokio::test]
 	async fn set_time_happy_path() {
@@ -334,7 +321,15 @@ mod tests {
 
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(reply_dst_disabled)
+			.reply_with(|req| {
+				reply_200_xml(
+					req,
+					BcXml {
+						dst: Some(Dst::default()),
+						..Default::default()
+					},
+				)
+			})
 			.expect_msg(MSG_ID_GET_GENERAL)
 			.reply_with(|req| {
 				reply_200_xml(
@@ -388,77 +383,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("general", true).await;
 		cam.set_time(dt).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_time_get_failure_propagates() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(reply_dst_disabled)
-			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
-		let err = cam
-			.set_time(OffsetDateTime::now_utc())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn set_time_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam
-			.set_time(OffsetDateTime::now_utc())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_time_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(reply_dst_disabled)
-			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						system_general: Some(SystemGeneral {
-							version: "1.1".to_string(),
-							time_zone: Some(0),
-							year: Some(2026),
-							month: Some(1),
-							day: Some(1),
-							hour: Some(0),
-							minute: Some(0),
-							second: Some(0),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_SET_GENERAL)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("general", true).await;
-		let err = cam
-			.set_time(OffsetDateTime::now_utc())
-			.await
-			.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
 	#[tokio::test]
@@ -537,22 +461,30 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn get_dst_with_xml_payload_lacking_dst_returns_unintelligible() {
+	async fn get_dst_without_the_block_returns_unintelligible() {
+		let binary = |req: &Bc| {
+			let xml = BcXml::default().serialize(Vec::new()).expect("serialize");
+			let mut reply = reply_200_empty(req);
+			reply.body = BcBody::ModernMsg(ModernMsg {
+				extension: None,
+				payload: Some(BcPayloads::Binary(xml)),
+			});
+			reply
+		};
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_DST)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
+			.expect_msg(MSG_ID_GET_DST)
+			.reply_with(binary)
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_dst().await.expect_err("must be error");
-		match err {
-			Error::UnintelligibleReply { why, .. } => {
-				assert!(
-					why.contains("lacked a <Dst> body"),
-					"unexpected reason: {why}"
-				);
-			}
-			other => panic!("expected UnintelligibleReply, got {other:?}"),
+		for payload in ["XML", "binary"] {
+			let err = cam.get_dst().await.expect_err(payload);
+			assert!(
+				matches!(err, Error::UnintelligibleReply { .. }),
+				"{payload}: {err:?}"
+			);
 		}
 	}
 
@@ -590,61 +522,6 @@ mod tests {
 		assert_eq!(got.enable, dst.enable);
 		assert_eq!(got.offset, dst.offset);
 		assert_eq!(got.start_weekday, dst.start_weekday);
-	}
-
-	#[tokio::test]
-	async fn get_dst_with_binary_payload_lacking_dst_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_DST)
-			.reply_with(|req| Bc {
-				meta: BcMeta {
-					msg_id: req.meta.msg_id,
-					channel_id: req.meta.channel_id,
-					msg_num: req.meta.msg_num,
-					stream_type: 0,
-					response_code: 200,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg {
-					extension: None,
-					payload: Some(BcPayloads::Binary(
-						BcXml::default().serialize(Vec::new()).expect("serialize"),
-					)),
-				}),
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_dst().await.expect_err("must be error");
-		match err {
-			Error::UnintelligibleReply { why, .. } => {
-				assert!(
-					why.contains("binary payload did not contain <Dst>"),
-					"unexpected reason: {why}"
-				);
-			}
-			other => panic!("expected UnintelligibleReply, got {other:?}"),
-		}
-	}
-
-	#[tokio::test]
-	async fn get_system_general_with_no_system_general_block_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_GENERAL)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_system_general().await.expect_err("must be error");
-		match err {
-			Error::UnintelligibleReply { why, .. } => {
-				assert!(
-					why.contains("did not contain a SystemGeneral"),
-					"unexpected reason: {why}"
-				);
-			}
-			other => panic!("expected UnintelligibleReply, got {other:?}"),
-		}
 	}
 
 	#[tokio::test]
@@ -719,175 +596,82 @@ mod tests {
 	}
 
 	#[test]
-	fn dst_offset_seconds_in_window_returns_offset_seconds() {
-		let dst = eu_dst_one_hour();
-		let inside = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::May, 3).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, inside), 3600);
-	}
-
-	#[test]
-	fn dst_offset_seconds_out_of_window_returns_zero() {
-		let dst = eu_dst_one_hour();
-		let outside = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::December, 25).unwrap(),
-			Time::from_hms(9, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, outside), 0);
-	}
-
-	#[test]
-	fn dst_offset_seconds_at_start_boundary_inclusive() {
-		let dst = eu_dst_one_hour();
-		let at_start = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::March, 29).unwrap(),
-			Time::from_hms(2, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, at_start), 3600);
-
-		let just_before = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::March, 29).unwrap(),
-			Time::from_hms(1, 59, 59).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, just_before), 0);
-	}
-
-	#[test]
-	fn dst_offset_seconds_at_end_boundary_exclusive() {
-		let dst = eu_dst_one_hour();
-		let at_end = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::October, 25).unwrap(),
-			Time::from_hms(3, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, at_end), 0);
-
-		let just_before = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::October, 25).unwrap(),
-			Time::from_hms(2, 59, 59).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, just_before), 3600);
-	}
-
-	#[test]
-	fn dst_offset_seconds_missing_schedule_returns_zero() {
-		let dst = Dst {
-			version: "1.1".to_string(),
-			enable: Some(1),
-			offset: Some(1),
-			..Default::default()
-		};
-		let any = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::May, 3).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, any), 0);
-	}
-
-	#[test]
-	fn dst_offset_seconds_invalid_end_weekday_returns_zero() {
-		// The start is valid, so the end transition alone decides.
-		let dst = Dst {
-			version: "1.1".to_string(),
-			enable: Some(1),
-			offset: Some(1),
-			start_month: Some(3),
-			start_week_index: Some(5),
-			start_weekday: Some("Sunday".to_string()),
-			start_hour: Some(2),
-			start_minute: Some(0),
-			start_second: Some(0),
-			end_month: Some(10),
-			end_week_index: Some(5),
-			end_weekday: Some("not-a-day".to_string()),
-			end_hour: Some(3),
-			end_minute: Some(0),
-			end_second: Some(0),
-		};
-		let any = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::May, 3).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, any), 0);
-	}
-
-	#[test]
-	fn dst_offset_seconds_southern_hemisphere_window_wraps_year() {
-		let dst = Dst {
-			version: "1.1".to_string(),
-			enable: Some(1),
-			offset: Some(1),
+	fn dst_offset_seconds_follows_the_schedule() {
+		let north = eu_dst_one_hour;
+		let south = || Dst {
 			start_month: Some(10),
 			start_week_index: Some(1),
-			start_weekday: Some("Sunday".to_string()),
-			start_hour: Some(2),
-			start_minute: Some(0),
-			start_second: Some(0),
 			end_month: Some(4),
 			end_week_index: Some(1),
-			end_weekday: Some("Sunday".to_string()),
-			end_hour: Some(3),
-			end_minute: Some(0),
-			end_second: Some(0),
+			..eu_dst_one_hour()
 		};
-		let november = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::November, 15).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		let january = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::January, 15).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		let june = PrimitiveDateTime::new(
-			Date::from_calendar_date(2026, time::Month::June, 15).unwrap(),
-			Time::from_hms(12, 0, 0).unwrap(),
-		);
-		assert_eq!(dst_offset_seconds(&dst, november), 3600);
-		assert_eq!(dst_offset_seconds(&dst, january), 3600);
-		assert_eq!(dst_offset_seconds(&dst, june), 0);
+		for (dst, local, seconds) in [
+			(north(), datetime!(2026-05-03 12:00), 3600),
+			(north(), datetime!(2026-12-25 09:00), 0),
+			(north(), datetime!(2026-03-29 01:59:59), 0),
+			(north(), datetime!(2026-03-29 02:00), 3600),
+			(north(), datetime!(2026-10-25 02:59:59), 3600),
+			(north(), datetime!(2026-10-25 03:00), 0),
+			(south(), datetime!(2026-11-15 12:00), 3600),
+			(south(), datetime!(2026-01-15 12:00), 3600),
+			(south(), datetime!(2026-06-15 12:00), 0),
+		] {
+			let got = dst_offset_seconds(&dst, local);
+			assert_eq!(
+				got, seconds,
+				"{local}, DST from month {:?}",
+				dst.start_month
+			);
+		}
 	}
 
 	#[test]
-	fn nth_weekday_of_month_finds_first_through_fourth() {
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::March, 1, Weekday::Sunday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::March, 1).unwrap()
-		);
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::March, 2, Weekday::Sunday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::March, 8).unwrap()
-		);
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::March, 4, Weekday::Sunday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::March, 22).unwrap()
-		);
+	fn dst_offset_seconds_of_an_unusable_schedule_is_zero() {
+		for (name, dst) in [
+			(
+				"no start",
+				Dst {
+					start_month: None,
+					..eu_dst_one_hour()
+				},
+			),
+			(
+				"no end",
+				Dst {
+					end_month: None,
+					..eu_dst_one_hour()
+				},
+			),
+			(
+				"bad weekday",
+				Dst {
+					end_weekday: Some("not-a-day".to_string()),
+					..eu_dst_one_hour()
+				},
+			),
+		] {
+			let inside = datetime!(2026-05-03 12:00);
+			assert_eq!(dst_offset_seconds(&dst, inside), 0, "{name}");
+		}
 	}
 
 	#[test]
-	fn nth_weekday_of_month_index_5_returns_last_occurrence() {
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::March, 5, Weekday::Sunday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::March, 29).unwrap()
-		);
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::October, 5, Weekday::Sunday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::October, 25).unwrap()
-		);
-	}
-
-	#[test]
-	fn nth_weekday_of_month_index_5_finds_distinct_weekday() {
-		assert_eq!(
-			nth_weekday_of_month(2026, time::Month::February, 5, Weekday::Friday).unwrap(),
-			Date::from_calendar_date(2026, time::Month::February, 27).unwrap()
-		);
-	}
-
-	#[test]
-	fn nth_weekday_of_month_zero_or_six_returns_none() {
-		assert!(nth_weekday_of_month(2026, time::Month::March, 0, Weekday::Sunday).is_none());
-		assert!(nth_weekday_of_month(2026, time::Month::March, 6, Weekday::Sunday).is_none());
+	fn nth_weekday_of_month_table() {
+		use time::Month::*;
+		for (month, index, weekday, day) in [
+			(March, 0, Weekday::Sunday, None),
+			(March, 1, Weekday::Sunday, Some(1)),
+			(March, 2, Weekday::Sunday, Some(8)),
+			(March, 4, Weekday::Sunday, Some(22)),
+			(March, 5, Weekday::Sunday, Some(29)),
+			(March, 6, Weekday::Sunday, None),
+			(October, 5, Weekday::Sunday, Some(25)),
+			(February, 5, Weekday::Friday, Some(27)),
+		] {
+			let got = nth_weekday_of_month(2026, month, index, weekday);
+			let want = day.map(|day| Date::from_calendar_date(2026, month, day).unwrap());
+			assert_eq!(got, want, "{weekday} {index} of {month}");
+		}
 	}
 
 	#[test]

@@ -1,5 +1,5 @@
 /// Video streams encapsulate a stream of BcMedia
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BcMedia {
 	/// Holds info on the stream
 	InfoV1(BcMediaInfoV1),
@@ -17,7 +17,7 @@ pub enum BcMedia {
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V1: u32 = 0x31303031;
 
 /// First message of a stream; describes the data that follows
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BcMediaInfoV1 {
 	/// Width of the video
 	pub video_width: u32,
@@ -53,7 +53,7 @@ pub struct BcMediaInfoV1 {
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V2: u32 = 0x32303031;
 
 /// First message of a stream; describes the data that follows
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BcMediaInfoV2 {
 	/// Width of the video
 	pub video_width: u32,
@@ -92,7 +92,7 @@ pub(super) const MAGIC_HEADER_BCMEDIA_IFRAME: u32 = 0x63643030;
 pub(super) const MAGIC_HEADER_BCMEDIA_IFRAME_LAST: u32 = 0x63643039;
 
 /// Video Types for I/PFrame
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VideoType {
 	/// H264 video data
 	H264,
@@ -101,7 +101,7 @@ pub enum VideoType {
 }
 
 /// This is a BcMedia video IFrame.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BcMediaIframe {
 	/// "H264", or "H265"
 	pub video_type: VideoType,
@@ -142,7 +142,7 @@ pub(super) const MAGIC_HEADER_BCMEDIA_PFRAME: u32 = 0x63643130;
 pub(super) const MAGIC_HEADER_BCMEDIA_PFRAME_LAST: u32 = 0x63643139;
 
 /// This is a BcMedia video PFrame.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BcMediaPframe {
 	/// "H264", or "H265"
 	pub video_type: VideoType,
@@ -163,7 +163,7 @@ impl std::fmt::Debug for BcMediaPframe {
 pub(super) const MAGIC_HEADER_BCMEDIA_AAC: u32 = 0x62773530;
 
 /// This contains BcMedia audio data in AAC format
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BcMediaAac {
 	/// Raw AAC data
 	pub data: Vec<u8>,
@@ -174,7 +174,7 @@ pub(super) const MAGIC_HEADER_BCMEDIA_ADPCM: u32 = 0x62773130;
 pub(super) const MAGIC_HEADER_BCMEDIA_ADPCM_DATA: u16 = 0x0100;
 
 /// This contains BcMedia audio data in ADPCM format
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BcMediaAdpcm {
 	/// DVI-4: 4 bytes of predictor state, then one block of samples
 	pub data: Vec<u8>,

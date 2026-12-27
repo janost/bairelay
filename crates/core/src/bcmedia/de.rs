@@ -362,134 +362,136 @@ mod tests {
 	use super::Error;
 	use crate::bcmedia::model::*;
 	use bytes::BytesMut;
-	use log::*;
-	use std::io::ErrorKind;
 
-	fn init() {
-		crate::test_logs::init();
+	macro_rules! samples {
+		($($file:literal),* $(,)?) => {
+			[$(include_bytes!(concat!("samples/", $file, ".raw")).as_ref()),*].concat()
+		};
 	}
 
-	#[test]
-	// These samples contain ADPCM.
-	fn test_swan_deser() {
-		init();
-
-		let sample = [
-			include_bytes!("samples/video_stream_swan_00.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_01.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_02.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_03.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_04.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_05.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_06.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_07.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_08.raw").as_ref(),
-			include_bytes!("samples/video_stream_swan_09.raw").as_ref(),
-		]
-		.concat();
-
-		let mut buf = BytesMut::from(&sample[..]);
-
-		loop {
-			let e = BcMedia::deserialize(&mut buf);
-			match e {
-				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					break;
-				}
-				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					break;
-				}
-				Err(e) => {
-					error!("{:?}", e);
-					panic!();
-				}
-				Ok(_) => {}
+	/// Kind, codec, time stamps and length of the data
+	fn summary(frame: BcMedia) -> String {
+		match frame {
+			BcMedia::Iframe(i) => {
+				let (codec, us, time) = (i.video_type, i.microseconds, i.time);
+				format!("I {codec:?} {us} {time:?} {}", i.data.len())
 			}
+			BcMedia::Pframe(p) => {
+				format!("P {:?} {} {}", p.video_type, p.microseconds, p.data.len())
+			}
+			BcMedia::Aac(a) => format!("AAC {}", a.data.len()),
+			BcMedia::Adpcm(a) => format!("ADPCM {}", a.data.len()),
+			other => panic!("{other:?}"),
 		}
 	}
 
 	#[test]
-	fn test_argus2_iframe_extended() {
-		init();
-
-		let sample = [
-			include_bytes!("samples/argus2_iframe_0.raw").as_ref(),
-			include_bytes!("samples/argus2_iframe_1.raw").as_ref(),
-			include_bytes!("samples/argus2_iframe_2.raw").as_ref(),
-			include_bytes!("samples/argus2_iframe_3.raw").as_ref(),
-			include_bytes!("samples/argus2_iframe_4.raw").as_ref(),
-		]
-		.concat();
-
-		let mut buf = BytesMut::from(&sample[..]);
-		loop {
-			let e = BcMedia::deserialize(&mut buf);
-			match e {
-				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					break;
-				}
-				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					break;
-				}
-				Err(e) => {
-					error!("{:?}", e);
-					panic!();
-				}
-				Ok(_) => {}
+	fn camera_captures_decode() {
+		for (name, capture, frames) in [
+			(
+				"swann",
+				samples![
+					"video_stream_swan_00",
+					"video_stream_swan_01",
+					"video_stream_swan_02",
+					"video_stream_swan_03",
+					"video_stream_swan_04",
+					"video_stream_swan_05",
+					"video_stream_swan_06",
+					"video_stream_swan_07",
+					"video_stream_swan_08",
+					"video_stream_swan_09",
+				],
+				&[
+					"I H264 3557705112 Some(1628085232) 192881",
+					"P H264 3557767112 45108",
+					"ADPCM 244",
+					"ADPCM 244",
+					"P H264 3557830112 49978",
+				][..],
+			),
+			(
+				"argus2 I-frame",
+				samples![
+					"argus2_iframe_0",
+					"argus2_iframe_1",
+					"argus2_iframe_2",
+					"argus2_iframe_3",
+					"argus2_iframe_4",
+				],
+				&["I H265 2855770136 Some(1638390602) 196063"],
+			),
+			(
+				"argus2 P-frame and AAC",
+				samples![
+					"argus2_pframe_0",
+					"argus2_pframe_1",
+					"argus2_pframe_2",
+					"argus2_pframe_3",
+					"argus2_pframe_4",
+					"argus2_pframe_5",
+					"argus2_pframe_6",
+					"argus2_pframe_7",
+					"argus2_pframe_8",
+					"argus2_pframe_9",
+					"argus2_pframe_10",
+					"argus2_pframe_11",
+					"argus2_pframe_12",
+					"argus2_pframe_13",
+					"argus2_pframe_14",
+					"argus2_pframe_15",
+					"argus2_pframe_16",
+					"argus2_pframe_17",
+				],
+				&["P H265 5493358 16927", "AAC 519"],
+			),
+			(
+				"I-frame",
+				samples!["iframe_0", "iframe_1", "iframe_2", "iframe_3", "iframe_4"],
+				&["I H264 3557705112 Some(1628085232) 192881"],
+			),
+			(
+				"P-frame",
+				samples!["pframe_0", "pframe_1"],
+				&["P H264 3557767112 45108"],
+			),
+			("ADPCM", samples!["adpcm_0"], &["ADPCM 244"; 2]),
+		] {
+			let mut buf = BytesMut::from(&capture[..]);
+			let mut got = vec![];
+			while !buf.is_empty() {
+				let frame = BcMedia::deserialize(&mut buf);
+				got.push(summary(frame.unwrap_or_else(|e| panic!("{name}: {e}"))));
 			}
+			assert_eq!(got, frames, "{name}");
 		}
 	}
 
 	#[test]
-	fn test_argus2_pframe_extended() {
-		init();
-
-		let sample = [
-			include_bytes!("samples/argus2_pframe_0.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_1.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_2.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_3.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_4.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_5.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_6.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_7.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_8.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_9.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_10.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_11.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_12.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_13.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_14.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_15.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_16.raw").as_ref(),
-			include_bytes!("samples/argus2_pframe_17.raw").as_ref(),
-		]
-		.concat();
-
-		let mut buf = BytesMut::from(&sample[..]);
-
-		loop {
-			let e = BcMedia::deserialize(&mut buf);
-			match e {
-				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					break;
-				}
-				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					break;
-				}
-				Err(e) => {
-					error!("{:?}", e);
-					panic!();
-				}
-				Ok(_) => {}
-			}
+	fn a_bad_frame_is_an_error_and_a_short_one_incomplete() {
+		let mut adpcm = MAGIC_HEADER_BCMEDIA_ADPCM.to_le_bytes().to_vec();
+		// A payload size of 3, less than the sub-header of 4.
+		adpcm.extend_from_slice(&[3, 0, 0, 0]);
+		adpcm.extend_from_slice(&MAGIC_HEADER_BCMEDIA_ADPCM_DATA.to_le_bytes());
+		adpcm.extend_from_slice(&[0, 0]);
+		for (name, bytes, incomplete) in [
+			("empty", vec![], true),
+			("cut I-frame", samples!["iframe_0"][..500].to_vec(), true),
+			("bad magic", 0xdeadbeefu32.to_le_bytes().to_vec(), false),
+			("ADPCM below its sub-header", adpcm, false),
+		] {
+			let result = BcMedia::deserialize(&mut BytesMut::from(&bytes[..]));
+			let ok = match &result {
+				Err(Error::NomIncomplete(_)) => incomplete,
+				Err(Error::NomError(_)) => !incomplete,
+				_ => false,
+			};
+			assert!(ok, "{name}: {result:?}");
 		}
 	}
 
 	#[test]
 	fn test_info_v1() {
-		init();
-
 		let sample = include_bytes!("samples/info_v1.raw");
 
 		let mut buf = BytesMut::from(&sample[..]);
@@ -515,75 +517,6 @@ mod tests {
 				end_seconds: 52,
 			}))
 		));
-	}
-
-	#[test]
-	fn test_iframe() {
-		init();
-
-		let sample = [
-			include_bytes!("samples/iframe_0.raw").as_ref(),
-			include_bytes!("samples/iframe_1.raw").as_ref(),
-			include_bytes!("samples/iframe_2.raw").as_ref(),
-			include_bytes!("samples/iframe_3.raw").as_ref(),
-			include_bytes!("samples/iframe_4.raw").as_ref(),
-		]
-		.concat();
-
-		let mut buf = BytesMut::from(&sample[..]);
-
-		let e = BcMedia::deserialize(&mut buf);
-		if let Ok(BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 3557705112,
-			time: Some(1628085232),
-			data: d,
-		})) = e
-		{
-			assert_eq!(d.len(), 192881);
-		} else {
-			panic!();
-		}
-	}
-
-	#[test]
-	fn test_pframe() {
-		init();
-
-		let sample = [
-			include_bytes!("samples/pframe_0.raw").as_ref(),
-			include_bytes!("samples/pframe_1.raw").as_ref(),
-		]
-		.concat();
-
-		let mut buf = BytesMut::from(&sample[..]);
-
-		let e = BcMedia::deserialize(&mut buf);
-		if let Ok(BcMedia::Pframe(BcMediaPframe {
-			video_type: VideoType::H264,
-			microseconds: 3557767112,
-			data: d,
-		})) = e
-		{
-			assert_eq!(d.len(), 45108);
-		} else {
-			panic!();
-		}
-	}
-
-	#[test]
-	fn test_adpcm() {
-		init();
-
-		let sample = include_bytes!("samples/adpcm_0.raw");
-		let mut buf = BytesMut::from(&sample[..]);
-
-		let e = BcMedia::deserialize(&mut buf);
-		if let Ok(BcMedia::Adpcm(BcMediaAdpcm { data: d })) = e {
-			assert_eq!(d.len(), 244);
-		} else {
-			panic!();
-		}
 	}
 
 	use proptest::prelude::*;
@@ -612,22 +545,6 @@ mod tests {
 			let mut buf = BytesMut::from(&bytes[..]);
 			let _ = BcMedia::deserialize(&mut buf);
 		}
-	}
-
-	#[test]
-	fn adpcm_payload_size_below_sub_header_rejected() {
-		let mut buf = Vec::new();
-		buf.extend_from_slice(&MAGIC_HEADER_BCMEDIA_ADPCM.to_le_bytes());
-		buf.extend_from_slice(&3u16.to_le_bytes()); // payload_size = 3 (< 4)
-		buf.extend_from_slice(&0u16.to_le_bytes()); // payload_size_b
-		buf.extend_from_slice(&MAGIC_HEADER_BCMEDIA_ADPCM_DATA.to_le_bytes()); // magic
-		buf.extend_from_slice(&0u16.to_le_bytes()); // half_block_size
-		let mut bm = BytesMut::from(&buf[..]);
-		let result = BcMedia::deserialize(&mut bm);
-		assert!(
-			result.is_err(),
-			"ADPCM payload_size below sub-header must reject, got {result:?}"
-		);
 	}
 
 	fn video_header(magic: u32, payload: u32, additional_header: u32) -> BytesMut {

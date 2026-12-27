@@ -447,16 +447,9 @@ mod tests {
 			assert_eq!(classify_alarm_events(&events, 0), expected);
 			events.reverse();
 			assert_eq!(classify_alarm_events(&events, 0), expected);
+			let other_channel = classify_alarm_events(&events, 7);
+			assert_eq!(other_channel, AlarmUpdate::no_change());
 		}
-	}
-
-	#[test]
-	fn classify_alarm_events_without_match_is_no_change() {
-		assert_eq!(
-			classify_alarm_events(&[event(7, "MD", None)], 0),
-			AlarmUpdate::no_change()
-		);
-		assert_eq!(classify_alarm_events(&[], 0), AlarmUpdate::no_change());
 	}
 
 	#[test]

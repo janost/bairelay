@@ -64,17 +64,15 @@ mod tests {
 	}
 
 	#[test]
-	fn decode_empty_returns_none() {
-		let mut buf = BytesMut::new();
-		let out = BcMediaCodex.decode(&mut buf).expect("decode ok");
-		assert!(out.is_none());
-	}
-
-	#[test]
 	fn decode_incomplete_returns_none() {
-		let mut buf = BytesMut::from(&[0x30, 0x30][..]);
-		let out = BcMediaCodex.decode(&mut buf).expect("decode ok");
-		assert!(out.is_none());
+		for bytes in [&[][..], &[0x30, 0x30]] {
+			for decode in [BcMediaCodex::decode, BcMediaCodex::decode_eof] {
+				let mut buf = BytesMut::from(bytes);
+				let out = decode(&mut BcMediaCodex, &mut buf).expect("decode ok");
+				assert!(out.is_none(), "{bytes:?}");
+				assert_eq!(&buf[..], bytes);
+			}
+		}
 	}
 
 	#[test]
@@ -86,13 +84,6 @@ mod tests {
 			.expect("eof ok")
 			.expect("some");
 		assert!(matches!(out, BcMedia::Aac(_)));
-	}
-
-	#[test]
-	fn decode_eof_returns_none_for_empty() {
-		let mut buf = BytesMut::new();
-		let out = BcMediaCodex.decode_eof(&mut buf).expect("eof ok");
-		assert!(out.is_none());
 	}
 
 	#[test]

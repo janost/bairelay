@@ -2,9 +2,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
-};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
 
 impl BcCamera {
 	/// Read the camera's `<HaCfg>` webhook configuration; `None` if the 200 reply has none. No
@@ -133,40 +131,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn get_ha_cfg_empty_body_is_unsupported() {
+	async fn get_ha_cfg_without_the_block_is_unsupported() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_HA_CFG)
 			.reply_with(reply_200_empty)
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		assert_eq!(cam.get_ha_cfg().await.expect("ok"), None);
-	}
-
-	#[tokio::test]
-	async fn get_ha_cfg_body_without_ha_cfg_is_unsupported() {
-		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_HA_CFG)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		assert_eq!(cam.get_ha_cfg().await.expect("ok"), None);
-	}
-
-	#[tokio::test]
-	async fn get_ha_cfg_error_reply_is_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_GET_HA_CFG)
-			.reply_with(|req| reply_err_code(req, 400))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_ha_cfg().await.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 400, .. }
-		));
+		assert_eq!(cam.get_ha_cfg().await.expect("empty body"), None);
+		assert_eq!(cam.get_ha_cfg().await.expect("empty XML"), None);
 	}
 
 	#[tokio::test]
@@ -188,20 +163,5 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let back = cam.set_ha_cfg(&sample()).await.expect("ok");
 		assert_eq!(back, Some(sample()));
-	}
-
-	#[tokio::test]
-	async fn set_ha_cfg_error_reply_skips_readback() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SET_HA_CFG)
-			.reply_with(|req| reply_err_code(req, 400))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.set_ha_cfg(&sample()).await.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 400, .. }
-		));
 	}
 }

@@ -200,96 +200,87 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn decode_login_response_negotiates_unencrypted_protocol() {
-		let mut codex = BcCodex::new(empty_creds());
-		let reply = Bc::new_from_xml(
-			meta_login(0xdd00),
+	fn encryption_reply(response_code: u16) -> BytesMut {
+		// 0xdd00 is the only offer that the decoder reads as plain text.
+		let cipher = match response_code {
+			0xdd00 => EncryptionProtocol::Unencrypted,
+			_ => EncryptionProtocol::BCEncrypt,
+		};
+		let bytes = Bc::new_from_xml(
+			meta_login(response_code),
 			BcXml {
 				encryption: Some(Encryption {
-					version: "1.1".to_string(),
 					nonce: "AB".to_string(),
-					type_: "none".to_string(),
 					..Default::default()
 				}),
 				..Default::default()
 			},
+		)
+		.serialize(vec![], &cipher)
+		.unwrap();
+		BytesMut::from(bytes.as_slice())
+	}
+
+	/// A push of the camera, with a payload that parses as XML
+	fn push(extension: Option<Extension>) -> Bc {
+		Bc::new(
+			BcMeta {
+				msg_id: MSG_ID_MOTION,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 200,
+				msg_num: 9,
+				class: 0x6414,
+			},
+			extension,
+			Some(BcPayloads::BcXml(BcXml {
+				link_type: Some(LinkType {
+					link_type: "LAN".to_string(),
+				}),
+				..Default::default()
+			})),
+		)
+	}
+
+	#[test]
+	fn login_reply_negotiates_the_session_cipher() {
+		let credentials = Credentials::new("admin", Some("secret"));
+		let key = credentials.make_aeskey("AB");
+		for (code, session) in [
+			(0xdd00, EncryptionProtocol::Unencrypted),
+			(0xdd01, EncryptionProtocol::BCEncrypt),
+			(0xdd02, EncryptionProtocol::aes(key)),
+			(0xdd12, EncryptionProtocol::full_aes(key)),
+		] {
+			let mut codex = BcCodex::new(credentials.clone());
+			codex
+				.context
+				.set_encrypted(EncryptionProtocol::aes([7u8; 16]));
+			codex.decode(&mut encryption_reply(code)).expect("decode");
+			let wire = push(None).serialize(vec![], &session).unwrap();
+			let got = codex.decode(&mut BytesMut::from(wire.as_slice()));
+			assert_eq!(got.unwrap(), Some(push(None)), "{code:#x}");
+			// `Aes` and `FullAes` differ only for binary payloads.
+			let got = std::mem::discriminant(codex.context.get_encrypted());
+			assert_eq!(got, std::mem::discriminant(&session), "{code:#x}");
+		}
+		let got = BcCodex::new(credentials).decode(&mut encryption_reply(0xdd0a));
+		assert!(
+			matches!(got, Err(Error::UnknownEncryption(0x0a))),
+			"{got:?}"
 		);
-		// 0xdd00: the decoder reads this payload as Unencrypted.
-		let bytes = reply
+	}
+
+	#[test]
+	fn decode_eof_returns_only_a_complete_message() {
+		let wire = push(None)
 			.serialize(vec![], &EncryptionProtocol::Unencrypted)
 			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
-		assert!(matches!(
-			codex.context.get_encrypted(),
-			EncryptionProtocol::Unencrypted
-		));
-	}
-
-	#[test]
-	fn decode_login_response_negotiates_bcencrypt_protocol() {
-		let mut codex = BcCodex::new(empty_creds());
-		let reply = Bc::new_from_xml(
-			meta_login(0xdd01),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "AB".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		);
-		let bytes = reply
-			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
-		assert!(matches!(
-			codex.context.get_encrypted(),
-			EncryptionProtocol::BCEncrypt
-		));
-	}
-
-	#[test]
-	fn decode_unknown_encryption_byte_returns_err() {
-		let mut codex = BcCodex::new(empty_creds());
-		let reply = Bc::new_from_xml(
-			meta_login(0xdd0a),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "AB".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		);
-		let bytes = reply
-			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let err = codex.decode(&mut buf).expect_err("should reject");
-		assert!(matches!(err, Error::UnknownEncryption(0x0a)));
-	}
-
-	#[test]
-	fn decode_eof_with_partial_buffer_logs_and_returns_none() {
-		let mut codex = BcCodex::new(empty_creds());
-		let mut buf = BytesMut::from(&[0xF0u8, 0xDE, 0xBC][..]);
-		let got = codex.decode_eof(&mut buf).expect("decode_eof ok");
-		assert!(got.is_none());
-	}
-
-	#[test]
-	fn decode_eof_with_empty_buffer_returns_none() {
-		let mut codex = BcCodex::new(empty_creds());
-		let mut buf = BytesMut::new();
-		let got = codex.decode_eof(&mut buf).expect("decode_eof ok");
-		assert!(got.is_none());
+		for (len, want) in [(0, None), (3, None), (wire.len(), Some(push(None)))] {
+			let mut buf = BytesMut::from(&wire[..len]);
+			let got = BcCodex::new(empty_creds()).decode_eof(&mut buf);
+			assert_eq!(got.expect("decode_eof ok"), want, "{len} bytes");
+		}
 	}
 
 	#[test]
@@ -336,81 +327,6 @@ mod tests {
 		let mut dst = BytesMut::new();
 		codex.encode(bc, &mut dst).expect("encode ok");
 		assert!(!dst.is_empty());
-	}
-
-	#[test]
-	fn decode_login_response_negotiates_aes_protocol() {
-		let mut codex = BcCodex::new(empty_creds());
-		let reply = Bc::new_from_xml(
-			meta_login(0xdd02),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "ABCDEFGH".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		);
-		let bytes = reply
-			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
-		assert!(matches!(
-			codex.context.get_encrypted(),
-			EncryptionProtocol::Aes(_)
-		));
-	}
-
-	#[test]
-	fn decode_login_response_negotiates_full_aes_protocol() {
-		let mut codex = BcCodex::new(empty_creds());
-		let reply = Bc::new_from_xml(
-			meta_login(0xdd12),
-			BcXml {
-				encryption: Some(Encryption {
-					version: "1.1".to_string(),
-					nonce: "ABCDEFGH".to_string(),
-					type_: "md5".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
-		);
-		let bytes = reply
-			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let _ = codex.decode(&mut buf).expect("decode ok");
-		assert!(matches!(
-			codex.context.get_encrypted(),
-			EncryptionProtocol::FullAes(_)
-		));
-	}
-
-	#[test]
-	fn decode_eof_with_complete_buffer_returns_some() {
-		let mut codex = BcCodex::new(empty_creds());
-		let bc = Bc::new(
-			BcMeta {
-				msg_id: 23,
-				channel_id: 0,
-				stream_type: 0,
-				response_code: 200,
-				msg_num: 0,
-				class: 0x6414,
-			},
-			None,
-			None,
-		);
-		let bytes = bc
-			.serialize(vec![], &EncryptionProtocol::Unencrypted)
-			.unwrap();
-		let mut buf = BytesMut::from(bytes.as_slice());
-		let got = codex.decode_eof(&mut buf).expect("decode_eof ok");
-		assert!(got.is_some());
 	}
 
 	#[test]
@@ -500,22 +416,6 @@ mod tests {
 				class: 0x6614,
 			},
 			BcXml::default(),
-		)
-		.serialize(vec![], &EncryptionProtocol::BCEncrypt)
-		.unwrap();
-		BytesMut::from(bytes.as_slice())
-	}
-
-	fn encryption_reply(response_code: u16) -> BytesMut {
-		let bytes = Bc::new_from_xml(
-			meta_login(response_code),
-			BcXml {
-				encryption: Some(Encryption {
-					nonce: "AB".to_string(),
-					..Default::default()
-				}),
-				..Default::default()
-			},
 		)
 		.serialize(vec![], &EncryptionProtocol::BCEncrypt)
 		.unwrap();

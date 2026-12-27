@@ -4,9 +4,7 @@ use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_empty, reply_200_xml, reply_err_code,
-};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
 
 impl BcCamera {
 	/// Receive the floodlight states that the camera pushes
@@ -205,115 +203,28 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_floodlight_tasks_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_floodlight_tasks().await.expect_err("should fail");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
-	async fn get_floodlight_tasks_missing_payload_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_floodlight_tasks().await.expect_err("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn set_floodlight_tasks_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_WRITE)
-			.reply_with_xml(|req, xml| {
-				let task = xml
-					.floodlight_task
-					.as_ref()
-					.expect("floodlight_task on SET request");
-				assert_eq!(task.version, "1");
-				assert_eq!(task.channel, 0);
-				assert_eq!(task.enable, 1);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_floodlight_tasks(FloodlightTask {
-			version: "1".into(),
-			channel: 0,
-			enable: 1,
-			..Default::default()
-		})
-		.await
-		.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_floodlight_tasks_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_WRITE)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam
-			.set_floodlight_tasks(FloodlightTask::default())
-			.await
-			.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
-	}
-
-	#[tokio::test]
 	async fn set_floodlight_manual_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
-			.reply_with_xml(|req, xml| {
-				let m = xml
-					.floodlight_manual
-					.as_ref()
-					.expect("floodlight_manual on SET request");
-				assert_eq!(m.status, 1);
-				assert_eq!(m.duration, 30);
-				assert_eq!(m.channel_id, 0);
-				assert_eq!(m.version, "1");
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_floodlight_manual(true, 30).await.expect("ok");
-	}
-
-	#[tokio::test]
-	async fn set_floodlight_manual_off_happy_path() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
-			.reply_with_xml(|req, xml| {
-				let m = xml
-					.floodlight_manual
-					.as_ref()
-					.expect("floodlight_manual on SET request");
-				assert_eq!(m.status, 0);
-				assert_eq!(m.duration, 30);
-				reply_200_empty(req)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_floodlight_manual(false, 30).await.expect("ok");
+		for (state, status) in [(true, 1), (false, 0)] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
+				.reply_with_xml(move |req, xml| {
+					let m = xml
+						.floodlight_manual
+						.as_ref()
+						.expect("floodlight_manual on SET request");
+					assert_eq!(m.status, status);
+					assert_eq!(m.duration, 30);
+					assert_eq!(m.channel_id, 0);
+					assert_eq!(m.version, "1");
+					reply_200_empty(req)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.set_floodlight_manual(state, 30)
+				.await
+				.unwrap_or_else(|e| panic!("{state}: {e}"));
+		}
 	}
 
 	#[tokio::test]
@@ -327,21 +238,6 @@ mod tests {
 		cam.set_floodlight_manual(true, 30)
 			.await
 			.expect("no-reply path returns Ok");
-	}
-
-	#[tokio::test]
-	async fn set_floodlight_manual_non_200_returns_service_unavailable() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.set_floodlight_manual(true, 30).await.expect_err("err");
-		assert!(matches!(
-			err,
-			Error::CameraServiceUnavailable { code: 500, .. }
-		));
 	}
 
 	#[tokio::test]

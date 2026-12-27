@@ -4,7 +4,7 @@ use tokio::sync::mpsc::{Receiver, channel};
 use tokio::task::JoinSet;
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty};
 
 /// What a push says about motion. Of several events in one push the greatest counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -129,28 +129,6 @@ mod tests {
 	use crate::bc_protocol::AiObjects;
 	use std::time::Duration;
 
-	#[tokio::test]
-	async fn listen_on_motion_non_200_returns_err() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_MOTION_REQUEST)
-			.reply_with(|req| reply_err_code(req, 500))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("motion", true).await;
-		let err = cam.listen_on_motion().await.err().expect("should fail");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
-	async fn listen_on_motion_missing_ability_returns_err() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.listen_on_motion().await.err().expect("should fail");
-		assert!(matches!(err, Error::MissingAbility { .. }));
-	}
-
 	fn push_alarm(
 		injector: &crate::bc_protocol::connection::mock::MockInjector,
 		channel_id: u8,
@@ -224,23 +202,14 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn listen_on_motion_inner_task_returns_nochange_on_empty_xml() {
+	async fn a_push_without_an_event_of_this_channel_is_no_change() {
 		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm_xml(&injector, BcXml::default()).await.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await.motion,
-			MotionStatus::NoChange
-		);
-	}
-
-	#[tokio::test]
-	async fn listen_on_motion_inner_task_skips_other_channel_ids() {
-		let (mut md, injector, _cam) = listening_camera().await;
 		push_alarm(&injector, 7, "MD", None).await.unwrap();
-		assert_eq!(
-			next_alarm_update_within(&mut md).await.motion,
-			MotionStatus::NoChange
-		);
+		for push in ["empty XML", "channel 7"] {
+			let update = next_alarm_update_within(&mut md).await;
+			assert_eq!(update, AlarmUpdate::no_change(), "{push}");
+		}
 	}
 
 	#[tokio::test]

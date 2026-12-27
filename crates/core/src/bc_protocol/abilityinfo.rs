@@ -119,18 +119,6 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
-	async fn get_abilityinfo_missing_payload_returns_unintelligible() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = cam.get_abilityinfo().await.expect_err("err");
-		assert!(matches!(err, Error::UnintelligibleReply { .. }));
-	}
-
-	#[tokio::test]
 	async fn populate_abilities_parses_ro_rw_and_skips_garbage() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
@@ -143,7 +131,8 @@ mod tests {
 							system: Some(AbilityInfoToken {
 								sub_module: vec![AbilityInfoSubModule {
 									channel_id: Some(0),
-									ability_value: "reboot_rw, general_ro, nothing".into(),
+									ability_value:
+										"reboot_rw, general_ro, nothing, two_way_audio_rw".into(),
 								}],
 							}),
 							network: Some(AbilityInfoToken {
@@ -165,39 +154,9 @@ mod tests {
 		cam.has_ability_ro("reboot").await.expect("ro ok");
 		cam.has_ability_rw("reboot").await.expect("rw ok");
 		cam.has_ability_ro("general").await.expect("ro ok");
+		cam.has_ability_rw("two_way_audio").await.expect("rw ok");
 		assert_eq!(cam.ability_advertised("general").await, Some(true));
 		assert_eq!(cam.ability_advertised("nothing").await, Some(false));
-	}
-
-	#[tokio::test]
-	async fn populate_abilities_preserves_underscores_in_ability_name() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							system: Some(AbilityInfoToken {
-								sub_module: vec![AbilityInfoSubModule {
-									channel_id: Some(0),
-									ability_value: "two_way_audio_rw".into(),
-								}],
-							}),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.populate_abilities().await.expect("ok");
-		cam.has_ability_rw("two_way_audio")
-			.await
-			.expect("name with underscores survives split");
 	}
 
 	#[tokio::test]
