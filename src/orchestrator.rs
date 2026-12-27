@@ -10,16 +10,11 @@ use crate::config::Config;
 pub struct Orchestrator {
 	cameras: Arc<HashMap<String, Arc<CameraHandle>>>,
 	cancel: CancellationToken,
-	wake_server_config: Option<bairelay_wake_server::WakeServerConfig>,
-	push_listener_config: Option<crate::config::PushListenerConfig>,
-	webhook_config: Option<crate::config::WebhookConfig>,
-	mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
-	topic_prefix: String,
 }
 
 impl Orchestrator {
 	pub fn new(
-		config: Config,
+		config: &Config,
 		cancel: CancellationToken,
 		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
 	) -> Self {
@@ -27,19 +22,15 @@ impl Orchestrator {
 	}
 
 	pub fn with_bcmedia_dump_and_discovery(
-		config: Config,
+		config: &Config,
 		cancel: CancellationToken,
 		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
 		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
 		discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
 	) -> Self {
-		let topic_prefix = crate::mqtt_loop::resolve_topic_prefix(&config);
-
-		let wake_server_config = config.wake_server.clone();
-		let push_listener_config = config.push_listener.clone();
-		let webhook_config = config.webhook.clone();
+		let topic_prefix = crate::mqtt_loop::resolve_topic_prefix(config);
 		// Fails only for a config that `validate_config` has not checked.
-		let webhook_target = webhook_config.as_ref().filter(|w| w.enable).and_then(|w| {
+		let webhook_target = config.webhook.as_ref().filter(|w| w.enable).and_then(|w| {
 			crate::webhook_listener::WebhookTarget::from_config(w, config.bind_addr)
 				.map_err(|e| tracing::warn!(error = %format!("{e:#}"), "Webhook arming disabled"))
 				.ok()
@@ -73,32 +64,7 @@ impl Orchestrator {
 		Self {
 			cameras: Arc::new(cameras),
 			cancel,
-			wake_server_config,
-			push_listener_config,
-			webhook_config,
-			mqtt_client,
-			topic_prefix,
 		}
-	}
-
-	pub fn wake_server_config(&self) -> Option<&bairelay_wake_server::WakeServerConfig> {
-		self.wake_server_config.as_ref()
-	}
-
-	pub fn push_listener_config(&self) -> Option<&crate::config::PushListenerConfig> {
-		self.push_listener_config.as_ref()
-	}
-
-	pub fn webhook_config(&self) -> Option<&crate::config::WebhookConfig> {
-		self.webhook_config.as_ref()
-	}
-
-	pub fn mqtt_client(&self) -> Option<&bairelay_mqtt::SharedMqttClient> {
-		self.mqtt_client.as_ref()
-	}
-
-	pub fn topic_prefix(&self) -> &str {
-		&self.topic_prefix
 	}
 
 	pub fn camera_count(&self) -> usize {
@@ -161,7 +127,7 @@ mod tests {
 		let mut disabled = minimal_camera_config("gamma");
 		disabled.enabled = false;
 		cfg.cameras.push(disabled);
-		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+		let orch = Orchestrator::new(&cfg, CancellationToken::new(), None);
 		let mut names: Vec<_> = orch.cameras.keys().collect();
 		names.sort();
 		assert_eq!(names, ["alpha", "beta"]);
@@ -180,7 +146,7 @@ mod tests {
 			topic_prefix: "myprefix".to_string(),
 			discovery: None,
 		});
-		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+		let orch = Orchestrator::new(&cfg, CancellationToken::new(), None);
 		assert_eq!(orch.cameras["alpha"].topic_prefix(), "myprefix");
 	}
 
@@ -205,7 +171,7 @@ mod tests {
 			"#,
 		)
 		.unwrap();
-		let orch = Orchestrator::new(config.clone(), CancellationToken::new(), None);
+		let orch = Orchestrator::new(&config, CancellationToken::new(), None);
 		for (camera, want) in config.cameras.iter().zip([Some("owner@example.com"), None]) {
 			let handle = &orch.cameras[&camera.name];
 			let daemon = handle.connect_options().await.unwrap();
@@ -230,7 +196,7 @@ mod tests {
 		] {
 			let mut cfg = crate::config::test_helpers::two_camera_config();
 			cfg.webhook = webhook.clone();
-			let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+			let orch = Orchestrator::new(&cfg, CancellationToken::new(), None);
 			for cam in orch.cameras() {
 				assert_eq!(cam.webhook_target().is_some(), want, "{webhook:?}");
 			}
@@ -251,7 +217,7 @@ mod tests {
 			cfg.stream_prune_grace_secs = setting;
 			cfg.cameras[0].power = Some(power);
 			let name = cfg.cameras[0].name.clone();
-			let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
+			let orch = Orchestrator::new(&cfg, CancellationToken::new(), None);
 			let grace = orch.cameras[&name].stream_prune_grace();
 			assert_eq!(grace.as_secs(), secs, "{setting:?} {power:?}");
 		}
@@ -260,7 +226,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn run_with_no_cameras_waits_for_shutdown() {
 		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(Config::default(), cancel.clone(), None);
+		let orch = Orchestrator::new(&Config::default(), cancel.clone(), None);
 		let run = orch.run();
 		tokio::pin!(run);
 		assert!(
@@ -282,7 +248,7 @@ mod tests {
 			cam.address = Some("127.0.0.1:1".to_string());
 		}
 		let cancel = CancellationToken::new();
-		let orch = Orchestrator::new(cfg, cancel.clone(), None);
+		let orch = Orchestrator::new(&cfg, cancel.clone(), None);
 		let run_fut = orch.run();
 		let cancel_fut = async {
 			tokio::time::sleep(std::time::Duration::from_millis(200)).await;

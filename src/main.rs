@@ -10,6 +10,7 @@ use tracing::info;
 use bairelay::bcmedia_dump::BcMediaDumpConfig;
 use bairelay::cli::{Cli, Command};
 use bairelay::cli_convert::{should_emit_ansi, verbosity_env_filter};
+use bairelay::config::{Config, DEFAULT_TLS_BIND_PORT};
 use bairelay::local_time::LocalTimer;
 use bairelay::mqtt_loop::{
 	SHUTDOWN_FANOUT_TIMEOUT, build_rtsp_users, publish_shutdown_fanout, resolve_topic_prefix,
@@ -17,7 +18,10 @@ use bairelay::mqtt_loop::{
 };
 use bairelay::orchestrator::Orchestrator;
 use bairelay::run_support::{Prepared, Services, bind_service_listener, prepare};
+use bairelay::supervisor::Supervisor;
 use bairelay::watchdog::Watchdog;
+use bairelay_rtsp::provider::StreamProvider;
+use bairelay_rtsp::server::{RtspServer, ServerConfig, TlsConfig};
 
 /// Caps the file descriptors that a flood of connections can use.
 const DEFAULT_MAX_RTSP_CONNECTIONS: usize = 256;
@@ -121,14 +125,6 @@ async fn async_main() -> Result<()> {
 		None => (None, None),
 	};
 
-	let rtsp_bind_addr = config.bind_addr;
-	let rtsp_bind_port = config.bind_port;
-	let rtsp_users = build_rtsp_users(&config);
-
-	let tls_bind_port = config
-		.tls_bind_port
-		.unwrap_or(bairelay::config::DEFAULT_TLS_BIND_PORT);
-
 	let bcmedia_dump = cli
 		.dump_bcmedia_path()
 		.map(|p| Arc::new(BcMediaDumpConfig::new(p.to_path_buf())));
@@ -158,7 +154,7 @@ async fn async_main() -> Result<()> {
 	};
 
 	let orchestrator = Orchestrator::with_bcmedia_dump_and_discovery(
-		config,
+		&config,
 		token.clone(),
 		mqtt_shared.clone(),
 		bcmedia_dump,
@@ -230,7 +226,7 @@ async fn async_main() -> Result<()> {
 		None
 	};
 
-	let mut sup = bairelay::supervisor::Supervisor::new(token.clone());
+	let mut sup = Supervisor::new(token.clone());
 
 	let watchdog = Watchdog::new(Duration::from_secs(30), token.clone());
 	let cameras_ref = orchestrator.cameras_arc();
@@ -246,56 +242,23 @@ async fn async_main() -> Result<()> {
 		});
 	}
 
-	// Bound here, not in the spawned task, so a port conflict stops startup before "started" is logged.
 	if services.rtsp {
-		let provider: Arc<dyn bairelay_rtsp::provider::StreamProvider> = Arc::new(
+		let provider: Arc<dyn StreamProvider> = Arc::new(
 			bairelay::camera_provider::CameraProvider::new(orchestrator.cameras_arc()),
 		);
-
-		if rtsp_bind_port > 0 {
-			let bind = SocketAddr::new(rtsp_bind_addr, rtsp_bind_port);
-			let listener = tokio::net::TcpListener::bind(bind)
-				.await
-				.with_context(|| format!("RTSP bind failed on {bind}"))?;
-			let server_config = bairelay_rtsp::server::ServerConfig {
-				realm: "bairelay".to_string(),
-				users: rtsp_users.clone(),
-				tls: None,
-				max_connections: DEFAULT_MAX_RTSP_CONNECTIONS,
-			};
-			let provider_plain = Arc::clone(&provider);
-			sup.spawn("rtsp", move |cancel| {
-				bairelay_rtsp::server::RtspServer::serve_with_listener(
-					listener,
-					server_config,
-					provider_plain,
-					cancel,
-				)
-			});
-			info!("RTSP server started on {bind}");
+		if config.bind_port > 0 {
+			start_rtsp(
+				&mut sup,
+				&config,
+				config.bind_port,
+				None,
+				Arc::clone(&provider),
+			)
+			.await?;
 		}
-
 		if let Some(tls) = rtsp_tls {
-			let tls_bind = SocketAddr::new(rtsp_bind_addr, tls_bind_port);
-			let listener = tokio::net::TcpListener::bind(tls_bind)
-				.await
-				.with_context(|| format!("RTSPS bind failed on {tls_bind}"))?;
-			let server_config = bairelay_rtsp::server::ServerConfig {
-				realm: "bairelay".to_string(),
-				users: rtsp_users,
-				tls: Some(tls),
-				max_connections: DEFAULT_MAX_RTSP_CONNECTIONS,
-			};
-			let provider_tls = Arc::clone(&provider);
-			sup.spawn("rtsps", move |cancel| {
-				bairelay_rtsp::server::RtspServer::serve_with_listener(
-					listener,
-					server_config,
-					provider_tls,
-					cancel,
-				)
-			});
-			info!("RTSP TLS (rtsps://) server started on {tls_bind}");
+			let port = config.tls_bind_port.unwrap_or(DEFAULT_TLS_BIND_PORT);
+			start_rtsp(&mut sup, &config, port, Some(tls), provider).await?;
 		}
 	}
 
@@ -303,17 +266,13 @@ async fn async_main() -> Result<()> {
 	{
 		let registry = bairelay_wake_server::make_registry();
 
-		if let Some(ws_block) = orchestrator
-			.wake_server_config()
-			.cloned()
-			.filter(|w| w.enable)
-		{
+		if let Some(ws_block) = config.wake_server.as_ref().filter(|w| w.enable) {
 			let uids = orchestrator
 				.cameras()
 				.filter_map(|c| c.config().uid.clone());
 			let runtime = bairelay_wake_server::config::RuntimeConfig::from_block(
-				&ws_block,
-				rtsp_bind_addr,
+				ws_block,
+				config.bind_addr,
 				uids,
 			);
 			let middleman_addr = SocketAddr::new(runtime.bind, runtime.middleman_port);
@@ -341,23 +300,16 @@ async fn async_main() -> Result<()> {
 				}
 			});
 			info!(
-				bind = %rtsp_bind_addr,
+				bind = %config.bind_addr,
 				middleman_port,
 				register_port,
 				"Wake server started"
 			);
 		}
 
-		if let Some(pl_block) = orchestrator
-			.push_listener_config()
-			.cloned()
-			.filter(|p| p.enable)
-		{
-			let bind_addr = pl_block.push_listener_addr.unwrap_or(rtsp_bind_addr);
-			let wake_server = orchestrator
-				.wake_server_config()
-				.cloned()
-				.unwrap_or_default();
+		if let Some(pl_block) = config.push_listener.as_ref().filter(|p| p.enable) {
+			let bind_addr = pl_block.push_listener_addr.unwrap_or(config.bind_addr);
+			let wake_server = config.wake_server.clone().unwrap_or_default();
 			let cfg = bairelay::push_listener::RuntimeConfig {
 				motion_wake_hold: std::time::Duration::from_secs_f64(
 					pl_block.motion_wake_hold_secs,
@@ -369,10 +321,8 @@ async fn async_main() -> Result<()> {
 					.await?;
 			let registry_for_pl = registry.clone();
 			let cameras_for_pl = orchestrator.cameras_arc();
-			let mqtt_for_pl = orchestrator.mqtt_client().cloned();
-			let prefix_for_pl = orchestrator.topic_prefix().to_string();
-			let bind_port_log = pl_block.push_listener_port;
-			let hold_log = cfg.motion_wake_hold.as_secs_f64();
+			let mqtt_for_pl = mqtt_shared.clone();
+			let prefix_for_pl = topic_prefix.clone();
 			sup.spawn("push_listener", move |cancel| {
 				bairelay::push_listener::run_with_listener(
 					listener,
@@ -386,22 +336,20 @@ async fn async_main() -> Result<()> {
 			});
 			info!(
 				bind = %bind_addr,
-				port = bind_port_log,
-				motion_wake_hold_secs = hold_log,
+				port = pl_block.push_listener_port,
+				motion_wake_hold_secs = pl_block.motion_wake_hold_secs,
 				"Push listener started"
 			);
 		}
 
-		if let Some(wh_block) = orchestrator.webhook_config().cloned().filter(|w| w.enable) {
-			let bind_addr = wh_block.webhook_addr.unwrap_or(rtsp_bind_addr);
+		if let Some(wh_block) = config.webhook.as_ref().filter(|w| w.enable) {
+			let bind_addr = wh_block.webhook_addr.unwrap_or(config.bind_addr);
 			let listener =
 				bind_service_listener("webhook listener", bind_addr, wh_block.webhook_port).await?;
 			let cameras_for_wh = orchestrator.cameras_arc();
-			let mqtt_for_wh = orchestrator.mqtt_client().cloned();
-			let prefix_for_wh = orchestrator.topic_prefix().to_string();
-			let hold =
-				bairelay::webhook_listener::WebhookTarget::from_config(&wh_block, rtsp_bind_addr)?
-					.hold();
+			let mqtt_for_wh = mqtt_shared.clone();
+			let prefix_for_wh = topic_prefix.clone();
+			let hold = Duration::from_secs_f64(wh_block.motion_wake_hold_secs);
 			sup.spawn("webhook_listener", move |cancel| async move {
 				bairelay::webhook_listener::run_with_listener(
 					listener,
@@ -433,5 +381,34 @@ async fn async_main() -> Result<()> {
 
 	info!("Shutdown complete");
 
+	Ok(())
+}
+
+/// Binds before it spawns: a port in use then stops the start before the line that it has started.
+async fn start_rtsp(
+	sup: &mut Supervisor,
+	config: &Config,
+	port: u16,
+	tls: Option<TlsConfig>,
+	provider: Arc<dyn StreamProvider>,
+) -> Result<()> {
+	let (name, label) = match tls {
+		Some(_) => ("rtsps", "RTSP TLS (rtsps://)"),
+		None => ("rtsp", "RTSP"),
+	};
+	let bind = SocketAddr::new(config.bind_addr, port);
+	let listener = tokio::net::TcpListener::bind(bind)
+		.await
+		.with_context(|| format!("{} bind failed on {bind}", name.to_uppercase()))?;
+	let server_config = ServerConfig {
+		realm: "bairelay".to_string(),
+		users: build_rtsp_users(config),
+		tls,
+		max_connections: DEFAULT_MAX_RTSP_CONNECTIONS,
+	};
+	sup.spawn(name, move |cancel| {
+		RtspServer::serve_with_listener(listener, server_config, provider, cancel)
+	});
+	info!("{label} server started on {bind}");
 	Ok(())
 }
