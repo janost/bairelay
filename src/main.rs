@@ -12,6 +12,7 @@ use bairelay::cli::{Cli, Command};
 use bairelay::cli_convert::{should_emit_ansi, verbosity_env_filter};
 use bairelay::config::{Config, DEFAULT_TLS_BIND_PORT};
 use bairelay::local_time::LocalTimer;
+use bairelay::log_fields::EscapedFields;
 use bairelay::mqtt_loop::{
 	SHUTDOWN_FANOUT_TIMEOUT, build_rtsp_users, publish_shutdown_fanout, resolve_topic_prefix,
 	run_event_loop,
@@ -47,6 +48,7 @@ async fn async_main() -> Result<()> {
 		std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
 	);
 	tracing_subscriber::fmt()
+		.fmt_fields(EscapedFields)
 		.with_writer(std::io::stderr)
 		.with_ansi(ansi)
 		.with_timer(LocalTimer)

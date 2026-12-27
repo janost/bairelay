@@ -228,7 +228,7 @@ pub fn encode_for(clip: &MonoPcm, cfg: &TalkConfig, volume: f32) -> Vec<u8> {
 	let ac = &cfg.audio_config;
 	if ac.sound_track != "mono" {
 		tracing::warn!(
-			sound_track = ?ac.sound_track,
+			sound_track = %ac.sound_track,
 			"talk: encoder produces mono; camera asked for another sound track"
 		);
 	}
@@ -291,8 +291,8 @@ pub async fn play(
 	tracing::info!(
 		camera = %name,
 		source = source.as_str(),
-		duplex = ?cfg.duplex,
-		mode = ?cfg.audio_stream_mode,
+		duplex = %cfg.duplex,
+		mode = %cfg.audio_stream_mode,
 		audio_type = %ac.audio_type,
 		sample_rate = ac.sample_rate,
 		length_per_encoder = ac.length_per_encoder,
@@ -446,32 +446,6 @@ mod tests {
 		let mut want = defaults();
 		want.channel_id = 2;
 		assert_eq!(calls[0].1, want);
-	}
-
-	#[tokio::test]
-	async fn play_quotes_camera_text_in_the_log() {
-		const HOSTILE: &str = "\u{1b}[2J\n";
-		let ability = || {
-			let mut ability = camera_ability();
-			ability.duplex_list[0].duplex[0] = HOSTILE.into();
-			ability.audio_stream_mode_list[0].audio_stream_mode[0] = HOSTILE.into();
-			ability.audio_config_list[0].audio_config[0].sound_track = HOSTILE.into();
-			ability
-		};
-		let fake = FakeCameraBuilder::new()
-			.with_talk_ability(move || Ok(ability()))
-			.build();
-		let cfg = crate::config::test_helpers::minimal_camera_config("door");
-		let clip = MonoPcm {
-			sample_rate: 8000,
-			samples: vec![0; 1025],
-		};
-		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
-		play(&*fake, &cfg, &clip, 1.0).await.unwrap();
-		// `play` encodes on another thread, whose log is not captured.
-		encode_for(&clip, &resolve_talk_config(&ability(), None).0, 1.0);
-		let text = logs.text();
-		assert_eq!(text.matches(&format!("={HOSTILE:?}")).count(), 3, "{text}");
 	}
 
 	#[tokio::test(start_paused = true)]

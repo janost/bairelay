@@ -3,6 +3,7 @@
 //! Runs the real binary, without a camera.
 
 use assert_cmd::Command;
+use bairelay::config::CLOUD_AUTH_FILE;
 use predicates::prelude::*;
 
 #[test]
@@ -82,6 +83,24 @@ fn a_refused_connect_exits_4() {
 			.code(4)
 			.stderr(predicate::str::contains("connect failed"));
 	}
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_shows_control_characters_as_text() {
+	let mut dir = tempfile::Builder::new();
+	let dir = dir.prefix("a\n\u{1b}b").tempdir().unwrap();
+	let config = dir.path().join("config.toml");
+	std::fs::write(&config, "").unwrap();
+	std::fs::write(dir.path().join(CLOUD_AUTH_FILE), "not JSON").unwrap();
+	Command::cargo_bin("bairelay")
+		.unwrap()
+		.args(["check-config", "-c"])
+		.arg(config)
+		.env_remove("RUST_LOG")
+		.assert()
+		.success()
+		.stderr(predicate::str::contains(r"/a\n\u{1b}b"));
 }
 
 #[test]

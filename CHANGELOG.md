@@ -235,6 +235,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - services: `bairelay services <camera>` asks the camera once, not six times, and fails when the camera refuses or does not answer; it printed six rows with port 0 and ended with 0
 - services: the list shows `-` in place of port 0 for a service that the camera does not report; `--json` still has `0`
 - one-shots: control characters in names, versions and errors that come from the camera or from Reolink are printed as text, such as `\u{1b}`; a hostile device could rewrite the terminal or add lines of its own
+- log: control characters in a text of a camera, of Reolink or of a client are printed as text there too; until now such a text could rewrite the terminal or add lines to the log
 - pir, services, mqtt: `bairelay pir`, `bairelay services`, `control/pir` and `query/pir` wait up to 12 s for a battery camera that has just woken up, as a snapshot does; they gave up after 2.5 s. A camera without PIR now takes 12 s to fail
 - snapshot: a large picture over a slow link is no longer cut off after 10 s. A snapshot fails when the camera sends nothing for 10 s
 - snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`

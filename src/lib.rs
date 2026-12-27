@@ -14,6 +14,7 @@ pub mod grace_period;
 pub mod hassio;
 pub mod local_time;
 mod locks;
+pub mod log_fields;
 pub mod mqtt_dispatch;
 pub mod mqtt_loop;
 pub mod oneshot;
@@ -83,6 +84,7 @@ pub(crate) mod test_logs {
 		let buf = Arc::new(Mutex::new(Vec::new()));
 		let sink = Arc::clone(&buf);
 		let subscriber = tracing_subscriber::fmt()
+			.fmt_fields(crate::log_fields::EscapedFields)
 			.with_ansi(false)
 			.without_time()
 			.with_max_level(level)
