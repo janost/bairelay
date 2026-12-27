@@ -45,33 +45,13 @@ mod tests {
 	use crate::bcudp::model::*;
 	use bytes::BytesMut;
 
-	fn init() {
-		crate::test_logs::init();
-	}
-
 	#[test]
-	fn test_ack() {
-		init();
-
-		let sample = include_bytes!("samples/udp_ack.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-		assert_eq!(&sample[..], ser_buf.as_slice());
-	}
-
-	#[test]
-	fn test_data() {
-		init();
-
-		let sample = include_bytes!("samples/udp_data.bin");
-
-		let msg = BcUdp::deserialize(&mut BytesMut::from(&sample[..])).unwrap();
-		let ser_buf = msg.serialize(vec![]).unwrap();
-		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
-		assert_eq!(msg, msg2);
-		assert_eq!(&sample[..], ser_buf.as_slice());
+	fn captured_packets_are_written_byte_for_byte() {
+		let ack: &[u8] = include_bytes!("samples/udp_ack.bin");
+		let data: &[u8] = include_bytes!("samples/udp_data.bin");
+		for (name, sample) in [("ack", ack), ("data", data)] {
+			let packet = BcUdp::deserialize(&mut BytesMut::from(sample)).expect(name);
+			assert_eq!(packet.serialize(vec![]).expect(name), sample, "{name}");
+		}
 	}
 }

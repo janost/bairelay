@@ -440,37 +440,16 @@ pub struct D2cHb {
 }
 
 #[test]
-fn ip_port_try_into_socket_addr_ok_ipv4() {
-	use std::convert::TryFrom;
-	let ip = IpPort {
-		ip: "10.0.0.1".into(),
-		port: 9999,
-	};
-	let addr = std::net::SocketAddr::try_from(ip).expect("ipv4 parses");
-	assert_eq!(addr.port(), 9999);
-	assert_eq!(addr.ip().to_string(), "10.0.0.1");
-}
-
-#[test]
-fn ip_port_try_into_socket_addr_ok_ipv6() {
-	use std::convert::TryFrom;
-	let ip = IpPort {
-		ip: "::1".into(),
-		port: 5000,
-	};
-	let addr = std::net::SocketAddr::try_from(ip).expect("ipv6 parses");
-	assert_eq!(addr.port(), 5000);
-}
-
-#[test]
-fn ip_port_try_into_socket_addr_err_on_bad_ip() {
-	use std::convert::TryFrom;
-	let ip = IpPort {
-		ip: "not-an-ip".into(),
-		port: 1,
-	};
-	let result = std::net::SocketAddr::try_from(ip);
-	assert!(result.is_err(), "invalid IP should fail to parse");
+fn an_ip_port_becomes_a_socket_addr() {
+	for (ip, want) in [
+		("10.0.0.1", Some("10.0.0.1:9999")),
+		("::1", Some("[::1]:9999")),
+		("not-an-ip", None),
+	] {
+		let (ip, port) = (ip.to_string(), 9999);
+		let addr = std::net::SocketAddr::try_from(IpPort { ip, port }).ok();
+		assert_eq!(addr.map(|a| a.to_string()).as_deref(), want);
+	}
 }
 
 /// Sent by battery cameras about every 10 s

@@ -152,7 +152,6 @@ mod tests {
 	use super::Error;
 	use crate::bcudp::model::*;
 	use crate::bcudp::xml::*;
-	use assert_matches::assert_matches;
 	use bytes::BytesMut;
 	use log::*;
 	use std::io::ErrorKind;
@@ -162,120 +161,86 @@ mod tests {
 	}
 
 	#[test]
-	fn test_nego_disconnect() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_disc.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				tid: 96,
-				payload: UdpXml::C2dDisc(C2dDisc {
-					cid: 82000,
-					did: 80,
-				}),
-			}))
-		);
-	}
-
-	#[test]
-	fn test_nego_cam_transmission() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_camt.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				tid: 113,
-				payload: UdpXml::D2cT(D2cT {
+	fn captured_packets_decode() {
+		let xml = |tid, payload| BcUdp::Discovery(UdpDiscovery { tid, payload });
+		let data = include_bytes!("samples/udp_data.bin");
+		let rows: [(&str, &[u8], BcUdp); 6] = [
+			(
+				"C2D_DISC",
+				include_bytes!("samples/udp_negotiate_disc.bin"),
+				xml(
+					96,
+					UdpXml::C2dDisc(C2dDisc {
+						cid: 82000,
+						did: 80,
+					}),
+				),
+			),
+			(
+				"D2C_T",
+				include_bytes!("samples/udp_negotiate_camt.bin"),
+				xml(
+					113,
+					UdpXml::D2cT(D2cT {
 						sid: 62098713,
-						conn: conn_str,
+						conn: "local".into(),
 						cid: 82001,
 						did: 96,
 					}),
-			})) if &conn_str == "local"
-		);
-	}
-
-	#[test]
-	fn test_nego_client_transmission() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_clientt.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				tid: 1101,
-				payload: UdpXml::C2dT(C2dT {
+				),
+			),
+			(
+				"C2D_T",
+				include_bytes!("samples/udp_negotiate_clientt.bin"),
+				xml(
+					1101,
+					UdpXml::C2dT(C2dT {
 						sid: 62098713,
-						conn: conn_str,
+						conn: "local".into(),
 						cid: 82001,
 						mtu: 1350,
 					}),
-			})) if &conn_str == "local"
-		);
-	}
-
-	#[test]
-	fn test_nego_cfm() {
-		init();
-
-		let sample = include_bytes!("samples/udp_negotiate_camcfm.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				tid: 1101,
-				payload: UdpXml::D2cCfm(D2cCfm {
+				),
+			),
+			(
+				"D2C_CFM",
+				include_bytes!("samples/udp_negotiate_camcfm.bin"),
+				xml(
+					1101,
+					UdpXml::D2cCfm(D2cCfm {
 						sid: 62098713,
-						conn: conn_str,
+						conn: "local".into(),
 						rsp: 0,
 						cid: 82001,
 						did: 96,
 					}),
-			})) if &conn_str == "local"
-		);
-	}
-
-	#[test]
-	fn test_ack() {
-		init();
-
-		let sample = include_bytes!("samples/udp_ack.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Ack(UdpAck {
-				connection_id: 80,
-				packet_id: 2439,
-				..
-			}))
-		);
-	}
-
-	#[test]
-	fn test_data() {
-		init();
-
-		let sample = include_bytes!("samples/udp_data.bin");
-
-		let e = BcUdp::deserialize(&mut BytesMut::from(&sample[..]));
-		assert_matches!(
-			e,
-			Ok(BcUdp::Data(UdpData {
-				connection_id: 82000,
-				packet_id: 2439,
-				payload: payload_data
-			})) if payload_data.len() == 1176
-		);
+				),
+			),
+			(
+				"ack",
+				include_bytes!("samples/udp_ack.bin"),
+				BcUdp::Ack(UdpAck {
+					connection_id: 80,
+					group_id: 0,
+					packet_id: 2439,
+					recv_bytes_per_sec: 0,
+					payload: vec![],
+				}),
+			),
+			(
+				"data",
+				data,
+				BcUdp::Data(UdpData {
+					connection_id: 82000,
+					packet_id: 2439,
+					payload: data[20..].to_vec(),
+				}),
+			),
+		];
+		for (name, sample, want) in rows {
+			let got = BcUdp::deserialize(&mut BytesMut::from(sample)).expect(name);
+			assert_eq!(got, want, "{name}");
+		}
 	}
 
 	#[test]

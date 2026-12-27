@@ -201,17 +201,16 @@ mod tests {
 
 	#[test]
 	fn parse_pl_extracts_pubkey_and_iterations() {
-		let pl = "V=1;C=2,N=6,P1=59,P2=v3,P3=X25519,\
-		          P4=FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=,P5=sig,P6=1000;";
-		let (pk, iters) = parse_pl(pl).expect("valid v3 pl");
-		assert_eq!(pk, "FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=");
-		assert_eq!(iters, 1000);
-	}
-
-	#[test]
-	fn parse_pl_defaults_iterations_when_absent() {
-		let (_, iters) = parse_pl("P2=v3,P4=abc").expect("v3 with pubkey");
-		assert_eq!(iters, 1000);
+		let offer = "V=1;C=2,N=6,P1=59,P2=v3,P3=X25519,\
+		             P4=FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=,P5=sig,P6=2000;";
+		for (pl, key, iterations) in [
+			(offer, "FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=", 2000),
+			("P2=v3,P4=k", "k", 1000),
+			("P2=v3,P4=k,P6=notanumber", "k", 1000),
+		] {
+			let got = parse_pl(pl);
+			assert_eq!(got, Some((key.to_string(), iterations)), "{pl}");
+		}
 	}
 
 	#[test]
@@ -221,7 +220,5 @@ mod tests {
 		assert!(parse_pl("").is_none());
 		assert!(parse_pl("garbage;;;,,,").is_none());
 		assert!(parse_pl("P2=v3").is_none());
-		let (pk, iters) = parse_pl("P2=v3,P4=k,P6=notanumber").expect("v3 with pubkey");
-		assert_eq!((pk.as_str(), iters), ("k", 1000));
 	}
 }

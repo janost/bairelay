@@ -3,18 +3,6 @@ use bytes::BytesMut;
 use super::model::*;
 use super::xml::*;
 
-fn roundtrip(msg: &BcUdp) {
-	let bytes = msg.serialize(Vec::<u8>::new()).expect("serialize");
-	let mut buf = BytesMut::from(bytes.as_slice());
-	let decoded = BcUdp::deserialize(&mut buf).expect("deserialize roundtripped BcUdp");
-	assert_eq!(*msg, decoded, "round-trip mismatch");
-	assert!(
-		buf.is_empty(),
-		"buffer not fully consumed, {} bytes remain",
-		buf.len()
-	);
-}
-
 fn ip_port(ip: &str, port: u16) -> IpPort {
 	IpPort {
 		ip: ip.into(),
@@ -583,81 +571,57 @@ fn discovery_decodes_real_pcap_r2d_c() {
 	}
 }
 
-#[test]
-fn bcudp_ack_empty_roundtrip() {
-	roundtrip(&BcUdp::Ack(UdpAck::empty(82000)));
-}
-
-#[test]
-fn bcudp_ack_with_payload_roundtrip() {
-	roundtrip(&BcUdp::Ack(UdpAck {
+fn packets() -> [(&'static str, BcUdp); 5] {
+	let ack = UdpAck {
 		connection_id: 82000,
 		group_id: 0,
 		packet_id: 2439,
 		recv_bytes_per_sec: 54785,
 		payload: vec![0x00, 0x01, 0x01, 0x01, 0x01],
-	}));
+	};
+	let data = |payload| {
+		BcUdp::Data(UdpData {
+			connection_id: 82000,
+			packet_id: 2439,
+			payload,
+		})
+	};
+	let xml = UdpDiscovery {
+		tid: 96,
+		payload: UdpXml::C2dDisc(C2dDisc {
+			cid: 82000,
+			did: 80,
+		}),
+	};
+	[
+		("first ack", BcUdp::Ack(UdpAck::empty(82000))),
+		("ack", BcUdp::Ack(ack)),
+		("data", data((0u8..=255).cycle().take(1000).collect())),
+		("data without a payload", data(vec![])),
+		("xml", BcUdp::Discovery(xml)),
+	]
 }
 
 #[test]
-fn bcudp_data_roundtrip_preserves_payload() {
-	let payload = (0u8..=255).cycle().take(1000).collect::<Vec<u8>>();
-	roundtrip(&BcUdp::Data(UdpData {
-		connection_id: 82000,
-		packet_id: 2439,
-		payload: payload.clone(),
-	}));
-}
-
-#[test]
-fn bcudp_data_empty_payload_roundtrip() {
-	roundtrip(&BcUdp::Data(UdpData {
-		connection_id: 82000,
-		packet_id: 0,
-		payload: vec![],
-	}));
-}
-
-#[test]
-fn bcudp_empty_buffer_rejected() {
-	let mut buf = BytesMut::new();
-	let result = BcUdp::deserialize(&mut buf);
-	match result {
-		Err(crate::Error::NomIncomplete(_)) => {}
-		other => panic!("expected NomIncomplete for empty buf, got {other:?}"),
+fn packets_round_trip() {
+	for (name, packet) in packets() {
+		let mut buf = BytesMut::from(&packet.serialize(vec![]).expect(name)[..]);
+		let read = BcUdp::deserialize(&mut buf).expect(name);
+		assert_eq!(read, packet, "{name}");
+		assert!(buf.is_empty(), "{name}: {} bytes remain", buf.len());
 	}
 }
 
 #[test]
-fn bcudp_short_header_rejected() {
-	let mut buf = BytesMut::from(&[0x3a, 0xcf, 0x87][..]);
-	let result = BcUdp::deserialize(&mut buf);
-	match result {
-		Err(crate::Error::NomIncomplete(_)) => {}
-		other => panic!("expected NomIncomplete for short header, got {other:?}"),
-	}
-}
-
-#[test]
-fn bcudp_short_ack_body_rejected() {
-	let mut buf = BytesMut::new();
-	buf.extend_from_slice(&MAGIC_HEADER_UDP_ACK.to_le_bytes());
-	buf.extend_from_slice(&[0u8; 8]);
-	let result = BcUdp::deserialize(&mut buf);
-	match result {
-		Err(crate::Error::NomIncomplete(_)) => {}
-		other => panic!("expected NomIncomplete for short ack body, got {other:?}"),
-	}
-}
-
-#[test]
-fn bcudp_short_data_body_rejected() {
-	let mut buf = BytesMut::new();
-	buf.extend_from_slice(&MAGIC_HEADER_UDP_DATA.to_le_bytes());
-	buf.extend_from_slice(&[0u8; 4]);
-	let result = BcUdp::deserialize(&mut buf);
-	match result {
-		Err(crate::Error::NomIncomplete(_)) => {}
-		other => panic!("expected NomIncomplete for short data body, got {other:?}"),
+fn a_cut_packet_is_incomplete() {
+	for (name, packet) in packets() {
+		let bytes = packet.serialize(vec![]).expect(name);
+		for len in 0..bytes.len() {
+			let read = BcUdp::deserialize(&mut BytesMut::from(&bytes[..len]));
+			assert!(
+				matches!(read, Err(crate::Error::NomIncomplete(_))),
+				"{name}, {len} bytes: {read:?}"
+			);
+		}
 	}
 }

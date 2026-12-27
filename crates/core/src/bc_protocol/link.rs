@@ -108,16 +108,28 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
+	/// Some firmwares answer without `link_type`; that still proves that the camera is alive.
 	#[tokio::test]
-	async fn keepalive_probe_treats_unintelligible_as_ok() {
-		// Some firmwares answer without `link_type`; that still proves that the camera is alive.
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_PING)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.keepalive_probe().await.expect("unintelligible → Ok");
+	async fn keepalive_probe_takes_every_200_as_a_sign_of_life() {
+		for link_type in [Some("LAN"), None] {
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_PING)
+				.reply_with(move |req| {
+					let link_type = link_type.map(|link_type| LinkType {
+						link_type: link_type.to_string(),
+					});
+					let xml = BcXml {
+						link_type,
+						..Default::default()
+					};
+					reply_200_xml(req, xml)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			let probed = cam.keepalive_probe().await;
+			assert!(probed.is_ok(), "{link_type:?}: {probed:?}");
+		}
 	}
 
 	#[tokio::test]

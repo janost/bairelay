@@ -706,63 +706,32 @@ mod bccamera_helpers_tests {
 	}
 
 	#[tokio::test]
-	async fn test_set_ability_ro_flows_through_rw_check() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("feature", false).await;
-		cam.has_ability_ro("feature")
-			.await
-			.expect("ro check should pass");
-		let err = cam
-			.has_ability_rw("feature")
-			.await
-			.expect_err("rw on RO should fail");
-		match err {
-			Error::MissingAbility {
-				requested, actual, ..
-			} => {
-				assert_eq!(requested, "write");
-				assert_eq!(actual, "read");
+	async fn a_command_needs_its_ability() {
+		for (has, read, write) in [
+			(None, Some("none"), Some("none")),
+			(Some(false), None, Some("read")),
+			(Some(true), None, None),
+		] {
+			let mock = MockConnection::new().build().await;
+			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.test_abilities_reported().await;
+			if let Some(read_write) = has {
+				cam.test_set_ability("feature", read_write).await;
 			}
-			other => panic!("unexpected: {other:?}"),
-		}
-	}
-
-	#[tokio::test]
-	async fn test_set_ability_rw_satisfies_both_checks() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("feature", true).await;
-		cam.has_ability_ro("feature").await.expect("ro ok");
-		cam.has_ability_rw("feature").await.expect("rw ok");
-	}
-
-	#[tokio::test]
-	async fn missing_ability_ro_reports_none_actual() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.has_ability_ro("absent").await.expect_err("no ability");
-		match err {
-			Error::MissingAbility { actual, .. } => assert_eq!(actual, "none"),
-			other => panic!("unexpected: {other:?}"),
-		}
-	}
-
-	#[tokio::test]
-	async fn missing_ability_rw_reports_none_actual() {
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_abilities_reported().await;
-		let err = cam.has_ability_rw("absent").await.expect_err("no ability");
-		match err {
-			Error::MissingAbility {
-				requested, actual, ..
-			} => {
-				assert_eq!(requested, "write");
-				assert_eq!(actual, "none");
+			for (requested, checked, wanted) in [
+				("read", cam.has_ability_ro("feature").await, read),
+				("write", cam.has_ability_rw("feature").await, write),
+			] {
+				let refused = match checked {
+					Ok(()) => None,
+					Err(Error::MissingAbility {
+						requested, actual, ..
+					}) => Some((requested, actual)),
+					Err(e) => panic!("{has:?}, {requested}: {e:?}"),
+				};
+				let wanted = wanted.map(|actual| (requested, actual));
+				assert_eq!(refused, wanted, "{has:?}, {requested}");
 			}
-			other => panic!("unexpected: {other:?}"),
 		}
 	}
 
@@ -1021,85 +990,65 @@ mod find_camera_tests {
 mod pick_sockets_tests {
 	use super::*;
 
-	fn v4(s: &str) -> IpAddr {
-		s.parse().unwrap()
+	/// (addresses, port, sockets)
+	type Row = (
+		&'static [&'static str],
+		Option<u16>,
+		&'static [&'static str],
+	);
+
+	fn check(pick: fn(&[IpAddr], Option<u16>) -> Vec<SocketAddr>, rows: &[Row]) {
+		for (addrs, port, want) in rows {
+			let ips: Vec<IpAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+			let got: Vec<_> = pick(&ips, *port).iter().map(|s| s.to_string()).collect();
+			assert_eq!(got, *want, "{addrs:?}, port {port:?}");
+		}
 	}
 
 	#[test]
-	fn tcp_default_port_yields_one_socket_per_addr() {
-		let addrs = [v4("10.0.0.1"), v4("10.0.0.2")];
-		let out = pick_tcp_sockets(&addrs, None);
-		assert_eq!(
-			out,
-			vec![
-				SocketAddr::new(addrs[0], 9000),
-				SocketAddr::new(addrs[1], 9000),
-			]
-		);
-	}
-
-	/// Behind one router another camera can answer on 9000.
-	#[test]
-	fn tcp_tries_only_the_given_port() {
-		let addr = v4("10.0.0.5");
-		assert_eq!(
-			pick_tcp_sockets(&[addr], Some(9500)),
-			vec![SocketAddr::new(addr, 9500)]
-		);
+	fn tcp_sockets() {
+		let rows: &[Row] = &[
+			(
+				&["10.0.0.1", "10.0.0.2"],
+				None,
+				&["10.0.0.1:9000", "10.0.0.2:9000"],
+			),
+			// Not 9000 too: behind one router another camera can answer there.
+			(&["10.0.0.5"], Some(9500), &["10.0.0.5:9500"]),
+			(&[], Some(9500), &[]),
+		];
+		check(pick_tcp_sockets, rows);
 	}
 
 	#[test]
-	fn tcp_empty_addrs_yields_empty_list() {
-		let out = pick_tcp_sockets(&[], None);
-		assert!(out.is_empty());
-		let out = pick_tcp_sockets(&[], Some(9500));
-		assert!(out.is_empty());
-	}
-
-	#[test]
-	fn udp_default_port_yields_2018_and_2015_per_addr() {
-		let addrs = [v4("10.0.0.1")];
-		let out = pick_udp_sockets(&addrs, None);
-		assert_eq!(
-			out,
-			vec![
-				SocketAddr::new(addrs[0], 2018),
-				SocketAddr::new(addrs[0], 2015),
-			]
-		);
-	}
-
-	#[test]
-	fn udp_standard_ports_match_default() {
-		let addrs = [v4("10.0.0.1")];
-		assert_eq!(
-			pick_udp_sockets(&addrs, Some(2015)),
-			pick_udp_sockets(&addrs, None)
-		);
-		assert_eq!(
-			pick_udp_sockets(&addrs, Some(2018)),
-			pick_udp_sockets(&addrs, None)
-		);
-	}
-
-	#[test]
-	fn udp_non_standard_port_tries_override_then_both_fallbacks() {
-		let addrs = [v4("10.0.0.5")];
-		let out = pick_udp_sockets(&addrs, Some(2020));
-		assert_eq!(
-			out,
-			vec![
-				SocketAddr::new(addrs[0], 2020),
-				SocketAddr::new(addrs[0], 2015),
-				SocketAddr::new(addrs[0], 2018),
-			]
-		);
-	}
-
-	#[test]
-	fn udp_scales_with_addrs() {
-		let addrs = [v4("10.0.0.1"), v4("10.0.0.2")];
-		let out = pick_udp_sockets(&addrs, None);
-		assert_eq!(out.len(), 4);
+	fn udp_sockets() {
+		let rows: &[Row] = &[
+			(
+				&["10.0.0.1", "10.0.0.2"],
+				None,
+				&[
+					"10.0.0.1:2018",
+					"10.0.0.1:2015",
+					"10.0.0.2:2018",
+					"10.0.0.2:2015",
+				],
+			),
+			(
+				&["10.0.0.1"],
+				Some(2015),
+				&["10.0.0.1:2018", "10.0.0.1:2015"],
+			),
+			(
+				&["10.0.0.1"],
+				Some(2018),
+				&["10.0.0.1:2018", "10.0.0.1:2015"],
+			),
+			(
+				&["10.0.0.5"],
+				Some(2020),
+				&["10.0.0.5:2020", "10.0.0.5:2015", "10.0.0.5:2018"],
+			),
+		];
+		check(pick_udp_sockets, rows);
 	}
 }

@@ -1195,17 +1195,6 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_data_in_order_inserts_and_drains() {
-		let mut s = fresh();
-		assert!(s.handle_data(data_pkt(0), now()));
-		assert!(s.handle_data(data_pkt(1), now()));
-		let drained = s.drain_in_order();
-		assert_eq!(drained.len(), 2);
-		assert_eq!(s.packets_want(), 2);
-		assert_eq!(s.received_len(), 0);
-	}
-
-	#[test]
 	fn handle_data_out_of_order_holds_until_gap_filled() {
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(2), now()));
@@ -1213,9 +1202,10 @@ mod tests {
 		assert!(s.drain_in_order().is_empty());
 		assert_eq!(s.packets_want(), 0);
 		assert!(s.handle_data(data_pkt(0), now()));
-		let drained = s.drain_in_order();
-		assert_eq!(drained.len(), 3);
+		assert_eq!(s.drain_in_order().len(), 3);
 		assert_eq!(s.packets_want(), 3);
+		assert!(!s.handle_data(data_pkt(0), now()), "delivered before");
+		assert_eq!(s.received_len(), 0);
 	}
 
 	#[test]
@@ -1233,7 +1223,10 @@ mod tests {
 		for i in 1..(REORDER_CAP as u32) {
 			assert!(s.handle_data(data_pkt(i), now()));
 		}
-		assert!(!s.handle_data(data_pkt(REORDER_CAP as u32), now()));
+		// The second id once made the ack several GiB long.
+		for beyond in [REORDER_CAP as u32, 0xCA01_0000] {
+			assert!(!s.handle_data(data_pkt(beyond), now()), "{beyond:#x}");
+		}
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert_eq!(s.drain_in_order().len(), REORDER_CAP);
 		assert_eq!(s.received_len(), 0);
@@ -1257,44 +1250,6 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_data_drops_already_consumed_duplicate() {
-		let mut s = fresh();
-		assert!(s.handle_data(data_pkt(0), now()));
-		assert!(s.handle_data(data_pkt(1), now()));
-		s.drain_in_order();
-		assert!(!s.handle_data(data_pkt(0), now()));
-		assert_eq!(s.received_len(), 0);
-	}
-
-	#[test]
-	fn build_send_ack_empty_when_packets_want_zero() {
-		let s = fresh();
-		let ack = s.build_send_ack();
-		assert_eq!(ack.connection_id, DID);
-		assert!(ack.payload.is_empty());
-	}
-
-	#[test]
-	fn build_send_ack_reflects_in_order_progress() {
-		let mut s = fresh();
-		s.handle_data(data_pkt(0), now());
-		s.drain_in_order();
-		let ack = s.build_send_ack();
-		assert_eq!(ack.packet_id, 0);
-		assert!(ack.payload.is_empty());
-	}
-
-	#[test]
-	fn handle_data_rejects_far_ahead_packet() {
-		// Found by the udp_flow_state fuzz target: such an id used to build a multi-GiB ack.
-		let mut s = fresh();
-		assert!(s.handle_data(data_pkt(0), now()));
-		s.drain_in_order();
-		assert!(!s.handle_data(data_pkt(0xCA01_0000), now()));
-		assert!(s.build_send_ack().payload.is_empty());
-	}
-
-	#[test]
 	fn build_send_ack_caps_truth_table() {
 		let mut s = fresh();
 		s.handle_data(data_pkt(0), now());
@@ -1310,8 +1265,11 @@ mod tests {
 	#[test]
 	fn build_send_ack_marks_received_and_missing() {
 		let mut s = fresh();
+		assert_eq!(s.build_send_ack(), UdpAck::empty(DID));
 		s.handle_data(data_pkt(0), now());
 		s.drain_in_order();
+		let ack = s.build_send_ack();
+		assert_eq!((ack.packet_id, ack.payload), (0, vec![]));
 		s.handle_data(data_pkt(2), now());
 		s.handle_data(data_pkt(4), now());
 		let ack = s.build_send_ack();
@@ -1351,27 +1309,13 @@ mod tests {
 	}
 
 	#[test]
-	fn handle_ack_minus_one_is_no_op() {
-		let mut s = fresh();
-		let _ = s.enqueue_send(b"hello");
-		assert_eq!(s.sent_len(), 1);
-		s.handle_ack(UdpAck {
-			connection_id: DID,
-			packet_id: 0xffffffff,
-			group_id: 0,
-			recv_bytes_per_sec: 0,
-			payload: vec![],
-		});
-		assert_eq!(s.sent_len(), 1);
-	}
-
-	#[test]
 	fn handle_ack_drops_acked_outgoing_packets() {
 		let mut s = fresh();
 		for _ in 0..4 {
 			let _ = s.enqueue_send(b"x");
 		}
-		assert_eq!(s.sent_len(), 4);
+		s.handle_ack(UdpAck::empty(DID));
+		assert_eq!(s.sent_len(), 4, "the camera has nothing yet");
 		// `packet_id` acks everything up to 1, the bitmap 2 and 3.
 		s.handle_ack(UdpAck {
 			connection_id: DID,

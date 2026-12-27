@@ -65,24 +65,6 @@ mod tests {
 	}
 
 	#[test]
-	fn decode_empty_buffer_returns_none() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		let out = codec.decode(&mut buf).expect("decode ok");
-		assert!(out.is_none(), "empty buf must return None");
-	}
-
-	#[test]
-	fn decode_incomplete_returns_none() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		buf.extend_from_slice(&0x2a87cf20u32.to_le_bytes());
-		buf.extend_from_slice(&[0u8; 4]);
-		let out = codec.decode(&mut buf).expect("decode ok");
-		assert!(out.is_none());
-	}
-
-	#[test]
 	fn decode_bad_magic_drops_datagram() {
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::from(&0xdeadbeefu32.to_le_bytes()[..]);
@@ -96,11 +78,15 @@ mod tests {
 		let data_of_4_gib = [0x2a87cf10u32, 0, 0, 0, u32::MAX]
 			.map(u32::to_le_bytes)
 			.concat();
-		for datagram in [short_ack, data_of_4_gib] {
+		for (case, datagram) in [
+			("empty", vec![]),
+			("short ack", short_ack),
+			("data of 4 GiB", data_of_4_gib),
+		] {
 			let mut codec = BcUdpCodex::new();
 			let mut buf = BytesMut::from(&datagram[..]);
-			assert!(codec.decode_eof(&mut buf).expect("no Err").is_none());
-			assert!(buf.is_empty());
+			assert!(codec.decode_eof(&mut buf).expect(case).is_none(), "{case}");
+			assert!(buf.is_empty(), "{case}");
 		}
 	}
 

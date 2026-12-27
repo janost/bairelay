@@ -95,49 +95,24 @@ mod discovery_flags_tests {
 	use super::*;
 
 	#[test]
-	fn none_disables_everything() {
-		let f = discovery_flags_for(DiscoveryMethods::None);
-		assert!(!f.local && !f.remote && !f.map && !f.relay);
-	}
-
-	#[test]
-	fn local_enables_only_local() {
-		let f = discovery_flags_for(DiscoveryMethods::Local);
-		assert!(f.local);
-		assert!(!f.remote && !f.map && !f.relay);
-	}
-
-	#[test]
-	fn remote_enables_local_and_remote() {
-		let f = discovery_flags_for(DiscoveryMethods::Remote);
-		assert!(f.local && f.remote);
-		assert!(!f.map && !f.relay);
-	}
-
-	#[test]
-	fn map_enables_local_remote_map() {
-		let f = discovery_flags_for(DiscoveryMethods::Map);
-		assert!(f.local && f.remote && f.map);
-		assert!(!f.relay);
-	}
-
-	#[test]
-	fn relay_enables_all_four() {
-		let f = discovery_flags_for(DiscoveryMethods::Relay);
-		assert!(f.local && f.remote && f.map && f.relay);
-	}
-
-	#[test]
-	fn cellular_skips_local_and_remote() {
-		let f = discovery_flags_for(DiscoveryMethods::Cellular);
-		assert!(!f.local && !f.remote);
-		assert!(f.map && f.relay);
-	}
-
-	#[test]
-	fn debug_enables_only_map() {
-		let f = discovery_flags_for(DiscoveryMethods::Debug);
-		assert!(!f.local && !f.remote && !f.relay);
-		assert!(f.map);
+	fn discovery_flags_per_method() {
+		for (method, want) in [
+			(DiscoveryMethods::None, [false, false, false, false]),
+			(DiscoveryMethods::Local, [true, false, false, false]),
+			(DiscoveryMethods::Remote, [true, true, false, false]),
+			(DiscoveryMethods::Map, [true, true, true, false]),
+			(DiscoveryMethods::Relay, [true, true, true, true]),
+			(DiscoveryMethods::Cloud, [true, true, true, true]),
+			(DiscoveryMethods::Cellular, [false, false, true, true]),
+			(DiscoveryMethods::Debug, [false, false, true, false]),
+		] {
+			let DiscoveryFlags {
+				local,
+				remote,
+				map,
+				relay,
+			} = discovery_flags_for(method);
+			assert_eq!([local, remote, map, relay], want, "{method:?}");
+		}
 	}
 }

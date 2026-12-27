@@ -90,69 +90,37 @@ mod tests {
 	use crate::bc_protocol::connection::mock::MockConnection;
 
 	#[tokio::test]
-	async fn bcsub_payload_stream_forwards_binary_bodies() {
+	async fn payload_stream_forwards_binary_bodies_and_errors() {
 		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let conn = cam.get_connection();
 		let mut sub = BcSubscription::new(rx, None, &conn);
 
-		let bc = Bc {
-			meta: BcMeta {
+		let message = |payload| {
+			let meta = BcMeta {
 				msg_id: 1,
 				channel_id: 0,
 				msg_num: 0,
 				stream_type: 0,
 				response_code: 200,
 				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: None,
-				payload: Some(BcPayloads::Binary(vec![1, 2, 3])),
-			}),
+			};
+			Bc::new(meta, None, payload)
 		};
-		tx.send(Ok(bc)).await.unwrap();
+		let header_only = message(None);
+		let binary = message(Some(BcPayloads::Binary(vec![1, 2, 3])));
+		for bc in [Ok(header_only), Ok(binary), Err(Error::DroppedSubscriber)] {
+			tx.send(bc).await.unwrap();
+		}
 		drop(tx);
 
-		let mut stream = sub.payload_stream();
-		let first = futures::StreamExt::next(&mut stream)
-			.await
-			.expect("got one")
-			.expect("ok");
-		assert_eq!(first, vec![1, 2, 3]);
-	}
-
-	#[tokio::test]
-	async fn bcsub_payload_stream_filters_non_binary_and_propagates_err() {
-		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let conn = cam.get_connection();
-		let mut sub = BcSubscription::new(rx, None, &conn);
-
-		tx.send(Ok(Bc {
-			meta: BcMeta {
-				msg_id: 1,
-				channel_id: 0,
-				msg_num: 0,
-				stream_type: 0,
-				response_code: 200,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: None,
-				payload: None,
-			}),
-		}))
-		.await
-		.unwrap();
-		tx.send(Err(Error::DroppedSubscriber)).await.unwrap();
-		drop(tx);
-
-		let mut stream = sub.payload_stream();
-		let first = futures::StreamExt::next(&mut stream)
-			.await
-			.expect("got one");
-		assert!(first.is_err());
+		let got: Vec<_> = futures::StreamExt::collect(sub.payload_stream()).await;
+		let [Ok(data), Err(e)] = &got[..] else {
+			panic!("{got:?}");
+		};
+		assert_eq!(data, &[1, 2, 3]);
+		let inner = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+		assert!(matches!(inner, Some(Error::DroppedSubscriber)), "{e:?}");
 	}
 }

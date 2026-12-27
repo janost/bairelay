@@ -313,27 +313,16 @@ mod tests {
 	}
 
 	#[test]
-	fn unintelligible_reply_display_surfaces_why() {
-		let err = Error::UnintelligibleReply {
-			reply: Arc::new(bare_bc()),
-			why: "the camera did not return a valid PtzPreset xml",
-		};
-		assert_eq!(
-			format!("{err}"),
-			"unexpected camera reply: the camera did not return a valid PtzPreset xml"
-		);
-	}
-
-	#[test]
-	fn unintelligible_xml_display_surfaces_why() {
-		let err = Error::UnintelligibleXml {
-			reply: Arc::new(BcXml::default()),
-			why: "missing expected field",
-		};
-		assert_eq!(
-			format!("{err}"),
-			"unexpected camera reply: missing expected field"
-		);
+	fn an_unintelligible_reply_says_why() {
+		let why = "the camera did not return a valid PtzPreset xml";
+		let reply = Arc::new(bare_bc());
+		let xml = Arc::new(BcXml::default());
+		for err in [
+			Error::UnintelligibleReply { reply, why },
+			Error::UnintelligibleXml { reply: xml, why },
+		] {
+			assert!(err.to_string().contains(why), "{err}");
+		}
 	}
 
 	#[test]

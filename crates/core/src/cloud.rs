@@ -565,14 +565,8 @@ mod tests {
 	}
 
 	#[test]
-	fn pow_challenge_ignored_when_not_8214() {
-		let v = serde_json::json!({"error": {"code": 1234}});
-		assert!(pow_challenge(&v).is_none());
-	}
-
-	#[test]
 	fn pow_challenge_parsed_when_8214() {
-		let v = serde_json::json!({
+		let mut v = serde_json::json!({
 			"error": {
 				"code": 8214,
 				"metadata": {"challenge": {
@@ -586,36 +580,31 @@ mod tests {
 		assert_eq!(ch.prefix, "RR");
 		assert_eq!(ch.charset, vec!['0', '1', '2', '3']);
 		assert_eq!(ch.difficulties, vec![4]);
+		v["error"]["code"] = 1234.into();
+		assert!(pow_challenge(&v).is_none());
 	}
 
 	#[test]
-	fn oauth_error_flags_two_factor_8208() {
-		let v = serde_json::json!({
-			"error": {
-				"code": 8208,
-				"message": "The extra identification is required.",
-				"metadata": {"allowMethods": {"backup_email": {"enabled": true}}}
-			}
-		});
-		let err = oauth_error(StatusCode::BAD_REQUEST, &v);
-		assert!(matches!(err, Error::CloudRefused(_)), "got: {err:?}");
-		let msg = err.to_string();
-		assert!(
-			msg.contains("login verification") || msg.contains("MFA"),
-			"got: {msg}"
-		);
-		assert!(msg.contains("two-step verification"), "got: {msg}");
-		assert!(msg.contains("allowMethods"), "got: {msg}");
-	}
-
-	#[test]
-	fn oauth_error_falls_back_to_raw_for_other_codes() {
-		let v = serde_json::json!({
+	fn oauth_error_says_what_to_do_and_what_the_server_said() {
+		let mfa = serde_json::json!({"error":{"code":8208,
+			"message":"The extra identification is required.",
+			"metadata":{"allowMethods":{
+				"backup_code":{"codeLength":8,"enabled":false},
+				"backup_email":{"codeLength":8,"enabled":false,"hint":"a***@example.com"},
+				"email":{"codeLength":6,"enabled":true,"hint":"a***@example.com"}}}}});
+		let password = serde_json::json!({
 			"error": {"code": 8200, "symbol": "incorrect_password"}
 		});
-		let msg = oauth_error(StatusCode::UNAUTHORIZED, &v).to_string();
-		assert!(msg.contains("oauth failed"), "got: {msg}");
-		assert!(msg.contains("incorrect_password"), "got: {msg}");
+		for (answer, words) in [
+			(mfa, ["cloud-authorise", "allowMethods", "\"email\""]),
+			(password, ["oauth failed", "8200", "incorrect_password"]),
+		] {
+			let text = oauth_error(StatusCode::BAD_REQUEST, &answer).to_string();
+			for word in words {
+				assert!(text.contains(word), "no {word}: {text}");
+			}
+			assert!(!text.contains('…'), "cut: {text}");
+		}
 	}
 
 	#[test]
@@ -685,22 +674,6 @@ mod tests {
 		let out = short(&v);
 		assert!(out.ends_with('…'));
 		assert!(out.chars().count() <= SHORT_MAX_CHARS + 1);
-	}
-
-	#[test]
-	fn short_shows_full_error_envelope() {
-		let v = serde_json::json!({"error":{"code":8208,
-			"message":"The extra identification is required.",
-			"metadata":{"allowMethods":{
-				"backup_code":{"codeLength":8,"enabled":false},
-				"backup_email":{"codeLength":8,"enabled":false,"hint":"a***@example.com"},
-				"email":{"codeLength":6,"enabled":true,"hint":"a***@example.com"}}}}});
-		let out = short(&v);
-		assert!(
-			!out.ends_with('…'),
-			"envelope should not be truncated: {out}"
-		);
-		assert!(out.contains("allowMethods") && out.contains("\"email\""));
 	}
 
 	#[test]
