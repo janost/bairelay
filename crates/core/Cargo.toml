@@ -47,7 +47,6 @@ time = { version = "0.3", features = [ "macros", "local-offset" ]}
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync", "time", "net"] }
 tokio-util = { version = "0.7", features = ["full", "tracing"] }
-zeroize = "1.8"
 
 [features]
 # Exposes the in-process test scaffolding (`FakeCamera*`,

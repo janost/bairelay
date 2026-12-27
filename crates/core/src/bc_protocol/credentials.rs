@@ -2,9 +2,7 @@
 
 use std::convert::TryInto;
 
-use zeroize::{Zeroize, Zeroizing};
-
-/// Camera login; the password is wiped on drop.
+/// Camera login.
 #[derive(Clone)]
 pub struct Credentials {
 	/// The username to login to the camera with
@@ -22,14 +20,6 @@ impl std::fmt::Debug for Credentials {
 	}
 }
 
-impl Drop for Credentials {
-	fn drop(&mut self) {
-		if let Some(pw) = self.password.as_mut() {
-			pw.zeroize();
-		}
-	}
-}
-
 impl Credentials {
 	pub(crate) fn new<T: Into<String>, U: Into<String>>(username: T, password: Option<U>) -> Self {
 		Self {
@@ -40,9 +30,9 @@ impl Credentials {
 
 	/// The AES key from the password and the nonce of the login.
 	pub(crate) fn make_aeskey<T: AsRef<str>>(&self, nonce: T) -> [u8; 16] {
-		let password = Zeroizing::new(self.password.clone().unwrap_or_default());
-		let key_phrase = Zeroizing::new(format!("{}-{}", nonce.as_ref(), *password));
-		let key_phrase_hash = format!("{:X}\0", md5::compute(&*key_phrase)).into_bytes();
+		let password = self.password.as_deref().unwrap_or_default();
+		let key_phrase = format!("{}-{password}", nonce.as_ref());
+		let key_phrase_hash = format!("{:X}\0", md5::compute(key_phrase)).into_bytes();
 		key_phrase_hash[0..16].try_into().unwrap()
 	}
 }
@@ -68,15 +58,5 @@ mod tests {
 		assert_eq!(k1, k2);
 		let k3 = c.make_aeskey("nonce-xyz");
 		assert_ne!(k1, k3);
-	}
-
-	#[test]
-	fn zeroize_clears_the_inner_string_in_place() {
-		// Reading the buffer after a drop is undefined behaviour, so check `zeroize` on a live String.
-		let mut pw = String::from("hunter22hunter22hunter22");
-		let len = pw.len();
-		pw.zeroize();
-		assert_eq!(pw.len(), 0);
-		assert!(pw.capacity() >= len);
 	}
 }

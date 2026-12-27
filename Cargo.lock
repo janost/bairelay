@@ -326,7 +326,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "x25519-dalek",
- "zeroize",
 ]
 
 [[package]]

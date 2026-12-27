@@ -1,6 +1,5 @@
 use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
-use zeroize::Zeroizing;
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
@@ -68,8 +67,6 @@ impl BcCamera {
 		password: String,
 		user_level: u8,
 	) -> Result<()> {
-		let password = Zeroizing::new(password);
-
 		let mut users = self.get_users().await?.user_list.unwrap_or_default();
 		if users.iter().any(|user| user.user_name == user_name) {
 			return Err(Error::UserAlreadyExists { user_name });
@@ -78,7 +75,7 @@ impl BcCamera {
 		users.push(User {
 			user_set_state: "add".to_owned(),
 			user_name,
-			password: Some((*password).clone()),
+			password: Some(password),
 			user_level,
 			user_id: None,
 			login_state: None,
@@ -89,13 +86,11 @@ impl BcCamera {
 
 	/// Changes a user's password, which seems to be the only field that can be modified.
 	pub async fn modify_user(&self, user_name: String, password: String) -> Result<()> {
-		let password = Zeroizing::new(password);
-
 		let mut users = self.get_users().await?.user_list.unwrap_or_default();
 
 		if let Some(user) = users.iter_mut().find(|user| user.user_name == user_name) {
 			user.user_set_state = "modify".to_owned();
-			user.password = Some((*password).clone());
+			user.password = Some(password);
 		} else {
 			return Err(Error::UserNotFound { user_name });
 		}
