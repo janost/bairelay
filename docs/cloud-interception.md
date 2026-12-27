@@ -310,17 +310,17 @@ Reolink's actual cloud sends `<rsp>-4</rsp>` in `R2D_R_R`. Cameras proceed to `D
 
 `M2D_Q_R` includes self-closing `<timer/>` and `<retry/>` elements with no content in any observed capture. Argus firmware does not require non-empty bodies but does require the elements to be present. Modelled as a zero-field `EmptyTag` struct in `crates/core/src/bcudp/xml.rs`; quick-xml renders it as the self-closing form, byte-for-byte with the cloud's reply.
 
-### I.6.5 Random `token` and `ac`; matching is per-session
+### I.6.5 Random `token` and `ac`
 
-The cloud generates a fresh `token` (u64) and `ac` (u32) per `D2M_Q`. Subsequent `D2R_R` and `R2D_R_R` echo these. Cameras anchor to the **`ac`** value across the M2D_Q_R → D2R_R → R2D_R_R triangle: replying with a different `ac` in `R2D_R_R` makes the camera silently re-query `D2M_Q`. The register loop checks the `token`: a `D2R_R` with another one, or without a `D2M_Q` before it, gets no reply, and the camera has to ask again.
+The cloud generates a fresh `token` (u64) and `ac` (u32) per `D2M_Q`. Subsequent `D2R_R` and `R2D_R_R` echo these. Cameras anchor to the **`ac`** value across the M2D_Q_R → D2R_R → R2D_R_R triangle: replying with a different `ac` in `R2D_R_R` makes the camera silently re-query `D2M_Q`. The register loop checks the `token`: a `D2R_R` with another one, or without a `D2M_Q` in the last `stale_after_ms`, gets no reply, and the camera has to ask again.
 
-`crates/wake-server/src/registry.rs::SessionAnchors` keeps the `(token, ac)` pair under the camera's UID key. The middleman writes it on `D2M_Q`; the register reads it on `D2R_R`. Without that bookkeeping, every `R2D_R_R` would carry a fresh ac and the camera would loop on `D2M_Q` indefinitely. A second `D2M_Q` replaces the pair of the first, so a camera has to go on with the newer reply; no capture shows one that goes on with the older.
+`crates/wake-server/src/registry.rs::SessionAnchors` keeps the `(token, ac)` pair under the camera's UID key. The middleman writes it on `D2M_Q`; the register reads it on `D2R_R`. Without that bookkeeping, every `R2D_R_R` would carry a fresh ac and the camera would loop on `D2M_Q` indefinitely. Unlike the cloud, bairelay answers each `D2M_Q` with the same pair, from whatever address the query comes, so a camera that asks twice can go on with either reply. Only after `stale_after_ms` without a query does the next one get a new pair.
 
 ### I.6.6 What the server trusts
 
 A camera proves nothing but its UID, and a host that sends `D2M_Q` gets a valid `token` as well. So a host that reaches the two ports and knows a configured UID can send a heartbeat and move the camera's entry to itself: wakes then go to that host, and clients are told its address, until the camera's next heartbeat (~10 s) moves the entry back. The register loop warns once per camera when the entry of a registered camera moves to another IP. It does not hold on to the first address, because then a forger who comes first would lock the camera out for good.
 
-The same host can disturb the sign-in: its `D2M_Q` between the camera's `D2M_Q` and `D2R_R` replaces the pair, and the camera's `D2R_R` is dropped. One such packet costs the camera one round. A host that keeps sending them can keep the camera from signing in.
+The same host cannot keep a camera from signing in with its own `D2M_Q`: it gets the pair that the camera has.
 
 ## I.7 Operator deployment
 

@@ -88,7 +88,7 @@ Local replacement for Reolink's P2P cloud. Full wire-level reference: `docs/clou
 
 - BcUdp Discovery framing reused from `bairelay_neolink_core::bcudp` (header + CRC + XOR XML).
 - Two `tokio::net::UdpSocket` listeners (`middleman` port 9999, `register` port 58200) sharing one `Arc<CameraRegistry>` plus an `Arc<SessionAnchors>` map keyed by camera UID (issued at `M2D_Q_R`, echoed in `R2D_R_R` — cameras anchor to it).
-- Middleman: `C2M_Q` (clients) → `M2C_Q_R`; `D2M_Q` (cameras on boot) → `M2D_Q_R` issuing a fresh session token + ac.
+- Middleman: `C2M_Q` (clients) → `M2C_Q_R`; `D2M_Q` (cameras on boot) → `M2D_Q_R` with a session token + ac, the same ones again while they are fresh.
 - Register: `D2R_R` (camera registration) → `R2D_R_R{rsp:-4, ac}`; `D2R_HB` upserts UID → source-addr at `Instant::now()`; `C2R_C` for a fresh entry spawns 10 × `R2D_C` at 100 ms then replies `R2C_C_R` + `R2C_T`; `D2R_DISC` acked with `R2D_DC_R`.
 - Lazy stale-on-lookup registry (default 80 s TTL, ≈ 4 × heartbeat). No background sweep. `RuntimeConfig::configured_uid` turns the firmware-suffixed UID of a camera into the configured one where a packet enters; the registry and the anchors are keyed by that.
 - One public entrypoint, `run_with_sockets`; `src/main.rs` binds the two sockets, to the top-level `bind`; `route::advertise_ip` derives the per-peer local IP when `bind` is a wildcard so we never advertise it. On a `::` socket an IPv4 peer reads as `::ffff:a.b.c.d`: the registry keeps that form for `send_to`, replies and comparisons use the plain IPv4 address.

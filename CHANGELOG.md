@@ -234,6 +234,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
 - wake server: a camera whose `uid` is not in the config, for example after a typing error, is named once in the log; text from a packet is quoted there, so a sender can no longer write lines of its own
 - wake server: a wake request for a camera that sends no heartbeats is logged once, with the time since the last one; it was refused without a word
+- wake server: a camera that asks for its place twice can register with either answer; the second question used to make the first answer void, so a host that knows the UID could keep a camera from registering
 - wake server: a crash in it ends only the wake server, with an error in the log; it used to stop bairelay with exit code 0
 - push listener: a push from an address that several cameras share, for example behind one NAT, counts for none of them; it used to wake a random one and report motion for it
 - webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart

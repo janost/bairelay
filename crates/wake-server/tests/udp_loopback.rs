@@ -382,14 +382,17 @@ async fn d2r_r_gets_the_issued_ac_only_for_the_issued_token() {
 		uid: CAM_LONG.into(),
 		revision: None,
 	};
-	cam.send_to(&encode_discovery(3, UdpXml::D2mQ(q)).unwrap(), server.mid)
-		.await
-		.unwrap();
+	let q = encode_discovery(3, UdpXml::D2mQ(q)).unwrap();
+	cam.send_to(&q, server.mid).await.unwrap();
 	let (_, reply) = decode_discovery(&recv_one(&cam).await.0).unwrap();
 	let UdpXml::M2dQr(issued) = reply else {
 		panic!("expected M2dQr, got {reply:?}");
 	};
 	assert_eq!(issued.reg.port, server.reg.port());
+	// A second query with this UID does not void the first reply.
+	let other = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
+	other.send_to(&q, server.mid).await.unwrap();
+	recv_one(&other).await;
 
 	for (tid, token) in [(4, issued.token.wrapping_add(1)), (5, issued.token)] {
 		cam.send_to(&d2r_r(tid, token), server.reg).await.unwrap();

@@ -107,12 +107,10 @@ async fn handle(
 			};
 			let advertise = advertise_ip(cfg.bind, src).to_string();
 			debug!(%src, uid = ?q.uid, revision = ?q.revision, advertise = %advertise, "D2M_Q");
-			// The fields match a capture of Reolink's cloud, which also makes a new token and
-			// `ac` for each query. The register loop echoes the `ac`.
-			let token = rand::random::<u64>();
-			let ac = rand::random::<u32>();
 			// Tokio's clock, like the register loop's lookup.
-			anchors.issue(uid, token, ac, tokio::time::Instant::now().into_std());
+			let now = tokio::time::Instant::now().into_std();
+			let anchor = anchors.issue(uid, now, cfg.stale_after());
+			// The fields match a capture of Reolink's cloud. The register loop echoes the `ac`.
 			let reply = UdpXml::M2dQr(M2dQr {
 				reg: IpPort {
 					ip: advertise.clone(),
@@ -125,8 +123,8 @@ async fn handle(
 				timer: EmptyTag::default(),
 				retry: EmptyTag::default(),
 				rsp: 0,
-				token,
-				ac,
+				token: anchor.token,
+				ac: anchor.ac,
 			});
 			send_reply(sock, src, tid, reply, "M2D_Q_R").await;
 		}

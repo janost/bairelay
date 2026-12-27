@@ -23,18 +23,21 @@ impl SessionAnchors {
 		Self::default()
 	}
 
-	pub fn issue(&self, uid: &str, token: u64, ac: u32, now: Instant) {
-		self.by_uid
-			.lock()
-			.expect("SessionAnchors mutex poisoned")
-			.insert(
-				uid.to_string(),
-				SessionAnchor {
-					token,
-					ac,
-					issued_at: now,
-				},
-			);
+	/// The same pair again while it is fresh. A new one voids the reply before it, so a host that
+	/// knows the UID could keep the camera from signing in.
+	pub fn issue(&self, uid: &str, now: Instant, stale_after: Duration) -> SessionAnchor {
+		let mut by_uid = self.by_uid.lock().expect("SessionAnchors mutex poisoned");
+		let (token, ac) = by_uid
+			.get(uid)
+			.filter(|a| now.saturating_duration_since(a.issued_at) <= stale_after)
+			.map_or_else(rand::random, |a| (a.token, a.ac));
+		let anchor = SessionAnchor {
+			token,
+			ac,
+			issued_at: now,
+		};
+		by_uid.insert(uid.to_string(), anchor);
+		anchor
 	}
 
 	pub fn lookup(&self, uid: &str, now: Instant, stale_after: Duration) -> Option<SessionAnchor> {
@@ -227,13 +230,18 @@ mod tests {
 	}
 
 	#[test]
-	fn an_anchor_past_its_age_is_not_accepted() {
+	fn a_pair_is_issued_and_accepted_only_while_it_is_fresh() {
 		let anchors = SessionAnchors::new();
 		let t = now();
-		let stale = Duration::from_secs(60);
-		anchors.issue("9527000TESTCAM01", 1, 2, t);
-		let ac_at = |now| anchors.lookup("9527000TESTCAM01", now, stale).map(|a| a.ac);
-		assert_eq!(ac_at(t + stale), Some(2));
-		assert_eq!(ac_at(t + stale + Duration::from_millis(1)), None);
+		let past = Duration::from_millis(1);
+		let token_at = |now| anchors.lookup(CAM, now, STALE).map(|a| a.token);
+		let first = anchors.issue(CAM, t, STALE).token;
+		assert_eq!(token_at(t + STALE), Some(first));
+		assert_eq!(token_at(t + STALE + past), None);
+
+		assert_eq!(anchors.issue(CAM, t + STALE, STALE).token, first);
+		// The query at `t + STALE` made the pair younger.
+		assert_eq!(anchors.issue(CAM, t + STALE * 2, STALE).token, first);
+		assert_ne!(anchors.issue(CAM, t + STALE * 3 + past, STALE).token, first);
 	}
 }
