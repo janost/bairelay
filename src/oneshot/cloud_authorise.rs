@@ -2,9 +2,7 @@
 //! the connect path uses until they lapse.
 
 use crate::config::{CLOUD_AUTH_FILE, Config};
-use crate::oneshot::classify::{
-	EXIT_CONFIG, EXIT_CONNECTION, EXIT_OK, EXIT_UNEXPECTED, EXIT_USAGE,
-};
+use crate::oneshot::classify::{EXIT_CONFIG, EXIT_OK, EXIT_UNEXPECTED, EXIT_USAGE, classify};
 use crate::oneshot::output::sanitize_display;
 use bairelay_neolink_core::cloud::{self, CloudAuth};
 use std::io::Write;
@@ -71,7 +69,7 @@ pub async fn run(config_path: &Path, config: &Config, method: &str) -> i32 {
 		Ok(a) => a,
 		Err(e) => {
 			eprintln!("cloud-authorise: {}", sanitize_display(&e.to_string()));
-			return EXIT_CONNECTION;
+			return classify(&e.into());
 		}
 	};
 	let path = config_path.with_file_name(CLOUD_AUTH_FILE);

@@ -199,6 +199,10 @@ pub enum Error {
 	/// Reolink answered the cloud login with HTTP 429, which says nothing about the credentials.
 	#[error("Reolink limits the cloud logins: {0}")]
 	CloudRateLimited(String),
+
+	/// The operator gave no code for the cloud login
+	#[error("no verification code provided")]
+	NoVerificationCode,
 }
 
 /// What an error means for the caller
@@ -211,7 +215,7 @@ pub enum ErrorClass {
 	Connection,
 	/// The model or the user lacks the ability
 	Unsupported,
-	/// The caller named something that does not exist, or that exists already
+	/// The caller named something that does not exist or exists already, or left out an input
 	Usage,
 	/// The camera refused the request, or one side did not understand the other
 	Protocol,
@@ -252,7 +256,9 @@ impl Error {
 			| Error::CameraTerminate
 			| Error::Cloud(_) => ErrorClass::Connection,
 			Error::MissingAbility { .. } => ErrorClass::Unsupported,
-			Error::UserAlreadyExists { .. } | Error::UserNotFound { .. } => ErrorClass::Usage,
+			Error::UserAlreadyExists { .. }
+			| Error::UserNotFound { .. }
+			| Error::NoVerificationCode => ErrorClass::Usage,
 			Error::UnintelligibleReply { .. }
 			| Error::CameraServiceUnavailable { .. }
 			| Error::UnknownTalkEncoding

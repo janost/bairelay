@@ -462,7 +462,7 @@ where
 	let code = get_code(method);
 	let code = code.trim();
 	if code.is_empty() {
-		return Err(cloud("no verification code provided"));
+		return Err(Error::NoVerificationCode);
 	}
 	let (sid, scode) = mfa_create_session(&id, code).await?;
 	mfa_verified_login(account, password, &sid, &scode).await
@@ -917,7 +917,8 @@ mod tests {
 
 		// An empty code is rejected before the session call.
 		let empty = mfa_bootstrap("me@example.com", "pw", "email", |_| "  ".to_string()).await;
-		assert!(empty.is_err(), "empty code must error");
+		let class = empty.expect_err("empty code must error").class();
+		assert_eq!(class, crate::bc_protocol::ErrorClass::Usage);
 
 		let now = time::OffsetDateTime::now_utc().unix_timestamp();
 		for (code, trust, refresh, expiry) in [
