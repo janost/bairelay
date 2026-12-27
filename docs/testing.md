@@ -458,18 +458,13 @@ The HA Container in Colima has no Supervisor and cannot install add-ons. It can,
 
 Prerequisites:
 
-- The add-on image built locally:
+- The add-on image, built from this tree in the root of the repository:
 
     ```
-    docker build hassio/bairelay/ \
-        --build-arg BAIRELAY_VERSION=<x.y.z> \
-        --build-arg BAIRELAY_SHA256_AMD64=$(sha256sum /path/to/bairelay-vX.Y.Z-x86_64-linux.tar.gz | cut -d' ' -f1) \
-        --build-arg BAIRELAY_SHA256_AARCH64=0000 \
-        --build-arg TARGETARCH=$(uname -m | sed s/x86_64/amd64/) \
-        -t bairelay-hassio-test:<x.y.z>
+    docker build -f hassio/bairelay/Dockerfile.local -t bairelay-hassio-test:1.1.0 .
     ```
 
-    For local tests, the cross-arch SHA can be zeroed out — only the host's arch is actually verified.
+    `ha-verify.sh` runs this tag unless `ADDON_IMAGE` names another one.
 - `tests/logs/addon-test/data/options.json` — hand-written Supervisor options for the test cameras:
 
     ```json

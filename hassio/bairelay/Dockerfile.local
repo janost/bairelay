@@ -1,7 +1,5 @@
-# Local-build variant used for in-development image mutations only.
-# Builds bairelay from source instead of pulling the GH release tarball,
-# so unreleased Rust changes can be tested on real HAOS before cutting a
-# new version. Not invoked by CI.
+# Builds bairelay from this source tree instead of pulling upstream's
+# release tarball. Not invoked by CI.
 ARG BUILD_FROM=ghcr.io/hassio-addons/base:20.1.1
 
 FROM rust:1.93-alpine AS builder

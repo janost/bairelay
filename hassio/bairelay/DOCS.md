@@ -13,6 +13,8 @@ Bairelay bridges Reolink Baichuan cameras to standard protocols. It exposes RTSP
 - Switch to the **Configuration** tab and fill in `topic_prefix`, `log_level`, and one entry per camera.
 - **Start**. The app picks up HA's Mosquitto integration automatically (broker, port, credentials) and auto-publishes Home Assistant MQTT discovery payloads under the `homeassistant/` prefix — entities show up in HA without further configuration.
 
+The published app is upstream's (`mgc8/bairelay`) and does not contain the changes of the fork [janost/bairelay](https://github.com/janost/bairelay). To build the image with the fork's code, use `hassio/bairelay/Dockerfile.local` in that repository; its README has the command.
+
 ## Configuration: options form
 
 | Field | Type | Description |

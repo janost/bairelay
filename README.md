@@ -54,7 +54,9 @@ If you are running only wired Reolink cameras and their native RTSP and HA integ
 
 ## Release binaries
 
-Pre-built binaries are attached to each [GitHub Release](https://github.com/mgc8/bairelay/releases). Targets in the v1 release matrix:
+This fork publishes nightly binaries only. Every push to `main` replaces the files of its [nightly pre-release](https://github.com/janost/bairelay/releases/tag/nightly): `bairelay-nightly-x86_64-debian13.tar.gz` for Debian 13 (or another distribution with glibc 2.41 or newer) and `bairelay-nightly-x86_64-windows.zip`. For other systems, [build from source](#build-from-source).
+
+The [releases of mgc8/bairelay](https://github.com/mgc8/bairelay/releases) are upstream's and do not contain the changes of this fork. Their targets in the v1 release matrix:
 
 | Archive suffix              | Format    | Notes                            |
 |-----------------------------|-----------|----------------------------------|
@@ -105,7 +107,7 @@ Running as a Windows service is not packaged; use Task Scheduler or run interact
 ### Build from source
 
 ```bash
-git clone https://github.com/mgc8/bairelay
+git clone https://github.com/janost/bairelay
 cd bairelay
 cargo build --release
 ```
@@ -123,6 +125,12 @@ On a Home Assistant OS or Supervised installation (HA 2026.2+ — add-ons were r
 5. Start. Advanced settings (TLS, wake server, push listener, per-camera floodlight / PIR / pause) live in a `/config/bairelay/config.toml` overlay — see the app's Documentation tab.
 
 The HA MQTT integration is auto-discovered via `services: ["mqtt:want"]`. The app is published per-arch at `ghcr.io/mgc8/bairelay-hassio-{amd64,aarch64}` on every release; HA Container / Core installations without the Supervisor must use the cargo-build path above.
+
+The published app is upstream's and does not contain the changes of this fork. To build the app image with this fork's code, run in the root of the repository:
+
+```bash
+docker build -f hassio/bairelay/Dockerfile.local -t bairelay-hassio .
+```
 
 ### Run
 
