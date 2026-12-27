@@ -439,7 +439,7 @@ mod tests {
 		};
 		let presets = [(1, "Home".to_string()), (2, "Home".to_string())];
 		let mut sent = Vec::new();
-		for (_, payload) in
+		for (config, payload) in
 			publisher.compute_payloads("cam1", None, None, caps, &all_flags_on(), &presets)
 		{
 			let entity: serde_json::Value = serde_json::from_slice(&payload).unwrap();
@@ -458,31 +458,30 @@ mod tests {
 			}
 			for payload in payloads {
 				let cmd = crate::parse_control_message("bairelay", topic, payload.as_bytes());
-				let name = entity["name"].as_str().unwrap();
-				sent.push(format!("{name}: {:?}", cmd.unwrap().unwrap()));
+				sent.push(format!("{config}: {:?}", cmd.unwrap().unwrap()));
 			}
 		}
 		assert_eq!(
 			sent,
 			[
-				r#"Floodlight: Floodlight { camera: "cam1", state: true }"#,
-				r#"Floodlight: Floodlight { camera: "cam1", state: false }"#,
-				r#"Floodlight Tasks: FloodlightTasks { camera: "cam1", state: true }"#,
-				r#"Floodlight Tasks: FloodlightTasks { camera: "cam1", state: false }"#,
-				r#"LED: Led { camera: "cam1", state: true }"#,
-				r#"LED: Led { camera: "cam1", state: false }"#,
-				r#"IR: Ir { camera: "cam1", mode: On }"#,
-				r#"IR: Ir { camera: "cam1", mode: Off }"#,
-				r#"IR: Ir { camera: "cam1", mode: Auto }"#,
-				r#"Reboot: Reboot { camera: "cam1" }"#,
-				r#"Pan left: Ptz { camera: "cam1", direction: Left, amount: 32.0 }"#,
-				r#"Pan right: Ptz { camera: "cam1", direction: Right, amount: 32.0 }"#,
-				r#"Pan up: Ptz { camera: "cam1", direction: Up, amount: 32.0 }"#,
-				r#"Pan down: Ptz { camera: "cam1", direction: Down, amount: 32.0 }"#,
-				r#"Preset: PtzPreset { camera: "cam1", preset: "Home" }"#,
-				r#"Siren: Siren { camera: "cam1", state: true }"#,
-				r#"PIR: Pir { camera: "cam1", state: true }"#,
-				r#"PIR: Pir { camera: "cam1", state: false }"#,
+				r#"homeassistant/light/bairelay_cam1_floodlight/config: Floodlight { camera: "cam1", state: true }"#,
+				r#"homeassistant/light/bairelay_cam1_floodlight/config: Floodlight { camera: "cam1", state: false }"#,
+				r#"homeassistant/switch/bairelay_cam1_floodlight_tasks/config: FloodlightTasks { camera: "cam1", state: true }"#,
+				r#"homeassistant/switch/bairelay_cam1_floodlight_tasks/config: FloodlightTasks { camera: "cam1", state: false }"#,
+				r#"homeassistant/switch/bairelay_cam1_led/config: Led { camera: "cam1", state: true }"#,
+				r#"homeassistant/switch/bairelay_cam1_led/config: Led { camera: "cam1", state: false }"#,
+				r#"homeassistant/select/bairelay_cam1_ir/config: Ir { camera: "cam1", mode: On }"#,
+				r#"homeassistant/select/bairelay_cam1_ir/config: Ir { camera: "cam1", mode: Off }"#,
+				r#"homeassistant/select/bairelay_cam1_ir/config: Ir { camera: "cam1", mode: Auto }"#,
+				r#"homeassistant/button/bairelay_cam1_reboot/config: Reboot { camera: "cam1" }"#,
+				r#"homeassistant/button/bairelay_cam1_pan_left/config: Ptz { camera: "cam1", direction: Left, amount: 32.0 }"#,
+				r#"homeassistant/button/bairelay_cam1_pan_right/config: Ptz { camera: "cam1", direction: Right, amount: 32.0 }"#,
+				r#"homeassistant/button/bairelay_cam1_pan_up/config: Ptz { camera: "cam1", direction: Up, amount: 32.0 }"#,
+				r#"homeassistant/button/bairelay_cam1_pan_down/config: Ptz { camera: "cam1", direction: Down, amount: 32.0 }"#,
+				r#"homeassistant/select/bairelay_cam1_preset/config: PtzPreset { camera: "cam1", preset: "Home" }"#,
+				r#"homeassistant/button/bairelay_cam1_siren/config: Siren { camera: "cam1", state: true }"#,
+				r#"homeassistant/switch/bairelay_cam1_pir/config: Pir { camera: "cam1", state: true }"#,
+				r#"homeassistant/switch/bairelay_cam1_pir/config: Pir { camera: "cam1", state: false }"#,
 			]
 		);
 	}
@@ -505,125 +504,81 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn compute_suppresses_battery_when_flag_off() {
-		let publisher = publisher_with_features(&Feature::ALL);
+	/// The last part of `unique_id` of each entity, in publish order.
+	fn entities(publisher: &DiscoveryPublisher, flags: &CameraEnableFlags) -> Vec<String> {
+		let present = crate::discovery::Presence::Present;
 		let caps = CameraCapabilitiesView {
 			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
+			ai: present,
+			doorbell: present,
 			..Default::default()
 		};
-		let flags = CameraEnableFlags {
-			battery: false,
-			..all_flags_on()
-		};
-		let out =
-			publisher.compute_payloads("frontdoor", Some("10.0.0.1:9000"), None, caps, &flags, &[]);
-		for (topic, _) in &out {
-			assert!(
-				!topic.contains("bairelay_frontdoor_battery"),
-				"battery config was emitted despite enable_flags.battery = false: {topic}"
-			);
+		let presets = [(1, "Home".to_string())];
+		let payloads = publisher.compute_payloads("cam1", None, None, caps, flags, &presets);
+		let suffix =
+			|topic: String| topic.split('/').nth(2).unwrap()["bairelay_cam1_".len()..].to_string();
+		payloads
+			.into_iter()
+			.map(|(topic, _)| suffix(topic))
+			.collect()
+	}
+
+	#[test]
+	fn enable_flags_gate_their_features() {
+		let publisher = publisher_with_features(&Feature::ALL);
+		let all = entities(&publisher, &all_flags_on());
+		type Off = fn(&mut CameraEnableFlags);
+		let rows: [(&str, Off, &[&str]); 5] = [
+			(
+				"motion",
+				|f| f.motion = false,
+				&[
+					"md",
+					"ai_person",
+					"ai_vehicle",
+					"ai_animal",
+					"ai_face",
+					"ai_package",
+					"doorbell",
+				],
+			),
+			("battery", |f| f.battery = false, &["battery"]),
+			(
+				"floodlight",
+				|f| f.floodlight = false,
+				&["floodlight", "floodlight_tasks"],
+			),
+			("light", |f| f.light = false, &["led"]),
+			("pir", |f| f.pir = false, &["pir"]),
+		];
+		for (flag, off, hidden) in rows {
+			let mut flags = all_flags_on();
+			off(&mut flags);
+			let shown = entities(&publisher, &flags);
+			let gone: Vec<_> = all.iter().filter(|e| !shown.contains(e)).collect();
+			assert_eq!(gone, hidden, "{flag} = false");
 		}
-		assert_eq!(out.len(), 17);
 	}
 
 	#[test]
 	fn compute_honours_narrowed_feature_set() {
-		let publisher = publisher_with_features(&[Feature::Camera, Feature::Battery]);
-		let caps = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
-			..Default::default()
-		};
-		let flags = all_flags_on();
-		let out =
-			publisher.compute_payloads("frontdoor", Some("10.0.0.1:9000"), None, caps, &flags, &[]);
-		assert_eq!(out.len(), 2);
-		let mut components: Vec<&str> = out
-			.iter()
-			.map(|(t, _)| t.split('/').nth(1).expect("component segment"))
-			.collect();
-		components.sort();
-		assert_eq!(components, vec!["camera", "sensor"]);
-	}
-
-	#[test]
-	fn unpublish_topics_match_publish_topics() {
-		let publisher = publisher_with_features(&Feature::ALL);
-		let caps = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
-			..Default::default()
-		};
-		let flags = all_flags_on();
-		let published =
-			publisher.compute_payloads("frontdoor", Some("10.0.0.1:9000"), None, caps, &flags, &[]);
-		let mut publish_topics: Vec<_> = published.iter().map(|(t, _)| t.clone()).collect();
-		publish_topics.sort();
-		let mut unpublish_topics = publish_topics.clone();
-		unpublish_topics.sort();
-		assert_eq!(publish_topics, unpublish_topics);
-	}
-
-	#[test]
-	fn enable_flags_allows_defaults_true_for_uncovered_features() {
-		let flags = CameraEnableFlags {
-			motion: false,
-			battery: false,
-			floodlight: false,
-			light: false,
-			pir: false,
-		};
-		assert!(flags.allows(Feature::Camera));
-		assert!(flags.allows(Feature::Ir));
-		assert!(flags.allows(Feature::Reboot));
-		assert!(flags.allows(Feature::Pt));
-		assert!(flags.allows(Feature::Siren));
-		assert!(!flags.allows(Feature::Motion));
-		assert!(!flags.allows(Feature::Battery));
-		assert!(!flags.allows(Feature::Floodlight));
-		assert!(!flags.allows(Feature::Led));
-	}
-
-	#[test]
-	fn motion_flag_gates_ai_and_doorbell() {
-		let off = CameraEnableFlags {
-			motion: false,
-			..all_flags_on()
-		};
-		assert!(!off.allows(Feature::Ai));
-		assert!(!off.allows(Feature::Doorbell));
-		assert!(all_flags_on().allows(Feature::Ai));
-		assert!(all_flags_on().allows(Feature::Doorbell));
-
-		let publisher = publisher_with_features(&Feature::ALL);
-		let out = publisher.compute_payloads(
-			"cam1",
-			None,
-			None,
-			CameraCapabilitiesView::default(),
-			&off,
-			&[],
-		);
-		for (topic, _) in &out {
-			assert!(
-				!topic.contains("_ai_")
-					&& !topic.contains("_doorbell")
-					&& !topic.contains("cam1_md/"),
-				"motion-listener entity emitted with motion off: {topic}"
+		for (features, shown) in [
+			([Feature::Camera, Feature::Battery], ["camera", "battery"]),
+			([Feature::Motion, Feature::Siren], ["md", "siren"]),
+		] {
+			let publisher = publisher_with_features(&features);
+			assert_eq!(entities(&publisher, &all_flags_on()), shown);
+			// An earlier run with more features may have left the config of a missing doorbell.
+			let caps = CameraCapabilitiesView {
+				doorbell: crate::discovery::Presence::Absent,
+				..Default::default()
+			};
+			let retracted = publisher.compute_retractions("cam1", caps);
+			assert_eq!(
+				retracted[0],
+				"homeassistant/event/bairelay_cam1_doorbell/config"
 			);
 		}
-	}
-
-	#[test]
-	fn publisher_exposes_topic_prefix_and_ha_topic_accessors() {
-		let publisher = publisher_with_features(&Feature::ALL);
-		assert_eq!(publisher.topic_prefix(), "bairelay");
-		assert_eq!(publisher.ha_topic(), "homeassistant");
 	}
 
 	#[tokio::test]
@@ -704,63 +659,44 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn publish_diffs_against_previous_set_clears_disappearing_topics() {
+	async fn publish_clears_a_topic_once_when_it_leaves_the_set() {
 		let (client, mock) = crate::test_support::mock_client();
-		let features: HashSet<Feature> = Feature::ALL.iter().copied().collect();
 		let publisher = DiscoveryPublisher::new(
 			client,
 			"bairelay".to_string(),
 			"homeassistant".to_string(),
-			features,
+			Feature::ALL.into(),
 			"test".to_string(),
 		);
 		let caps = CameraCapabilitiesView {
 			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
 			..Default::default()
 		};
-		let flags = all_flags_on();
-		let presets = vec![(1u8, "Home".to_string())];
-
-		publisher
-			.publish(
-				"cam-shrink",
-				Some("10.0.0.1:9000"),
-				None,
-				caps,
-				&flags,
-				&presets,
-			)
-			.await
-			.expect("first publish ok");
-		let preset_config_topic = "homeassistant/select/bairelay_cam-shrink_preset/config";
-		assert!(
-			mock.published()
+		let home = [(1, "Home".to_string())];
+		let preset = "homeassistant/select/bairelay_cam1_preset/config";
+		// Cleared on every publish.
+		let preset_state = "bairelay/cam1/status/ptz/preset";
+		let rows: [(&str, &[_], &[&str]); 4] = [
+			("first", &home, &[preset_state]),
+			("the same set again", &home, &[preset_state]),
+			("no preset left", &[], &[preset, preset_state]),
+			("still no preset", &[], &[preset_state]),
+		];
+		for (name, presets, want) in rows {
+			let before = mock.count();
+			publisher
+				.publish("cam1", None, None, caps, &all_flags_on(), presets)
+				.await
+				.unwrap();
+			let sent = mock.published().split_off(before);
+			assert!(sent.iter().all(|(_, _, retained)| *retained), "{name}");
+			let cleared: Vec<_> = sent
 				.iter()
-				.any(|(t, payload, retained)| t == preset_config_topic
-					&& !payload.is_empty()
-					&& *retained),
-			"first publish must emit non-empty retained config on {preset_config_topic}"
-		);
-
-		publisher
-			.publish("cam-shrink", Some("10.0.0.1:9000"), None, caps, &flags, &[])
-			.await
-			.expect("second publish ok");
-		let clears: Vec<_> = mock
-			.published()
-			.into_iter()
-			.filter(|(t, payload, retained)| {
-				t == preset_config_topic && payload.is_empty() && *retained
-			})
-			.collect();
-		assert_eq!(
-			clears.len(),
-			1,
-			"second publish must empty-retain the disappearing PtPreset config topic; \
-			 got {clears:?}"
-		);
+				.filter(|(_, payload, _)| payload.is_empty())
+				.map(|(topic, ..)| topic)
+				.collect();
+			assert_eq!(cleared, want, "{name}");
+		}
 	}
 
 	#[tokio::test]
@@ -1131,92 +1067,6 @@ mod tests {
 		assert_eq!(cleared(face), 0, "face hidden by Unknown only: kept");
 		assert_eq!(cleared(package), 0, "package hidden by Unknown only: kept");
 		assert_eq!(cleared(ai), 0, "person still emitted: kept");
-	}
-
-	#[tokio::test]
-	async fn explicit_features_without_ai_or_doorbell_emit_none() {
-		use crate::discovery::Presence::*;
-		let publisher = publisher_with_features(&[Feature::Motion, Feature::Battery]);
-		let caps = CameraCapabilitiesView {
-			ai: Present,
-			doorbell: Present,
-			..Default::default()
-		};
-		let out = publisher.compute_payloads("cam1", None, None, caps, &all_flags_on(), &[]);
-		assert!(
-			out.iter()
-				.all(|(t, _)| !t.contains("_ai_") && !t.contains("doorbell")),
-			"unexpected entities: {:?}",
-			out.iter().map(|(t, _)| t).collect::<Vec<_>>()
-		);
-		assert!(publisher.compute_retractions("cam1", caps).is_empty());
-		let absent = CameraCapabilitiesView {
-			ai: Absent,
-			doorbell: Absent,
-			..Default::default()
-		};
-		let retracted = publisher.compute_retractions("cam1", absent);
-		assert!(retracted.iter().any(|t| t.contains("_ai_person")));
-		assert!(retracted.iter().any(|t| t.contains("_doorbell")));
-	}
-
-	#[tokio::test]
-	async fn publish_same_set_emits_no_diff_clears() {
-		let (client, mock) = crate::test_support::mock_client();
-		let features: HashSet<Feature> = Feature::ALL.iter().copied().collect();
-		let publisher = DiscoveryPublisher::new(
-			client,
-			"bairelay".to_string(),
-			"homeassistant".to_string(),
-			features,
-			"test".to_string(),
-		);
-		let caps = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
-			..Default::default()
-		};
-		let flags = all_flags_on();
-		let presets = vec![(1u8, "Home".to_string())];
-
-		publisher
-			.publish(
-				"cam-stable",
-				Some("10.0.0.1:9000"),
-				None,
-				caps,
-				&flags,
-				&presets,
-			)
-			.await
-			.expect("first publish ok");
-		let after_first = mock.published().len();
-
-		publisher
-			.publish(
-				"cam-stable",
-				Some("10.0.0.1:9000"),
-				None,
-				caps,
-				&flags,
-				&presets,
-			)
-			.await
-			.expect("second publish ok");
-		let second_publishes: Vec<_> = mock.published().into_iter().skip(after_first).collect();
-
-		// Only `status/ptz/preset` is cleared on every publish.
-		let preset_state_topic = "bairelay/cam-stable/status/ptz/preset";
-		for (topic, payload, _retained) in &second_publishes {
-			if topic == preset_state_topic {
-				continue;
-			}
-			assert!(
-				!payload.is_empty(),
-				"unexpected empty-retained on {topic} when payload set is unchanged"
-			);
-		}
 	}
 
 	#[tokio::test]

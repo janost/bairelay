@@ -137,147 +137,75 @@ impl<'a> StatusPublisher<'a> {
 mod tests {
 	use super::*;
 
-	/// The stub's event loop is leaked: publishes are queued and never sent.
-	fn stub_publisher() -> (SharedMqttClient, String, String) {
-		let client = SharedMqttClient::for_test_stub("status-test");
-		(client, "bairelay".to_string(), "cam1".to_string())
-	}
-
 	#[tokio::test]
-	async fn publish_connection_both_states() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_connection(true).await.unwrap();
-		pub_.publish_connection(false).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_ai_object_is_retained_on_off() {
-		let (c, mock) = crate::test_support::mock_client();
-		let pub_ = StatusPublisher::new(&c, "bairelay", "cam1");
-		pub_.publish_ai_object(AiObject::Person, true)
-			.await
-			.unwrap();
-		pub_.publish_ai_object(AiObject::Package, false)
-			.await
-			.unwrap();
-		assert_eq!(
-			mock.published(),
-			vec![
-				(
-					"bairelay/cam1/status/ai/person".to_string(),
-					b"on".to_vec(),
-					true
-				),
-				(
-					"bairelay/cam1/status/ai/package".to_string(),
-					b"off".to_vec(),
-					true
-				),
-			]
-		);
-	}
-
-	#[tokio::test]
-	async fn publish_doorbell_press_is_not_retained() {
-		let (c, mock) = crate::test_support::mock_client();
-		let pub_ = StatusPublisher::new(&c, "bairelay", "cam1");
-		pub_.publish_doorbell_press().await.unwrap();
-		assert_eq!(
-			mock.published(),
-			vec![(
-				"bairelay/cam1/status/doorbell".to_string(),
-				b"press".to_vec(),
-				false
-			)]
-		);
-	}
-
-	#[tokio::test]
-	async fn publish_motion_both_states_and_unknown() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_motion(true).await.unwrap();
-		pub_.publish_motion(false).await.unwrap();
-		pub_.publish_motion_unknown().await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_battery_level_clamps_to_100() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_battery_level(0).await.unwrap();
-		pub_.publish_battery_level(50).await.unwrap();
-		pub_.publish_battery_level(200).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_preview_base64_encodes() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_preview(&[0xFF, 0xD8, 0xFF]).await.unwrap();
-		pub_.publish_preview(&[]).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_floodlight_and_tasks() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_floodlight(true).await.unwrap();
-		pub_.publish_floodlight(false).await.unwrap();
-		pub_.publish_floodlight_tasks_enabled(true).await.unwrap();
-		pub_.publish_floodlight_tasks_enabled(false).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_pir_and_ptz() {
-		let (c, p, n) = stub_publisher();
-		let pub_ = StatusPublisher::new(&c, &p, &n);
-		pub_.publish_pir(true).await.unwrap();
-		pub_.publish_pir(false).await.unwrap();
-		pub_.publish_ptz_preset(r#"{"presets":[]}"#).await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn publish_ir_and_led_retained_on_status_topics() {
-		let (c, mock) = crate::test_support::mock_client();
-		let pub_ = StatusPublisher::new(&c, "bairelay", "cam1");
-		pub_.publish_ir(IrMode::Auto).await.unwrap();
-		pub_.publish_ir(IrMode::Off).await.unwrap();
-		pub_.publish_led(true).await.unwrap();
-		let got = mock.published();
-		let expect = [
-			("bairelay/cam1/status/ir", "auto"),
-			("bairelay/cam1/status/ir", "off"),
-			("bairelay/cam1/status/led", "on"),
-		];
-		assert_eq!(got.len(), expect.len(), "published: {got:?}");
-		for ((topic, payload, retained), (et, ep)) in got.iter().zip(expect) {
-			assert_eq!(
-				(topic.as_str(), payload.as_slice(), *retained),
-				(et, ep.as_bytes(), true)
-			);
+	async fn every_status_publish_has_topic_payload_and_retain_flag() {
+		let (client, mock) = crate::test_support::mock_client();
+		let status = StatusPublisher::new(&client, "neolink", "cam1");
+		status.publish_connection(true).await.unwrap();
+		status.publish_connection(false).await.unwrap();
+		status.publish_motion(true).await.unwrap();
+		status.publish_motion(false).await.unwrap();
+		status.publish_motion_unknown().await.unwrap();
+		for object in AiObject::ALL {
+			status.publish_ai_object(object, true).await.unwrap();
 		}
-	}
-
-	#[test]
-	fn floodlight_state_json_on_matches_neolink_light_template() {
-		// HA's `state_value_template` is `{{ value_json.state }}`.
-		assert_eq!(floodlight_state_json(true), r#"{"state":"on"}"#);
-	}
-
-	#[test]
-	fn floodlight_state_json_off_matches_neolink_light_template() {
-		assert_eq!(floodlight_state_json(false), r#"{"state":"off"}"#);
-	}
-
-	#[test]
-	fn floodlight_state_json_is_valid_json() {
-		for state in [true, false] {
-			let payload = floodlight_state_json(state);
-			let v: serde_json::Value = serde_json::from_str(payload).expect("valid JSON");
-			let got = v["state"].as_str().expect("state is a string");
-			assert_eq!(got, if state { "on" } else { "off" });
+		let person = AiObject::Person;
+		status.publish_ai_object(person, false).await.unwrap();
+		status.publish_doorbell_press().await.unwrap();
+		status.publish_battery_level(0).await.unwrap();
+		status.publish_battery_level(200).await.unwrap();
+		status.publish_preview(&[0xFF, 0xD8, 0xFF]).await.unwrap();
+		status.publish_floodlight(true).await.unwrap();
+		status.publish_floodlight(false).await.unwrap();
+		for enabled in [true, false] {
+			status
+				.publish_floodlight_tasks_enabled(enabled)
+				.await
+				.unwrap();
 		}
+		status.publish_pir(true).await.unwrap();
+		status.publish_pir(false).await.unwrap();
+		status.publish_ir(IrMode::On).await.unwrap();
+		status.publish_ir(IrMode::Off).await.unwrap();
+		status.publish_ir(IrMode::Auto).await.unwrap();
+		status.publish_led(true).await.unwrap();
+		status.publish_led(false).await.unwrap();
+		status.publish_ptz_preset("Gate").await.unwrap();
+
+		let want = [
+			("", "connected", true),
+			("", "disconnected", true),
+			("/motion", "on", true),
+			("/motion", "off", true),
+			("/motion", "unknown", true),
+			("/ai/person", "on", true),
+			("/ai/vehicle", "on", true),
+			("/ai/animal", "on", true),
+			("/ai/face", "on", true),
+			("/ai/package", "on", true),
+			("/ai/person", "off", true),
+			// A retained press would come again on every reconnect.
+			("/doorbell", "press", false),
+			("/battery_level", "0", true),
+			("/battery_level", "100", true),
+			("/preview", "/9j/", true),
+			("/floodlight", r#"{"state":"on"}"#, true),
+			("/floodlight", r#"{"state":"off"}"#, true),
+			("/floodlight_tasks", "on", true),
+			("/floodlight_tasks", "off", true),
+			("/pir", "on", true),
+			("/pir", "off", true),
+			("/ir", "on", true),
+			("/ir", "off", true),
+			("/ir", "auto", true),
+			("/led", "on", true),
+			("/led", "off", true),
+			("/ptz/preset", "Gate", true),
+		]
+		.map(|(leaf, payload, retained)| {
+			let topic = format!("neolink/cam1/status{leaf}");
+			(topic, payload.as_bytes().to_vec(), retained)
+		});
+		assert_eq!(mock.published(), want);
 	}
 }

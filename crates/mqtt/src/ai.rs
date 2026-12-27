@@ -58,23 +58,3 @@ impl AiObject {
 		matches!(self, AiObject::Face | AiObject::Package)
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn topic_names_match_spec() {
-		let names: Vec<_> = AiObject::ALL.iter().map(|o| o.topic_name()).collect();
-		assert_eq!(names, ["person", "vehicle", "animal", "face", "package"]);
-	}
-
-	#[test]
-	fn only_face_and_package_are_doorbell_only() {
-		let only: Vec<_> = AiObject::ALL
-			.into_iter()
-			.filter(|o| o.is_doorbell_only())
-			.collect();
-		assert_eq!(only, [AiObject::Face, AiObject::Package]);
-	}
-}

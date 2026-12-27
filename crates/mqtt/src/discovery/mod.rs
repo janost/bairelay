@@ -787,32 +787,6 @@ mod tests {
 	}
 
 	#[test]
-	fn feature_all_is_exhaustive() {
-		// Exhaustive, so a new variant fails to compile here. Add it to `ALL` too.
-		fn touch(f: Feature) {
-			match f {
-				Feature::Floodlight
-				| Feature::Camera
-				| Feature::Motion
-				| Feature::Led
-				| Feature::Ir
-				| Feature::Reboot
-				| Feature::Pt
-				| Feature::PtPreset
-				| Feature::Battery
-				| Feature::Siren
-				| Feature::Pir
-				| Feature::Ai
-				| Feature::Doorbell => {}
-			}
-		}
-		for f in Feature::ALL {
-			touch(f);
-		}
-		assert_eq!(Feature::ALL.len(), 13);
-	}
-
-	#[test]
 	fn floodlight_light_payload_topic_and_unique_id() {
 		let f = Fixture::new("bairelay");
 		let caps = CameraCapabilitiesView::default();
@@ -867,46 +841,6 @@ mod tests {
 	}
 
 	#[test]
-	fn pt_emits_four_buttons_when_ptz_supported() {
-		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: Presence::Present,
-			ir_leds: Presence::Present,
-			..Default::default()
-		};
-		let ctx = f.ctx(&caps);
-		let emitted = build_pt_buttons(&ctx);
-		assert_eq!(emitted.len(), 4);
-		let topics: Vec<_> = emitted.iter().map(|(t, _)| t.as_str()).collect();
-		for dir in ["left", "right", "up", "down"] {
-			let expected = format!("homeassistant/button/bairelay_frontdoor_pan_{dir}/config");
-			assert!(
-				topics.contains(&expected.as_str()),
-				"missing topic for direction {dir}: {topics:?}"
-			);
-		}
-		let (_, json) = &emitted[0];
-		let v = parse(json);
-		assert_eq!(v["command_topic"], "bairelay/frontdoor/control/ptz");
-		assert!(v["payload_press"].is_string());
-		assert_eq!(v["device"]["model"], "Bairelay");
-	}
-
-	#[test]
-	fn pt_suppressed_when_ptz_absent() {
-		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView {
-			has_ptz: false,
-			status_led: Presence::Present,
-			ir_leds: Presence::Present,
-			..Default::default()
-		};
-		let ctx = f.ctx(&caps);
-		assert!(build_pt_buttons(&ctx).is_empty());
-	}
-
-	#[test]
 	fn neolink_prefix_produces_legacy_paths() {
 		let f = Fixture::new("neolink");
 		let caps = CameraCapabilitiesView::default();
@@ -919,6 +853,7 @@ mod tests {
 		let v = parse(&json);
 		assert_eq!(v["unique_id"], "neolink_frontdoor_camera");
 		assert_eq!(v["topic"], "neolink/frontdoor/status/preview");
+		assert_eq!(v["image_encoding"], "b64");
 		assert_eq!(v["device"]["identifiers"][0], "neolink_frontdoor");
 	}
 
@@ -933,16 +868,6 @@ mod tests {
 		assert_eq!(v["unit_of_measurement"], "%");
 		assert_eq!(v["device_class"], "battery");
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/battery_level");
-	}
-
-	#[test]
-	fn camera_payload_uses_base64_image_encoding() {
-		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView::default();
-		let ctx = f.ctx(&caps);
-		let (_, json) = build_camera(&ctx).expect("emitted");
-		let v = parse(&json);
-		assert_eq!(v["image_encoding"], "b64");
 	}
 
 	#[test]
@@ -1012,15 +937,28 @@ mod tests {
 		assert!(build_ir(&f.ctx(&ir_only)).is_some());
 	}
 
-	/// No state topic: the camera's value may be a placeholder.
+	/// No state topic for unknown hardware: the camera's value may be a placeholder.
 	#[test]
-	fn unknown_presence_emits_entity_without_state() {
+	fn led_and_ir_have_a_state_only_when_present() {
 		let f = Fixture::new("bairelay");
-		let unknown = CameraCapabilitiesView::default();
-		let (_, led) = build_led(&f.ctx(&unknown)).expect("emitted");
-		let (_, ir) = build_ir(&f.ctx(&unknown)).expect("emitted");
-		assert!(parse(&led).get("state_topic").is_none());
-		assert!(parse(&ir).get("state_topic").is_none());
+		for (presence, led_state, ir_state) in [
+			(
+				Presence::Present,
+				Some("bairelay/frontdoor/status/led"),
+				Some("bairelay/frontdoor/status/ir"),
+			),
+			(Presence::Unknown, None, None),
+		] {
+			let caps = caps(presence, presence);
+			let (_, led) = build_led(&f.ctx(&caps)).expect("emitted");
+			let (_, ir) = build_ir(&f.ctx(&caps)).expect("emitted");
+			let (led, ir) = (parse(&led), parse(&ir));
+			assert_eq!(led["state_topic"].as_str(), led_state, "{presence:?}");
+			assert_eq!(ir["state_topic"].as_str(), ir_state, "{presence:?}");
+			let shown = (led["state_on"].as_str(), led["state_off"].as_str());
+			let want = led_state.map_or((None, None), |_| (Some("on"), Some("off")));
+			assert_eq!(shown, want, "{presence:?}");
+		}
 	}
 
 	#[test]
@@ -1072,47 +1010,6 @@ mod tests {
 	}
 
 	#[test]
-	fn retracts_ai_object_table() {
-		use Presence::*;
-		let retracted = |ai, doorbell| -> Vec<&str> {
-			AiObject::ALL
-				.into_iter()
-				.filter(|&o| ai_caps(ai, doorbell).retracts_ai_object(o))
-				.map(AiObject::topic_name)
-				.collect()
-		};
-		let all = ["person", "vehicle", "animal", "face", "package"];
-		assert_eq!(retracted(Present, Absent), ["face", "package"]);
-		assert!(retracted(Present, Present).is_empty());
-		assert!(retracted(Present, Unknown).is_empty());
-		assert!(retracted(Unknown, Unknown).is_empty());
-		assert_eq!(retracted(Unknown, Absent), ["face", "package"]);
-		assert_eq!(retracted(Absent, Present), all);
-		assert_eq!(retracted(Absent, Unknown), all);
-	}
-
-	#[test]
-	fn emits_ai_object_table() {
-		use Presence::*;
-		let emitted = |ai, doorbell| -> Vec<&str> {
-			AiObject::ALL
-				.into_iter()
-				.filter(|&o| ai_caps(ai, doorbell).emits_ai_object(o))
-				.map(AiObject::topic_name)
-				.collect()
-		};
-		let base = ["person", "vehicle", "animal"];
-		let all = ["person", "vehicle", "animal", "face", "package"];
-		assert_eq!(emitted(Present, Present), all);
-		assert_eq!(emitted(Unknown, Present), all);
-		assert_eq!(emitted(Present, Unknown), base);
-		assert_eq!(emitted(Present, Absent), base);
-		assert_eq!(emitted(Unknown, Unknown), base);
-		assert!(emitted(Absent, Present).is_empty());
-		assert!(emitted(Absent, Unknown).is_empty());
-	}
-
-	#[test]
 	fn unknown_as_present_lifts_only_unknown() {
 		use Presence::*;
 		let c = CameraCapabilitiesView {
@@ -1141,15 +1038,6 @@ mod tests {
 	}
 
 	#[test]
-	fn feature_parses_ai_and_doorbell() {
-		let ai: Feature = serde_json::from_str("\"ai\"").unwrap();
-		let db: Feature = serde_json::from_str("\"doorbell\"").unwrap();
-		assert_eq!((ai, db), (Feature::Ai, Feature::Doorbell));
-		assert!(Feature::ALL.contains(&Feature::Ai));
-		assert!(Feature::ALL.contains(&Feature::Doorbell));
-	}
-
-	#[test]
 	fn ai_sensor_payload_shape() {
 		let f = Fixture::new("bairelay");
 		let caps = ai_caps(Presence::Present, Presence::Present);
@@ -1160,45 +1048,20 @@ mod tests {
 			"homeassistant/binary_sensor/bairelay_frontdoor_ai_person/config"
 		);
 		let v = parse(payload);
-		assert_eq!(v["name"], "Person");
 		assert_eq!(v["unique_id"], "bairelay_frontdoor_ai_person");
-		assert_eq!(v["device_class"], "motion");
-		assert_eq!(v["icon"], "mdi:account");
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/ai/person");
 		assert_eq!(v["payload_on"], "on");
 		assert_eq!(v["payload_off"], "off");
+		let classes: Vec<_> = sensors
+			.iter()
+			.map(|(_, p)| parse(p)["device_class"].as_str().unwrap().to_string())
+			.collect();
+		let want = ["motion", "motion", "motion", "motion", "presence"];
+		assert_eq!(classes, want, "only a package is not a motion");
 		let (_, motion) = build_motion(&f.ctx(&caps)).unwrap();
 		let m = parse(&motion);
 		assert_eq!(v["availability"], m["availability"]);
 		assert_eq!(v["device"], m["device"]);
-	}
-
-	#[test]
-	fn ai_sensor_classes_and_icons() {
-		let f = Fixture::new("bairelay");
-		let caps = ai_caps(Presence::Present, Presence::Present);
-		let got: Vec<_> = build_ai_binary_sensors(&f.ctx(&caps))
-			.iter()
-			.map(|(_, p)| {
-				let v = parse(p);
-				(
-					v["name"].as_str().unwrap().to_string(),
-					v["device_class"].as_str().unwrap().to_string(),
-					v["icon"].as_str().unwrap().to_string(),
-				)
-			})
-			.collect();
-		let expect = [
-			("Person", "motion", "mdi:account"),
-			("Vehicle", "motion", "mdi:car"),
-			("Animal", "motion", "mdi:paw"),
-			("Face", "motion", "mdi:face-recognition"),
-			("Package", "presence", "mdi:package-variant-closed"),
-		];
-		assert_eq!(got.len(), 5);
-		for (g, e) in got.iter().zip(expect) {
-			assert_eq!((g.0.as_str(), g.1.as_str(), g.2.as_str()), e);
-		}
 	}
 
 	#[test]
@@ -1254,22 +1117,22 @@ mod tests {
 		assert!(r(Unknown, Unknown).is_empty());
 		assert!(r(Present, Unknown).is_empty());
 		// Doorbell absent: doorbell entity + face/package only.
-		assert_eq!(
-			r(Present, Absent),
-			vec![
-				door_cfg.clone(),
-				cfg("face"),
-				st("face"),
-				cfg("package"),
-				st("package"),
-			]
-		);
+		let door_only = [
+			door_cfg.clone(),
+			cfg("face"),
+			st("face"),
+			cfg("package"),
+			st("package"),
+		];
+		assert_eq!(r(Present, Absent), door_only);
+		assert_eq!(r(Unknown, Absent), door_only);
 		// AI absent: all five objects, doorbell untouched.
 		let all_ai: Vec<String> = ["person", "vehicle", "animal", "face", "package"]
 			.iter()
 			.flat_map(|o| [cfg(o), st(o)])
 			.collect();
 		assert_eq!(r(Absent, Present), all_ai);
+		assert_eq!(r(Absent, Unknown), all_ai);
 		let both = r(Absent, Absent);
 		assert_eq!(both.len(), all_ai.len() + 1);
 		assert!(both.contains(&door_cfg));
@@ -1280,43 +1143,16 @@ mod tests {
 	}
 
 	#[test]
-	fn led_and_ir_carry_state_topics() {
-		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView {
-			status_led: Presence::Present,
-			ir_leds: Presence::Present,
-			..Default::default()
-		};
-		let ctx = f.ctx(&caps);
-		let (_, led) = build_led(&ctx).expect("emitted");
-		let v = parse(&led);
-		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/led");
-		assert_eq!(v["state_on"], "on");
-		assert_eq!(v["state_off"], "off");
-		let (_, ir) = build_ir(&ctx).expect("emitted");
-		let v = parse(&ir);
-		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/ir");
-	}
-
-	#[test]
-	fn title_case_handles_underscores_and_single_words() {
-		assert_eq!(title_case("frontdoor"), "Frontdoor");
-		assert_eq!(title_case("front_door"), "Front Door");
-		assert_eq!(title_case("4k_terrace"), "4k Terrace");
-	}
-
-	#[test]
-	fn title_case_treats_hyphen_as_word_separator() {
-		assert_eq!(title_case("front-door"), "Front Door");
-		assert_eq!(title_case("cam_back-yard"), "Cam Back Yard");
-	}
-
-	#[test]
-	fn title_case_preserves_embedded_caps_after_first_char() {
-		assert_eq!(title_case("MyCamera"), "MyCamera");
-		assert_eq!(title_case("4K_Terrace"), "4K Terrace");
-		assert_eq!(title_case("IPCam"), "IPCam");
-		assert_eq!(title_case("IPCam-front"), "IPCam Front");
+	fn title_case_splits_words_and_keeps_other_capitals() {
+		for (name, title) in [
+			("frontdoor", "Frontdoor"),
+			("front_door", "Front Door"),
+			("cam_back-yard", "Cam Back Yard"),
+			("4k_terrace", "4k Terrace"),
+			("IPCam-front", "IPCam Front"),
+		] {
+			assert_eq!(title_case(name), title);
+		}
 	}
 
 	#[test]

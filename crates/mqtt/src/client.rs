@@ -469,64 +469,39 @@ mod tests {
 	}
 
 	#[test]
-	fn to_mqtt_options_with_credentials() {
-		let cfg = MqttConfig {
-			broker_addr: "broker.example".into(),
-			port: 8883,
+	fn to_mqtt_options_carries_login_and_tls() {
+		use rumqttc::{TlsConfiguration, Transport};
+		let plain = MqttConfig {
 			credentials: Some(("user".into(), "secret".into())),
-			ca: None,
-			client_auth: None,
+			..loopback_config()
 		};
-		let opts = cfg.to_mqtt_options("cid");
-		assert_eq!(opts.broker_address(), ("broker.example".into(), 8883));
+		let opts = plain.to_mqtt_options("cid");
+		assert_eq!(opts.broker_address(), ("127.0.0.1".into(), 1883));
+		let login = opts.credentials().unwrap();
+		assert_eq!((&*login.username, &*login.password), ("user", "secret"));
+		assert!(matches!(opts.transport(), Transport::Tcp));
 		// The incoming limit.
 		assert_eq!(opts.max_packet_size(), 16 * 1024 * 1024);
-	}
 
-	#[test]
-	fn to_mqtt_options_with_tls_ca_only() {
-		let cfg = MqttConfig {
-			broker_addr: "broker".into(),
-			port: 8883,
-			credentials: None,
-			ca: Some("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----".into()),
-			client_auth: None,
+		let auth = ClientAuth {
+			cert_pem: "CERT".into(),
+			key_pem: "KEY".into(),
 		};
-		let opts = cfg.to_mqtt_options("cid");
-		assert_eq!(opts.broker_address(), ("broker".into(), 8883));
-	}
-
-	#[test]
-	fn to_mqtt_options_with_client_auth() {
-		let cfg = MqttConfig {
-			broker_addr: "broker".into(),
-			port: 8883,
-			credentials: None,
-			ca: Some("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----".into()),
-			client_auth: Some(crate::client::ClientAuth {
-				cert_pem: "-----BEGIN CERTIFICATE-----\nCLIENT\n-----END CERTIFICATE-----".into(),
-				key_pem: "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----".into(),
-			}),
-		};
-		let opts = cfg.to_mqtt_options("cid");
-		assert_eq!(opts.broker_address(), ("broker".into(), 8883));
-	}
-
-	#[tokio::test]
-	async fn shared_client_publish_and_subscribe_round_trip() {
-		let client = SharedMqttClient::for_test_stub("client-test");
-		client
-			.publish_retained("bairelay/cam/status", b"connected")
-			.await
-			.unwrap();
-		client
-			.publish("bairelay/cam/status/battery_level", b"75")
-			.await
-			.unwrap();
-		client
-			.subscribe("bairelay/cam/control/floodlight")
-			.await
-			.unwrap();
-		client.subscribe_all("bairelay", "cam").await.unwrap();
+		let pair = (b"CERT".to_vec(), b"KEY".to_vec());
+		for (client_auth, want) in [(None, None), (Some(auth), Some(pair))] {
+			let tls = MqttConfig {
+				ca: Some("CA".into()),
+				client_auth,
+				..loopback_config()
+			};
+			let transport = tls.to_mqtt_options("cid").transport();
+			let Transport::Tls(TlsConfiguration::Simple {
+				ca, client_auth, ..
+			}) = transport
+			else {
+				panic!("a CA means TLS");
+			};
+			assert_eq!((ca, client_auth), (b"CA".to_vec(), want));
+		}
 	}
 }

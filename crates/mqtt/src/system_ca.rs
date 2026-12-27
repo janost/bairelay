@@ -40,21 +40,15 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn pem_bundle_wraps_at_64_columns_with_markers() {
-		let der = vec![0xABu8; 100]; // 136 base64 chars → 64 + 64 + 8
-		let pem = pem_bundle([der.as_slice()].into_iter());
+	fn pem_bundle_wraps_each_certificate_at_64_columns() {
+		let der = [0xABu8; 100]; // 136 base64 characters
+		let pem = pem_bundle([&der[..], &[1][..]].into_iter());
 		let lines: Vec<&str> = pem.lines().collect();
-		assert_eq!(lines.first(), Some(&"-----BEGIN CERTIFICATE-----"));
-		assert_eq!(lines.last(), Some(&"-----END CERTIFICATE-----"));
-		assert_eq!(lines[1].len(), 64);
-		assert_eq!(lines[2].len(), 64);
-		assert_eq!(lines[3].len(), 8);
+		let widths: Vec<usize> = lines[1..4].iter().map(|line| line.len()).collect();
+		assert_eq!(widths, [64, 64, 8]);
 		assert_eq!(BASE64.decode(lines[1..4].concat()).unwrap(), der);
-	}
-
-	#[test]
-	fn pem_bundle_concatenates_certificates() {
-		let pem = pem_bundle([&[1u8][..], &[2u8][..]].into_iter());
-		assert_eq!(pem.matches("-----BEGIN CERTIFICATE-----").count(), 2);
+		let (begin, end) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+		assert_eq!(lines[0], begin);
+		assert_eq!(lines[4..], [end, begin, "AQ==", end]);
 	}
 }
