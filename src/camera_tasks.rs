@@ -285,6 +285,7 @@ pub async fn motion_listener(
 	status_cache: Arc<StatusCache>,
 	caps: CameraCapabilities,
 	held_press_window: Option<Duration>,
+	missing_logged: Arc<AtomicBool>,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
 	// Reset only after `MOTION_STREAM_STABLE`: a stream that dies at once would retry every second.
@@ -311,7 +312,13 @@ pub async fn motion_listener(
 			Ok(md) => md,
 			Err(e @ CoreError::MissingAbility { .. }) => {
 				// Retrying can't grant the ability.
-				tracing::debug!(camera = %camera_name, error = %e, "Motion listener not supported");
+				if !missing_logged.swap(true, Ordering::Relaxed) {
+					tracing::warn!(
+						camera = %camera_name,
+						error = %e,
+						"No motion, AI objects or doorbell presses: the model has none, or the camera account may not read them"
+					);
+				}
 				return;
 			}
 			Err(e) => {
@@ -700,7 +707,7 @@ pub async fn floodlight_listener(
 	let mut rx = match bc_camera.listen_on_floodlight().await {
 		Ok(rx) => rx,
 		Err(e) => {
-			tracing::debug!(camera = %camera_name, error = %e, "Floodlight listener not supported");
+			tracing::warn!(camera = %camera_name, error = %e, "Floodlight listener failed");
 			return;
 		}
 	};
@@ -1846,6 +1853,7 @@ mod tests {
 				Arc::clone(&cache),
 				caps,
 				held_press_window,
+				Arc::default(),
 			));
 			Self {
 				txs,
@@ -2381,6 +2389,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			Arc::default(),
 		));
 
 		// At 0, 1, 3 and 7 s.
@@ -2408,6 +2417,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			Arc::default(),
 		));
 		// Subscribes at 0, 11 and 23 s, each for 10 s. The third is in flight.
 		tokio::time::sleep(Duration::from_secs(25)).await;
@@ -2425,33 +2435,39 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn motion_listener_returns_on_missing_ability() {
-		let fake = FakeCameraBuilder::new()
-			.with_motion_stream_error(|| {
-				bairelay_neolink_core::bc_protocol::Error::MissingAbility {
-					name: "alarm".into(),
-					requested: "read",
-					actual: "none",
-				}
-			})
-			.build();
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		tokio::time::timeout(
-			Duration::from_secs(60),
-			motion_listener(
-				"cam1".to_string(),
-				fake,
-				mqtt,
-				"bairelay".to_string(),
-				WakeLockCounter::new(Duration::from_secs(45)),
-				CancellationToken::new(),
-				Duration::from_secs(30),
-				empty_cache(),
-				CameraCapabilities::default(),
-				None,
-			),
-		)
-		.await
-		.expect("MissingAbility must end the listener");
+		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+		let missing_logged = Arc::new(AtomicBool::new(false));
+		for _session in 0..2 {
+			let fake = FakeCameraBuilder::new()
+				.with_motion_stream_error(|| {
+					bairelay_neolink_core::bc_protocol::Error::MissingAbility {
+						name: "alarm".into(),
+						requested: "read",
+						actual: "none",
+					}
+				})
+				.build();
+			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
+			tokio::time::timeout(
+				Duration::from_secs(60),
+				motion_listener(
+					"cam1".to_string(),
+					fake,
+					mqtt,
+					"bairelay".to_string(),
+					WakeLockCounter::new(Duration::from_secs(45)),
+					CancellationToken::new(),
+					Duration::from_secs(30),
+					empty_cache(),
+					CameraCapabilities::default(),
+					None,
+					Arc::clone(&missing_logged),
+				),
+			)
+			.await
+			.expect("MissingAbility must end the listener");
+		}
+		assert_eq!(logs.text().lines().count(), 1, "{}", logs.text());
 	}
 
 	/// Subscribes at 0, 1, 3 and 7 s.
@@ -2482,6 +2498,7 @@ mod tests {
 			empty_cache(),
 			CameraCapabilities::default(),
 			None,
+			Arc::default(),
 		));
 
 		tokio::time::sleep(Duration::from_secs(10)).await;

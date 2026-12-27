@@ -52,6 +52,12 @@ impl StreamProvider for CameraProvider {
 			)));
 		}
 
+		tracing::info!(
+			camera = %camera,
+			stream = %kind,
+			user = authenticated_user,
+			"RTSP client asks for the stream"
+		);
 		// Lives in the returned handle until the client disconnects.
 		let guard: WakeLockGuard = handle.wake_lock().acquire(Linger::Viewer);
 

@@ -130,6 +130,8 @@ pub struct CameraHandle {
 	discovery_publisher: Option<bairelay_mqtt::DiscoveryPublisher>,
 	/// Last published MQTT status values, sent again on every ConnAck.
 	status_cache: Arc<StatusCache>,
+	/// A warning says already that the camera offers no motion.
+	missing_motion_logged: Arc<AtomicBool>,
 	/// The camera has refused `battery_info` too often. Kept until restart, so that a wake does not
 	/// probe again.
 	battery_unsupported: Arc<AtomicBool>,
@@ -208,6 +210,7 @@ impl CameraHandle {
 			preset_cache: std::sync::RwLock::new(None),
 			discovery_publisher: None,
 			status_cache: Arc::new(StatusCache::default()),
+			missing_motion_logged: Arc::default(),
 			battery_unsupported: Arc::new(AtomicBool::new(false)),
 			was_connected: AtomicBool::new(false),
 			detected_power: Mutex::new(Power::Unknown),
@@ -428,12 +431,29 @@ impl CameraHandle {
 	/// On mains it drops the cached battery level, so that a broker reconnect cannot publish it again
 	/// after discovery has dropped the entity.
 	pub(crate) fn record_power(&self, evidence: crate::power::Evidence) {
-		{
+		let (earlier, detected) = {
 			let mut detected = self.detected_power.lock_recover();
-			*detected = evidence.fold(*detected);
-		}
-		if self.power() == Power::Mains {
+			let earlier = *detected;
+			*detected = evidence.fold(earlier);
+			(earlier, *detected)
+		};
+		let power = self.power();
+		if power == Power::Mains {
 			self.status_cache.clear_battery_level();
+		}
+		if detected == earlier {
+			return;
+		}
+		match (power, detected) {
+			(Power::Mains, Power::Battery) => tracing::warn!(
+				camera = %self.config.name,
+				"power = \"mains\" is set, but the camera reports a battery; it never goes to sleep unless idle_disconnect = true"
+			),
+			(Power::Battery, Power::Mains) => tracing::warn!(
+				camera = %self.config.name,
+				"power = \"battery\" is set, but the camera reports mains power; it is disconnected while nobody uses it and then reports no motion, unless idle_disconnect = false"
+			),
+			_ => {}
 		}
 	}
 
@@ -879,14 +899,9 @@ impl CameraHandle {
 		camera_ip: Option<IpAddr>,
 	) {
 		use crate::config::PowerSource;
-		use crate::power::Evidence;
 		let configured = !matches!(self.config.power, None | Some(PowerSource::Auto));
-		let (support_battery, power_reason) = match evidence {
-			_ if configured => (None, None),
-			Some(Evidence::SupportBattery(n)) => (Some(n), None),
-			Some(e) => (None, Some(e)),
-			None => (None, None),
-		};
+		let support_battery = evidence.and_then(crate::power::Evidence::support_battery);
+		let power_reason = evidence.filter(|_| support_battery.is_none());
 		tracing::info!(
 			camera = %self.config.name,
 			power = %self.power().as_str(),
@@ -940,8 +955,15 @@ impl CameraHandle {
 			}
 		};
 		let watched = self.idle_disconnect();
-		self.record_power(
-			crate::power::detect(&*driver, Some(&support), self.config.channel_id).await,
+		let evidence = crate::power::detect(&*driver, Some(&support), self.config.channel_id).await;
+		self.record_power(evidence);
+		let support_battery = evidence.support_battery();
+		tracing::info!(
+			camera = %self.config.name,
+			power = %self.power().as_str(),
+			support_battery,
+			power_reason = support_battery.is_none().then(|| tracing::field::display(evidence)),
+			"The camera answered the Support request"
 		);
 		let known = self.capabilities();
 		self.probe_capabilities(&*driver, &support, device_type.as_deref())
@@ -1034,6 +1056,7 @@ impl CameraHandle {
 					self.status_cache(),
 					caps,
 					self.held_press_window(),
+					Arc::clone(&self.missing_motion_logged),
 				);
 				tasks.spawn(motion.in_current_span());
 			}
@@ -2719,6 +2742,7 @@ mod tests {
 			base,
 		];
 		for row in rows {
+			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let name = row.name;
 			let mut config = minimal_camera_config("cam");
 			config.mqtt.enable_motion = false;
@@ -2776,6 +2800,12 @@ mod tests {
 			assert_eq!(asked.load(Ordering::Relaxed), row.asked, "{name}: requests");
 			let answered = row.power != Power::Unknown;
 			assert_eq!(handle.capabilities().is_some(), answered, "{name}");
+			let shown = format!(
+				"power={} support_battery={}",
+				row.power.as_str(),
+				row.battery
+			);
+			assert_eq!(logs.text().contains(&shown), answered, "{name}");
 			assert_eq!(
 				mock.published_topics()
 					.iter()
@@ -2839,6 +2869,59 @@ mod tests {
 			"{}",
 			logs.text()
 		);
+	}
+
+	#[tokio::test(flavor = "current_thread", start_paused = true)]
+	async fn a_power_setting_that_contradicts_the_camera_is_logged_once() {
+		use crate::config::PowerSource::{Battery, Mains};
+		use crate::config::test_helpers::minimal_camera_config;
+		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
+		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+
+		for (power, battery, connected, warnings) in [
+			(
+				Mains,
+				3,
+				"power=mains power_from=configured support_battery=3",
+				1,
+			),
+			(
+				Battery,
+				0,
+				"power=battery power_from=configured support_battery=0",
+				1,
+			),
+			(
+				Battery,
+				3,
+				"power=battery power_from=configured support_battery=3",
+				0,
+			),
+		] {
+			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
+			let mut config = minimal_camera_config("cam");
+			config.power = Some(power);
+			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			for _session in 0..2 {
+				let camera = FakeCameraBuilder::new()
+					.with_support(move || {
+						Ok(Support {
+							items: vec![SupportItem {
+								battery: Some(battery),
+								..Default::default()
+							}],
+							..Default::default()
+						})
+					})
+					.with_linktype(|| Err(Error::DroppedConnection))
+					.build();
+				handle.run_connected_session_for_test(camera, None).await;
+			}
+			let text = logs.text();
+			assert_eq!(text.matches(connected).count(), 2, "{text}");
+			let shown = text.matches("is set, but the camera reports").count();
+			assert_eq!(shown, warnings, "{text}");
+		}
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -155,6 +155,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - camera: a session of a battery camera lasts at least 15 s; when the viewer or the startup wake had given up while the camera was connecting, it ended before battery level and preview were read
 - motion: all alarm events of the camera's channel in one message count, not only the first, so `none` from one lens no longer hides motion that the other reports
 - log: the lines about login, connection and stream name their camera as `camera{name=front}`; with several cameras, about forty of them could not be told apart
+- log: each RTSP request that wakes or holds a camera is logged with camera, stream, user and client address, and each RTSP session with its duration when it ends; a player or a health check that drains a battery left no line. The line about an MQTT command that wakes a camera names the command, and the wake server names the client whose request wakes a camera
+- log: a `power` setting that contradicts what the camera reports gets a warning with its effect, `Connected` shows `support_battery` also with a configured `power`, and a power source that is detected later in the session is logged
+- log: a camera that offers no motion to its account gets one warning; the sensor stayed unknown without a word. A floodlight listener that fails is a warning too
 - log: a lost connection is logged with its cause, and the keepalive warnings carry the last error
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - a watchdog disconnect request can no longer kill the next session

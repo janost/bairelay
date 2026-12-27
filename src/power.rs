@@ -28,6 +28,14 @@ impl Evidence {
 		}
 	}
 
+	/// The value of the `battery` field, where the camera sent one.
+	pub fn support_battery(self) -> Option<u32> {
+		match self {
+			Evidence::SupportBattery(n) => Some(n),
+			_ => None,
+		}
+	}
+
 	pub fn power(self) -> Power {
 		match self {
 			Evidence::SupportBattery(0) => Power::Mains,

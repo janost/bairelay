@@ -246,6 +246,7 @@ async fn handle_connect(
 				port: cfg.register_port,
 			};
 			if start_burst {
+				info!(%src, uid = %UidTail(&c.uid), %cam_addr, "wake-server wakes camera");
 				let wake = UdpXml::R2dC(R2dC {
 					cli,
 					cmap,

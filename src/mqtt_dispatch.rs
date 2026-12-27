@@ -175,6 +175,7 @@ pub async fn dispatch_control(
 	} else if Instant::now() < deadline {
 		tracing::info!(
 			camera = %camera_name,
+			command = %reply_topic,
 			"Camera not connected; waking and waiting before dispatch"
 		);
 		Some(cam.wake_lock().acquire(Linger::Command))

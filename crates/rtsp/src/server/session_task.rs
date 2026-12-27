@@ -57,7 +57,7 @@ fn build_runtime_for_kind(
 /// Video and audio have a loop each: in a shared loop every 4K IDR held the audio back for up to
 /// 1.4 s. When one loop ends by itself, the session ends and cancels `connection`.
 pub async fn run(
-	mut frames: broadcast::Receiver<Frame>,
+	frames: broadcast::Receiver<Frame>,
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
 	sessions: Arc<SessionRegistry>,
 	session_id: String,
@@ -65,11 +65,21 @@ pub async fn run(
 	cancel: CancellationToken,
 	connection: CancellationToken,
 ) {
+	let started = tokio::time::Instant::now();
+	send_until_the_end(frames, session_tracks, play, cancel, connection).await;
+	let _ = sessions.remove(&session_id);
+	tracing::info!(secs = started.elapsed().as_secs(), "RTSP session ended");
+}
+
+async fn send_until_the_end(
+	mut frames: broadcast::Receiver<Frame>,
+	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
+	play: Arc<PlayGate>,
+	cancel: CancellationToken,
+	connection: CancellationToken,
+) {
 	let replay = tokio::select! {
-		_ = cancel.cancelled() => {
-			let _ = sessions.remove(&session_id);
-			return;
-		}
+		_ = cancel.cancelled() => return,
 		replay = play.wait() => replay,
 	};
 
@@ -100,8 +110,6 @@ pub async fn run(
 	}
 	cancel.cancel();
 	while joinset.join_next().await.is_some() {}
-
-	let _ = sessions.remove(&session_id);
 }
 
 /// `None` ends the session, also after a lag: the decoder has lost frames that it needs, so the
