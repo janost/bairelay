@@ -996,6 +996,8 @@ mod tests {
 		let local = Local::new(webhook_camera());
 		assert_eq!(local.post(&alarm_body("visitor", "none")).await, 200);
 		assert_eq!(local.presses(), 1);
+		tokio::time::sleep(SETTLE).await;
+		assert_eq!(local.holds(), 1, "a press takes the wake hold");
 		// A session comes up; the forwarded "visitor cleared" is ignored
 		// for publishing but still moves the edge.
 		local.handle.set_driver_for_test(

@@ -544,14 +544,22 @@ discovery = "cloud"
 		);
 		let config = write_config(dir.path(), &config).display().to_string();
 		let in_dir = |name: &str| dir.path().join(name).display().to_string();
-		let wav = crate::talk::wav::tests::make_wav(16_000, 1, &[0; 4]);
-		std::fs::write(in_dir("clip.wav"), wav).unwrap();
+		for (name, rate, samples) in [
+			("clip.wav", 16_000, 4),
+			("empty.wav", 16_000, 0),
+			("61_s.wav", 1, 61),
+		] {
+			let wav = crate::talk::wav::tests::make_wav(rate, 1, &vec![0; samples]);
+			std::fs::write(in_dir(name), wav).unwrap();
+		}
 
 		for args in [
 			&["users", "cam0", "password", "bob", ""][..],
 			&["--json", "snapshot", "cam0"],
 			&["snapshot", "cam0", "-f", &in_dir("missing/x.jpg")],
 			&["talk", "cam0", "-f", &in_dir("missing.wav")],
+			&["talk", "cam0", "-f", &in_dir("empty.wav")],
+			&["talk", "cam0", "-f", &in_dir("61_s.wav")],
 			&["talk", "cam0", "-f", &in_dir("clip.wav"), "--volume", "nan"],
 		] {
 			let cli = cli_from(&[&["bairelay", "-c", &config], args].concat());
