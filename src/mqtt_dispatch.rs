@@ -10,7 +10,9 @@ use bairelay_mqtt::{SharedMqttClient, StatusPublisher, topics};
 use bairelay_neolink_core::bc_protocol::{CameraDriver, Direction, Error as CoreError, LightState};
 
 use crate::camera::CameraHandle;
-use crate::camera_tasks::{LedWrite, publish_after_led_write, snapshot_with_retry};
+use crate::camera_tasks::{
+	LedWrite, battery_info_with_retry, publish_after_led_write, snapshot_with_retry,
+};
 
 pub async fn dispatch_control(
 	cmd: ControlCommand,
@@ -213,19 +215,7 @@ pub async fn dispatch_control(
 			unreachable!()
 		}
 		// Query replies are XML and not retained, as in neolink.
-		ControlCommand::QueryBattery { ref camera, .. } => {
-			match timeout(CMD_TIMEOUT, bc.battery_info()).await {
-				Ok(Ok(info)) => {
-					let topic = topics::status_battery(topic_prefix, camera);
-					if let Ok(xml) = serialize_xml(&info) {
-						let _ = mqtt.publish(&topic, xml.as_bytes()).await;
-					}
-				}
-				Ok(Err(e)) => tracing::warn!(camera = %camera, error = %e, "Battery query failed"),
-				Err(_) => tracing::warn!(camera = %camera, "Battery query timed out"),
-			}
-			Ok(())
-		}
+		ControlCommand::QueryBattery { .. } => query_battery(cam, &*bc, mqtt, topic_prefix).await,
 		ControlCommand::QueryPreview { .. } => query_preview(cam, &*bc, mqtt, topic_prefix).await,
 		ControlCommand::QueryPir { ref camera, .. } => {
 			match timeout(CMD_TIMEOUT, bc.get_pirstate()).await {
@@ -276,6 +266,23 @@ pub async fn dispatch_control(
 	if let Err(e) = result {
 		tracing::warn!(camera = %camera_name, command = %reply_topic, error = %e, "Control command failed");
 	}
+}
+
+async fn query_battery(
+	cam: &CameraHandle,
+	bc: &dyn CameraDriver,
+	mqtt: &SharedMqttClient,
+	topic_prefix: &str,
+) -> Result<(), CoreError> {
+	let reply = battery_info_with_retry(bc, cam.name(), cam.cancel_token())
+		.await
+		.ok_or(CoreError::Other("cancelled"))?;
+	let info = timeout_to_result(reply)?;
+	let topic = topics::status_battery(topic_prefix, cam.name());
+	if let Ok(xml) = serialize_xml(&info) {
+		let _ = mqtt.publish(&topic, xml.as_bytes()).await;
+	}
+	Ok(())
 }
 
 async fn query_preview(
@@ -1211,38 +1218,11 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn dispatch_query_battery_handles_driver_error() {
-		let fake = FakeCameraBuilder::new()
-			.with_battery_info(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"battery refused",
-				))
-			})
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-qbe", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		dispatch_control(
-			ControlCommand::QueryBattery {
-				camera: "cam-qbe".to_string(),
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-		assert!(
-			!mock
-				.published()
-				.iter()
-				.any(|(t, _, _)| t == "bairelay/cam-qbe/status/battery"),
-			"error path must not publish status/battery"
-		);
-	}
-
 	#[tokio::test(start_paused = true)]
-	async fn dispatch_query_preview_waits_for_a_waking_camera_and_reports_failure() {
+	async fn dispatch_query_waits_for_a_waking_camera_and_reports_failure() {
+		use bairelay_neolink_core::bc::xml::BatteryInfo;
 		use bairelay_neolink_core::bc_protocol::Error;
+		use std::sync::atomic::{AtomicUsize, Ordering};
 		let jpeg = {
 			// The overlay renderer needs a JPEG that decodes.
 			let img = image::RgbImage::from_pixel(8, 8, image::Rgb([0, 0, 0]));
@@ -1252,8 +1232,8 @@ mod tests {
 				.expect("encode");
 			out.into_inner()
 		};
-		let waking = || Error::CameraServiceUnavailable { id: 109, code: 400 };
-		type Row = (&'static str, usize, fn() -> Error, usize, bool);
+		let waking = |id| Error::CameraServiceUnavailable { id, code: 400 };
+		type Row = (&'static str, usize, fn(u32) -> Error, usize, bool);
 		let rows: [Row; 4] = [
 			("ready", 0, waking, 1, true),
 			("still waking", 1, waking, 2, true),
@@ -1261,56 +1241,62 @@ mod tests {
 			(
 				"link dropped",
 				usize::MAX,
-				|| Error::DroppedConnection,
+				|_| Error::DroppedConnection,
 				1,
 				false,
 			),
 		];
 		for (name, failures, error, asked, ok) in rows {
-			let calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
-			let count = StdArc::clone(&calls);
-			let picture = jpeg.clone();
-			let fake = FakeCameraBuilder::new()
-				.with_snapshot(move || {
-					if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < failures {
-						return Err(error());
+			for query in ["preview", "battery"] {
+				let calls = StdArc::new(AtomicUsize::new(0));
+				let count = StdArc::clone(&calls);
+				let answer = move |id| {
+					if count.fetch_add(1, Ordering::Relaxed) < failures {
+						return Err(error(id));
 					}
-					Ok(picture.clone())
-				})
-				.build();
-			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
-			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let query = ControlCommand::QueryPreview {
-				camera: "cam".to_string(),
-			};
-			dispatch_control(query, &cameras, &mqtt, "bairelay").await;
+					Ok(())
+				};
+				let camera = "cam".to_string();
+				let fake = FakeCameraBuilder::new();
+				let (fake, command) = if query == "preview" {
+					let picture = jpeg.clone();
+					(
+						fake.with_snapshot(move || answer(109).map(|()| picture.clone())),
+						ControlCommand::QueryPreview { camera },
+					)
+				} else {
+					(
+						fake.with_battery_info(move || {
+							answer(253).map(|()| BatteryInfo::default())
+						}),
+						ControlCommand::QueryBattery { camera },
+					)
+				};
+				let (cameras, _fake) = test_cameras_with_fake("cam", fake.build());
+				let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+				dispatch_control(command, &cameras, &mqtt, "bairelay").await;
 
-			assert_eq!(
-				calls.load(std::sync::atomic::Ordering::Relaxed),
-				asked,
-				"{name}"
-			);
-			let published = mock.published();
-			assert_eq!(
-				published
-					.iter()
-					.any(|(t, _, _)| t == "bairelay/cam/status/preview"),
-				ok,
-				"{name}: status/preview"
-			);
-			let reply: &[u8] = if ok { b"OK" } else { b"FAIL" };
-			assert!(
-				published
-					.iter()
-					.any(|(t, p, _)| t == "bairelay/cam/query/preview" && p == reply),
-				"{name}: {:?}",
-				mock.published_topics()
-			);
-			assert_eq!(
-				cameras["cam"].last_frame_main().jpeg().is_some(),
-				ok,
-				"{name}: the preview poller's picture"
-			);
+				assert_eq!(calls.load(Ordering::Relaxed), asked, "{query}, {name}");
+				let published = mock.published();
+				let status = format!("bairelay/cam/status/{query}");
+				assert_eq!(
+					published.iter().any(|(t, _, _)| *t == status),
+					ok,
+					"{query}, {name}: {status}"
+				);
+				let topic = format!("bairelay/cam/query/{query}");
+				let reply: &[u8] = if ok { b"OK" } else { b"FAIL" };
+				assert!(
+					published.iter().any(|(t, p, _)| *t == topic && p == reply),
+					"{query}, {name}: {:?}",
+					mock.published_topics()
+				);
+				assert_eq!(
+					cameras["cam"].last_frame_main().jpeg().is_some(),
+					ok && query == "preview",
+					"{query}, {name}: the preview poller's picture"
+				);
+			}
 		}
 	}
 
@@ -1580,6 +1566,11 @@ mod tests {
 				.iter()
 				.any(|(t, _, _)| t == "bairelay/cam-qbt/status/battery"),
 			"timeout path must NOT publish status/battery"
+		);
+		assert!(
+			mock.published()
+				.iter()
+				.any(|(t, p, _)| t == "bairelay/cam-qbt/query/battery" && p == b"FAIL")
 		);
 	}
 

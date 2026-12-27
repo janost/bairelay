@@ -19,7 +19,7 @@ Static structure and dependency tables live in `docs/architecture.md`.
 | `logout()`                            | Concrete-only (not on `CameraDriver`); call with 5 s timeout. |
 | `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |
 | `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated every 30 s during the session. Cache result. |
-| `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. |
+| `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. `bairelay battery` and `query/battery` retry the `400` of a waking Argus through `camera_tasks::battery_info_with_retry`, which works as `snapshot_with_retry` below. A mains camera answers `400` too, so they take 12 s to fail there. |
 | `listen_on_motion()`                  | Returns `MotionData`. `next_motion()` coalesces to the latest `MotionStatus`; `next_alarm_update()` yields every `AlarmUpdate` (motion, AI objects, doorbell press) in order. cmd 33 classification is `classify_alarm` in `bc_protocol/alarm.rs`. |
 | `listen_on_floodlight()`             | Returns `mpsc::Receiver<FloodlightStatusList>`.           |
 | `is_floodlight_tasks_enabled()`      | Polls schedule state — distinct from on/off.              |
@@ -244,7 +244,7 @@ Battery and motion default to enabled. Floodlight and PIR default to disabled so
 
 `enable_battery` defaults to `true`, so mains-powered cameras get polled and refuse every probe. `battery_poller` gives up after `BATTERY_MAX_UNSUPPORTED` (3) consecutive refusals *and only if the camera never once answered*, latching the sticky `battery_unsupported` flag that `spawn_session_tasks` checks before respawning it.
 
-Why the guards: `battery_info` raises `UnintelligibleReply` for any reply that isn't a 200 with a payload, so a garbled 200 is indistinguishable from a refusal — one success therefore grants permanent immunity. Transient errors and `MissingAbility` reset the streak (a missing ability key doesn't prove missing hardware). The ticker is `Delay` with the first tick dropped; the default `Burst` would fire the streak's probes back-to-back after any stalled poll.
+Why the guards: `battery_info` raises `CameraServiceUnavailable` for a refusal and `UnintelligibleReply` for a 200 without a level, and `classify_battery_tick` counts both. A garbled 200 or the 400 of a waking Argus can therefore look like missing hardware, so one success grants permanent immunity. Transient errors and `MissingAbility` reset the streak (a missing ability key doesn't prove missing hardware). The ticker is `Delay` with the first tick dropped; the default `Burst` would fire the streak's probes back-to-back after any stalled poll.
 
 `[mqtt.discovery].features` gates only the HA entity, never the poller — `[cameras.mqtt] enable_battery` is the sole knob for that, and the only one that also removes the battery entity left at "Unknown" after a give-up.
 

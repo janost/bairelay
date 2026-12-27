@@ -9,7 +9,7 @@ use crate::{
 #[cfg(test)]
 use crate::bc::xml::BcXml;
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
+use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 
 impl BcCamera {
 	/// Requests the current battery status of the camera
@@ -39,11 +39,14 @@ impl BcCamera {
 
 		sub.send(msg).await?;
 		let msg = sub.recv().await?;
+		if msg.meta.response_code != 200 {
+			return Err(Error::CameraServiceUnavailable {
+				id: msg.meta.msg_id,
+				code: msg.meta.response_code,
+			});
+		}
 
 		if let Bc {
-			meta: BcMeta {
-				response_code: 200, ..
-			},
 			body:
 				BcBody::ModernMsg(ModernMsg {
 					payload:
@@ -53,6 +56,7 @@ impl BcCamera {
 						})),
 					..
 				}),
+			..
 		} = msg
 		{
 			Ok(battery_info)
@@ -101,13 +105,30 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn battery_info_non_200_returns_err() {
+	async fn battery_info_tells_a_refusal_from_a_reply_without_a_level() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_BATTERY_INFO)
+			.reply_with(|req| reply_err_code(req, 400))
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let err = cam.battery_info().await.expect_err("should fail");
+		assert!(
+			matches!(
+				err,
+				Error::CameraServiceUnavailable {
+					id: MSG_ID_BATTERY_INFO,
+					code: 400
+				}
+			),
+			"{err:?}"
+		);
+
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_BATTERY_INFO)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
 			.build()
 			.await;
-
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.battery_info().await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));

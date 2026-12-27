@@ -1,3 +1,4 @@
 disallowed-methods = [
 	{ path = "bairelay_neolink_core::bc_protocol::CameraDriver::get_snapshot", reason = "a waking Argus answers 400: use camera_tasks::snapshot_with_retry" },
+	{ path = "bairelay_neolink_core::bc_protocol::CameraDriver::battery_info", reason = "a waking Argus answers 400: use camera_tasks::battery_info_with_retry" },
 ]

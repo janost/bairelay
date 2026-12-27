@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use bairelay_neolink_core::bc::model::MSG_ID_BATTERY_INFO;
+use bairelay_neolink_core::bc::xml::BatteryInfo;
 use bairelay_neolink_core::bc_protocol::{
 	AiObject as CoreAiObject, AiObjects, AlarmUpdate, CameraDriver, Error as CoreError,
 	MotionStatus, VisitorEdge,
@@ -438,7 +440,9 @@ pub(crate) enum BatteryTickOutcome {
 pub(crate) fn classify_battery_tick<T>(outcome: &TickResult<T>) -> BatteryTickOutcome {
 	match outcome {
 		Ok(Ok(_)) => BatteryTickOutcome::Ok,
-		Ok(Err(CoreError::UnintelligibleReply { .. })) => BatteryTickOutcome::Unsupported,
+		Ok(Err(
+			CoreError::CameraServiceUnavailable { .. } | CoreError::UnintelligibleReply { .. },
+		)) => BatteryTickOutcome::Unsupported,
 		Ok(Err(_)) | Err(_) => BatteryTickOutcome::Transient,
 	}
 }
@@ -460,6 +464,7 @@ pub(crate) fn advance_battery_counter(
 /// Gives up (sets `battery_unsupported`) after a streak of refusals, never once a level was read.
 /// `None`: known battery camera, whose refusals don't count; an Argus answers 400 while it wakes.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::disallowed_methods, reason = "the next poll is the retry")]
 pub async fn battery_poller(
 	camera_name: String,
 	bc_camera: Arc<dyn CameraDriver>,
@@ -486,7 +491,7 @@ pub async fn battery_poller(
 			_ = cancel.cancelled() => break,
 			_ = ticker.tick() => {
 				let Some(tick) =
-					cancellable(&cancel, Duration::from_secs(10), bc_camera.battery_info()).await
+					cancellable(&cancel, BATTERY_INFO_TIMEOUT, bc_camera.battery_info()).await
 				else {
 					break;
 				};
@@ -746,6 +751,7 @@ fn log_preview_failure(failing: &mut bool, camera: &str, why: &dyn std::fmt::Dis
 }
 
 pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+const BATTERY_INFO_TIMEOUT: Duration = Duration::from_secs(10);
 const HA_CFG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Covers the write and the read-back.
 const HA_CFG_SET_TIMEOUT: Duration = Duration::from_secs(10);
@@ -811,6 +817,23 @@ pub(crate) async fn snapshot_with_retry(
 	retry_while_waking(SNAPSHOT_MSG_ID, name, cancel, SNAPSHOT_TIMEOUT, || {
 		camera.get_snapshot()
 	})
+	.await
+}
+
+/// Also ends within 22 s. A mains camera refuses with the same 400, so it takes the whole window.
+#[expect(clippy::disallowed_methods, reason = "the one place that retries")]
+pub(crate) async fn battery_info_with_retry(
+	camera: &dyn CameraDriver,
+	name: &str,
+	cancel: &CancellationToken,
+) -> Option<TickResult<BatteryInfo>> {
+	retry_while_waking(
+		MSG_ID_BATTERY_INFO,
+		name,
+		cancel,
+		BATTERY_INFO_TIMEOUT,
+		|| camera.battery_info(),
+	)
 	.await
 }
 
@@ -1138,17 +1161,9 @@ pub async fn publish_led_state(
 /// What `BcCamera::battery_info` returns when the camera refuses the command.
 #[cfg(test)]
 pub(crate) fn battery_refused() -> bairelay_neolink_core::bc_protocol::Error {
-	use bairelay_neolink_core::bc::model::{Bc, BcMeta, MSG_ID_BATTERY_INFO};
-	bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
-		reply: Arc::new(Bc::new_from_meta(BcMeta {
-			msg_id: MSG_ID_BATTERY_INFO,
-			channel_id: 0,
-			stream_type: 0,
-			response_code: 400,
-			msg_num: 0,
-			class: 0x6414,
-		})),
-		why: "The camera did not accept the battery info (maybe no battery) command.",
+	bairelay_neolink_core::bc_protocol::Error::CameraServiceUnavailable {
+		id: MSG_ID_BATTERY_INFO,
+		code: 400,
 	}
 }
 
@@ -1337,6 +1352,7 @@ mod tests {
 
 	#[test]
 	fn classify_battery_tick_maps_each_arm() {
+		use bairelay_neolink_core::bc::model::{Bc, BcMeta};
 		use bairelay_neolink_core::bc::xml::BatteryInfo;
 
 		let ok: TickResult<BatteryInfo> = Ok(Ok(BatteryInfo::default()));
@@ -1345,6 +1361,24 @@ mod tests {
 		let refused: TickResult<BatteryInfo> = Ok(Err(battery_refused()));
 		assert_eq!(
 			classify_battery_tick(&refused),
+			BatteryTickOutcome::Unsupported
+		);
+
+		let garbled: TickResult<BatteryInfo> = Ok(Err(
+			bairelay_neolink_core::bc_protocol::Error::UnintelligibleReply {
+				reply: Arc::new(Bc::new_from_meta(BcMeta {
+					msg_id: MSG_ID_BATTERY_INFO,
+					channel_id: 0,
+					stream_type: 0,
+					response_code: 200,
+					msg_num: 0,
+					class: 0x6414,
+				})),
+				why: "no level",
+			},
+		));
+		assert_eq!(
+			classify_battery_tick(&garbled),
 			BatteryTickOutcome::Unsupported
 		);
 
