@@ -127,6 +127,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - stream: a gap is filled with one keyframe per second instead of five
 - stream: a player that connects starts at the current time, also while the camera is silent. It got a step as long as the silence, and mpv with low latency stood still for that long
 - stream: after a stall of the network the viewers stay connected, and the stream catches up at no more than twice the speed; the frames that had waited went out at once, and every viewer was cut off
+- stream: the delay that a short stall leaves goes after 1 to 2 minutes without another one; up to 250 ms stayed until the last viewer left, so a mains camera was 440 ms behind in place of 200 ms
 - stream: video is smooth again after a pause of more than 5 s; it used to stutter until the stream restarted
 - stream: when more video waits than the pacer can hold, the stream goes on at the next keyframe instead of with a smeared picture
 - ADPCM camera audio is decoded high nibble first; the wrong order distorted it

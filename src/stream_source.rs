@@ -642,6 +642,10 @@ const BACKLOG_WINDOW: Duration = Duration::from_secs(5);
 
 const BACKLOG_TOLERANCE: Duration = Duration::from_millis(250);
 
+/// The delay that a short stall leaves hides the next one, so it goes only when no frame needed it for
+/// so long. Else a hiccup every 8 s would stop the picture each time.
+const SPARE_AFTER: Duration = Duration::from_secs(60);
+
 /// For a frame that arrives after its due time. The full latency would freeze the picture for that
 /// long after a stall that is only a little longer.
 const LATE_FRAME_WAIT: Duration = Duration::from_millis(250);
@@ -693,6 +697,11 @@ struct PaceSchedule {
 	last: Option<(tokio::time::Instant, tokio::time::Instant, u32)>,
 	/// When each frame of the last [`BACKLOG_WINDOW`] was scheduled, and its delay.
 	delays: std::collections::VecDeque<(tokio::time::Instant, Duration)>,
+	/// Start of the running [`SPARE_AFTER`], and the least that a frame since then waited beyond the
+	/// latency.
+	spare: Option<(tokio::time::Instant, Duration)>,
+	/// What is still to go of the delay that no frame of the last [`SPARE_AFTER`] needed.
+	surplus: Duration,
 }
 
 impl PaceSchedule {
@@ -703,6 +712,8 @@ impl PaceSchedule {
 			catch_up,
 			last: None,
 			delays: std::collections::VecDeque::new(),
+			spare: None,
+			surplus: Duration::ZERO,
 		}
 	}
 
@@ -729,23 +740,33 @@ impl PaceSchedule {
 			}
 			None => (cushion, Duration::ZERO),
 		};
-		self.delays.push_back((now, due - item.arrived_at));
-		let cut = self.backlog().min(step / self.catch_up);
+		let delay = due - item.arrived_at;
+		self.delays.push_back((now, delay));
+		let cut = self.excess(now, delay).min(step / self.catch_up);
 		for (_, delay) in &mut self.delays {
 			*delay -= cut;
 		}
+		self.surplus = self.surplus.saturating_sub(cut);
 		self.last = Some((item.arrived_at, due - cut, pts));
 		due - cut
 	}
 
-	/// The time that every frame of the window waited beyond the latency.
-	fn backlog(&self) -> Duration {
+	/// The time beyond the latency that can go, with `delay` as that of the last frame.
+	fn excess(&mut self, now: tokio::time::Instant, delay: Duration) -> Duration {
+		let unused = delay.saturating_sub(self.latency);
+		let (since, least) = self.spare.get_or_insert((now, unused));
+		*least = unused.min(*least);
+		if now - *since >= SPARE_AFTER {
+			self.surplus = *least;
+			self.spare = None;
+		}
+
 		let smallest = self.delays.iter().map(|&(_, delay)| delay).min();
 		let beyond = smallest.unwrap_or_default().saturating_sub(self.latency);
 		if beyond > BACKLOG_TOLERANCE {
 			beyond
 		} else {
-			Duration::ZERO
+			beyond.min(self.surplus)
 		}
 	}
 }
@@ -1530,6 +1551,26 @@ mod tests {
 				let delay = at - pts;
 				assert!((latency..=latency + 250).contains(&delay), "{row}: {delay}");
 			}
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn the_delay_of_a_hiccup_goes_when_nothing_needs_it_for_a_minute() {
+		for (case, hiccups, stops, at_end) in [
+			("one hiccup", &[10][..], 1, 200),
+			("each hides the next one", &[10, 40, 70, 100, 130], 1, 450),
+			("again after the delay went", &[10, 130, 140, 150], 2, 450),
+		] {
+			let frames = (0..160_000).step_by(40).map(|pts| {
+				let hiccup = hiccups.iter().map(|secs| secs * 1_000);
+				let mut late = hiccup.filter(|at| (*at..at + 350).contains(&pts));
+				(late.next().map_or(pts, |at| at + 350), pts)
+			});
+			let sent = paced(200, false, frames.collect()).await;
+			let long = sent.windows(2).filter(|pair| pair[1].0 - pair[0].0 > 100);
+			assert_eq!(long.count(), stops, "{case}");
+			let delay = |time: usize| sent[time / 40].0 - sent[time / 40].1;
+			assert_eq!((delay(60_000), delay(159_960)), (450, at_end), "{case}");
 		}
 	}
 
