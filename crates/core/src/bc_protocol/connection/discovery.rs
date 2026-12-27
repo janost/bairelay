@@ -22,11 +22,11 @@ use tokio::time::MissedTickBehavior;
 use tokio::{
 	net::{UdpSocket, lookup_host},
 	sync::{
-		RwLock, Semaphore,
+		RwLock,
 		mpsc::{Receiver, Sender, channel},
 	},
 	task::JoinSet,
-	time::{Duration, Instant, interval, timeout, timeout_at},
+	time::{Duration, Instant, interval, sleep, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -89,15 +89,21 @@ type Subscriber = Arc<RwLock<BTreeMap<u32, Sender<Result<(UdpDiscovery, SocketAd
 type Handlers = Arc<RwLock<Vec<Sender<Result<(UdpDiscovery, SocketAddr)>>>>>;
 type ArcFramedSocket = UdpFramed<BcUdpCodex, Arc<UdpSocket>>;
 pub(crate) struct Discoverer {
-	semaphore: Arc<Semaphore>,
+	/// Held while a camera that dialled us is accepted: it dials in two ways at once.
+	accepting: tokio::sync::Mutex<()>,
 	socket: Arc<UdpSocket>,
-	handle: RwLock<JoinSet<Result<()>>>,
+	handle: JoinSet<Result<()>>,
 	subsribers: Subscriber,
 	handlers: Handlers,
 	local_addr: SocketAddr,
 	cancel: CancellationToken,
 	/// Account ("cloud") camera: connect with `lver=3`, so that the camera issues the sigV3 nonce.
 	sigv3: bool,
+}
+
+async fn send(socket: &UdpSocket, msg: &BcUdp, dest: SocketAddr) -> Result<()> {
+	socket.send_to(&msg.serialize(Vec::new())?, dest).await?;
+	Ok(())
 }
 
 fn valid_ip(ip: &str) -> bool {
@@ -194,9 +200,9 @@ impl Discoverer {
 		});
 
 		Ok(Discoverer {
-			semaphore: Arc::new(Semaphore::new(1)),
+			accepting: Default::default(),
 			socket,
-			handle: RwLock::new(set),
+			handle: set,
 			subsribers,
 			handlers,
 			local_addr,
@@ -257,12 +263,6 @@ impl Discoverer {
 		}
 	}
 
-	async fn send(&self, disc: BcUdp, addr: SocketAddr) -> Result<()> {
-		let buf = disc.serialize(Vec::new())?;
-		self.socket.send_to(&buf, addr).await?;
-		Ok(())
-	}
-
 	fn local_addr(&self) -> &SocketAddr {
 		&self.local_addr
 	}
@@ -287,18 +287,27 @@ impl Discoverer {
 
 		let result = tokio::select! {
 			v = async {
+				let mut refused = false;
 				while let Some(msg) = reply.next().await {
-					if let Ok((reply, addr)) = msg
-						&& let Some(result) = map(reply, addr) {
-							return Ok(result);
+					let Ok((reply, addr)) = msg else { continue };
+					if let UdpXml::D2cCr(D2cCr { rsp, .. }) | UdpXml::D2cCfm(D2cCfm { rsp, .. }) =
+						reply.payload
+						&& rsp < 0
+					{
+						// Go on: a session of the camera can end before the next resend.
+						if !std::mem::replace(&mut refused, true) {
+							info!("The camera at {addr} refused the connection with code {rsp}");
 						}
+					} else if let Some(result) = map(reply, addr) {
+						return Ok(result);
+					}
 				}
 				Err(Error::DiscoveryIgnored)
 			} => {v},
 			v = async {
 				loop {
 					inter.tick().await;
-					if let Err(e) = self.send(msg.clone(), dest).await {
+					if let Err(e) = send(&self.socket, &msg, dest).await {
 						return e;
 					}
 				}
@@ -313,22 +322,26 @@ impl Discoverer {
 		result
 	}
 
-	async fn send_and_forget(&self, mut disc: UdpDiscovery, dest: SocketAddr) -> Result<()> {
+	/// For a message without a reply: it goes out now, and four times more while the session runs.
+	async fn send_and_forget(&self, mut disc: UdpDiscovery, dest: SocketAddr) {
 		if disc.tid == 0 {
 			let target_tid = generate_tid();
 			disc.tid = target_tid;
 		}
-		let mut inter = interval(RESEND_WAIT);
-		inter.set_missed_tick_behavior(MissedTickBehavior::Skip);
 		let msg = BcUdp::Discovery(disc);
-
-		for _i in 0..5 {
-			inter.tick().await;
-
-			self.send(msg.clone(), dest).await?;
-		}
-
-		Ok(())
+		let socket = self.socket.clone();
+		let send_once = async move || {
+			if let Err(e) = send(&socket, &msg, dest).await {
+				debug!("Could not send to {dest}: {e}");
+			}
+		};
+		send_once().await;
+		tokio::spawn(async move {
+			for _ in 0..4 {
+				sleep(RESEND_WAIT).await;
+				send_once().await;
+			}
+		});
 	}
 
 	async fn client_initiated_direct(
@@ -399,7 +412,24 @@ impl Discoverer {
 			nc,
 			pl,
 		};
-		self.keep_alive_device(tid, &result).await;
+
+		// A mains camera is tried over TCP before the session starts, which takes up to 8 s.
+		let heartbeat = BcUdp::Discovery(UdpDiscovery {
+			tid,
+			payload: UdpXml::C2dHb(C2dHb {
+				cid: client_id,
+				did: camera_id,
+			}),
+		});
+		let socket = self.socket.clone();
+		let beats = async move {
+			let mut beat = interval(Duration::from_secs(1));
+			loop {
+				beat.tick().await;
+				let _ = send(&socket, &heartbeat, camera_address).await;
+			}
+		};
+		tokio::spawn(self.cancel.clone().run_until_cancelled_owned(beats));
 
 		log::debug!("Returning direct connect: {:?}", result);
 		Ok(result)
@@ -534,16 +564,14 @@ impl Discoverer {
 								}),
 						},
 						RegisterResult {
-							dmap: register_dmap,
+							dev,
+							dmap,
 							sid: register_sid,
 							..
 						},
 					) if cid == register_result.client_id
 						&& &sid == register_sid
-						&& register_dmap
-							.as_ref()
-							.map(|dmap| &addr == dmap)
-							.unwrap_or(false)
+						&& [dev, dmap].contains(&&Some(addr))
 						&& &conn == "local" =>
 					{
 						Some((addr, tid, did))
@@ -564,12 +592,7 @@ impl Discoverer {
 			}),
 		};
 
-		let permit = self
-			.semaphore
-			.clone()
-			.acquire_owned()
-			.await
-			.map_err(|_| Error::Other("Discovery already complete"))?;
+		let _accepting = self.accepting.lock().await;
 		self.retry_send(msg, addr, |bc, _| {
 			trace!("msg: {:?}", bc);
 			match bc {
@@ -616,12 +639,8 @@ impl Discoverer {
 			}),
 		};
 
-		self.send_and_forget(msg, register_result.reg).await?;
+		self.send_and_forget(msg, register_result.reg).await;
 
-		self.keep_alive_device(local_tid, &result).await;
-
-		self.semaphore.close();
-		drop(permit);
 		Ok(result)
 	}
 
@@ -676,12 +695,7 @@ impl Discoverer {
 			}),
 		};
 
-		let permit = self
-			.semaphore
-			.clone()
-			.acquire_owned()
-			.await
-			.map_err(|_| Error::Other("Discovery already complete"))?;
+		let _accepting = self.accepting.lock().await;
 		self.retry_send(msg, addr, |bc, _| {
 			trace!("msg: {:?}", bc);
 			match bc {
@@ -728,12 +742,8 @@ impl Discoverer {
 			}),
 		};
 
-		self.send_and_forget(msg, register_result.reg).await?;
+		self.send_and_forget(msg, register_result.reg).await;
 
-		self.keep_alive_device(local_tid, &result).await;
-
-		self.semaphore.close();
-		drop(permit);
 		Ok(result)
 	}
 
@@ -774,12 +784,6 @@ impl Discoverer {
 			pl: None,
 		};
 
-		let permit = self
-			.semaphore
-			.clone()
-			.acquire_owned()
-			.await
-			.map_err(|_| Error::Other("Discovery already complete"))?;
 		let msg = UdpDiscovery {
 			tid: 0,
 			payload: UdpXml::C2rCfm(C2rCfm {
@@ -791,12 +795,8 @@ impl Discoverer {
 			}),
 		};
 
-		self.send_and_forget(msg, register_result.reg).await?;
+		self.send_and_forget(msg, register_result.reg).await;
 
-		self.keep_alive_device(tid, &result).await;
-
-		self.semaphore.close();
-		drop(permit);
 		Ok(result)
 	}
 
@@ -817,12 +817,6 @@ impl Discoverer {
 			}),
 		};
 
-		let permit = self
-			.semaphore
-			.clone()
-			.acquire_owned()
-			.await
-			.map_err(|_| Error::Other("Discovery already complete"))?;
 		let (final_addr, local_did) = self
 			.retry_send(msg, relay_addr, |bc, addr| match bc {
 				UdpDiscovery {
@@ -866,43 +860,9 @@ impl Discoverer {
 			}),
 		};
 
-		self.send_and_forget(msg, register_result.reg).await?;
+		self.send_and_forget(msg, register_result.reg).await;
 
-		self.keep_alive_device(tid, &result).await;
-
-		self.semaphore.close();
-		drop(permit);
 		Ok(result)
-	}
-
-	async fn keep_alive_device(&self, tid: u32, connect_result: &ConnectResult) {
-		let client_id = connect_result.client_id;
-		let camera_id = connect_result.camera_id;
-		let addr = connect_result.addr;
-		let mut sender = ArcFramedSocket::new(self.socket.clone(), BcUdpCodex::new());
-		let mut interval = interval(Duration::from_secs(1));
-		let thread_cancel = self.cancel.clone();
-		self.handle.write().await.spawn(async move {
-			tokio::select! {
-				_ = thread_cancel.cancelled() => Result::Ok(()),
-				v = async {
-					loop {
-						tokio::task::yield_now().await;
-						interval.tick().await;
-						let msg = BcUdp::Discovery(UdpDiscovery {
-							tid,
-							payload: UdpXml::C2dHb(C2dHb {
-									cid: client_id,
-									did: camera_id,
-								}),
-						});
-						if sender.send((msg, addr)).await.is_err() {
-							break Result::Ok(());
-						}
-					}
-				} => v,
-			}
-		});
 	}
 }
 
@@ -916,7 +876,7 @@ impl Drop for Discoverer {
 		};
 		let _gt = handle.enter();
 		let mut joinset = std::mem::take(&mut self.handle);
-		tokio::task::spawn(async move { while joinset.get_mut().join_next().await.is_some() {} });
+		tokio::task::spawn(async move { while joinset.join_next().await.is_some() {} });
 		log::trace!("Dropped Discoverer");
 	}
 }
@@ -1097,15 +1057,12 @@ impl Discovery {
 		// Race only the paths the register gave us an address for, and take
 		// the first success: a path that fails fast (no `dev`) must not
 		// cancel the other.
-		let mut attempts = vec![];
+		if reg_result.dev.is_none() && reg_result.dmap.is_none() {
+			return Err(Error::NoDev);
+		}
+		let mut attempts = vec![self.discoverer.device_initiated_dev(reg_result).boxed()];
 		if reg_result.dev.is_some() {
 			attempts.push(self.discoverer.client_initiated_dev(reg_result).boxed());
-		}
-		if reg_result.dmap.is_some() {
-			attempts.push(self.discoverer.device_initiated_dev(reg_result).boxed());
-		}
-		if attempts.is_empty() {
-			return Err(Error::NoDev);
 		}
 		let (connect_result, _) = futures::future::select_ok(attempts).await?;
 		trace!("connect_result: {:?}", connect_result);
@@ -1986,7 +1943,7 @@ mod internal_tests {
 
 		let d = Discoverer::new(false).await.unwrap();
 		let msg = BcUdp::Ack(UdpAck::empty(123));
-		d.send(msg, server_addr).await.unwrap();
+		send(&d.socket, &msg, server_addr).await.unwrap();
 
 		let mut buf = [0u8; 2048];
 		let (n, _) = t_timeout(T, server.recv_from(&mut buf))
@@ -2036,32 +1993,44 @@ mod internal_tests {
 		let client_id = 0xABCDi32;
 
 		let camera = tokio::spawn(async move {
-			let (pkt, from) = peer_recv(&peer).await;
-			let tid = match pkt {
-				BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
-					match payload {
-						UdpXml::C2dC(C2dC { uid: u, cid, .. }) => {
-							assert_eq!(u, "TESTUID0001");
-							assert_eq!(cid, client_id);
+			// It has no free session at first.
+			for (rsp, did) in [(-3, -1), (0, 99)] {
+				let (pkt, from) = peer_recv(&peer).await;
+				let tid = match pkt {
+					BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
+						match payload {
+							UdpXml::C2dC(C2dC { uid: u, cid, .. }) => {
+								assert_eq!(u, "TESTUID0001");
+								assert_eq!(cid, client_id);
+							}
+							other => panic!("unexpected payload: {other:?}"),
 						}
-						other => panic!("unexpected payload: {other:?}"),
+						tid
 					}
-					tid
+					other => panic!("unexpected packet: {other:?}"),
+				};
+				let reply = BcUdp::Discovery(UdpDiscovery {
+					tid,
+					payload: UdpXml::D2cCr(D2cCr {
+						timer: Timer::default(),
+						rsp,
+						cid: client_id,
+						did,
+						pl: None,
+						nc: None,
+					}),
+				});
+				peer_send(&peer, reply, from).await;
+			}
+			// The session has not started, and the camera hears from us all the same.
+			let mut beats = 0;
+			while beats < 2 {
+				if let (BcUdp::Discovery(UdpDiscovery { payload, .. }), _) = peer_recv(&peer).await
+					&& matches!(payload, UdpXml::C2dHb(C2dHb { did: 99, .. }))
+				{
+					beats += 1;
 				}
-				other => panic!("unexpected packet: {other:?}"),
-			};
-			let reply = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::D2cCr(D2cCr {
-					timer: Timer::default(),
-					rsp: 0,
-					cid: client_id,
-					did: 99,
-					pl: None,
-					nc: None,
-				}),
-			});
-			peer_send(&peer, reply, from).await;
+			}
 		});
 
 		let res = t_timeout(T, d.client_initiated_direct(uid, client_id, peer_addr))
@@ -2328,47 +2297,61 @@ mod internal_tests {
 		};
 
 		let camera = tokio::spawn(async move {
-			let (pkt, from) = peer_recv(&peer).await;
-			let tid = match pkt {
-				BcUdp::Discovery(UdpDiscovery {
+			for (rsp, did) in [(-3, -1), (0, 7)] {
+				let (pkt, from) = peer_recv(&peer).await;
+				let tid = match pkt {
+					BcUdp::Discovery(UdpDiscovery {
+						tid,
+						payload: UdpXml::C2dT(C2dT { cid, sid, conn, .. }),
+					}) => {
+						assert_eq!(cid, 500);
+						assert_eq!(sid, 1234);
+						assert_eq!(conn, "local");
+						tid
+					}
+					other => panic!("unexpected: {other:?}"),
+				};
+				let reply = BcUdp::Discovery(UdpDiscovery {
 					tid,
-					payload: UdpXml::C2dT(C2dT { cid, sid, conn, .. }),
-				}) => {
-					assert_eq!(cid, 500);
-					assert_eq!(sid, 1234);
-					assert_eq!(conn, "local");
-					tid
-				}
-				other => panic!("unexpected: {other:?}"),
-			};
-			let reply = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::D2cCfm(D2cCfm {
-					sid: 1234,
-					conn: "local".into(),
-					rsp: 0,
-					cid: 500,
-					did: 7,
-					time_r: Some(0),
-				}),
-			});
-			peer_send(&peer, reply, from).await;
-			let _ = t_timeout(T, async {
-				let mut buf = [0u8; 2048];
-				for _ in 0..5 {
-					let _ = peer.recv_from(&mut buf).await;
-				}
-			})
-			.await;
+					payload: UdpXml::D2cCfm(D2cCfm {
+						sid: 1234,
+						conn: "local".into(),
+						rsp,
+						cid: 500,
+						did,
+						time_r: Some(0),
+					}),
+				});
+				peer_send(&peer, reply, from).await;
+			}
+			peer
 		});
 
-		let res = t_timeout(Duration::from_secs(5), d.client_initiated_dev(&reg))
+		let res = t_timeout(T, d.client_initiated_dev(&reg))
 			.await
 			.unwrap()
 			.unwrap();
 		assert_eq!(res.camera_id, 7);
 		assert_eq!(res.client_id, 500);
-		camera.await.unwrap();
+
+		// The five reports to the server do not hold back the session: four are still to come.
+		drop(d);
+		let returned = Instant::now();
+		let server = camera.await.unwrap();
+		for _ in 0..5 {
+			let (pkt, _) = peer_recv(&server).await;
+			assert!(
+				matches!(
+					&pkt,
+					BcUdp::Discovery(UdpDiscovery {
+						payload: UdpXml::C2rCfm(C2rCfm { did: 7, .. }),
+						..
+					})
+				),
+				"{pkt:?}"
+			);
+		}
+		assert!(returned.elapsed() > Duration::from_secs(1));
 	}
 
 	#[tokio::test]
@@ -2688,26 +2671,57 @@ mod internal_tests {
 		assert!(matches!(r, Err(Error::NoDev)), "got {r:?}");
 	}
 
+	/// The camera dials from its own address or from its public one.
 	#[tokio::test]
-	async fn discovery_remote_without_dev_still_takes_device_initiated_path() {
-		// client_initiated_dev fails at once without `dev`; that must not cancel the dmap path.
+	async fn discovery_remote_accepts_a_camera_that_dials_us() {
+		let elsewhere = SocketAddr::from(([203, 0, 113, 45], 57933));
+		for known in ["public", "own", "both"] {
+			let (peer, peer_addr) = scripted_peer().await;
+			let discovery = Discovery::new(false).await.unwrap();
+			let d_addr = loopback_of(&discovery.discoverer);
+			let (dev, dmap) = match known {
+				"public" => (None, Some(peer_addr)),
+				"own" => (Some(peer_addr), None),
+				_ => (Some(peer_addr), Some(elsewhere)),
+			};
+			let reg = RegisterResult {
+				reg: peer_addr,
+				dev,
+				dmap,
+				relay: None,
+				client_id: 500,
+				sid: 1234,
+			};
+			let camera = tokio::spawn(drive_device_initiated(peer, d_addr, "local"));
+			let res = t_timeout(T, discovery.remote("X", &reg)).await;
+			assert_eq!(res.expect(known).expect(known).camera_id, 7);
+			camera.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn a_silent_relay_does_not_hold_back_a_camera_that_dials_us() {
 		let (peer, peer_addr) = scripted_peer().await;
+		let (_silent, relay) = scripted_peer().await;
 		let discovery = Discovery::new(false).await.unwrap();
-		let d_addr = loopback_of(&discovery.discoverer);
 		let reg = RegisterResult {
 			reg: peer_addr,
-			dev: None,
-			dmap: Some(peer_addr),
-			relay: None,
+			dev: Some(peer_addr),
+			dmap: None,
+			relay: Some(relay),
 			client_id: 500,
 			sid: 1234,
 		};
+		let d_addr = loopback_of(&discovery.discoverer);
 		let camera = tokio::spawn(drive_device_initiated(peer, d_addr, "local"));
-		let res = t_timeout(Duration::from_secs(5), discovery.remote("X", &reg))
-			.await
-			.expect("remote timed out")
-			.expect("remote failed");
-		assert_eq!(res.camera_id, 7);
+		let found = t_timeout(T, async {
+			tokio::select! {
+				biased;
+				found = discovery.relay(&reg) => found,
+				found = discovery.remote("X", &reg) => found,
+			}
+		});
+		assert_eq!(found.await.expect("in time").unwrap().addr, peer_addr);
 		camera.await.unwrap();
 	}
 

@@ -112,6 +112,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a camera that is not found gives the reason for each way that was tried, such as `192.168.1.5:9000: Connection refused (os error 111)`; the log and the one-shots said only `Timed out while waiting for camera reply` or `Cannot contact camera at given address`
 - a `uid` that the register server does not know, for example after a typing error, is named as the reason; the log said only that no answer came
 - the twelve `p2p*.reolink.com` names are looked up at the same time: one name without a DNS answer could fail each search through Reolink's servers. Without internet each search writes one line with the camera's name, no longer twelve warnings
+- a camera found through Reolink's servers or the wake server connects 2 s earlier: bairelay waited until it had repeated a message that gets no answer. A relay that does not answer no longer holds back a direct connection for up to 15 s
+- a camera that dials bairelay from its address in the local network is accepted, not only one that uses its public address
+- a camera that refuses a UDP session no longer counts as found; the log has the refusal, and the search goes on
 - a sleeping camera with `address` and `uid` is woken up to 3 s earlier: an address that does not answer over TCP is given up after 1 s, not 4 s
 - an `address` with a port uses only that port; bairelay also tried 9000 on the same host, which behind one router can be another camera. A wrong port that worked this way has to be corrected in the config
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
