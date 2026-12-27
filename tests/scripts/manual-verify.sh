@@ -32,7 +32,7 @@
 #     NO_BUILD   if set, skips the cargo build step
 #     NO_MQTT    if set, skips the MQTT regression test
 #     NO_GO2RTC  if set, skips the go2rtc relay stage
-#     SKIP_BATTERY_SLEEP  if set, skip the 35 s "wait for camera to sleep" checkpoint
+#     SKIP_BATTERY_SLEEP  if set, skip the 60 s "wait for camera to sleep" checkpoint
 #
 # Exit codes:
 #     0  all tests that ran passed (skipped tests do not fail the run)
@@ -98,6 +98,8 @@ else
 	EFFECTIVE_PORT="$RTSP_PORT"
 fi
 mkdir -p "$OUT_DIR"
+# bairelay looks for the cloud login beside the config, and some rounds use a copy of the config in $OUT_DIR.
+ln -sf "$(cd "$(dirname "$CONFIG")" && pwd)/config-cloud-auth.json" "$OUT_DIR/"
 : > "$OUT_DIR/summary.txt"
 
 RUST_LOG="${RUST_LOG:-bairelay=debug,bairelay_rtsp=debug,info}"
@@ -149,6 +151,8 @@ if [ -z "$CAMERAS" ]; then
 fi
 
 MQTT_BROKER=$(awk '/^\[mqtt\]/ {in_m=1; next} /^\[/ && !/^\[mqtt\]/ {in_m=0} in_m && /^broker_addr *= *"/ { gsub(/^broker_addr *= *"|"$/, ""); print; exit }' "$CONFIG")
+MQTT_PORT=$(awk '/^\[mqtt\]/ {in_m=1; next} /^\[/ && !/^\[mqtt\]/ {in_m=0} in_m && /^port *= *[0-9]/ { sub(/^port *= */, ""); sub(/[^0-9].*/, ""); print; exit }' "$CONFIG")
+MQTT_PORT="${MQTT_PORT:-1883}"
 # Credentials for MQTT broker. Parsed as a quoted 2-element TOML array:
 #     credentials = ["user", "pass"]
 # Kept in shell variables and passed via -u/-P; never echoed.
@@ -242,6 +246,17 @@ if have vlc; then
 elif [ -x "/Applications/VLC.app/Contents/MacOS/VLC" ]; then
 	VLC_BIN="/Applications/VLC.app/Contents/MacOS/VLC"
 fi
+# Some distributions leave out the live555 module, and VLC cannot play RTSP without it.
+VLC_LIVE555=0
+if [ -n "$VLC_BIN" ]; then
+	VLC_LIVE555=$("$VLC_BIN" --list 2>/dev/null | grep -ci live555)
+fi
+
+# Newer ffmpeg verifies the server by default; older ffmpeg refuses `ca_file` for rtsps and verifies nothing.
+FF_TLS_ARGS=()
+if [ "$TLS" -eq 1 ] && [[ "$(ffmpeg -hide_banner -h demuxer=rtsp 2>/dev/null)" == *-ca_file* ]]; then
+	FF_TLS_ARGS=(-ca_file "$CA_PEM")
+fi
 
 # ── Test runner ─────────────────────────────────────────────────────────
 
@@ -272,19 +287,13 @@ run_client() {
 	# because of the previous filename collision.
 	local log="$OUT_DIR/${client}-${transport}-${label}.log"
 	local t="$DURATION"
-	# TLS flags for ffmpeg/ffprobe: none. The rtsps demuxer exposes no
-	# tls_verify / ca_file options (ffmpeg 7.x errors "Option not found";
-	# ffprobe ignores them), so these probes check handshake + stream
-	# only. Cert-chain and client-auth verification live in
-	# crates/rtsp/tests/tls_handshake.rs.
-	local ff_tls_args=()
 	case "$client" in
 		ffprobe)
 			# ffprobe -show_streams with a bounded timeout. TCP transport = reliable.
 			"$TIMEOUT_BIN" --foreground -k 5s "$((t + 5))" ffprobe \
 				-v info -hide_banner \
 				-rtsp_transport "$transport" \
-				"${ff_tls_args[@]}" \
+				"${FF_TLS_ARGS[@]}" \
 				-i "$url" \
 				-show_streams -show_format \
 				> "$log" 2>&1
@@ -299,7 +308,7 @@ run_client() {
 			"$TIMEOUT_BIN" --foreground -k 5s "$((t + 5))" ffmpeg \
 				-hide_banner -loglevel info \
 				-rtsp_transport "$transport" \
-				"${ff_tls_args[@]}" \
+				"${FF_TLS_ARGS[@]}" \
 				-i "$url" \
 				-t "$t" -f null - \
 				> "$log" 2>&1
@@ -327,24 +336,31 @@ run_client() {
 				record SKIP "vlc/$transport/$label" "vlc not installed"
 				return
 			fi
+			if [ "$VLC_LIVE555" -eq 0 ]; then
+				record SKIP "vlc/$transport/$label" "vlc has no live555 module"
+				return
+			fi
 			local rtsp_caching=500
-			# VLC's exit code on --play-and-exit is 0 on success.
 			"$TIMEOUT_BIN" --foreground -k 5s "$((t + 10))" "$VLC_BIN" \
-				--intf dummy --no-video-title-show \
+				-vv --intf dummy --no-video-title-show \
 				--rtsp-caching="$rtsp_caching" \
 				--run-time="$t" \
 				--play-and-exit \
 				"$url" \
 				> "$log" 2>&1
 			local rc=$?
-			# VLC sometimes returns non-zero on clean shutdown via signal; accept timeout's 124 if the log shows any media was played.
-			if [ "$rc" -eq 0 ] || ( [ "$rc" -eq 124 ] && grep -qi 'demux\|live555\|rtsp' "$log" ); then
+			# VLC exits with 0 when the stream does not open, and hangs when the login is refused.
+			if { [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; } && grep -q "successfully opened" "$log"; then
 				record PASS "vlc/$transport/$label" "rc=$rc"
 			else
-				record FAIL "vlc/$transport/$label" "rc=$rc, see $log"
+				record FAIL "vlc/$transport/$label" "rc=$rc, stream not opened, see $log"
 			fi
 			;;
 		mpv)
+			if ! have mpv; then
+				record SKIP "mpv/$transport/$label" "mpv not installed"
+				return
+			fi
 			# mpv's TLS knobs cover rtsps:// the same way they cover https://.
 			local mpv_tls_args=()
 			if [ "$TLS" -eq 1 ]; then
@@ -391,10 +407,6 @@ if nc -z -w 1 "$RTSP_HOST" "$EFFECTIVE_PORT" 2>/dev/null; then
 	exit 2
 fi
 
-echo "starting bairelay..."
-"$BAIRELAY_BIN" mqtt-rtsp -c "$CONFIG_TO_USE" > "$SERVER_LOG" 2>&1 &
-BAIRELAY_PID=$!
-
 cleanup() {
 	if kill -0 "$BAIRELAY_PID" 2>/dev/null; then
 		echo "stopping bairelay (pid $BAIRELAY_PID)..."
@@ -412,55 +424,65 @@ cleanup() {
 		fi
 	fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-# Wait for the RTSP listener to be ready — poll up to 30 s. Under --tls the
-# probe targets the TLS listener on $TLS_PORT so we know the cert load + bind
-# completed; the plain listener can come up first and we still want to wait.
-echo "waiting for RTSP listener on $RTSP_HOST:$EFFECTIVE_PORT..."
-READY=0
-for _ in $(seq 1 60); do
-	# Liveness first: a port answering means nothing if our process died.
-	if ! kill -0 "$BAIRELAY_PID" 2>/dev/null; then
-		echo "error: bairelay exited during startup, see $SERVER_LOG" >&2
-		tail -20 "$SERVER_LOG" >&2
+# $1 = config, $2 = server log
+start_bairelay() {
+	echo "starting bairelay..."
+	"$BAIRELAY_BIN" mqtt-rtsp -c "$1" > "$2" 2>&1 &
+	BAIRELAY_PID=$!
+
+	# Wait for the RTSP listener to be ready — poll up to 30 s. Under --tls the
+	# probe targets the TLS listener on $TLS_PORT so we know the cert load + bind
+	# completed; the plain listener can come up first and we still want to wait.
+	echo "waiting for RTSP listener on $RTSP_HOST:$EFFECTIVE_PORT..."
+	READY=0
+	for _ in $(seq 1 60); do
+		# Liveness first: a port answering means nothing if our process died.
+		if ! kill -0 "$BAIRELAY_PID" 2>/dev/null; then
+			echo "error: bairelay exited during startup, see $2" >&2
+			tail -20 "$2" >&2
+			exit 2
+		fi
+		if grep -q 'RTSP server listening\|RTSP server started' "$2" 2>/dev/null; then
+			READY=1
+			break
+		fi
+		# Also try a TCP connect to be extra sure.
+		if nc -z -w 1 "$RTSP_HOST" "$EFFECTIVE_PORT" 2>/dev/null; then
+			READY=1
+			break
+		fi
+		sleep 0.5
+	done
+	if [ "$READY" -ne 1 ]; then
+		echo "error: RTSP listener did not come up in 30 s" >&2
+		tail -30 "$2" >&2
 		exit 2
 	fi
-	if grep -q 'RTSP server listening\|RTSP server started' "$SERVER_LOG" 2>/dev/null; then
-		READY=1
-		break
-	fi
-	# Also try a TCP connect to be extra sure.
-	if nc -z -w 1 "$RTSP_HOST" "$EFFECTIVE_PORT" 2>/dev/null; then
-		READY=1
-		break
-	fi
-	sleep 0.5
-done
-if [ "$READY" -ne 1 ]; then
-	echo "error: RTSP listener did not come up in 30 s" >&2
-	tail -30 "$SERVER_LOG" >&2
-	exit 2
-fi
-echo "RTSP listener ready."
+	echo "RTSP listener ready."
 
-# Wait for `startup_wake` to finish warming all cameras. While it is still
-# running it holds StreamSources that would otherwise be torn down out
-# from under a client connecting at the same time. Poll the bairelay log
-# for the completion marker with a generous deadline.
-echo "waiting for startup wake cycle to finish..."
-for _ in $(seq 1 120); do
-	if grep -q 'Startup wake cycle complete' "$SERVER_LOG" 2>/dev/null; then
-		break
+	# Wait for `startup_wake` to finish warming all cameras. While it is still
+	# running it holds StreamSources that would otherwise be torn down out
+	# from under a client connecting at the same time. Poll the bairelay log
+	# for the completion marker with a generous deadline.
+	echo "waiting for startup wake cycle to finish..."
+	for _ in $(seq 1 120); do
+		if grep -q 'Startup wake cycle complete' "$2" 2>/dev/null; then
+			break
+		fi
+		sleep 0.5
+	done
+	if grep -q 'Startup wake cycle complete' "$2" 2>/dev/null; then
+		echo "startup wake complete."
+	else
+		echo "(startup wake did not complete in 60 s; proceeding anyway)"
 	fi
-	sleep 0.5
-done
-if grep -q 'Startup wake cycle complete' "$SERVER_LOG" 2>/dev/null; then
-	echo "startup wake complete."
-else
-	echo "(startup wake did not complete in 60 s; proceeding anyway)"
-fi
-echo ""
+	echo ""
+}
+
+start_bairelay "$CONFIG_TO_USE" "$SERVER_LOG"
 
 # ── Run tests ───────────────────────────────────────────────────────────
 #
@@ -468,7 +490,7 @@ echo ""
 # camera awake. Each RTSP probe acquires its own wake lock for the
 # duration of the connection, so consecutive probes keep the camera
 # awake without any explicit MQTT wakeup. After the last probe, the
-# camera's grace timer fires (30 s default) and it sleeps.
+# camera's grace timer fires (45 s default) and it sleeps.
 
 for CAM in $CAMERAS; do
 	URL="$RTSP_SCHEME://$RTSP_HOST:$EFFECTIVE_PORT/$CAM"
@@ -504,8 +526,6 @@ done
 FIRST_CAM=$(echo "$CAMERAS" | head -1)
 FANOUT_URL="$RTSP_SCHEME://$RTSP_HOST:$EFFECTIVE_PORT/$FIRST_CAM"
 echo "=== multi-client fanout: 2× ffmpeg on $FIRST_CAM ==="
-# No TLS flags: see the ff_tls_args note in run_client.
-FANOUT_TLS_ARGS=()
 # Run the fanout block in the parent shell (NOT a `(...)` subshell):
 # `record` increments PASS / FAIL counters, and a subshell-local
 # increment is invisible to the line-`totals:` print at the end of the
@@ -525,13 +545,13 @@ FANOUT_TLS_ARGS=()
 # single-client `ffmpeg/$transport` test uses.
 "$TIMEOUT_BIN" --foreground -k 5s $((DURATION + 5)) ffmpeg \
 	-hide_banner -loglevel info -rtsp_transport tcp \
-	"${FANOUT_TLS_ARGS[@]}" -i "$FANOUT_URL" \
+	"${FF_TLS_ARGS[@]}" -i "$FANOUT_URL" \
 	-t "$DURATION" -f null - > "$OUT_DIR/fanout-a.log" 2>&1 &
 FAN_A=$!
 sleep 0.5
 "$TIMEOUT_BIN" --foreground -k 5s $((DURATION + 5)) ffmpeg \
 	-hide_banner -loglevel info -rtsp_transport tcp \
-	"${FANOUT_TLS_ARGS[@]}" -i "$FANOUT_URL" \
+	"${FF_TLS_ARGS[@]}" -i "$FANOUT_URL" \
 	-t "$DURATION" -f null - > "$OUT_DIR/fanout-b.log" 2>&1 &
 FAN_B=$!
 wait "$FAN_A"; RC_A=$?
@@ -552,7 +572,13 @@ echo ""
 
 # ── MQTT regression: LED toggle while the next stream runs ──────────────
 
-if [ -z "${NO_MQTT:-}" ] && [ -n "$MQTT_BROKER" ] && have mosquitto_pub && have mosquitto_sub; then
+if [ -n "${NO_MQTT:-}" ]; then
+	record SKIP "mqtt/query-battery" "NO_MQTT is set"
+elif [ -z "$MQTT_BROKER" ]; then
+	record SKIP "mqtt/query-battery" "no broker in $CONFIG"
+elif ! have mosquitto_pub || ! have mosquitto_sub; then
+	record SKIP "mqtt/query-battery" "mosquitto clients not installed"
+else
 	echo "=== MQTT regression: query/battery round-trip on $FIRST_CAM ==="
 	# Uses query/battery rather than a control topic because every Reolink
 	# camera answers battery queries — control/led is refused on Argus
@@ -566,7 +592,7 @@ if [ -z "${NO_MQTT:-}" ] && [ -n "$MQTT_BROKER" ] && have mosquitto_pub && have 
 
 	# Subscribe to status/battery (the camera's response) before publishing.
 	ACK_LOG="$OUT_DIR/mqtt-ack.log"
-	"$TIMEOUT_BIN" --foreground -k 5s 15 mosquitto_sub -h "$MQTT_BROKER" \
+	"$TIMEOUT_BIN" --foreground -k 5s 15 mosquitto_sub -h "$MQTT_BROKER" -p "$MQTT_PORT" \
 		"${MQTT_AUTH[@]}" \
 		-t "$MQTT_PREFIX/$FIRST_CAM/status/battery" \
 		> "$ACK_LOG" 2>&1 &
@@ -574,16 +600,15 @@ if [ -z "${NO_MQTT:-}" ] && [ -n "$MQTT_BROKER" ] && have mosquitto_pub && have 
 	sleep 0.5
 
 	# Keep the camera awake during the round-trip with a brief ffprobe.
-	# Reuse the same TLS flags as the fanout stage when --tls is set.
 	"$TIMEOUT_BIN" --foreground -k 5s 12 ffprobe -v error -rtsp_transport tcp \
-		"${FANOUT_TLS_ARGS[@]}" -i "$FANOUT_URL" -show_streams \
+		"${FF_TLS_ARGS[@]}" -i "$FANOUT_URL" -show_streams \
 		> "$OUT_DIR/mqtt-keepawake.log" 2>&1 &
 	KEEP_PID=$!
 	sleep 1.5
 
 	# Publish the query. Empty payload — the command is identified by the
 	# topic alone.
-	mosquitto_pub -h "$MQTT_BROKER" \
+	mosquitto_pub -h "$MQTT_BROKER" -p "$MQTT_PORT" \
 		"${MQTT_AUTH[@]}" \
 		-t "$MQTT_PREFIX/$FIRST_CAM/query/battery" -m "" \
 		> "$OUT_DIR/mqtt-pub.log" 2>&1
@@ -667,7 +692,7 @@ elif [ -z "${NO_GO2RTC:-}" ] && [ -x "$GO2RTC_BIN" ]; then
 		fi
 	}
 	# Chain stop_go2rtc into the existing cleanup.
-	trap 'stop_go2rtc; cleanup' EXIT INT TERM
+	trap 'stop_go2rtc; cleanup' EXIT
 
 	READY=0
 	for _ in $(seq 1 40); do
@@ -706,7 +731,7 @@ elif [ -z "${NO_GO2RTC:-}" ] && [ -x "$GO2RTC_BIN" ]; then
 	fi
 
 	stop_go2rtc
-	trap cleanup EXIT INT TERM
+	trap cleanup EXIT
 	echo ""
 elif [ -z "${NO_GO2RTC:-}" ]; then
 	record SKIP "go2rtc-relay" "binary not found at $GO2RTC_BIN"
@@ -715,23 +740,71 @@ fi
 # ── Battery sleep observation ───────────────────────────────────────────
 
 if [ -z "${SKIP_BATTERY_SLEEP:-}" ]; then
-	# All probes have finished — last wake lock dropped here. The camera
-	# disconnects after grace (30 s default) + watchdog jitter (sweep
-	# every 30 s).
-	OBSERVE_SECS=60
-	echo "=== battery sleep observation: waiting ${OBSERVE_SECS} s (30 s grace + 30 s watchdog slack) ==="
-	BEFORE=$(wc -l < "$SERVER_LOG")
-	sleep "$OBSERVE_SECS"
-	# Look for shutdown markers in the server log for the battery cameras.
-	TAIL=$(tail -n "+$BEFORE" "$SERVER_LOG")
-	SLEEP_HITS=$(printf '%s\n' "$TAIL" | grep -cE 'Grace period expired|Disconnected|Disconnecting' || true)
-	if [ "$SLEEP_HITS" -gt 0 ]; then
-		record PASS "battery-sleep/grace-period" "$SLEEP_HITS disconnect events in ${OBSERVE_SECS} s"
+	BATTERY_CAMERAS=""
+	for CAM in $CAMERAS; do
+		if grep -q "Connected camera=$CAM power=battery " "$SERVER_LOG"; then
+			BATTERY_CAMERAS="$BATTERY_CAMERAS $CAM"
+		fi
+	done
+	if [ -z "$BATTERY_CAMERAS" ]; then
+		record SKIP "battery-sleep" "no battery camera connected"
 	else
-		record FAIL "battery-sleep/grace-period" "no disconnect events observed; see $SERVER_LOG"
+		# All probes have finished — last wake lock dropped here. The camera
+		# disconnects after grace (45 s default).
+		OBSERVE_SECS=60
+		echo "=== battery sleep observation: waiting ${OBSERVE_SECS} s (45 s grace + 15 s slack) ==="
+		BEFORE=$(wc -l < "$SERVER_LOG")
+		sleep "$OBSERVE_SECS"
+		for CAM in $BATTERY_CAMERAS; do
+			# A camera whose last probe is long past sleeps before the wait begins.
+			if awk -v cam="$CAM" -v before="$BEFORE" '
+				index($0, "Connected camera=" cam " ") { up = 1 }
+				index($0 " ", "Disconnected camera=" cam " ") { up = 0 }
+				NR >= before && !up { slept = 1 }
+				END { exit !slept }
+			' "$SERVER_LOG"; then
+				record PASS "battery-sleep/$CAM" "disconnected within ${OBSERVE_SECS} s"
+			else
+				record FAIL "battery-sleep/$CAM" "still connected after ${OBSERVE_SECS} s; see $SERVER_LOG"
+			fi
+		done
 	fi
 	echo ""
 fi
+
+# ── Login round (camera 1) ──────────────────────────────────────────────
+#
+# One [[users]] entry turns the login on for every client, so the round runs
+# against a second bairelay.
+
+echo "=== login: $FIRST_CAM with a [[users]] entry ==="
+cleanup
+USERS_CONFIG="$OUT_DIR/config-users.toml"
+{
+	cat "$CONFIG_TO_USE"
+	printf '\n[[users]]\nname = "manual-verify"\npass = "right-password"\n'
+} > "$USERS_CONFIG"
+start_bairelay "$USERS_CONFIG" "$OUT_DIR/bairelay-users.log"
+
+LOGIN_ADDR="$RTSP_HOST:$EFFECTIVE_PORT/$FIRST_CAM"
+run_client ffprobe "$FIRST_CAM-login" tcp "$RTSP_SCHEME://manual-verify:right-password@$LOGIN_ADDR"
+if [ "$TLS" -eq 0 ]; then
+	run_client vlc "$FIRST_CAM-login" tcp "$RTSP_SCHEME://manual-verify:right-password@$LOGIN_ADDR"
+fi
+
+LOG="$OUT_DIR/ffprobe-tcp-$FIRST_CAM-wrong-password.log"
+"$TIMEOUT_BIN" --foreground -k 5s "$((DURATION + 5))" ffprobe \
+	-v info -hide_banner -rtsp_transport tcp \
+	"${FF_TLS_ARGS[@]}" \
+	-i "$RTSP_SCHEME://manual-verify:wrong-password@$LOGIN_ADDR" \
+	-show_streams > "$LOG" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q '401 Unauthorized' "$LOG"; then
+	record PASS "ffprobe/tcp/$FIRST_CAM-wrong-password" "refused with 401"
+else
+	record FAIL "ffprobe/tcp/$FIRST_CAM-wrong-password" "rc=$rc, no 401, see $LOG"
+fi
+echo ""
 
 # ── Summary ─────────────────────────────────────────────────────────────
 

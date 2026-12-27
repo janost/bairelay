@@ -363,7 +363,7 @@ passed:       8 / 8
 failed:       0
 ```
 
-Exit code is zero when `failed == 0` and `passed > 0`.
+A stream without an entity in Home Assistant counts as failed, and so does a missing go2rtc. Exit code is zero when `failed == 0` and `passed > 0`.
 
 ### HA MQTT discovery
 
@@ -420,7 +420,9 @@ UI:
 
 **`HA API auth check failed (HTTP 401)`** — token expired / revoked. Regenerate.
 
-**`RTSP listener did not open on :8554`** — check `tests/logs/ha-verify/bairelay.log`. Common cause: another process bound to 8554.
+**`127.0.0.1:8554 is already in use`** — stop the other process, for example a deployed bairelay; it would answer the probes.
+
+**`RTSP listener did not open on :8554`** or **`bairelay exited during startup`** — check `tests/logs/ha-verify/bairelay.log`.
 
 **`cannot reach host.docker.internal from HA container`** — verify with `docker exec homeassistant getent hosts host.docker.internal`. If empty: on macOS, `colima restart`; on Linux, recreate the HA container with `--add-host=host.docker.internal:host-gateway` (the create-once command in `ha-up.sh`'s error path shows the correct flags).
 
@@ -536,7 +538,7 @@ Required:
 Optional — the harness exercises whichever tools it finds installed and skips the rest:
 
 - `mpv`
-- `vlc` (on macOS the script also looks at `/Applications/VLC.app/Contents/MacOS/VLC` if `vlc` isn't on `PATH`).
+- `vlc` (on macOS the script also looks at `/Applications/VLC.app/Contents/MacOS/VLC` if `vlc` isn't on `PATH`). It needs the live555 module (`vlc --list`), which Debian and Arch leave out; without it the harness skips the VLC rows.
 - `mosquitto-clients` (for `mosquitto_pub` / `mosquitto_sub` — drives the MQTT round-trip stage; set `NO_MQTT=1` to skip).
 - `go2rtc` — download the release binary for your platform from <https://github.com/AlexxIT/go2rtc/releases> and place it at `tests/scripts/go2rtc/go2rtc` (`chmod +x` it). The script feeds bairelay's RTSP into go2rtc and re-pulls it back; set `NO_GO2RTC=1` to skip.
 
@@ -570,7 +572,8 @@ Per camera, per stream, per transport:
 - `2× ffmpeg` fanout (concurrent broadcast subscribers).
 - MQTT round-trip (`query/battery` → `status/battery`).
 - go2rtc relay (RTSP-in / RTSP-out via the local go2rtc binary).
-- Battery sleep + grace-period observation (skipped via `SKIP_BATTERY_SLEEP=1`).
+- Battery sleep + grace-period observation, one result per battery camera (skipped via `SKIP_BATTERY_SLEEP=1`).
+- Login on the first camera: bairelay starts again with a `[[users]]` entry, which wakes the cameras once more. `ffprobe` and `vlc` use the right password, `ffprobe` a wrong one that must get 401.
 
 ---
 

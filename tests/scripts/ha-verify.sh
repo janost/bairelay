@@ -49,7 +49,7 @@
 # Exit codes:
 #     0  every probe passed (HA proxy + go2rtc native). As of #        HEVC main succeeds via /api/camera_proxy directly — no KNOWN
 #        classifier.
-#     1  one or more streams failed
+#     1  one or more streams failed or have no entity, or go2rtc is missing
 #     2  setup error
 
 set -u
@@ -228,13 +228,21 @@ fi
 # -- Start bairelay ------------------------------------------------------
 
 if [ "$AS_CONTAINER" = 1 ]; then
+	docker rm -f bairelay-test >/dev/null 2>&1 || true
+fi
+# An older bairelay on this port would answer every probe.
+if nc -z 127.0.0.1 "$RTSP_PORT" 2>/dev/null; then
+	fail "127.0.0.1:$RTSP_PORT is already in use (a deployed bairelay?): stop it and re-run"
+	exit 2
+fi
+
+if [ "$AS_CONTAINER" = 1 ]; then
 	[ -f "$ADDON_DATA_DIR/options.json" ] \
 		|| { fail "$ADDON_DATA_DIR/options.json missing (need a hand-written Supervisor options.json — see docs/testing.md § HA Add-on verification)"; exit 2; }
 	[ -f "$ADDON_CONFIG_DIR/bairelay/config.toml" ] \
 		|| { fail "$ADDON_CONFIG_DIR/bairelay/config.toml missing — see docs/testing.md § HA Add-on verification"; exit 2; }
 
 	log "starting bairelay add-on container ($ADDON_IMAGE)..."
-	docker rm -f bairelay-test >/dev/null 2>&1 || true
 	docker run --rm -d --network host \
 		--name bairelay-test \
 		-v "$ADDON_DATA_DIR:/data" \
@@ -263,6 +271,10 @@ fi
 
 # Wait for RTSP listener.
 for i in $(seq 1 30); do
+	if ! kill -0 "$BAIRELAY_PID" 2>/dev/null; then
+		fail "bairelay exited during startup, see $BAIRELAY_LOG"
+		exit 2
+	fi
 	if nc -z 127.0.0.1 "$RTSP_PORT" 2>/dev/null; then
 		log "RTSP listener up after ${i}s"
 		break
@@ -309,9 +321,6 @@ done
 
 # -- HA REST helpers ----------------------------------------------------
 
-ha_get() {
-	curl -s -H "Authorization: Bearer $TOKEN" "$HA_URL$1"
-}
 ha_post() {
 	curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 		-d "$2" "$HA_URL$1"
@@ -400,7 +409,8 @@ for rec in "${STREAMS[@]}"; do
 		entry="$existing"
 	else
 		log "creating permanent HA entry for $label ($url)"
-		entry=$(provision_entry "$url") || { FAIL=$((FAIL+1)); continue; }
+		# The snapshot loop counts a stream without an entity.
+		entry=$(provision_entry "$url") || continue
 	fi
 
 	python3 -c "
@@ -416,7 +426,7 @@ done
 
 log "waiting up to 20 s for camera entities to appear..."
 for _ in $(seq 1 20); do
-	count=$(ha_get "/api/states" | python3 -c 'import json,sys; print(sum(1 for s in json.load(sys.stdin) if s["entity_id"].startswith("camera.")))')
+	count=$(ha_post "/api/template" '{"template":"{{ integration_entities(\"generic\") | length }}"}')
 	if [ "$count" -ge "${#STREAMS[@]}" ]; then
 		log "camera entities ready ($count)"
 		break
@@ -660,7 +670,8 @@ if [ -n "$GO_YAML" ]; then
 	GO_PASS=$(docker exec "${HA_CONTAINER:-homeassistant}" sh -c "grep '^  password:' $GO_YAML | awk '{print \$2}'" | tr -d '\r\n')
 fi
 if [ -z "$GO_SOCK" ] || [ -z "$GO_USER" ]; then
-	log "WARN could not locate go2rtc socket/credentials — skipping go2rtc-native checks"
+	fail "could not locate go2rtc socket/credentials, its checks did not run"
+	FAIL=$((FAIL+1))
 	GO_SOCK=""
 fi
 
@@ -685,13 +696,19 @@ log "fetching snapshots (two paths per stream)..."
 
 TOTAL=0
 
-while IFS= read -r ent; do
+for rec in "${STREAMS[@]}"; do
 	TOTAL=$((TOTAL+1))
-	info=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); e=sys.argv[2]; v=d[e]; print(v["camera"], v["kind"], v["url"])' "$OUT_DIR/resolved.json" "$ent")
-	cam=$(awk '{print $1}' <<< "$info")
-	kind=$(awk '{print $2}' <<< "$info")
-	url=$(awk '{print $3}' <<< "$info")
+	cam="${rec%%:*}"
+	rest="${rec#*:}"
+	kind="${rest%%:*}"
+	url="${rest#*:}"
 	label="$cam/$kind"
+	ent=$(python3 -c 'import json,sys; print(next((k for k, v in json.load(open(sys.argv[1])).items() if v["url"] == sys.argv[2]), ""))' "$OUT_DIR/resolved.json" "$url")
+	if [ -z "$ent" ]; then
+		fail "$label has no entity in Home Assistant"
+		FAIL=$((FAIL+1))
+		continue
+	fi
 
 	# Path 1: HA /api/camera_proxy.
 	ha_jpeg="$OUT_DIR/ha-${ent#camera.}.jpg"
@@ -728,7 +745,7 @@ while IFS= read -r ent; do
 			FAIL=$((FAIL+1))
 		fi
 	fi
-done < <(python3 -c 'import json,sys; [print(k) for k in json.load(open(sys.argv[1])).keys()]' "$OUT_DIR/resolved.json")
+done
 
 # -- Summary ------------------------------------------------------------
 

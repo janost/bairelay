@@ -9,16 +9,16 @@ use bairelay_neolink_core::pcap_decode_api::{Credentials, DecodedMessage, Direct
 use log::{Log, Metadata, Record};
 
 const USAGE: &str = "\
-decode-bc-pcap — offline decoder for captured Baichuan-over-UDP sessions.
+decode-bc-pcap — offline decoder for captured Baichuan sessions.
 
 USAGE:
     decode-bc-pcap <pcap> <camera-ip>[:port] [--user <username>] \\
-                   [--filter <msg_id>[,<msg_id>...]] [--brief]
+                   [--filter <msg_id>[,<msg_id>...]] [--brief] [--tcp]
 
 ARGS:
     <pcap>             Path to a tcpdump capture (pcap or pcapng).
     <camera-ip>        Camera IP, optionally with :port (default: any port
-                       observed for that IP). Datagrams to/from this
+                       observed for that IP). Packets to/from this
                        endpoint are demuxed C2D / D2C.
 
 FLAGS:
@@ -26,6 +26,8 @@ FLAGS:
     --filter <ids>     Comma-separated msg_id list — print only these.
     --brief            Hide the parsed-struct Debug dump; show only the
                        raw decrypted XML (cleanest output for diffing).
+    --tcp              Decode Baichuan over TCP (mains cameras, the official
+                       client) instead of UDP.
 
 CREDENTIALS:
     The camera password is read from the BAIRELAY_DECODE_PASSWORD env var.
@@ -37,7 +39,7 @@ CREDENTIALS:
           tests/logs/real-pcap/settime-bairelay.pcap 192.168.x.x:26503
 
 REQUIRES:
-    tshark on PATH (Wireshark CLI). The tool spawns it to extract UDP
+    tshark on PATH (Wireshark CLI). The tool spawns it to extract the
     payloads from the capture; tshark handles both pcap and pcapng.
 ";
 
