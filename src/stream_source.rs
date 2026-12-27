@@ -164,8 +164,8 @@ struct ReaderTaskArgs {
 	core_kind: CoreStreamKind,
 	tx: broadcast::Sender<Frame>,
 	/// `None` without pacing: frames then go straight to `tx`.
-	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<VideoPaceQueue>,
+	audio_pace_tx: Option<PaceQueue>,
+	video_pace_tx: Option<PaceQueue>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
@@ -567,20 +567,20 @@ impl VideoRoom {
 }
 
 #[derive(Debug)]
-pub struct PacedFrame {
+struct PacedFrame {
 	frame: Frame,
 	arrived_at: tokio::time::Instant,
-	/// Shows [`VideoPaceQueue::is_empty`] that the frame is not sent yet.
-	_waiting: Option<Arc<()>>,
+	/// Shows [`PaceQueue::is_empty`] that the frame is not sent yet.
+	_waiting: Arc<()>,
 }
 
-/// Sender of the video pacer.
-pub struct VideoPaceQueue {
+/// The way into one pacer.
+struct PaceQueue {
 	tx: mpsc::Sender<PacedFrame>,
 	waiting: Arc<()>,
 }
 
-impl VideoPaceQueue {
+impl PaceQueue {
 	fn new(slots: usize) -> (Self, mpsc::Receiver<PacedFrame>) {
 		let (tx, rx) = mpsc::channel(slots);
 		let waiting = Arc::default();
@@ -618,11 +618,11 @@ fn spawn_pacers(
 	tx: &broadcast::Sender<Frame>,
 	cancel: &CancellationToken,
 	latency: Duration,
-) -> (Option<mpsc::Sender<PacedFrame>>, Option<VideoPaceQueue>) {
+) -> (Option<PaceQueue>, Option<PaceQueue>) {
 	if latency.is_zero() {
 		return (None, None);
 	}
-	let (audio_tx, audio_rx) = mpsc::channel(AUDIO_PACER_QUEUE);
+	let (audio_queue, audio_rx) = PaceQueue::new(AUDIO_PACER_QUEUE);
 	let audio = PaceSchedule::new(latency.min(AUDIO_PACER_INITIAL_LATENCY), AUDIO_CATCH_UP);
 	tokio::spawn(media_pacer_task(
 		audio_rx,
@@ -630,7 +630,7 @@ fn spawn_pacers(
 		cancel.clone(),
 		audio,
 	));
-	let (video_queue, video_rx) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
+	let (video_queue, video_rx) = PaceQueue::new(VIDEO_PACER_QUEUE);
 	let video = PaceSchedule::new(latency, VIDEO_CATCH_UP);
 	tokio::spawn(media_pacer_task(
 		video_rx,
@@ -638,7 +638,7 @@ fn spawn_pacers(
 		cancel.clone(),
 		video,
 	));
-	(Some(audio_tx), Some(video_queue))
+	(Some(audio_queue), Some(video_queue))
 }
 
 /// Each frame is due one PTS step after the one before. Argus cameras deliver a 2 s GOP in 0.9 s
@@ -893,8 +893,8 @@ struct TranslatorLoopArgs {
 	camera_name: String,
 	rtsp_kind: RtspStreamKind,
 	tx: broadcast::Sender<Frame>,
-	audio_pace_tx: Option<mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<VideoPaceQueue>,
+	audio_pace_tx: Option<PaceQueue>,
+	video_pace_tx: Option<PaceQueue>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
 	cancel: CancellationToken,
@@ -956,7 +956,7 @@ async fn drive_translator_loop<S: VideoStream>(args: TranslatorLoopArgs, source:
 				}
 				check_gap_and_update_state(&last_live_frame_at, &gap_state, gap_threshold);
 				// Replays do not go through the pacer and would overtake the frames in it.
-				if video_pace_tx.as_ref().is_none_or(VideoPaceQueue::is_empty) {
+				if video_pace_tx.as_ref().is_none_or(PaceQueue::is_empty) {
 					emit_replay_frame_if_bridging(
 						&tx,
 						&last_frame,
@@ -1026,8 +1026,8 @@ fn process_stream_result(
 	camera_name: &str,
 	rtsp_kind: RtspStreamKind,
 	tx: &broadcast::Sender<Frame>,
-	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<&VideoPaceQueue>,
+	audio_pace_tx: Option<&PaceQueue>,
+	video_pace_tx: Option<&PaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
@@ -1131,8 +1131,8 @@ fn maybe_capture_packet(
 fn apply_bcmedia_packet(
 	packet: &BcMedia,
 	tx: &broadcast::Sender<Frame>,
-	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
-	video_pace_tx: Option<&VideoPaceQueue>,
+	audio_pace_tx: Option<&PaceQueue>,
+	video_pace_tx: Option<&PaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
@@ -1175,7 +1175,7 @@ fn apply_bcmedia_packet(
 fn handle_iframe(
 	iframe: &BcMediaIframe,
 	tx: &broadcast::Sender<Frame>,
-	video_pace_tx: Option<&VideoPaceQueue>,
+	video_pace_tx: Option<&PaceQueue>,
 	last_frame: &Arc<LastFrameBuffer>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	state: &mut StreamTranslatorState,
@@ -1253,7 +1253,7 @@ fn handle_iframe(
 		keyframe: true,
 	};
 	state.reference_lost = false;
-	if !dispatch_paced_video(video_pace_tx, tx, frame) {
+	if !dispatch_paced(video_pace_tx, tx, frame) {
 		state.lose_video_frame();
 	}
 	Some(pts_90khz)
@@ -1377,7 +1377,7 @@ fn extract_iframe_parts(
 fn handle_pframe(
 	pframe: &BcMediaPframe,
 	tx: &broadcast::Sender<Frame>,
-	video_pace_tx: Option<&VideoPaceQueue>,
+	video_pace_tx: Option<&PaceQueue>,
 	state: &mut StreamTranslatorState,
 ) -> Option<u32> {
 	let codec = match state.detected_codec {
@@ -1411,26 +1411,22 @@ fn handle_pframe(
 		pts_90khz,
 		keyframe: false,
 	};
-	if !dispatch_paced_video(video_pace_tx, tx, frame) {
+	if !dispatch_paced(video_pace_tx, tx, frame) {
 		state.lose_video_frame();
 	}
 	Some(pts_90khz)
 }
 
 /// `false` when the pacer has no room and the frame is lost.
-fn dispatch_paced_video(
-	video_pace_tx: Option<&VideoPaceQueue>,
-	tx: &broadcast::Sender<Frame>,
-	frame: Frame,
-) -> bool {
-	let Some(queue) = video_pace_tx else {
+fn dispatch_paced(queue: Option<&PaceQueue>, tx: &broadcast::Sender<Frame>, frame: Frame) -> bool {
+	let Some(queue) = queue else {
 		let _ = tx.send(frame);
 		return true;
 	};
 	let item = PacedFrame {
 		frame,
 		arrived_at: tokio::time::Instant::now(),
-		_waiting: Some(Arc::clone(&queue.waiting)),
+		_waiting: Arc::clone(&queue.waiting),
 	};
 	let sent = queue.tx.try_send(item);
 	!matches!(sent, Err(mpsc::error::TrySendError::Full(_)))
@@ -1439,7 +1435,7 @@ fn dispatch_paced_video(
 fn handle_aac(
 	aac: &bairelay_neolink_core::bcmedia::model::BcMediaAac,
 	tx: &broadcast::Sender<Frame>,
-	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	audio_pace_tx: Option<&PaceQueue>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
 	state: &mut StreamTranslatorState,
@@ -1526,37 +1522,19 @@ fn handle_aac(
 		pts,
 	};
 
-	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
+	if !dispatch_paced(audio_pace_tx, tx, frame) {
+		state.audio_drops.record("audio");
+	}
 
 	// Presence means that the camera sends audio, whether or not anybody listens.
 	*audio_presence.write_recover() = crate::audio_presence::AudioPresence::Present;
-}
-
-fn dispatch_paced_audio(
-	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
-	tx: &broadcast::Sender<Frame>,
-	frame: Frame,
-	drops: &mut PacerDrops,
-) {
-	let Some(pace_tx) = audio_pace_tx else {
-		let _ = tx.send(frame);
-		return;
-	};
-	let sent = pace_tx.try_send(PacedFrame {
-		frame,
-		arrived_at: tokio::time::Instant::now(),
-		_waiting: None,
-	});
-	if matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
-		drops.record("audio");
-	}
 }
 
 /// Every block starts with its own predictor and step index, so a new decoder per packet is right.
 fn handle_adpcm(
 	adpcm: &bairelay_neolink_core::bcmedia::model::BcMediaAdpcm,
 	tx: &broadcast::Sender<Frame>,
-	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,
+	audio_pace_tx: Option<&PaceQueue>,
 	sdp_params: &Arc<RwLock<SdpParams>>,
 	audio_presence: &Arc<RwLock<crate::audio_presence::AudioPresence>>,
 	state: &mut StreamTranslatorState,
@@ -1614,7 +1592,9 @@ fn handle_adpcm(
 		payload: AudioPayload::G711Ulaw { samples: ulaw },
 		pts,
 	};
-	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
+	if !dispatch_paced(audio_pace_tx, tx, frame) {
+		state.audio_drops.record("audio");
+	}
 
 	*audio_presence.write_recover() = crate::audio_presence::AudioPresence::Present;
 }
@@ -1636,16 +1616,14 @@ mod tests {
 		let (audio_queue, video_queue) = spawn_pacers(&tx, &cancel, latency);
 		let start = tokio::time::Instant::now();
 		tokio::spawn(async move {
-			let mut drops = PacerDrops::default();
 			for (arrival, pts) in frames {
 				tokio::time::sleep_until(start + Duration::from_millis(arrival)).await;
-				if audio {
-					let frame = audio_frame(pts as u32 * 8);
-					dispatch_paced_audio(audio_queue.as_ref(), &tx, frame, &mut drops);
+				let (queue, frame) = if audio {
+					(&audio_queue, audio_frame(pts as u32 * 8))
 				} else {
-					let frame = video_frame(pts as u32 * 90);
-					assert!(dispatch_paced_video(video_queue.as_ref(), &tx, frame));
-				}
+					(&video_queue, video_frame(pts as u32 * 90))
+				};
+				assert!(dispatch_paced(queue.as_ref(), &tx, frame));
 			}
 		});
 		let mut sent = Vec::new();
@@ -1699,7 +1677,7 @@ mod tests {
 			let item = PacedFrame {
 				frame: video_frame(pts),
 				arrived_at,
-				_waiting: None,
+				_waiting: Arc::default(),
 			};
 			assert_eq!(schedule.due(&item) - arrived_at, Duration::from_millis(due));
 			tokio::time::advance(Duration::from_secs(1)).await;
@@ -1763,7 +1741,7 @@ mod tests {
 	async fn a_cancelled_pacer_exits_and_sends_nothing() {
 		for waiting_frames in [0, 1] {
 			let (tx, mut rx) = broadcast::channel::<Frame>(4);
-			let (pace_tx, pace_rx) = mpsc::channel::<PacedFrame>(4);
+			let (queue, pace_rx) = PaceQueue::new(4);
 			let cancel = CancellationToken::new();
 			let schedule = PaceSchedule::new(AUDIO_PACER_INITIAL_LATENCY, AUDIO_CATCH_UP);
 			let pacer = tokio::spawn(media_pacer_task(
@@ -1773,12 +1751,7 @@ mod tests {
 				schedule,
 			));
 			for _ in 0..waiting_frames {
-				dispatch_paced_audio(
-					Some(&pace_tx),
-					&tx,
-					audio_frame(0),
-					&mut PacerDrops::default(),
-				);
+				dispatch_paced(Some(&queue), &tx, audio_frame(0));
 			}
 			tokio::time::sleep(AUDIO_PACER_INITIAL_LATENCY / 2).await;
 			cancel.cancel();
@@ -2892,7 +2865,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn after_a_dropped_frame_only_a_keyframe_goes_on() {
 		let (mut args, _rx) = translator();
-		let (queue, mut waiting) = VideoPaceQueue::new(1);
+		let (queue, mut waiting) = PaceQueue::new(1);
 		args.video_pace_tx = Some(queue);
 		let (camera, packets) = mpsc::unbounded_channel();
 		tokio::spawn(async move {
@@ -2921,25 +2894,19 @@ mod tests {
 
 	#[test]
 	fn a_paced_frame_reaches_the_broadcast_only_without_a_pacer() {
-		let (audio_full, _audio_rx) = mpsc::channel(1);
-		let (video_full, _video_rx) = VideoPaceQueue::new(1);
+		let (full, _rx) = PaceQueue::new(1);
+		let (closed, _) = PaceQueue::new(1);
 		let (tx, _) = broadcast::channel(1);
-		let drops = &mut PacerDrops::default();
-		dispatch_paced_audio(Some(&audio_full), &tx, audio_frame(0), drops);
-		dispatch_paced_video(Some(&video_full), &tx, video_frame(0));
-		let (audio_closed, _) = mpsc::channel(1);
-		let (video_closed, _) = VideoPaceQueue::new(1);
-		let (audio_none, video_none) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
-		for (queue, audio, video, sent) in [
-			("full", Some(&audio_full), Some(&video_full), false),
-			("closed", Some(&audio_closed), Some(&video_closed), false),
-			("none", audio_none.as_ref(), video_none.as_ref(), true),
+		assert!(dispatch_paced(Some(&full), &tx, video_frame(0)));
+		let (none, _) = spawn_pacers(&tx, &CancellationToken::new(), Duration::ZERO);
+		for (name, queue, taken, sent) in [
+			("full", Some(&full), false, false),
+			("closed", Some(&closed), true, false),
+			("none", none.as_ref(), true, true),
 		] {
-			let (tx, mut rx) = broadcast::channel(1);
-			dispatch_paced_audio(audio, &tx, audio_frame(0), drops);
-			assert_eq!(rx.try_recv().is_ok(), sent, "audio, queue {queue}");
-			dispatch_paced_video(video, &tx, video_frame(0));
-			assert_eq!(rx.try_recv().is_ok(), sent, "video, queue {queue}");
+			let mut rx = tx.subscribe();
+			assert_eq!(dispatch_paced(queue, &tx, video_frame(0)), taken, "{name}");
+			assert_eq!(rx.try_recv().is_ok(), sent, "{name}");
 		}
 	}
 
@@ -2994,8 +2961,8 @@ mod tests {
 	async fn each_pacer_of_each_stream_warns_of_its_own_drops_once_a_minute() {
 		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
 		let (args, _rx) = translator();
-		let (audio, _audio_rx) = mpsc::channel(1);
-		let (video, _video_rx) = VideoPaceQueue::new(1);
+		let (audio, _audio_rx) = PaceQueue::new(1);
+		let (video, _video_rx) = PaceQueue::new(1);
 		let send = |stream: &mut StreamTranslatorState, packet: &BcMedia| {
 			apply_bcmedia_packet(
 				packet,
