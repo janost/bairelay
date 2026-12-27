@@ -21,7 +21,7 @@ That's it for the read-only contributor experience. No GStreamer, no OpenSSL, no
   - **macOS**: Xcode Command Line Tools (`xcode-select --install`).
 - `git`.
 
-Linux and macOS are first-class platforms; both are exercised in CI on every push. Windows is build-only — no CI, no live-verify, at least at the moment; contributions welcome.
+Linux and macOS are first-class platforms; CI runs on Linux for every push and on macOS once a day. Windows is build-only — no CI, no live-verify, at least at the moment; contributions welcome.
 
 ## Workspace shape
 
@@ -42,7 +42,7 @@ bairelay/
 
 ## What has to pass before a PR merges
 
-Three commands. CI runs them on Linux + macOS for every push:
+Three commands. CI runs them on Linux for every push, and the tests on macOS once a day:
 
 ```bash
 cargo fmt --all

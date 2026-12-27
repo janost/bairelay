@@ -6,7 +6,7 @@ Everything testing: workspace gates, the BcMedia fixture pipeline, the Home Assi
 
 ## Workspace gates
 
-Run these locally before pushing; CI runs the equivalent set on Linux + macOS:
+Run these locally before pushing; CI runs the equivalent set on Linux, and the tests on macOS once a day:
 
 ```
 cargo fmt --all

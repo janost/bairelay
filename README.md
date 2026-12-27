@@ -154,7 +154,7 @@ With `[[users]]` in the config, put the login into the address: `rtsp://user:pas
 
 ### Platform support
 
-Bairelay's primary targets are Linux and macOS — both are exercised by CI. Windows is a secondary target: the workspace builds and the architecture is platform-agnostic, but no CI runner tests it, so use at your own risk. The wake-server and push-listener features bind privileged-ish ports (UDP 9999, UDP 58200, TCP 443 for push) — on Linux you'll either run as root, grant `CAP_NET_BIND_SERVICE`, or rebind the push listener to a non-privileged port and have your firewall NAT 443 to it.
+Bairelay's primary targets are Linux and macOS — CI runs on Linux for every push and on macOS once a day. Windows is a secondary target: the workspace builds and the architecture is platform-agnostic, but no CI runner tests it, so use at your own risk. The wake-server and push-listener features bind privileged-ish ports (UDP 9999, UDP 58200, TCP 443 for push) — on Linux you'll either run as root, grant `CAP_NET_BIND_SERVICE`, or rebind the push listener to a non-privileged port and have your firewall NAT 443 to it.
 
 ---
 
@@ -528,7 +528,7 @@ Every push and pull request runs the workspace through GitHub Actions (`.github/
 - `cargo fmt --all --check` (rustfmt with hard tabs, see `rustfmt.toml`)
 - `cargo clippy --all-targets -- -D warnings`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
-- `cargo test --all-targets` on Linux **and** macOS
+- `cargo test` on Linux, and once a day on macOS
 - `cargo tarpaulin` with `fail-under` set in `tarpaulin.toml`
 - `hadolint/hadolint-action` on `hassio/bairelay/Dockerfile`
 - `frenck/action-addon-linter` on `hassio/bairelay`
