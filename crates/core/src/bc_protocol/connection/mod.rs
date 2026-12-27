@@ -1,7 +1,7 @@
 //! Connections to a camera over TCP and UDP, and the routing of its messages.
 use crate::bcudp::model::BcUdp;
 use crate::{Error, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
@@ -26,6 +26,19 @@ pub(crate) use self::{
 async fn send(socket: &UdpSocket, msg: &BcUdp, dest: SocketAddr) -> Result<()> {
 	socket.send_to(&msg.serialize(Vec::new())?, dest).await?;
 	Ok(())
+}
+
+/// The local address that the system uses to reach `peer`. `connect()` on a UDP socket makes the
+/// kernel pick it and sends nothing.
+pub fn local_ip_towards(peer: SocketAddr) -> std::io::Result<IpAddr> {
+	let any: IpAddr = if peer.is_ipv4() {
+		Ipv4Addr::UNSPECIFIED.into()
+	} else {
+		Ipv6Addr::UNSPECIFIED.into()
+	};
+	let socket = std::net::UdpSocket::bind((any, 0))?;
+	socket.connect(peer)?;
+	Ok(socket.local_addr()?.ip())
 }
 
 /// Windows reports the closed port of an earlier `send_to` as an error of the next receive.

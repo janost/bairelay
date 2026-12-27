@@ -127,6 +127,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a `uid` that the register server does not know, for example after a typing error, is named as the reason; the log said only that no answer came
 - the twelve `p2p*.reolink.com` names are looked up at the same time: one name without a DNS answer could fail each search through Reolink's servers. Without internet each search writes one line with the camera's name, no longer twelve warnings
 - a camera found through Reolink's servers or the wake server connects 2 s earlier: bairelay waited until it had repeated a message that gets no answer. A relay that does not answer no longer holds back a direct connection for up to 15 s
+- on a host with Docker, a VPN or several networks, the camera gets the address of bairelay that leads to the register server; it could be that of a Docker bridge, which the camera cannot reach
 - a camera that dials bairelay from its address in the local network is accepted, not only one that uses its public address
 - a camera that refuses a UDP session no longer counts as found; the log has the refusal, and the search goes on
 - a sleeping camera with `address` and `uid` is woken up to 3 s earlier: an address that does not answer over TCP is given up after 1 s, not 4 s

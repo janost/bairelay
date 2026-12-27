@@ -1,5 +1,5 @@
 //! Finds the address of a camera from its UID.
-use super::{DiscoveryResult, is_port_unreachable, send};
+use super::{DiscoveryResult, is_port_unreachable, local_ip_towards, send};
 use crate::bc::model::*;
 use crate::bc_protocol::{Md5Trunc, TcpSource, first_found, md5_string};
 use crate::bcudp::codex::BcUdpCodex;
@@ -477,7 +477,7 @@ impl Discoverer {
 		deadline: Instant,
 	) -> Result<RegisterResult> {
 		let tid = generate_tid();
-		let local_ip = get_local_ip_for_target(Some(lookup.relay.ip()))?;
+		let local_ip = local_ip_towards(lookup.reg)?;
 		let local_addr = SocketAddr::new(local_ip, self.local_addr().port());
 		log::debug!("Registering {:?} to reolink", local_addr);
 		let local_ip = local_addr.ip();
@@ -1165,37 +1165,6 @@ impl CameraDiscoverer for Discovery {
 	}
 }
 
-#[cfg(test)]
-fn get_local_ip() -> Result<std::net::IpAddr> {
-	get_local_ip_for_target(None)
-}
-
-/// The local IPv4 on the subnet of `target`, else the first that is not loopback: that first
-/// one can be a Docker bridge, which the camera cannot reach.
-fn get_local_ip_for_target(target: Option<std::net::IpAddr>) -> Result<std::net::IpAddr> {
-	let ifaces = if_addrs::get_if_addrs()?;
-	if let Some(std::net::IpAddr::V4(target_v4)) = target {
-		for iface in &ifaces {
-			if iface.is_loopback() {
-				continue;
-			}
-			if let if_addrs::IfAddr::V4(v4) = &iface.addr {
-				let mask_u32: u32 = v4.netmask.into();
-				let iface_u32: u32 = v4.ip.into();
-				let target_u32: u32 = target_v4.into();
-				if mask_u32 != 0 && (iface_u32 & mask_u32) == (target_u32 & mask_u32) {
-					return Ok(std::net::IpAddr::V4(v4.ip));
-				}
-			}
-		}
-	}
-	ifaces
-		.iter()
-		.find(|i| !i.is_loopback() && matches!(i.addr, if_addrs::IfAddr::V4(_)))
-		.map(|iface| Ok(iface.ip()))
-		.unwrap_or_else(|| Err(Error::Other("No Local Ip Address Found")))
-}
-
 fn get_broadcasts(ports: &[u16]) -> Result<Vec<SocketAddr>> {
 	let mut broadcasts = vec![Ipv4Addr::BROADCAST];
 	for iface in if_addrs::get_if_addrs()?.iter() {
@@ -1783,68 +1752,6 @@ mod internal_tests {
 		assert!(addrs.is_empty());
 	}
 
-	#[test]
-	fn get_local_ip_is_not_loopback() {
-		if let Ok(ip) = get_local_ip() {
-			assert!(!ip.is_loopback(), "local IP should not be loopback");
-			assert!(ip.is_ipv4(), "local IP should be v4 per neolink rule");
-		}
-	}
-
-	/// Runs on the host's real interfaces, so it checks nothing on a host without IPv4.
-	#[test]
-	fn get_local_ip_for_target_prefers_subnet_match() {
-		let Ok(ifaces) = if_addrs::get_if_addrs() else {
-			return;
-		};
-		let v4_ifaces: Vec<_> = ifaces
-			.iter()
-			.filter_map(|i| match (&i.addr, i.is_loopback()) {
-				(if_addrs::IfAddr::V4(v4), false) => Some(v4.clone()),
-				_ => None,
-			})
-			.collect();
-		if v4_ifaces.is_empty() {
-			return;
-		}
-		for v4 in &v4_ifaces {
-			let mask: u32 = v4.netmask.into();
-			if mask == 0 {
-				continue;
-			}
-			let iface_u32: u32 = v4.ip.into();
-			let target_u32 = (iface_u32 & mask) | (((iface_u32 & !mask) + 1) & !mask);
-			let target = std::net::IpAddr::V4(std::net::Ipv4Addr::from(target_u32));
-			if let Ok(picked) = get_local_ip_for_target(Some(target)) {
-				assert_eq!(
-					picked,
-					std::net::IpAddr::V4(v4.ip),
-					"subnet-match must pick the iface whose subnet contains the target"
-				);
-				return;
-			}
-		}
-	}
-
-	/// 192.0.2.0/24 is TEST-NET-1, which no interface has.
-	#[test]
-	fn get_local_ip_for_target_falls_back_when_no_subnet_matches() {
-		let target = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 100));
-		match (get_local_ip_for_target(Some(target)), get_local_ip()) {
-			(Ok(matched), Ok(legacy)) => {
-				assert_eq!(
-					matched, legacy,
-					"unmatched target must yield the legacy first-non-loopback IP"
-				);
-			}
-			(Err(_), Err(_)) => {}
-			(matched, legacy) => panic!(
-				"target/no-target paths disagree on availability: matched={matched:?} \
-				 legacy={legacy:?}"
-			),
-		}
-	}
-
 	#[tokio::test]
 	async fn connect_binds_to_broadcast_capable_socket() {
 		let sock = t_timeout(T, connect()).await.unwrap().unwrap();
@@ -2177,8 +2084,11 @@ mod internal_tests {
 			let tid = match pkt {
 				BcUdp::Discovery(UdpDiscovery {
 					tid,
-					payload: UdpXml::C2rC(_),
-				}) => tid,
+					payload: UdpXml::C2rC(C2rC { cli, .. }),
+				}) => {
+					assert_eq!(cli.ip, "127.0.0.1", "the address that leads to the server");
+					tid
+				}
 				other => panic!("unexpected: {other:?}"),
 			};
 			let reply = BcUdp::Discovery(UdpDiscovery {
@@ -2206,11 +2116,6 @@ mod internal_tests {
 			peer_send(&peer, reply, from).await;
 		});
 
-		// register_address needs an interface with an IPv4 address.
-		if get_local_ip().is_err() {
-			camera.abort();
-			return;
-		}
 		let res = d
 			.register_address("UIDABC", 1000, &lookup, Instant::now() + T)
 			.await
@@ -2226,9 +2131,6 @@ mod internal_tests {
 	/// A camera that has just registered is found in the same round, so a refusal does not end it.
 	#[tokio::test]
 	async fn register_address_reports_a_refusal_when_the_time_is_up() {
-		if get_local_ip().is_err() {
-			return;
-		}
 		let dev = IpPort {
 			ip: "10.0.0.5".into(),
 			port: 45678,
