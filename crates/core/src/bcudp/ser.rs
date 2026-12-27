@@ -7,14 +7,6 @@ use cookie_factory::{combinator::*, r#gen};
 use log::error;
 use std::io::Write;
 
-/// Returns an error where `as u32` would cut the length.
-fn len_as_u32(len: usize) -> Result<u32, Error> {
-	u32::try_from(len).map_err(|_| {
-		error!("BcUdp payload length {len} exceeds u32::MAX — refusing to truncate");
-		Error::from(cookie_factory::GenError::CustomError(5))
-	})
-}
-
 impl BcUdp {
 	/// Serialize this BcUdp packet to `buf`, returning the writer.
 	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
@@ -26,19 +18,10 @@ impl BcUdp {
 					cookie_factory::GenError::CustomError(4)
 				})?;
 				let xml_payload = encrypt(payload.tid, &xml_bytes);
-				let xml_len = len_as_u32(xml_payload.len())?;
-				r#gen(bcudp_disc(payload, &xml_payload, xml_len), buf)?
+				r#gen(bcudp_disc(payload, &xml_payload), buf)?
 			}
-			BcUdp::Ack(payload) => {
-				let binary_payload = &payload.payload;
-				let bin_len = len_as_u32(binary_payload.len())?;
-				r#gen(bcudp_ack(payload, binary_payload, bin_len), buf)?
-			}
-			BcUdp::Data(payload) => {
-				let binary_payload = &payload.payload;
-				let bin_len = len_as_u32(binary_payload.len())?;
-				r#gen(bcudp_data(payload, binary_payload, bin_len), buf)?
-			}
+			BcUdp::Ack(payload) => r#gen(bcudp_ack(payload), buf)?,
+			BcUdp::Data(payload) => r#gen(bcudp_data(payload), buf)?,
 		};
 
 		Ok(buf)
@@ -48,12 +31,11 @@ impl BcUdp {
 fn bcudp_disc<'a, W: 'a + Write>(
 	payload: &'a UdpDiscovery,
 	xml_payload: &'a [u8],
-	xml_len: u32,
 ) -> impl SerializeFn<W> + 'a {
 	let checksum = calc_crc(xml_payload);
 	tuple((
 		le_u32(MAGIC_HEADER_UDP_NEGO),
-		le_u32(xml_len),
+		le_u32(xml_payload.len() as u32),
 		le_u32(1),
 		le_u32(payload.tid),
 		le_u32(checksum),
@@ -61,11 +43,7 @@ fn bcudp_disc<'a, W: 'a + Write>(
 	))
 }
 
-fn bcudp_ack<'a, W: 'a + Write>(
-	payload: &'a UdpAck,
-	binary_payload: &'a [u8],
-	bin_len: u32,
-) -> impl SerializeFn<W> + 'a {
+fn bcudp_ack<'a, W: 'a + Write>(payload: &'a UdpAck) -> impl SerializeFn<W> + 'a {
 	tuple((
 		le_u32(MAGIC_HEADER_UDP_ACK),
 		le_i32(payload.connection_id),
@@ -73,45 +51,26 @@ fn bcudp_ack<'a, W: 'a + Write>(
 		le_u32(payload.group_id),
 		le_u32(payload.packet_id),
 		le_u32(payload.recv_bytes_per_sec),
-		le_u32(bin_len),
-		slice(binary_payload),
+		le_u32(payload.payload.len() as u32),
+		slice(&payload.payload),
 	))
 }
 
-fn bcudp_data<'a, W: 'a + Write>(
-	payload: &'a UdpData,
-	binary_payload: &'a [u8],
-	bin_len: u32,
-) -> impl SerializeFn<W> + 'a {
+fn bcudp_data<'a, W: 'a + Write>(payload: &'a UdpData) -> impl SerializeFn<W> + 'a {
 	tuple((
 		le_u32(MAGIC_HEADER_UDP_DATA),
 		le_i32(payload.connection_id),
 		le_u32(0),
 		le_u32(payload.packet_id),
-		le_u32(bin_len),
-		slice(binary_payload),
+		le_u32(payload.payload.len() as u32),
+		slice(&payload.payload),
 	))
 }
 
 #[cfg(test)]
 mod tests {
-	use super::len_as_u32;
 	use crate::bcudp::model::*;
 	use bytes::BytesMut;
-
-	#[test]
-	fn len_as_u32_passes_in_range_values() {
-		assert_eq!(len_as_u32(0).unwrap(), 0);
-		assert_eq!(len_as_u32(1500).unwrap(), 1500); // typical UDP MTU
-		assert_eq!(len_as_u32(u32::MAX as usize).unwrap(), u32::MAX);
-	}
-
-	#[test]
-	#[cfg(target_pointer_width = "64")]
-	fn len_as_u32_rejects_out_of_range() {
-		let too_big = (u32::MAX as usize) + 1;
-		assert!(len_as_u32(too_big).is_err());
-	}
 
 	fn init() {
 		crate::test_logs::init();

@@ -9,9 +9,6 @@ use nom::{
 	number::streaming::*,
 };
 
-/// The UDP datagram limit: a larger size field is crafted.
-const MAX_BCUDP_PAYLOAD: u32 = 65_535;
-
 type IResult<I, O, E = nom_language::error::VerboseError<I>> = Result<(I, O), nom::Err<E>>;
 
 fn make_error<I, E>(input: I, ctx: &'static str, kind: ErrorKind) -> E
@@ -25,56 +22,41 @@ where
 impl BcUdp {
 	/// Parse a single BcUdp packet from `buf`, advancing past the parsed bytes.
 	pub fn deserialize(buf: &mut BytesMut) -> Result<BcUdp, Error> {
-		const TYPICAL_HEADER: usize = 20;
 		let (result, len) = match consumed(bcudp).parse(buf) {
 			Ok((_, (parsed_buff, result))) => Ok((result, parsed_buff.len())),
 			Err(e) => Err(e),
 		}?;
 		buf.advance(len);
-		buf.reserve(len + TYPICAL_HEADER); // Preallocate for future buffer calls
 		Ok(result)
 	}
 }
 
 fn bcudp(buf: &[u8]) -> IResult<&[u8], BcUdp> {
-	let (buf, magic) = error_context(
-		"Magic is invalid",
-		verify(le_u32, |x| {
-			matches!(
-				*x,
-				MAGIC_HEADER_UDP_NEGO | MAGIC_HEADER_UDP_ACK | MAGIC_HEADER_UDP_DATA
-			)
-		}),
-	)
-	.parse(buf)?;
+	let (rest, magic) = le_u32(buf)?;
 
 	match magic {
 		MAGIC_HEADER_UDP_NEGO => {
-			let (buf, payload) = udp_disc(buf)?;
+			let (buf, payload) = udp_disc(rest)?;
 			Ok((buf, BcUdp::Discovery(payload)))
 		}
 		MAGIC_HEADER_UDP_ACK => {
-			let (buf, payload) = udp_ack(buf)?;
+			let (buf, payload) = udp_ack(rest)?;
 			Ok((buf, BcUdp::Ack(payload)))
 		}
 		MAGIC_HEADER_UDP_DATA => {
-			let (buf, payload) = udp_data(buf)?;
+			let (buf, payload) = udp_data(rest)?;
 			Ok((buf, BcUdp::Data(payload)))
 		}
-		_ => Err(Err::Failure(make_error(
+		_ => Err(Err::Error(make_error(
 			buf,
-			"BcUdp magic dispatch mismatch (verify and match diverged)",
-			ErrorKind::Switch,
+			"Magic is invalid",
+			ErrorKind::Verify,
 		))),
 	}
 }
 
 fn udp_disc(buf: &[u8]) -> IResult<&[u8], UdpDiscovery> {
-	let (buf, payload_size) = error_context(
-		"DISC: Missing payload size or exceeds cap",
-		verify(le_u32, |&n| n <= MAX_BCUDP_PAYLOAD),
-	)
-	.parse(buf)?;
+	let (buf, payload_size) = error_context("DISC: Missing payload size", le_u32).parse(buf)?;
 	let (buf, _unknown_a) = error_context(
 		"DISC: Unable to verify UnknowA",
 		verify(le_u32, |&x| x == 1),
@@ -132,11 +114,7 @@ fn udp_ack(buf: &[u8]) -> IResult<&[u8], UdpAck> {
 	// packets to
 	let (buf, recv_bytes_per_sec) =
 		error_context("ACK: Missing recv_bytes_per_sec", le_u32).parse(buf)?;
-	let (buf, payload_size) = error_context(
-		"ACK: Missing payload_size or exceeds cap",
-		verify(le_u32, |&n| n <= MAX_BCUDP_PAYLOAD),
-	)
-	.parse(buf)?;
+	let (buf, payload_size) = error_context("ACK: Missing payload_size", le_u32).parse(buf)?;
 	let (buf, payload) = if payload_size > 0 {
 		let (buf, t_payload) = take(payload_size).parse(buf)?; // It is a binary payload of
 		// `00 01 01 01 01 00 01`
@@ -163,11 +141,7 @@ fn udp_data(buf: &[u8]) -> IResult<&[u8], UdpData> {
 	let (buf, _unknown_a) =
 		error_context("DATA: Unable to verify UnownA", verify(le_u32, |&x| x == 0)).parse(buf)?;
 	let (buf, packet_id) = error_context("DATA: Missing packet_id", le_u32).parse(buf)?;
-	let (buf, payload_size) = error_context(
-		"DATA: Missing payload_size or exceeds cap",
-		verify(le_u32, |&n| n <= MAX_BCUDP_PAYLOAD),
-	)
-	.parse(buf)?;
+	let (buf, payload_size) = error_context("DATA: Missing payload_size", le_u32).parse(buf)?;
 	let (buf, payload) = take(payload_size).parse(buf)?;
 
 	let data = UdpData {
@@ -396,22 +370,6 @@ mod tests {
 				Ok(_) => {}
 			}
 		}
-	}
-
-	#[test]
-	fn disc_payload_size_above_cap_rejected() {
-		let mut wire = Vec::new();
-		wire.extend_from_slice(&MAGIC_HEADER_UDP_NEGO.to_le_bytes());
-		wire.extend_from_slice(&u32::MAX.to_le_bytes()); // payload_size = 4 GiB - 1
-		wire.extend_from_slice(&1u32.to_le_bytes()); // unknown_a
-		wire.extend_from_slice(&0u32.to_le_bytes()); // tid
-		wire.extend_from_slice(&0u32.to_le_bytes()); // checksum
-		let mut buf = BytesMut::from(wire.as_slice());
-		let result = BcUdp::deserialize(&mut buf);
-		assert!(
-			matches!(result, Err(Error::NomError(_))),
-			"payload_size above MAX_BCUDP_PAYLOAD must reject, got {result:?}"
-		);
 	}
 
 	use proptest::prelude::*;

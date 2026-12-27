@@ -40,10 +40,6 @@ impl Decoder for BcUdpCodex {
 				log::trace!("   Decoding: Ok");
 				Ok(Some(bc))
 			}
-			Err(Error::NomIncomplete(_)) => {
-				log::trace!("   Decoding: Incomplete: {:0X?}", src);
-				Ok(None)
-			}
 			Err(e) => {
 				log::debug!(
 					"BcUdp: dropping undecodable datagram ({} bytes): {e:?}",
@@ -53,15 +49,6 @@ impl Decoder for BcUdpCodex {
 				Ok(None)
 			}
 		}
-	}
-
-	fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
-		let item = self.decode(src)?;
-		if item.is_none() && !src.is_empty() {
-			log::debug!("BcUdp: dropping truncated datagram ({} bytes)", src.len());
-			src.clear();
-		}
-		Ok(item)
 	}
 }
 
@@ -147,12 +134,16 @@ mod tests {
 
 	#[test]
 	fn decode_eof_drops_truncated_datagram() {
-		let mut codec = BcUdpCodex::new();
-		let mut buf = BytesMut::new();
-		buf.extend_from_slice(&0x2a87cf20u32.to_le_bytes());
-		buf.extend_from_slice(&[0u8; 4]);
-		assert!(codec.decode_eof(&mut buf).expect("no Err").is_none());
-		assert!(buf.is_empty());
+		let short_ack = [0x2a87cf20u32, 0].map(u32::to_le_bytes).concat();
+		let data_of_4_gib = [0x2a87cf10u32, 0, 0, 0, u32::MAX]
+			.map(u32::to_le_bytes)
+			.concat();
+		for datagram in [short_ack, data_of_4_gib] {
+			let mut codec = BcUdpCodex::new();
+			let mut buf = BytesMut::from(&datagram[..]);
+			assert!(codec.decode_eof(&mut buf).expect("no Err").is_none());
+			assert!(buf.is_empty());
+		}
 	}
 
 	#[test]
