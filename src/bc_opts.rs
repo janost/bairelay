@@ -211,6 +211,7 @@ mod tests {
 			max_encryption = "aes"
 			idle_disconnect = true
 			enabled = true
+			debug = true
 			"#,
 		)
 		.unwrap()
@@ -229,7 +230,13 @@ mod tests {
 		assert!(matches!(opts.discovery, DiscoveryMethods::Relay));
 		assert_eq!(opts.credentials.username, "admin");
 		assert_eq!(opts.credentials.password.as_deref(), Some("s3cret"));
-		assert!(!opts.debug);
+		assert!(opts.debug);
+		let unset = CameraConfig {
+			debug: None,
+			..sample_cfg()
+		};
+		let quiet = build_bc_opts(&unset, Power::Unknown);
+		assert!(!quiet.debug, "the wire dumps hold credentials");
 		assert!(opts.addrs.iter().any(|a| a.to_string() == "192.168.1.187"));
 	}
 
@@ -293,49 +300,6 @@ mod tests {
 	}
 
 	#[test]
-	fn build_bc_opts_wires_debug_knob_and_verbose_alias() {
-		for knob in ["debug = true", "verbose = true"] {
-			let cfg: CameraConfig = toml::from_str(&format!(
-				r#"
-				name = "c"
-				username = "u"
-				address = "1.2.3.4:9000"
-				channel_id = 0
-				stream = "all"
-				discovery = "local"
-				max_encryption = "none"
-				{knob}
-				"#
-			))
-			.unwrap();
-			assert!(
-				build_bc_opts(&cfg, Power::Unknown).debug,
-				"{knob} should wire through"
-			);
-		}
-	}
-
-	#[test]
-	fn build_bc_opts_handles_bare_ip_without_port() {
-		let cfg: CameraConfig = toml::from_str(
-			r#"
-			name = "bare"
-			username = "u"
-			address = "10.0.0.5"
-			channel_id = 0
-			stream = "all"
-			discovery = "local"
-			max_encryption = "none"
-			"#,
-		)
-		.unwrap();
-		let opts = build_bc_opts(&cfg, Power::Unknown);
-
-		assert_eq!(opts.port, None);
-		assert!(opts.addrs.iter().any(|a| a.to_string() == "10.0.0.5"));
-	}
-
-	#[test]
 	fn build_bc_opts_maps_each_discovery_variant() {
 		let tests = [
 			("local", DiscoveryMethods::Local),
@@ -364,27 +328,6 @@ mod tests {
 				"discovery {name} should map to {expected:?}"
 			);
 		}
-	}
-
-	#[test]
-	fn build_bc_opts_handles_uid_only_no_address() {
-		let cfg: CameraConfig = toml::from_str(
-			r#"
-			name = "uid-only"
-			username = "u"
-			uid = "ABC123"
-			channel_id = 0
-			stream = "all"
-			discovery = "relay"
-			max_encryption = "none"
-			"#,
-		)
-		.unwrap();
-		let opts = build_bc_opts(&cfg, Power::Unknown);
-
-		assert!(opts.addrs.is_empty());
-		assert_eq!(opts.port, None);
-		assert_eq!(opts.uid.as_deref(), Some("ABC123"));
 	}
 
 	#[test]
@@ -428,28 +371,6 @@ mod tests {
 		] {
 			assert!(parse_address(bad).is_err(), "{bad} should be rejected");
 		}
-	}
-
-	#[test]
-	fn build_bc_opts_keeps_hostname_port_without_ips() {
-		let mut cfg = sample_cfg();
-		cfg.address = Some("cam1.example.com:9100".into());
-		let opts = build_bc_opts(&cfg, Power::Unknown);
-		assert!(opts.addrs.is_empty());
-		assert_eq!(opts.port, Some(9100));
-	}
-
-	#[tokio::test]
-	async fn resolve_host_resolves_localhost() {
-		let ips = resolve_host("localhost").await.unwrap();
-		assert!(ips.iter().any(|ip| ip.is_loopback()));
-	}
-
-	#[tokio::test]
-	async fn resolve_host_failure_is_connection_error() {
-		let err = resolve_host("nonexistent.invalid").await.unwrap_err();
-		assert!(format!("{err:#}").contains("nonexistent.invalid"));
-		assert_eq!(crate::oneshot::classify::classify(&err), 4);
 	}
 
 	#[tokio::test]

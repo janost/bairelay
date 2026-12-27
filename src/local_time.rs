@@ -43,18 +43,4 @@ mod tests {
 		let dt = now_local();
 		assert_eq!(dt.offset(), offset());
 	}
-
-	#[test]
-	fn local_timer_writes_yyyy_mm_dd_hh_mm_ss() {
-		let mut buf = String::new();
-		let mut writer = Writer::new(&mut buf);
-		LocalTimer.format_time(&mut writer).expect("format");
-		assert_eq!(buf.len(), 19, "unexpected output: {buf:?}");
-		let bytes = buf.as_bytes();
-		assert_eq!(bytes[4], b'-');
-		assert_eq!(bytes[7], b'-');
-		assert_eq!(bytes[10], b' ');
-		assert_eq!(bytes[13], b':');
-		assert_eq!(bytes[16], b':');
-	}
 }

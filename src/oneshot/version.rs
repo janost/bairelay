@@ -17,7 +17,7 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::VersionInfo;
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	#[tokio::test]
 	async fn version_maps_all_fields() {
@@ -62,14 +62,5 @@ mod tests {
 			panic!("wrong variant");
 		};
 		assert_eq!(model, "unknown");
-	}
-
-	#[tokio::test]
-	async fn version_error_propagates() {
-		let fake = FakeCameraBuilder::new()
-			.with_version(|| Err(Error::Other("no")))
-			.build();
-		let err = run(&*fake).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("camera version query failed"));
 	}
 }

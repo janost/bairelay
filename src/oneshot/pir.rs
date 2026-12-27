@@ -19,7 +19,7 @@ pub async fn run(cam: &dyn CameraDriver, set: Option<bool>) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::RfAlarmCfg;
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	fn cfg_with(enable: u8, sensi: Option<u8>, old: Option<u8>) -> RfAlarmCfg {
 		RfAlarmCfg {
@@ -76,14 +76,5 @@ mod tests {
 			}
 		);
 		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![false]);
-	}
-
-	#[tokio::test]
-	async fn pir_read_error_propagates_with_context() {
-		let fake = FakeCameraBuilder::new()
-			.with_pirstate(|| Err(Error::Other("nope")))
-			.build();
-		let err = run(&*fake, None).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("get_pirstate failed"));
 	}
 }

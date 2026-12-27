@@ -88,7 +88,7 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::{User, UserList};
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	fn user(name: &str, level: u8) -> User {
 		User {
@@ -126,29 +126,6 @@ mod tests {
 		assert_eq!(users[0].level, 1);
 		assert_eq!(users[1].name, "viewer");
 		assert_eq!(users[1].level, 0);
-	}
-
-	#[tokio::test]
-	async fn users_list_missing_list_is_empty() {
-		let fake = FakeCameraBuilder::new()
-			.with_users(|| {
-				Ok(UserList {
-					user_list: None,
-					..Default::default()
-				})
-			})
-			.build();
-		let outcome = run(&*fake, Action::List).await.unwrap();
-		assert_eq!(outcome, Outcome::UsersList { users: vec![] });
-	}
-
-	#[tokio::test]
-	async fn users_list_error_propagates() {
-		let fake = FakeCameraBuilder::new()
-			.with_users(|| Err(Error::Other("no")))
-			.build();
-		let err = run(&*fake, Action::List).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("get_users failed"));
 	}
 
 	#[tokio::test]

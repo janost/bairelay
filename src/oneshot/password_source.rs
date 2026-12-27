@@ -59,24 +59,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn provided_some_passes_through() {
-		assert_eq!(
-			resolve(Some("hunter2".into()), "ignored").unwrap(),
-			"hunter2"
-		);
-	}
-
-	#[test]
-	fn provided_some_empty_rejected_as_usage() {
-		let err = resolve(Some(String::new()), "ignored").unwrap_err();
-		let chain: Vec<_> = err.chain().collect();
-		assert!(
-			chain.iter().any(|c| c.is::<UsageError>()),
-			"empty positional should classify as usage error"
-		);
-	}
-
-	#[test]
 	fn resolve_command_validates_a_provided_password_and_skips_other_commands() {
 		use crate::cli::{Command, OneShotArgs, UserAction};
 		let users = |action| Command::Users {

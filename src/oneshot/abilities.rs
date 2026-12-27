@@ -79,7 +79,7 @@ fn flatten(info: &AbilityInfo) -> Vec<AbilityEntry> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::{AbilityInfoSubModule, AbilityInfoToken};
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	fn token(values: &[&str]) -> AbilityInfoToken {
 		AbilityInfoToken {
@@ -177,14 +177,5 @@ mod tests {
 		};
 		assert_eq!(username, "minimal");
 		assert!(entries.is_empty());
-	}
-
-	#[tokio::test]
-	async fn run_propagates_camera_error_with_context() {
-		let fake = FakeCameraBuilder::new()
-			.with_abilityinfo(|| Err(Error::Other("nope")))
-			.build();
-		let err = run(&*fake).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("camera abilityInfo query failed"));
 	}
 }

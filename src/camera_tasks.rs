@@ -3060,7 +3060,7 @@ mod tests {
 
 	#[test]
 	fn own_stale_url_table() {
-		let token = "ffffffffffffffffffffffffffffffff";
+		let token = "0123456789abcdefffffffffffffffff";
 		let cases = [
 			(format!("http://192.0.2.5:8780/hook/{token}"), true),
 			(format!("http://example.com/hook/{token}"), true),

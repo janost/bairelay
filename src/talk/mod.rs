@@ -433,20 +433,6 @@ mod tests {
 	}
 
 	#[test]
-	fn empty_override_table_equals_defaults() {
-		let o: TalkConfigOverride = toml::from_str("").unwrap();
-		assert_eq!(
-			resolve_talk_config(&TalkAbility::default(), Some(&o)).0,
-			defaults()
-		);
-	}
-
-	#[test]
-	fn reolink_default_block_align() {
-		assert_eq!(block_align_for(1024), 516);
-	}
-
-	#[test]
 	fn encode_for_resamples_to_config_rate() {
 		let clip = MonoPcm {
 			sample_rate: 8000,

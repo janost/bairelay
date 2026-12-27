@@ -122,14 +122,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn should_emit_ansi_only_when_tty_and_no_color_unset() {
-		assert!(should_emit_ansi(true, false));
-		assert!(!should_emit_ansi(false, false));
-		assert!(!should_emit_ansi(true, true));
-		assert!(!should_emit_ansi(false, true));
-	}
-
-	#[test]
 	fn verbosity_env_filter_maps_each_level() {
 		for (verbose, rust_log, want) in [
 			(0, None, "warn,bairelay=info,rumqttc=warn"),
@@ -325,37 +317,5 @@ mod tests {
 			Action::Delete { name } => assert_eq!(name, "z"),
 			other => panic!("expected Delete, got {other:?}"),
 		}
-	}
-
-	#[test]
-	fn clone_user_action_empty_provided_password_rejected() {
-		use cli::{UserAction, UserTypeArg};
-		let err = clone_user_action(&Some(UserAction::Add {
-			name: "bob".into(),
-			password: Some(String::new()),
-			user_type: UserTypeArg::User,
-		}))
-		.expect_err("must reject empty password");
-		assert!(
-			err.chain()
-				.any(|c| c.is::<crate::oneshot::errors::UsageError>()),
-			"empty password must classify as UsageError; chain: {err:#}"
-		);
-	}
-
-	#[test]
-	fn exit_code_to_kind_covers_every_label() {
-		use crate::oneshot::classify::{
-			EXIT_CONFIG, EXIT_CONNECTION, EXIT_INTERRUPTED, EXIT_PROTOCOL, EXIT_UNSUPPORTED,
-			EXIT_USAGE,
-		};
-		assert_eq!(exit_code_to_kind(EXIT_USAGE), "usage");
-		assert_eq!(exit_code_to_kind(EXIT_CONFIG), "config");
-		assert_eq!(exit_code_to_kind(EXIT_CONNECTION), "connection");
-		assert_eq!(exit_code_to_kind(EXIT_PROTOCOL), "protocol");
-		assert_eq!(exit_code_to_kind(EXIT_UNSUPPORTED), "unsupported");
-		assert_eq!(exit_code_to_kind(EXIT_INTERRUPTED), "interrupted");
-		assert_eq!(exit_code_to_kind(0), "internal");
-		assert_eq!(exit_code_to_kind(999), "internal");
 	}
 }

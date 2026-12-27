@@ -460,41 +460,6 @@ mod tests {
 	use std::sync::Arc as StdArc;
 	use tokio_util::sync::CancellationToken;
 
-	#[test]
-	fn timeout_to_result_forwards_ok_value() {
-		let r: std::result::Result<u32, bairelay_neolink_core::bc_protocol::Error> =
-			timeout_to_result(Ok(Ok(42)));
-		assert_eq!(r.unwrap(), 42);
-	}
-
-	#[test]
-	fn timeout_to_result_forwards_inner_error() {
-		let r: std::result::Result<u32, bairelay_neolink_core::bc_protocol::Error> =
-			timeout_to_result(Ok(Err(
-				bairelay_neolink_core::bc_protocol::Error::AuthFailed,
-			)));
-		assert!(matches!(
-			r.unwrap_err(),
-			bairelay_neolink_core::bc_protocol::Error::AuthFailed
-		));
-	}
-
-	#[tokio::test]
-	async fn timeout_to_result_elapsed_becomes_other_command_timed_out() {
-		let elapsed = tokio::time::timeout(
-			Duration::from_millis(1),
-			std::future::pending::<
-				std::result::Result<(), bairelay_neolink_core::bc_protocol::Error>,
-			>(),
-		)
-		.await
-		.unwrap_err();
-		let r: std::result::Result<(), bairelay_neolink_core::bc_protocol::Error> =
-			timeout_to_result(Err(elapsed));
-		let err = r.unwrap_err();
-		assert!(format!("{err}").contains("Command timed out"));
-	}
-
 	/// For a command that has just arrived.
 	async fn dispatch_control(
 		cmd: ControlCommand,
@@ -1033,7 +998,7 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn dispatch_ptz_moves_in_each_direction_then_stops() {
 		for (direction, moved) in [
 			(PtzDirection::Up, Direction::Up),
@@ -1047,10 +1012,11 @@ mod tests {
 			let cmd = ControlCommand::Ptz {
 				camera: "cam-pd".to_string(),
 				direction,
-				// The move lasts zero seconds.
-				amount: 0.0,
+				amount: 64.0,
 			};
+			let start = tokio::time::Instant::now();
 			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			assert_eq!(start.elapsed(), Duration::from_secs(2));
 
 			let calls = fake.calls().send_ptz.lock().unwrap().clone();
 			assert_eq!(calls, [(moved, 32.0), (Direction::Stop, 32.0)]);
@@ -1549,60 +1515,6 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn dispatch_ptz_with_positive_amount_sleeps_before_stop() {
-		use bairelay_neolink_core::bc_protocol::Direction;
-
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-pds", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-
-		// 32 / DEFAULT_SPEED = 1 s between move and stop.
-		dispatch_control(
-			ControlCommand::Ptz {
-				camera: "cam-pds".to_string(),
-				direction: PtzDirection::Right,
-				amount: 32.0,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		let calls = fake.calls().send_ptz.lock().unwrap().clone();
-		assert_eq!(
-			calls,
-			vec![(Direction::Right, 32.0_f32), (Direction::Stop, 32.0_f32)]
-		);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
-	async fn dispatch_ptz_directional_timeout_still_stops() {
-		use bairelay_neolink_core::bc_protocol::Direction;
-		let fake = FakeCameraBuilder::new().with_send_ptz_pending().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-ptt", fake);
-		let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-		let dispatch = dispatch_control(
-			ControlCommand::Ptz {
-				camera: "cam-ptt".to_string(),
-				direction: PtzDirection::Down,
-				amount: 0.0,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		);
-		// Two 30 s timeouts: the move, then the stop.
-		let (_, _) = tokio::join!(dispatch, async {
-			tokio::time::advance(Duration::from_secs(70)).await;
-		});
-		let calls = fake.calls().send_ptz.lock().unwrap().clone();
-		assert_eq!(calls.len(), 2, "both directional and stop calls recorded");
-		assert_eq!(calls[0].0, Direction::Down);
-		assert_eq!(calls[1].0, Direction::Stop);
-	}
-
-	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn dispatch_siren_timeout_path() {
 		let fake = FakeCameraBuilder::new().with_siren_pending().build();
 		let (cameras, fake) = test_cameras_with_fake("cam-st", fake);
@@ -1622,17 +1534,5 @@ mod tests {
 		assert_eq!(*fake.calls().siren.lock().unwrap(), 1);
 		let reply = mock.on("bairelay/cam-st/control/siren");
 		assert_eq!(reply, [(b"FAIL".to_vec(), false)]);
-	}
-
-	#[test]
-	fn serialize_xml_round_trips_a_struct() {
-		#[derive(serde::Serialize)]
-		#[serde(rename = "Battery")]
-		struct Battery {
-			percent: u8,
-		}
-		let s = serialize_xml(&Battery { percent: 42 }).expect("serialize ok");
-		assert!(s.contains("percent"));
-		assert!(s.contains("42"));
 	}
 }

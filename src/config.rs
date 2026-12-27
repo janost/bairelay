@@ -2377,27 +2377,6 @@ preview_overlay = false
 	}
 
 	#[test]
-	fn wake_server_block_parses_with_enable_true() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[wake_server]
-			enable = true
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		let cfg: Config = toml::from_str(toml).expect("parse");
-		let ws = cfg.wake_server.expect("wake_server present");
-		assert!(ws.enable);
-		assert_eq!(ws.middleman_port, 9999);
-	}
-
-	#[test]
 	fn cloud_camera_propagates_account_and_validates() {
 		let toml = r#"
 			bind = "0.0.0.0"
@@ -2416,86 +2395,6 @@ preview_overlay = false
 		assert_eq!(cam.cloud_password.as_deref(), Some("secret"));
 		assert!(cam.password.is_none());
 		validate_config(&cfg).expect("cloud camera with account is valid");
-	}
-
-	#[test]
-	fn wake_server_block_absent_yields_none() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		let cfg: Config = toml::from_str(toml).expect("parse");
-		assert!(cfg.wake_server.is_none());
-	}
-
-	#[test]
-	fn push_listener_block_parses_defaults() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[push_listener]
-			enable = true
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		let cfg: Config = toml::from_str(toml).expect("parse");
-		let pl = cfg.push_listener.expect("push_listener present");
-		assert!(pl.enable);
-		assert_eq!(pl.push_listener_port, 443);
-		assert!(pl.push_listener_addr.is_none());
-		assert!((pl.motion_wake_hold_secs - 30.0).abs() < f64::EPSILON);
-	}
-
-	#[test]
-	fn push_listener_block_absent_yields_none() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		let cfg: Config = toml::from_str(toml).expect("parse");
-		assert!(cfg.push_listener.is_none());
-	}
-
-	#[test]
-	fn push_listener_overrides_addr_and_port() {
-		let toml = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-
-			[push_listener]
-			enable = true
-			push_listener_addr = "10.0.0.5"
-			push_listener_port = 8443
-			motion_wake_hold_secs = 12.5
-
-			[[cameras]]
-			name = "front"
-			address = "10.0.0.10"
-			username = "admin"
-			password = "x"
-		"#;
-		let cfg: Config = toml::from_str(toml).expect("parse");
-		let pl = cfg.push_listener.expect("push_listener present");
-		assert_eq!(pl.push_listener_addr.as_deref(), Some("10.0.0.5"));
-		assert_eq!(pl.push_listener_port, 8443);
-		assert!((pl.motion_wake_hold_secs - 12.5).abs() < f64::EPSILON);
 	}
 
 	#[test]

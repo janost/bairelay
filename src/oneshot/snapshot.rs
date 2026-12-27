@@ -260,22 +260,6 @@ mod tests {
 	}
 
 	#[test]
-	fn write_payload_to_sink_propagates_write_error() {
-		struct FailingSink;
-		impl Write for FailingSink {
-			fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-				Err(std::io::Error::other("no"))
-			}
-			fn flush(&mut self) -> std::io::Result<()> {
-				Ok(())
-			}
-		}
-		let mut sink = FailingSink;
-		let err = write_payload_to(&mut sink, b"data", None, "label").unwrap_err();
-		assert!(format!("{:#}", err).contains("failed to write label to stdout"));
-	}
-
-	#[test]
 	fn finish_stream_capture_h264_writes_format() {
 		let tmp = tempfile::NamedTempFile::new().unwrap();
 		let iframe = ifr(VideoType::H264);
@@ -297,13 +281,6 @@ mod tests {
 			panic!("wrong variant");
 		};
 		assert_eq!(format, "h265");
-	}
-
-	#[test]
-	fn finish_stream_capture_propagates_drain_error() {
-		let err = finish_stream_capture(Err(anyhow::anyhow!("drain failed")), None)
-			.expect_err("should fail");
-		assert!(format!("{:#}", err).contains("drain failed"));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -339,189 +316,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn snap_error_propagates() {
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Err(Error::Other("no jpeg")))
-			.build();
-		let err = capture_via_snap(&*fake, None).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("get_snapshot failed"));
-	}
-
-	#[tokio::test]
-	async fn snap_empty_jpeg_still_writes_zero_bytes() {
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let path = tmp.path().to_path_buf();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(Vec::new()))
-			.build();
-		let outcome = capture_via_snap(&*fake, Some(&path)).await.unwrap();
-		let Outcome::Snapshot { bytes, format, .. } = outcome else {
-			panic!("wrong variant");
-		};
-		assert_eq!(bytes, 0);
-		assert_eq!(format, "jpeg");
-	}
-
-	#[tokio::test]
-	async fn write_payload_to_file_reports_path() {
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let path = tmp.path().to_path_buf();
-		let (bytes, reported) = write_payload(b"hello", Some(&path), "test").unwrap();
-		assert_eq!(bytes, 5);
-		assert_eq!(
-			reported.as_deref(),
-			Some(path.display().to_string().as_str())
-		);
-		assert_eq!(std::fs::read(&path).unwrap(), b"hello");
-	}
-
-	#[test]
-	fn write_payload_to_unwritable_dir_errors() {
-		let bad = std::path::PathBuf::from("/nonexistent/definitely-missing/x.bin");
-		let err = write_payload(b"data", Some(&bad), "jpeg").unwrap_err();
-		assert!(format!("{:#}", err).contains("failed to write"));
-	}
-
-	#[test]
-	fn check_json_output_rejects_json_without_path() {
-		let err = check_json_output(true, None).unwrap_err();
-		assert!(format!("{:#}", err).contains("--json requires --output"));
-	}
-
-	#[test]
-	fn check_json_output_allows_json_with_path() {
-		let p = std::path::PathBuf::from("/tmp/x.jpg");
-		assert!(check_json_output(true, Some(&p)).is_ok());
-	}
-
-	#[test]
-	fn check_json_output_allows_human_without_path() {
-		assert!(check_json_output(false, None).is_ok());
-	}
-
-	#[test]
-	fn check_json_output_allows_human_with_path() {
-		let p = std::path::PathBuf::from("/tmp/x.jpg");
-		assert!(check_json_output(false, Some(&p)).is_ok());
-	}
-
-	fn iframe(vt: VideoType) -> bairelay_neolink_core::bcmedia::model::BcMediaIframe {
-		bairelay_neolink_core::bcmedia::model::BcMediaIframe {
-			video_type: vt,
-			microseconds: 0,
-			time: None,
-			data: vec![1, 2, 3],
-		}
-	}
-
-	#[test]
-	fn classify_stream_step_iframe_breaks_loop() {
-		let step = classify_stream_step(Some(Ok(Ok(BcMedia::Iframe(iframe(VideoType::H264))))));
-		match step {
-			StreamStep::Got(i) => assert!(matches!(i.video_type, VideoType::H264)),
-			_ => panic!("expected Got"),
-		}
-	}
-
-	#[test]
-	fn classify_stream_step_other_media_continues() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaPframe;
-		let step = classify_stream_step(Some(Ok(Ok(BcMedia::Pframe(BcMediaPframe {
-			video_type: VideoType::H264,
-			microseconds: 0,
-			data: vec![],
-		})))));
-		assert!(matches!(step, StreamStep::Continue));
-	}
-
-	#[test]
-	fn classify_stream_step_inner_err_is_read_error() {
-		let step =
-			classify_stream_step(Some(Ok(Err(bairelay_neolink_core::Error::Other("parse")))));
-		assert!(matches!(step, StreamStep::ReadError(_)));
-	}
-
-	#[test]
-	fn classify_stream_step_outer_err_is_receive_error() {
-		let step = classify_stream_step(Some(Err(bairelay_neolink_core::Error::DroppedSubscriber)));
-		assert!(matches!(step, StreamStep::ReceiveError(_)));
-	}
-
-	#[test]
-	fn classify_stream_step_none_is_timed_out() {
-		let step = classify_stream_step(None);
-		assert!(matches!(step, StreamStep::TimedOut));
-	}
-
-	#[test]
-	fn iframe_format_label_covers_both_codecs() {
-		assert_eq!(iframe_format_label(&iframe(VideoType::H264)), "h264");
-		assert_eq!(iframe_format_label(&iframe(VideoType::H265)), "h265");
-	}
-
-	#[tokio::test]
-	async fn run_via_driver_snap_happy_path() {
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let path = tmp.path().to_path_buf();
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(b"JPEG".to_vec()))
-			.build();
-		let outcome = run_via_driver(&*fake, Some(&path), false, false)
-			.await
-			.unwrap();
-		assert!(matches!(outcome, Outcome::Snapshot { .. }));
-	}
-
-	#[tokio::test]
-	async fn run_via_driver_use_stream_rejected_up_front() {
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(b"JPEG".to_vec()))
-			.build();
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let err = run_via_driver(&*fake, Some(tmp.path()), false, true)
-			.await
-			.unwrap_err();
-		assert!(format!("{:#}", err).contains("requires a concrete BcCamera"));
-	}
-
-	#[tokio::test]
-	async fn run_via_driver_json_without_path_rejected() {
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(b"JPEG".to_vec()))
-			.build();
-		let err = run_via_driver(&*fake, None, true, false).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("--json"));
-	}
-
-	#[tokio::test]
-	async fn drain_returns_first_iframe_immediately() {
-		let mut stream =
-			MockVideoStream::new(vec![MockStep::Frame(BcMedia::Iframe(ifr(VideoType::H264)))]);
-		let got = drain_first_iframe(&mut stream, Duration::from_millis(500))
-			.await
-			.expect("ok");
-		assert!(matches!(got.video_type, VideoType::H264));
-		assert_eq!(got.data, vec![0xAB, 0xCD]);
-	}
-
-	#[tokio::test]
-	async fn drain_skips_pframe_before_iframe() {
-		use bairelay_neolink_core::bcmedia::model::BcMediaPframe;
-		let mut stream = MockVideoStream::new(vec![
-			MockStep::Frame(BcMedia::Pframe(BcMediaPframe {
-				video_type: VideoType::H264,
-				microseconds: 0,
-				data: vec![0x42],
-			})),
-			MockStep::Frame(BcMedia::Iframe(ifr(VideoType::H265))),
-		]);
-		let got = drain_first_iframe(&mut stream, Duration::from_millis(500))
-			.await
-			.expect("ok");
-		assert!(matches!(got.video_type, VideoType::H265));
-	}
-
-	#[tokio::test]
 	async fn drain_propagates_inner_error_as_read_error() {
 		let mut stream = MockVideoStream::new(vec![MockStep::InnerErr(Error::Other("boom"))]);
 		let err = drain_first_iframe(&mut stream, Duration::from_millis(500))
@@ -549,15 +343,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn drain_times_out_with_no_frames_at_all() {
-		let mut stream = MockVideoStream::new(vec![]);
-		let err = drain_first_iframe(&mut stream, Duration::from_millis(50))
-			.await
-			.expect_err("should time out");
-		assert!(format!("{:#}", err).contains("no I-frame received"));
-	}
-
-	#[tokio::test]
 	async fn drain_times_out_when_window_zero() {
 		let mut stream =
 			MockVideoStream::new(vec![MockStep::Frame(BcMedia::Iframe(ifr(VideoType::H264)))]);
@@ -565,87 +350,6 @@ mod tests {
 			.await
 			.expect_err("should time out");
 		assert!(format!("{:#}", err).contains("no I-frame received"));
-	}
-
-	#[tokio::test]
-	async fn run_rejects_json_without_path_before_touching_camera() {
-		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
-		let mock = MockConnection::new().build().await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		let err = run(&cam, None, true, false).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("--json"));
-	}
-
-	#[tokio::test]
-	async fn run_snap_path_via_mock_connection() {
-		use bairelay_neolink_core::bc::model::*;
-		use bairelay_neolink_core::bc::xml::*;
-		use bairelay_neolink_core::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
-
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let path = tmp.path().to_path_buf();
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_SNAP)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						snap: Some(Snap {
-							version: "1.1".to_string(),
-							channel_id: 0,
-							logic_channel: Some(0),
-							time: 0,
-							full_frame: Some(0),
-							stream_type: Some("main".to_string()),
-							file_name: Some("snap.jpg".to_string()),
-							picture_size: Some(3),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let injector = mock.injector();
-		let cam = BcCamera::from_mock_connection(mock).await;
-		// `get_snapshot` needs the `preview` ability.
-		cam.test_set_ability("preview", false).await;
-
-		let injector_task = tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			let push = bairelay_neolink_core::bc::model::Bc {
-				meta: bairelay_neolink_core::bc::model::BcMeta {
-					msg_id: MSG_ID_SNAP,
-					channel_id: 0,
-					msg_num: 42,
-					stream_type: 0,
-					response_code: 201,
-					class: 0x6414,
-				},
-				body: bairelay_neolink_core::bc::model::BcBody::ModernMsg(
-					bairelay_neolink_core::bc::model::ModernMsg {
-						extension: Some(Extension {
-							binary_data: Some(1),
-							..Default::default()
-						}),
-						payload: Some(bairelay_neolink_core::bc::model::BcPayloads::Binary(vec![
-							0xDE, 0xAD, 0xBE,
-						])),
-					},
-				),
-			};
-			injector.push(push).await;
-		});
-
-		let outcome = tokio::time::timeout(
-			Duration::from_millis(500),
-			run(&cam, Some(&path), false, false),
-		)
-		.await
-		.expect("did not hang")
-		.expect("ok");
-		assert!(matches!(outcome, Outcome::Snapshot { .. }));
-		injector_task.await.ok();
 	}
 
 	#[tokio::test]

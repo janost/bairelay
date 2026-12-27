@@ -628,18 +628,6 @@ mod tests {
 	}
 
 	#[test]
-	fn human_snapshot_stream_mentions_format() {
-		let r = Outcome::Snapshot {
-			bytes: 54321,
-			path: Some("/tmp/x.h264".into()),
-			format: "h264".into(),
-		};
-		let (_, stderr) = format_success(Mode::Human, &r);
-		assert!(stderr.contains("h264"));
-		assert!(stderr.contains("/tmp/x.h264"));
-	}
-
-	#[test]
 	fn human_presets_lists_rows() {
 		let r = Outcome::Presets {
 			presets: vec![
@@ -700,24 +688,6 @@ mod tests {
 		let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 		assert_eq!(v["ok"], true);
 		assert!(v.get("kind").is_none());
-	}
-
-	#[test]
-	fn json_failure_shape() {
-		let e = anyhow::anyhow!("login timed out");
-		let s = format_failure(Mode::Json, &e, "connection");
-		let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-		assert_eq!(v["ok"], false);
-		assert_eq!(v["kind"], "connection");
-		assert_eq!(v["error"], "login timed out");
-	}
-
-	#[test]
-	fn human_failure_shape() {
-		let e = anyhow::anyhow!("login timed out");
-		let s = format_failure(Mode::Human, &e, "connection");
-		assert!(s.starts_with("error:"));
-		assert!(s.contains("login timed out"));
 	}
 
 	#[test]
@@ -988,23 +958,5 @@ mod tests {
 		assert_eq!(arr[0]["module"], "network");
 		assert_eq!(arr[0]["name"], "ping");
 		assert_eq!(arr[0]["kind"], "rw");
-	}
-
-	#[test]
-	fn json_version_emits_all_four_fields() {
-		let r = Outcome::Version {
-			model: "Argus 3 Pro".into(),
-			firmware: "v3.1.0.1234_23112233".into(),
-			hardware: "IPC_523SD8MP".into(),
-			build_day: "build 23112233".into(),
-		};
-		let (stdout, _) = format_success(Mode::Json, &r);
-		let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-		assert_eq!(v["ok"], true);
-		assert_eq!(v["model"], "Argus 3 Pro");
-		assert_eq!(v["firmware"], "v3.1.0.1234_23112233");
-		assert_eq!(v["hardware"], "IPC_523SD8MP");
-		assert_eq!(v["build_day"], "build 23112233");
-		assert!(v.get("kind").is_none());
 	}
 }

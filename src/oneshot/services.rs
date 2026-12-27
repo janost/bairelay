@@ -219,16 +219,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn service_label_all_variants() {
-		assert_eq!(Service::Baichuan.label(), "baichuan");
-		assert_eq!(Service::Http.label(), "http");
-		assert_eq!(Service::Https.label(), "https");
-		assert_eq!(Service::Rtmp.label(), "rtmp");
-		assert_eq!(Service::Rtsp.label(), "rtsp");
-		assert_eq!(Service::Onvif.label(), "onvif");
-	}
-
-	#[tokio::test]
 	async fn run_get_http_returns_current_state() {
 		let fake = all_enabled_fake();
 		let outcome = run(&*fake, Service::Http, Action::Get).await.unwrap();

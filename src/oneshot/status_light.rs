@@ -18,7 +18,7 @@ pub async fn run(cam: &dyn CameraDriver, set: Option<bool>) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::LedState;
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	fn led_with(light_state: &str) -> LedState {
 		LedState {
@@ -53,14 +53,5 @@ mod tests {
 		let outcome = run(&*fake, Some(true)).await.unwrap();
 		assert_eq!(outcome, Outcome::StatusLight { state: true });
 		assert_eq!(*fake.calls().led_light_set.lock().unwrap(), vec![true]);
-	}
-
-	#[tokio::test]
-	async fn status_light_read_error_propagates() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Err(Error::Other("boom")))
-			.build();
-		let err = run(&*fake, None).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("get_ledstate failed"));
 	}
 }

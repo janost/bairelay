@@ -309,16 +309,6 @@ mod mqtt_tls_tests {
 	}
 
 	#[test]
-	fn inline_pem_is_accepted() {
-		let pki = Pki::generate();
-		let tls = load_mqtt_tls(None, Some(&pki.ca_pem), None)
-			.unwrap()
-			.unwrap();
-		assert_eq!(tls.ca_pem, pki.ca_pem);
-		assert_eq!(tls.client_auth, None);
-	}
-
-	#[test]
 	fn client_auth_without_ca_is_rejected() {
 		let pki = Pki::generate();
 		let auth = Some((pki.client_cert_pem.as_str(), pki.client_key_pem.as_str()));

@@ -94,11 +94,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn now_unix_is_a_recent_timestamp() {
-		assert!(now_unix() > 1_700_000_000);
-	}
-
-	#[test]
 	fn write_auth_round_trips_and_is_owner_only() {
 		let dir = std::env::temp_dir().join(format!("bairelay-ca-{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();

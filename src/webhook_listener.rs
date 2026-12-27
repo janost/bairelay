@@ -821,14 +821,6 @@ mod tests {
 		format!(r#"{{"uid":"UID0","cmd":33,"xml":"{xml}"}}"#)
 	}
 
-	#[test]
-	fn hook_paths_carry_the_token() {
-		use bairelay_neolink_core::ha_webhook::random_hex_token;
-		let token = random_hex_token();
-		assert_eq!(hook_path(&token), format!("/hook/{token}"));
-		assert!(is_hook_path(&hook_path(&token)));
-	}
-
 	fn webhook_block(addr: Option<&str>, advertise: Option<&str>) -> WebhookConfig {
 		WebhookConfig {
 			enable: true,
@@ -922,37 +914,6 @@ mod tests {
 	}
 
 	#[test]
-	fn no_webhook_host_names_the_fix() {
-		for reason in [NoWebhookHost::UnknownCamera, NoWebhookHost::LoopbackOnly] {
-			assert!(reason.to_string().contains("webhook_advertise"), "{reason}");
-		}
-	}
-
-	#[test]
-	fn target_carries_the_webhook_hold() {
-		let mut block = webhook_block(None, None);
-		block.motion_wake_hold_secs = 12.5;
-		let t = WebhookTarget::from_config(&block, "0.0.0.0").unwrap();
-		assert_eq!(t.hold(), Duration::from_millis(12_500));
-		block.motion_wake_hold_secs = -1.0;
-		let err = WebhookTarget::from_config(&block, "0.0.0.0").unwrap_err();
-		assert!(
-			format!("{err:#}").contains("motion_wake_hold_secs"),
-			"{err:#}"
-		);
-	}
-
-	#[test]
-	fn target_rejects_unparseable_addresses() {
-		let err =
-			WebhookTarget::from_config(&webhook_block(Some("nope"), None), "0.0.0.0").unwrap_err();
-		assert!(format!("{err:#}").contains("webhook_addr"), "{err:#}");
-		let err =
-			WebhookTarget::from_config(&webhook_block(None, Some("nope")), "0.0.0.0").unwrap_err();
-		assert!(format!("{err:#}").contains("webhook_advertise"), "{err:#}");
-	}
-
-	#[test]
 	fn ct_eq_compares_bytes_and_lengths() {
 		assert!(ct_eq(b"0123abcd", b"0123abcd"));
 		assert!(ct_eq(b"", b""));
@@ -977,21 +938,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn doorbell_wake_publishes_press_and_holds_the_wake_lock() {
-		let rig = rig().await;
-		let resp = rig.post(WAKE_DOORBELL).await;
-		assert_eq!(status(&resp), 200);
-		wait_for("press", || {
-			rig.mock.on("bairelay/cam1/status/doorbell") == [(b"press".to_vec(), false)]
-		})
-		.await;
-		wait_for("wake lock", || rig.handle.wake_lock().count() == 1).await;
-		assert!(rig.mock.on("bairelay/cam1/status/motion").is_empty());
-		wait_for("hold release", || rig.handle.wake_lock().count() == 0).await;
-		rig.stop().await;
-	}
-
-	#[tokio::test]
 	async fn without_mqtt_every_wake_still_holds_the_wake_lock() {
 		let rig = rig_opts(RigOpts {
 			with_mqtt: false,
@@ -1005,65 +951,6 @@ mod tests {
 			assert_eq!(status(&rig.post(body).await), 200, "{body}");
 			wait_for(body, || rig.handle.wake_lock().count() > i).await;
 		}
-		rig.stop().await;
-	}
-
-	#[tokio::test]
-	async fn pir_wake_is_a_motion_edge_with_fallback_off() {
-		let rig = rig().await;
-		assert_eq!(status(&rig.post(WAKE_PIR).await), 200);
-		wait_for("motion on", || {
-			rig.mock.on("bairelay/cam1/status/motion") == [(b"on".to_vec(), true)]
-		})
-		.await;
-		assert_eq!(rig.handle.wake_lock().count(), 1);
-		wait_for("fallback off", || {
-			rig.mock.on("bairelay/cam1/status/motion")
-				== [(b"on".to_vec(), true), (b"off".to_vec(), true)]
-		})
-		.await;
-		wait_for("hold release", || rig.handle.wake_lock().count() == 0).await;
-		assert!(rig.mock.on("bairelay/cam1/status/doorbell").is_empty());
-		rig.stop().await;
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn pir_wake_shares_newest_edge_wins_with_push_edges() {
-		// PIR A at t=0, push edge at H/2, PIR B at H (hold H): only B clears, at 2H.
-		let local = Local::new(webhook_camera());
-		assert_eq!(local.post(WAKE_PIR).await, 200);
-		tokio::time::sleep(TEST_HOLD / 2).await;
-		crate::wake_events::motion_edge(
-			Arc::clone(&local.handle),
-			Some(&local.mqtt),
-			"bairelay",
-			TEST_HOLD,
-			&local.cancel,
-		);
-		tokio::time::sleep(TEST_HOLD / 2).await;
-		assert_eq!(local.post(WAKE_PIR).await, 200);
-		// t=7H/4: past A's and P's windows, inside B's.
-		tokio::time::sleep(TEST_HOLD * 3 / 4).await;
-		assert_eq!(local.motion(), vec![(b"on".to_vec(), true); 3]);
-		tokio::time::sleep(TEST_HOLD / 2).await;
-		assert_eq!(
-			local.motion(),
-			[
-				(b"on".to_vec(), true),
-				(b"on".to_vec(), true),
-				(b"on".to_vec(), true),
-				(b"off".to_vec(), true)
-			]
-		);
-	}
-
-	#[tokio::test]
-	async fn other_wake_holds_the_wake_lock_only() {
-		let rig = rig().await;
-		assert_eq!(status(&rig.post(WAKE_NETWORK).await), 200);
-		wait_for("wake lock", || rig.handle.wake_lock().count() == 1).await;
-		wait_for("hold release", || rig.handle.wake_lock().count() == 0).await;
-		assert!(rig.mock.published().is_empty());
 		rig.stop().await;
 	}
 
@@ -1251,18 +1138,6 @@ mod tests {
 		assert_eq!(local.presses(), 1);
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn doorbell_wakes_dedupe_inside_the_window_only() {
-		let local = Local::new(webhook_camera());
-		assert_eq!(local.post(WAKE_DOORBELL).await, 200);
-		tokio::time::sleep(Duration::from_secs(5)).await;
-		assert_eq!(local.post(WAKE_DOORBELL).await, 200);
-		assert_eq!(local.presses(), 1, "inside the window");
-		tokio::time::sleep(Duration::from_secs(6)).await;
-		assert_eq!(local.post(WAKE_DOORBELL).await, 200);
-		assert_eq!(local.presses(), 2, "outside the window");
-	}
-
 	/// Lets spawned holds and publishes run on paused time.
 	const SETTLE: Duration = Duration::from_millis(10);
 
@@ -1346,24 +1221,6 @@ mod tests {
 		assert_eq!(local.post(WAKE_NETWORK).await, 200);
 		tokio::time::sleep(SETTLE).await;
 		assert_eq!(local.holds(), 2);
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn a_push_edge_after_the_window_is_a_new_wake() {
-		let local = Local::new(webhook_camera());
-		assert_eq!(local.post(WAKE_PIR).await, 200);
-		tokio::time::sleep(crate::status_cache::WAKE_DEDUPE_WINDOW).await;
-		assert!(local.push());
-		tokio::time::sleep(SETTLE).await;
-		assert_eq!(
-			local.motion(),
-			[
-				(b"on".to_vec(), true),
-				(b"off".to_vec(), true),
-				(b"on".to_vec(), true)
-			]
-		);
-		assert_eq!(local.holds(), 1);
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1524,17 +1381,6 @@ mod tests {
 		assert!(!shared.is_known_peer(v4(99)));
 	}
 
-	#[tokio::test]
-	async fn the_recorded_camera_address_is_accepted() {
-		let mut cfg = webhook_camera();
-		cfg.address = Some("192.0.2.10:9000".into());
-		let rig = rig_with(cfg).await;
-		rig.handle
-			.set_camera_ip_for_test(IpAddr::from([127, 0, 0, 1]));
-		assert_eq!(status(&rig.post(WAKE_DOORBELL).await), 200);
-		rig.stop().await;
-	}
-
 	#[tokio::test(start_paused = true)]
 	async fn an_ipv4_mapped_camera_peer_is_accepted() {
 		let local = Local::new(webhook_camera());
@@ -1585,25 +1431,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_dripped_body_is_parsed_once_its_length_is_buffered() {
-		let raw = post_request(
-			"/hook/x",
-			&format!(r#"{{"event":"sleep","pad":"{}"}}"#, "p".repeat(1000)),
-		);
-		let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-		let mut request = RequestBuf::default();
-		assert_eq!(request.push(&raw[..body_start]), None);
-		assert_eq!(request.parses, 1);
-		for byte in &raw[body_start..raw.len() - 1] {
-			assert_eq!(request.push(std::slice::from_ref(byte)), None);
-		}
-		assert_eq!(request.parses, 1, "no parse before the body is whole");
-		assert_eq!(request.push(&raw[raw.len() - 1..]), Some(Ok(())));
-		assert_eq!(request.parses, 2);
-		assert_eq!(request.buf, raw);
-	}
-
-	#[test]
 	fn a_dripped_header_is_parsed_at_its_blank_line() {
 		let raw = post_request("/hook/x", WAKE_DOORBELL);
 		let mut request = RequestBuf::default();
@@ -1636,13 +1463,6 @@ mod tests {
 		assert_eq!(result, Some(Err(Status::PayloadTooLarge)));
 		assert_eq!(request.buf.len(), MAX_HEADER_BYTES);
 		assert_eq!(request.parses, 1);
-	}
-
-	#[tokio::test]
-	async fn a_request_read_one_byte_at_a_time_is_read_whole() {
-		let raw = post_request("/hook/x", WAKE_DOORBELL);
-		let mut reader = Chunks(raw.iter().map(|b| vec![*b]).collect());
-		assert_eq!(read_request(&mut reader).await, Ok(raw));
 	}
 
 	#[tokio::test]

@@ -43,7 +43,8 @@ fn snapshot_json_without_output_exits_2() {
 		.unwrap()
 		.args(["--json", "snapshot", "-c", "/nonexistent.toml", "driveway"])
 		.assert()
-		.code(2);
+		.code(2)
+		.stdout(predicate::str::contains("requires --output"));
 }
 
 #[test]

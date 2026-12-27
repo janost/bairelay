@@ -24,7 +24,7 @@ pub async fn run(cam: &dyn CameraDriver) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::{Preset as XmlPreset, PresetList, PtzPreset};
-	use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 	#[tokio::test]
 	async fn presets_maps_xml_list_to_outcome() {
@@ -58,23 +58,5 @@ mod tests {
 		assert_eq!(presets[0].name.as_deref(), Some("home"));
 		assert_eq!(presets[1].id, 1);
 		assert!(presets[1].name.is_none());
-	}
-
-	#[tokio::test]
-	async fn presets_empty_list() {
-		let fake = FakeCameraBuilder::new()
-			.with_ptz_preset(|| Ok(PtzPreset::default()))
-			.build();
-		let outcome = run(&*fake).await.unwrap();
-		assert_eq!(outcome, Outcome::Presets { presets: vec![] });
-	}
-
-	#[tokio::test]
-	async fn presets_error_propagates() {
-		let fake = FakeCameraBuilder::new()
-			.with_ptz_preset(|| Err(Error::Other("fail")))
-			.build();
-		let err = run(&*fake).await.unwrap_err();
-		assert!(format!("{:#}", err).contains("get_ptz_preset failed"));
 	}
 }

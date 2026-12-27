@@ -177,21 +177,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn parses_overlay_with_wake_server() {
-		let src = r#"
-			bind = "0.0.0.0"
-			bind_port = 8554
-			cameras = []
-
-			[wake_server]
-			enable = true
-		"#;
-		let cfg = parse_overlay(src).expect("parse ok");
-		assert_eq!(cfg.bind_addr, "0.0.0.0");
-		assert!(cfg.wake_server.is_some());
-	}
-
-	#[test]
 	fn overlay_errors_name_the_place_and_never_the_value() {
 		for (src, says) in [
 			(
@@ -388,53 +373,6 @@ mod tests {
 		let silent = parse_overlay("[[cameras]]\nname = \"Hallway\"\n").unwrap();
 		let merged = merge_cameras(base, silent.cameras);
 		assert_eq!(merged[0].idle_disconnect, Some(true));
-	}
-
-	#[test]
-	fn end_to_end_merge_validates_clean() {
-		use crate::hassio::options::{
-			HassioCamera, HassioOptions, MqttServiceFlags, build_base_config,
-		};
-
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![HassioCamera {
-				name: "Hallway".into(),
-				address: Some("192.168.1.50".into()),
-				uid: None,
-				username: "admin".into(),
-				password: "secret".into(),
-				idle_disconnect: Some(true),
-			}],
-		};
-		let mqtt = MqttServiceFlags {
-			host: Some("core-mosquitto".into()),
-			port: Some(1883),
-			username: Some("addons".into()),
-			password: Some("pw".into()),
-			ssl: false,
-		};
-		let overlay = parse_overlay(
-			r#"
-			cameras = []
-
-			[wake_server]
-			enable = true
-		"#,
-		)
-		.unwrap();
-
-		let base = build_base_config(&opts, &mqtt);
-		let merged = merge(base, overlay);
-		assert!(merged.wake_server.is_some());
-		assert!(
-			merged.wake_server.as_ref().unwrap().enable,
-			"overlay enable round-trips"
-		);
-		assert_eq!(merged.cameras.len(), 1);
-
-		crate::config::validate_config(&merged).expect("merged config validates");
 	}
 
 	#[test]

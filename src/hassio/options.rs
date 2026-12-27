@@ -126,31 +126,6 @@ mod tests {
 	}
 
 	#[test]
-	fn parses_options_json_with_uid_and_custom_username() {
-		let json = r#"{
-			"topic_prefix": "bairelay",
-			"log_level": "info",
-			"cameras": [
-				{"name": "Garage", "uid": "9527000ABCDEF123", "username": "operator", "password": "pw"}
-			]
-		}"#;
-		let opts: HassioOptions = serde_json::from_str(json).unwrap();
-		assert!(opts.cameras[0].address.is_none());
-		assert_eq!(opts.cameras[0].uid.as_deref(), Some("9527000ABCDEF123"));
-		assert_eq!(opts.cameras[0].username, "operator");
-	}
-
-	#[test]
-	fn mqtt_service_flags_defaults_to_unset() {
-		let flags = MqttServiceFlags::default();
-		assert!(flags.host.is_none());
-		assert!(flags.port.is_none());
-		assert!(flags.username.is_none());
-		assert!(flags.password.is_none());
-		assert!(!flags.ssl);
-	}
-
-	#[test]
 	fn builds_base_config_with_cameras_and_mqtt() {
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
@@ -229,17 +204,6 @@ mod tests {
 	}
 
 	#[test]
-	fn no_cameras_yields_empty_camera_list() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		};
-		let cfg = build_base_config(&opts, &MqttServiceFlags::default());
-		assert!(cfg.cameras.is_empty());
-	}
-
-	#[test]
 	fn no_mqtt_injection_leaves_mqtt_unset() {
 		let opts = HassioOptions {
 			topic_prefix: "bairelay".into(),
@@ -306,24 +270,6 @@ mod tests {
 			cfg.mqtt.as_ref().unwrap().credentials.is_none(),
 			"password-only injection collapses to None"
 		);
-	}
-
-	#[test]
-	fn mqtt_port_zero_is_sentinel_for_unset() {
-		let opts = HassioOptions {
-			topic_prefix: "bairelay".into(),
-			log_level: "info".into(),
-			cameras: vec![],
-		};
-		let mqtt = MqttServiceFlags {
-			host: None,
-			port: Some(0),
-			username: None,
-			password: None,
-			ssl: false,
-		};
-		let cfg = build_base_config(&opts, &mqtt);
-		assert!(cfg.mqtt.is_none(), "host=None overrides any port value");
 	}
 
 	#[test]

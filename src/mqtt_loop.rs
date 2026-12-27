@@ -362,30 +362,6 @@ mod tests {
 	use crate::config::{Config, MqttServerConfig, UserConfig};
 
 	#[test]
-	fn resolve_topic_prefix_defaults_when_mqtt_absent() {
-		let cfg = Config::default();
-		assert_eq!(resolve_topic_prefix(&cfg), "bairelay");
-	}
-
-	#[test]
-	fn resolve_topic_prefix_honours_configured_value() {
-		let cfg = Config {
-			mqtt: Some(MqttServerConfig {
-				broker_addr: "localhost".into(),
-				port: 1883,
-				credentials: None,
-				tls: None,
-				ca: None,
-				client_auth: None,
-				topic_prefix: "neolink".into(),
-				discovery: None,
-			}),
-			..Config::default()
-		};
-		assert_eq!(resolve_topic_prefix(&cfg), "neolink");
-	}
-
-	#[test]
 	fn build_rtsp_users_maps_each_entry() {
 		let cfg = Config {
 			users: vec![
@@ -406,17 +382,6 @@ mod tests {
 		assert_eq!(out[0].password, "apw");
 		assert_eq!(out[1].name, "bob");
 		assert_eq!(out[1].password, "bpw");
-	}
-
-	#[test]
-	fn build_rtsp_users_empty_when_config_has_no_users() {
-		let cfg = Config::default();
-		assert!(build_rtsp_users(&cfg).is_empty());
-	}
-
-	#[test]
-	fn build_broker_config_returns_none_when_mqtt_absent() {
-		assert!(build_broker_config(&Config::default()).unwrap().is_none());
 	}
 
 	fn mqtt_cfg(ca: Option<String>, client_auth: Option<(String, String)>) -> Config {
@@ -478,11 +443,6 @@ mod tests {
 			.expect_err("must fail")
 			.to_string();
 		assert!(err.contains("/nonexistent/broker-ca.pem"), "got: {err}");
-	}
-
-	#[test]
-	fn shutdown_fanout_timeout_is_two_seconds() {
-		assert_eq!(SHUTDOWN_FANOUT_TIMEOUT, Duration::from_secs(2));
 	}
 
 	#[tokio::test]

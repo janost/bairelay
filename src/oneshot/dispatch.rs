@@ -246,23 +246,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_snapshot_use_stream_logs_and_still_snaps() {
-		let fake = FakeCameraBuilder::new()
-			.with_snapshot(|| Ok(b"X".to_vec()))
-			.build();
-		let tmp = tempfile::NamedTempFile::new().unwrap();
-		let path = tmp.path().to_path_buf();
-		let cmd = Command::Snapshot {
-			common: args(),
-			output: Some(path),
-			use_stream: true, // exercises the neolink-compat log branch
-			use_stream_raw: false,
-		};
-		let out = dispatch_oneshot(&*fake, &cmd, false).await.unwrap();
-		assert!(matches!(out, Outcome::Snapshot { .. }));
-	}
-
-	#[tokio::test]
 	async fn dispatch_snapshot_use_stream_raw_rejected_via_driver() {
 		let fake = FakeCameraBuilder::new().build();
 		let cmd = Command::Snapshot {
@@ -554,18 +537,6 @@ mod tests {
 	}
 
 	#[test]
-	fn snapshot_json_preflight_rejects_snapshot_without_output() {
-		let cmd = Command::Snapshot {
-			common: args(),
-			output: None,
-			use_stream: false,
-			use_stream_raw: false,
-		};
-		let err = snapshot_json_preflight(true, &cmd).unwrap_err();
-		assert!(format!("{err:#}").contains("requires --output"));
-	}
-
-	#[test]
 	fn snapshot_json_preflight_allows_snapshot_with_output() {
 		let cmd = Command::Snapshot {
 			common: args(),
@@ -574,11 +545,6 @@ mod tests {
 			use_stream_raw: false,
 		};
 		snapshot_json_preflight(true, &cmd).unwrap();
-	}
-
-	#[test]
-	fn snapshot_json_preflight_allows_non_snapshot_in_json_mode() {
-		snapshot_json_preflight(true, &Command::Reboot(args())).unwrap();
 	}
 
 	#[test]

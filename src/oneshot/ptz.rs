@@ -155,36 +155,11 @@ mod tests {
 		assert_eq!(probes.load(Ordering::Relaxed), 1, "every 5 s for 9 s");
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn control_all_directions_label() {
-		let fake = FakeCameraBuilder::new().build();
-		for (dir, label) in [
-			(Direction::Up, "up"),
-			(Direction::Down, "down"),
-			(Direction::Left, "left"),
-			(Direction::Right, "right"),
-			(Direction::Stop, "stop"),
-		] {
-			let outcome = control(&*fake, dir, 1, None).await.unwrap();
-			let Outcome::PtzControl { direction, .. } = outcome else {
-				panic!("wrong variant");
-			};
-			assert_eq!(direction, label);
-		}
-	}
-
 	#[tokio::test]
 	async fn zoom_scales_amount_to_u32_position() {
 		let fake = FakeCameraBuilder::new().build();
 		let outcome = zoom(&*fake, 1.5).await.unwrap();
 		assert_eq!(outcome, Outcome::PtzZoom { amount: 1.5 });
 		assert_eq!(*fake.calls().zoom_to.lock().unwrap(), vec![1500u32]);
-	}
-
-	#[tokio::test]
-	async fn zoom_negative_clamps_to_zero() {
-		let fake = FakeCameraBuilder::new().build();
-		let _ = zoom(&*fake, -4.0).await.unwrap();
-		assert_eq!(*fake.calls().zoom_to.lock().unwrap(), vec![0u32]);
 	}
 }

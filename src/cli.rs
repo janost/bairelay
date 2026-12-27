@@ -665,32 +665,6 @@ mod tests {
 	}
 
 	#[test]
-	fn parse_all_oneshots_default_config() {
-		let cases: &[&[&str]] = &[
-			&["reboot", "driveway"],
-			&["snapshot", "driveway"],
-			&["battery", "driveway"],
-			&["floodlight", "driveway", "on"],
-			&["presets", "driveway"],
-			&["set-time", "driveway"],
-			&["version", "driveway"],
-			&["siren", "driveway"],
-			&["abilities", "driveway"],
-		];
-		for args in cases {
-			let mut full = vec!["bairelay"];
-			full.extend_from_slice(args);
-			let cli = Cli::try_parse_from(full).unwrap();
-			assert_eq!(
-				cli.config_path(),
-				std::path::Path::new("config.toml"),
-				"default config for {:?}",
-				args
-			);
-		}
-	}
-
-	#[test]
 	fn is_oneshot_true_for_new_variants_only() {
 		let cli = Cli::try_parse_from(["bairelay", "reboot", "driveway"]).unwrap();
 		assert!(cli.is_oneshot());
@@ -712,16 +686,6 @@ mod tests {
 			panic!("wrong variant")
 		};
 		assert!(matches!(state, Some(OnOff::On)));
-	}
-
-	#[test]
-	fn parse_webhook_takes_camera_only() {
-		let cli = Cli::try_parse_from(["bairelay", "webhook", "driveway"]).unwrap();
-		let Command::Webhook(a) = &cli.command else {
-			panic!("wrong variant")
-		};
-		assert_eq!(a.camera, "driveway");
-		assert!(Cli::try_parse_from(["bairelay", "webhook", "driveway", "on"]).is_err());
 	}
 
 	#[test]

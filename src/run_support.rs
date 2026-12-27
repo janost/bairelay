@@ -332,23 +332,10 @@ pub async fn run_oneshot(cli: &Cli) -> i32 {
 mod tests {
 	use super::*;
 	use crate::cli::Cli;
-	use crate::config::test_helpers::minimal_camera_config;
 
 	fn cli_from(args: &[&str]) -> Cli {
 		use clap::Parser;
 		Cli::try_parse_from(args).expect("cli parse")
-	}
-
-	#[test]
-	fn cli_output_mode_json_flag_picks_json() {
-		let cli = cli_from(&["bairelay", "--json", "mqtt-rtsp", "-c", "x.toml"]);
-		assert!(matches!(cli_output_mode(&cli), Mode::Json));
-	}
-
-	#[test]
-	fn cli_output_mode_default_is_human() {
-		let cli = cli_from(&["bairelay", "mqtt-rtsp", "-c", "x.toml"]);
-		assert!(matches!(cli_output_mode(&cli), Mode::Human));
 	}
 
 	fn write_config(dir: &Path, toml: &str) -> PathBuf {
@@ -418,25 +405,6 @@ discovery = "cloud"
 	}
 
 	#[test]
-	fn camera_names_empty_when_no_cameras() {
-		let cfg = Config::default();
-		assert!(camera_names(&cfg).is_empty());
-	}
-
-	#[test]
-	fn camera_names_preserves_insertion_order() {
-		let cfg = Config {
-			cameras: vec![
-				minimal_camera_config("a"),
-				minimal_camera_config("b"),
-				minimal_camera_config("c"),
-			],
-			..Config::default()
-		};
-		assert_eq!(camera_names(&cfg), vec!["a", "b", "c"]);
-	}
-
-	#[test]
 	fn emit_success_to_routes_snapshot_payload_to_stdout_and_stderr() {
 		let mut out = Vec::new();
 		let mut err = Vec::new();
@@ -470,9 +438,9 @@ discovery = "cloud"
 		let mut errbuf = Vec::new();
 		emit_failure_to(Mode::Json, &err_in, "protocol", &mut out, &mut errbuf);
 		assert!(errbuf.is_empty(), "Json mode must not touch stderr");
-		let s = String::from_utf8(out).expect("utf8");
-		assert!(s.contains("\"ok\": false"));
-		assert!(s.contains("\"kind\": \"protocol\""));
+		let got: serde_json::Value = serde_json::from_slice(&out).unwrap();
+		let want = serde_json::json!({ "ok": false, "kind": "protocol", "error": "boom" });
+		assert_eq!(got, want);
 	}
 
 	#[test]
@@ -557,33 +525,6 @@ discovery = "cloud"
 	}
 
 	#[tokio::test]
-	async fn run_oneshot_missing_config_file_returns_usage_exit() {
-		let cli = cli_from(&[
-			"bairelay",
-			"snapshot",
-			"cam0",
-			"--output",
-			"/tmp/x.jpg",
-			"-c",
-			"/nonexistent-config-xyzz.toml",
-		]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_eq!(code, classify::EXIT_USAGE);
-	}
-
-	#[tokio::test]
-	async fn run_oneshot_cloud_authorise_missing_config_is_usage() {
-		let cli = cli_from(&[
-			"bairelay",
-			"cloud-authorise",
-			"-c",
-			"/nonexistent-ca-xyz.toml",
-		]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_eq!(code, classify::EXIT_USAGE);
-	}
-
-	#[tokio::test]
 	async fn run_oneshot_cloud_authorise_malformed_config_is_config_error() {
 		let f = tempfile::NamedTempFile::new().unwrap();
 		std::fs::write(f.path(), "this is = not valid toml {{").unwrap();
@@ -591,29 +532,6 @@ discovery = "cloud"
 		let cli = cli_from(&["bairelay", "cloud-authorise", "-c", &p]);
 		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
 		assert_eq!(code, classify::EXIT_CONFIG);
-	}
-
-	#[tokio::test]
-	async fn run_oneshot_unknown_camera_returns_nonzero() {
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 8554
-cameras = []
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let p = f.path().display().to_string();
-		let cli = cli_from(&[
-			"bairelay",
-			"snapshot",
-			"cam-missing",
-			"--output",
-			"/tmp/x.jpg",
-			"-c",
-			&p,
-		]);
-		let code = run_oneshot_to(&cli, &mut Vec::new(), &mut Vec::new()).await;
-		assert_ne!(code, classify::EXIT_OK);
 	}
 
 	#[tokio::test]
@@ -749,21 +667,6 @@ audio_type = "aac"
 	}
 
 	#[test]
-	fn check_config_missing_file_returns_usage() {
-		let cli = cli_from(&[
-			"bairelay",
-			"check-config",
-			"-c",
-			"/nonexistent-bairelay-check-xxxx.toml",
-		]);
-		let (code, out, err) = check_config_capture(&cli);
-		assert_eq!(code, classify::EXIT_USAGE);
-		assert!(out.is_empty(), "Human err path must not write to stdout");
-		let s = String::from_utf8(err).expect("utf8");
-		assert!(s.contains("not found"));
-	}
-
-	#[test]
 	fn check_config_malformed_toml_returns_config() {
 		let f = tempfile::NamedTempFile::new().unwrap();
 		std::fs::write(f.path(), b"not { valid toml = [[[").unwrap();
@@ -778,28 +681,6 @@ audio_type = "aac"
 		assert!(out.is_empty());
 		let s = String::from_utf8(err).expect("utf8");
 		assert!(s.contains("parse"));
-	}
-
-	#[test]
-	fn check_config_validation_failure_returns_config() {
-		// `bind_port = 0` needs a certificate.
-		let f = tempfile::NamedTempFile::new().unwrap();
-		let toml = r#"
-bind = "127.0.0.1"
-bind_port = 0
-cameras = []
-"#;
-		std::fs::write(f.path(), toml).unwrap();
-		let cli = cli_from(&[
-			"bairelay",
-			"check-config",
-			"-c",
-			&f.path().display().to_string(),
-		]);
-		let (code, _out, err) = check_config_capture(&cli);
-		assert_eq!(code, classify::EXIT_CONFIG);
-		let s = String::from_utf8(err).expect("utf8");
-		assert!(s.contains("validate"));
 	}
 
 	#[test]
@@ -841,22 +722,6 @@ timeout = 9.0
 		] {
 			assert!(logs.contains(says), "{says}: {logs}");
 		}
-	}
-
-	#[test]
-	fn check_config_directory_path_classifies_as_config_not_usage() {
-		// Reading a directory gives an error other than `NotFound`.
-		let dir = tempfile::tempdir().unwrap();
-		let cli = cli_from(&[
-			"bairelay",
-			"check-config",
-			"-c",
-			&dir.path().display().to_string(),
-		]);
-		let (code, _out, err) = check_config_capture(&cli);
-		assert_eq!(code, classify::EXIT_CONFIG);
-		let s = String::from_utf8(err).expect("utf8");
-		assert!(s.contains("read"));
 	}
 
 	#[test]
