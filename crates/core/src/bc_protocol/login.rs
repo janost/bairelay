@@ -40,7 +40,7 @@ impl BcCamera {
 			let di = self
 				.run_sigv3_login(&nonce.to_string(), &cam_pub, iters, bundle)
 				.await?;
-			return Ok(self.finish_cloud_login(di).await);
+			return self.finish_login(di).await;
 		}
 
 		let device_info;
@@ -51,27 +51,6 @@ impl BcCamera {
 			let mut sub_login = connection.subscribe(MSG_ID_LOGIN, msg_num).await?;
 
 			// The legacy message gets the Encryption details back, the modern one a DeviceInfo.
-
-			// Without a password the camera answers with a plain 401, which hides the config mistake.
-			if self.cloud.is_none() {
-				match max_encryption {
-					MaxEncryption::Aes | MaxEncryption::BcEncrypt => {
-						let pw_present = credentials
-							.password
-							.as_deref()
-							.map(|p| !p.is_empty())
-							.unwrap_or(false);
-						if !pw_present {
-							log::warn!(
-								"login refused: {:?} requires a non-empty password",
-								max_encryption
-							);
-							return Err(Error::AuthFailed);
-						}
-					}
-					MaxEncryption::None => {}
-				}
-			}
 
 			let enc_byte = match max_encryption {
 				MaxEncryption::None => LEGACY_LOGIN_ENC_NONE,
@@ -115,7 +94,7 @@ impl BcCamera {
 					sigv3 = match (&encryption.ecdhe, encryption.sig_ver.as_deref()) {
 						(Some(ecdhe), Some("v3")) => {
 							log::info!(
-								"login: camera requires sigV3/ECDHE (algo={}, iterations={})",
+								"login: camera offers sigV3/ECDHE (algo={}, iterations={})",
 								ecdhe.public_key_algo,
 								ecdhe.iterations
 							);
@@ -147,13 +126,12 @@ impl BcCamera {
 					let di = self
 						.run_sigv3_login(&nonce, &cam_pub, iters, bundle)
 						.await?;
-					return Ok(self.finish_cloud_login(di).await);
+					return self.finish_login(di).await;
 				}
-				log::warn!(
-					"cloud camera did not offer sigV3 over the login negotiation \
-					 (auth types {auth_types:?}); cannot complete a cloud login"
-				);
-				return Err(Error::CameraLoginFail);
+				return Err(Error::CameraLoginFail {
+					code: None,
+					hint: "it does not offer the cloud login",
+				});
 			}
 
 			// The nonce stops a replay, but not offline guessing: use a long random password.
@@ -189,76 +167,72 @@ impl BcCamera {
 					},
 				);
 
-				// Some firmware accepts the plain login although it advertises sigV3.
-				if sigv3.is_some() {
-					log::warn!(
-						"login: camera advertises sigV3 but is not configured \
-						 discovery=\"cloud\"; sending the plain password login"
-					);
-				}
 				sub_login.send(modern_login).await?;
-				let modern_reply = sub_login.recv().await?;
-				if modern_reply.meta.response_code != 200 {
-					log::warn!(
-						"login rejected: camera replied response_code={} to the modern login",
-						modern_reply.meta.response_code
-					);
-					if sigv3.is_some() {
-						log::warn!(
-							"login: this camera requires sigV3 — set discovery=\"cloud\" with \
-							 cloud_account/cloud_password (see docs/cloud-account.md)"
-						);
+				let reply = sub_login.recv().await?;
+				// Some firmware accepts the plain login although it offers sigV3.
+				let hint = match sigv3 {
+					Some(_) => {
+						"if the password is correct, this camera wants the cloud login: remove it \
+						 from the Reolink account, or set discovery=\"cloud\" (see docs/cloud-account.md)"
 					}
-					log::warn!("login reject reply body: {:?}", modern_reply.body);
-					return Err(Error::CameraLoginFail);
-				}
-
-				match modern_reply.body {
-					BcBody::ModernMsg(ModernMsg {
-						payload:
-							Some(BcPayloads::BcXml(BcXml {
-								device_info: Some(info),
-								..
-							})),
-						..
-					}) => {
-						self.logged_in.store(true, Ordering::Relaxed);
-						device_info = info;
-					}
-					BcBody::ModernMsg(ModernMsg {
-						extension: None,
-						payload: None,
-					}) => {
-						log::warn!(
-							"login rejected: camera replied 200 with an empty body (no DeviceInfo)"
-						);
-						return Err(Error::AuthFailed);
-					}
-					other => {
-						return Err(Error::UnintelligibleReply {
-							reply: std::sync::Arc::new(Bc {
-								meta: modern_reply.meta,
-								body: other,
-							}),
-							why: "Expected a DeviceInfo message back from login",
-						});
-					}
-				}
+					None => "check username and password",
+				};
+				device_info = self.accept_login(reply, hint)?;
 			}
 		}
 
-		log::debug!("Populating abilities");
-		self.populate_abilities().await?;
-		Ok(device_info)
+		self.finish_login(device_info).await
 	}
 
-	/// Account cameras answer the ability query right after the login with 421. The abilities are
-	/// advisory, so that must not fail the login.
-	async fn finish_cloud_login(&self, device_info: DeviceInfo) -> DeviceInfo {
-		if let Err(e) = self.populate_abilities().await {
-			log::warn!("sigV3: AbilityInfo unavailable ({e}); continuing without it");
+	/// The device information in the answer to a login. `hint` is for a refusal.
+	fn accept_login(&self, reply: Bc, hint: &'static str) -> Result<DeviceInfo> {
+		let code = reply.meta.response_code;
+		if code != 200 {
+			log::warn!("login reject reply body: {:?}", reply.body);
+			let hint = match code {
+				400 => "it may still be waking up",
+				_ => hint,
+			};
+			let code = Some(code);
+			return Err(Error::CameraLoginFail { code, hint });
 		}
-		device_info
+		match reply.body {
+			BcBody::ModernMsg(ModernMsg {
+				payload:
+					Some(BcPayloads::BcXml(BcXml {
+						device_info: Some(info),
+						..
+					})),
+				..
+			}) => {
+				self.logged_in.store(true, Ordering::Relaxed);
+				Ok(info)
+			}
+			BcBody::ModernMsg(ModernMsg {
+				extension: None,
+				payload: None,
+			}) => Err(Error::AuthFailed),
+			body => Err(Error::UnintelligibleReply {
+				reply: std::sync::Arc::new(Bc {
+					meta: reply.meta,
+					body,
+				}),
+				why: "Expected a DeviceInfo message back from login",
+			}),
+		}
+	}
+
+	/// The abilities are advisory, and account cameras refuse the query with 421: that must not fail
+	/// a login that the camera has accepted.
+	async fn finish_login(&self, device_info: DeviceInfo) -> Result<DeviceInfo> {
+		log::debug!("Populating abilities");
+		match self.populate_abilities().await {
+			Err(
+				e @ (Error::CameraServiceUnavailable { .. } | Error::UnintelligibleReply { .. }),
+			) => log::warn!("AbilityInfo unavailable ({e}); continuing without it"),
+			populated => populated?,
+		}
+		Ok(device_info)
 	}
 
 	async fn run_sigv3_login(
@@ -324,31 +298,7 @@ impl BcCamera {
 			"sigV3 login: camera replied response_code={}",
 			reply.meta.response_code
 		);
-		if reply.meta.response_code != 200 {
-			log::warn!("sigV3 login reject body: {:?}", reply.body);
-			return Err(Error::CameraLoginFail);
-		}
-		match reply.body {
-			BcBody::ModernMsg(ModernMsg {
-				payload:
-					Some(BcPayloads::BcXml(BcXml {
-						device_info: Some(info),
-						..
-					})),
-				..
-			}) => {
-				log::info!("sigV3 login accepted by camera (response_code=200)");
-				self.logged_in.store(true, Ordering::Relaxed);
-				Ok(info)
-			}
-			other => Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(Bc {
-					meta: reply.meta,
-					body: other,
-				}),
-				why: "Expected a DeviceInfo message back from sigV3 login",
-			}),
-		}
+		self.accept_login(reply, "it did not accept the cloud login")
 	}
 }
 
@@ -525,30 +475,54 @@ mod tests {
 		}
 	}
 
+	/// The start of the error, and whether it advises the cloud login.
 	#[tokio::test]
 	async fn a_refused_login_says_why() {
 		type Reply = fn(&Bc) -> Bc;
-		let no_offer: fn() -> Encryption = || encryption("1");
-		let offer: fn() -> Encryption = || sigv3_encryption("1");
+		let plain: fn() -> Encryption = || encryption("1");
+		let sigv3: fn() -> Encryption = || sigv3_encryption("1");
 		let refused: Reply = |req| reply_err_code(req, 401);
+		let waking: Reply = |req| reply_err_code(req, 400);
+		let empty: Reply = reply_200_empty;
 		let other: Reply = |req| reply_encryption(req, encryption("1"));
-		for (cloud, offered, reply, want) in [
-			(false, no_offer, Some(refused), "CameraLoginFail"),
-			(false, offer, Some(refused), "CameraLoginFail"),
+		for (cloud, offer, reply, want, cloud_advice) in [
 			(
 				false,
-				no_offer,
-				Some(reply_200_empty as Reply),
-				"AuthFailed",
+				plain,
+				Some(refused),
+				"CameraLoginFail { code: Some(401)",
+				false,
 			),
-			(false, no_offer, Some(other), "UnintelligibleReply"),
-			(true, offer, Some(refused), "CameraLoginFail"),
-			(true, offer, Some(other), "UnintelligibleReply"),
-			(true, no_offer, None, "CameraLoginFail"),
+			(
+				false,
+				sigv3,
+				Some(refused),
+				"CameraLoginFail { code: Some(401)",
+				true,
+			),
+			(
+				false,
+				sigv3,
+				Some(waking),
+				"CameraLoginFail { code: Some(400)",
+				false,
+			),
+			(false, plain, Some(empty), "AuthFailed", false),
+			(false, plain, Some(other), "UnintelligibleReply", false),
+			(
+				true,
+				sigv3,
+				Some(refused),
+				"CameraLoginFail { code: Some(401)",
+				false,
+			),
+			(true, sigv3, Some(empty), "AuthFailed", false),
+			// The camera is awake, so not `Error::Cloud`: that would wake it again every minute.
+			(true, plain, None, "CameraLoginFail { code: None", false),
 		] {
 			let mut mock = MockConnection::new()
 				.expect_msg(MSG_ID_LOGIN)
-				.reply_with(move |req| reply_encryption(req, offered()));
+				.reply_with(move |req| reply_encryption(req, offer()));
 			if let Some(reply) = reply {
 				mock = mock.expect_msg(MSG_ID_LOGIN).reply_with(reply);
 			}
@@ -557,21 +531,27 @@ mod tests {
 			let err = cam.login_with_maxenc(MaxEncryption::Aes).await;
 			let err = format!("{:?}", err.expect_err(want));
 			assert!(err.starts_with(want), "{want}: {err}");
+			assert_eq!(err.contains("cloud-account.md"), cloud_advice, "{err}");
 			assert!(!cam.logged_in.load(Ordering::Relaxed), "{want}");
 		}
 	}
 
 	#[tokio::test]
-	async fn a_login_without_a_password_fails_before_wire_io() {
-		for (password, max_encryption) in [
-			(None, MaxEncryption::Aes),
-			(Some(""), MaxEncryption::BcEncrypt),
-		] {
-			let mock = MockConnection::new().build().await;
-			let credentials = crate::Credentials::new("admin", password);
-			let cam = BcCamera::from_mock_connection_with_credentials(mock, credentials).await;
-			let login = cam.login_with_maxenc(max_encryption).await;
-			assert!(matches!(login, Err(Error::AuthFailed)), "{login:?}");
+	async fn only_a_lost_connection_in_the_ability_query_ends_the_login() {
+		for (answered, want) in [(true, true), (false, false)] {
+			let mut mock = MockConnection::new()
+				.expect_msg(MSG_ID_LOGIN)
+				.reply_with(|req| reply_encryption(req, encryption("1")))
+				.expect_msg(MSG_ID_LOGIN)
+				.reply_with(reply_device_info);
+			if answered {
+				mock = mock
+					.expect_msg(MSG_ID_ABILITY_INFO)
+					.reply_with(|req| reply_err_code(req, 400));
+			}
+			let cam = camera(mock.build().await).await;
+			let login = cam.login_with_maxenc(MaxEncryption::Aes).await;
+			assert_eq!(login.is_ok(), want, "{login:?}");
 		}
 	}
 }

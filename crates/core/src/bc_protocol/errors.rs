@@ -1,4 +1,4 @@
-use super::bc::model::{Bc, BcXml};
+use super::bc::model::{Bc, BcXml, MSG_ID_SNAP};
 use crate::NomErrorType;
 use thiserror::Error;
 
@@ -29,17 +29,22 @@ pub enum Error {
 	},
 
 	/// Raised when the camera responds with a status code over than OK
-	#[error("Camera responded with Service Unavailable: Msg of type {id} returned code {code}")]
+	#[error("the camera refused request {id} with code {code}{}", waking_hint(*id, *code))]
 	CameraServiceUnavailable {
 		/// The message ID
 		id: u32,
-		/// 200 is OK, 400 not ready yet, 500 cannot comply or does not understand
+		/// 400 not ready yet, 500 cannot comply or does not understand
 		code: u16,
 	},
 
-	/// Raised when the camera responds with a status code over than OK during login
-	#[error("Camera responded with Err during login")]
-	CameraLoginFail,
+	/// Raised when the camera does not accept the login
+	#[error("the camera refused the login{}: {hint}", code.map(|c| format!(" (code {c})")).unwrap_or_default())]
+	CameraLoginFail {
+		/// `None` for a camera that does not offer the cloud login. 400: not ready yet
+		code: Option<u16>,
+		/// What the operator can do
+		hint: &'static str,
+	},
 
 	/// Raised when a connection is dropped.
 	#[error("Dropped connection")]
@@ -81,8 +86,8 @@ pub enum Error {
 	#[error("no answer in time")]
 	Timeout(#[source] std::sync::Arc<tokio::time::error::Elapsed>),
 
-	/// Raised when failed to login to the camera
-	#[error("Credential error")]
+	/// Raised when the camera answers a login with nothing
+	#[error("the camera refused the login without a reason: check username and password")]
 	AuthFailed,
 
 	/// Raised when the given camera url could not be resolved
@@ -206,6 +211,16 @@ pub enum Error {
 	/// Reolink answered the cloud login with HTTP 429, which says nothing about the credentials.
 	#[error("Reolink limits the cloud logins: {0}")]
 	CloudRateLimited(String),
+}
+
+/// An Argus answers the snapshot request with 400 for some seconds after it woke. For other requests
+/// 400 can also mean that the camera lacks the feature.
+fn waking_hint(id: u32, code: u16) -> &'static str {
+	if (id, code) == (MSG_ID_SNAP, 400) {
+		" (the camera may still be waking up)"
+	} else {
+		""
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -343,10 +358,6 @@ mod tests {
 	#[test]
 	fn display_simple_variants() {
 		assert_eq!(
-			format!("{}", Error::CameraLoginFail),
-			"Camera responded with Err during login"
-		);
-		assert_eq!(
 			format!("{}", Error::DroppedConnection),
 			"Dropped connection"
 		);
@@ -369,7 +380,6 @@ mod tests {
 			"BcUDPPayload inner protocol was dropped"
 		);
 		assert_eq!(format!("{}", Error::TokioBcSendError), "Send Error");
-		assert_eq!(format!("{}", Error::AuthFailed), "Credential error");
 		assert_eq!(
 			format!("{}", Error::AddrResolutionError),
 			"Failed to translate camera address"
@@ -408,7 +418,11 @@ mod tests {
 	fn display_data_variants() {
 		assert_eq!(
 			format!("{}", Error::CameraServiceUnavailable { id: 33, code: 400 }),
-			"Camera responded with Service Unavailable: Msg of type 33 returned code 400"
+			"the camera refused request 33 with code 400"
+		);
+		assert_eq!(
+			Error::CameraServiceUnavailable { id: 109, code: 400 }.to_string(),
+			"the camera refused request 109 with code 400 (the camera may still be waking up)"
 		);
 		assert_eq!(
 			format!("{}", Error::SimultaneousSubscription { msg_num: Some(7) }),

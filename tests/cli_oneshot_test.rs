@@ -52,7 +52,7 @@ fn snapshot_json_without_output_exits_2() {
 fn camera_at(address: std::net::SocketAddr) -> tempfile::NamedTempFile {
 	let config = tempfile::NamedTempFile::new().unwrap();
 	let camera = format!(
-		"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{address}'"
+		"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = 'p'\ndiscovery = 'local'\naddress = '{address}'"
 	);
 	std::fs::write(config.path(), camera).unwrap();
 	config

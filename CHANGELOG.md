@@ -164,6 +164,11 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the logout at the end of a session or of a one-shot reaches the camera; about half of them were lost, and the camera then holds the session until its own timeout, which can keep a battery camera awake
 - a preview snapshot in flight no longer keeps the connection open after the end of a session, for up to 22 s
 - the main and the sub stream of a camera that no longer answers stop together, in 5 s instead of 10 s, before bairelay connects again
+- a refused login names the camera's code and what to do: check the password, or for a camera that wants the cloud login how to get it back to the password. The log said `Authentication failed, check credentials` in each case
+- a camera that refuses the login because it is still waking up (code 400) is tried again after 2, 4, 8 and 16 s, not after 5 min; if it still says so, the pause is 5–30 min as after a wrong password
+- a camera that offers the cloud login but accepts its password no longer logs a warning at every connect
+- a camera that accepts the password but refuses the list of its abilities stays connected; bairelay dropped the session and tried again for ever
+- a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag
@@ -189,6 +194,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - config: `[push_listener]` and `[webhook]` stay off with a warning when MQTT does not run; each event kept the camera awake for more than a minute and nobody was told
 - config: a warning when `tls_client_auth = "require"` is set while the plain RTSP port serves the same cameras without a login
 - config: a private key that is pasted into `certificate`, which takes a path, is no longer written to the log
+- config: an empty camera `password` is refused at start, unless `max_encryption = "none"` or the camera is a cloud camera; such a login failed every time, without naming the reason
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
 - users: `users <camera> add` and `delete` read the list again and fail when the camera did not make the change; a camera that ignored it without an answer was reported as done
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on

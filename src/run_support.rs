@@ -540,7 +540,7 @@ discovery = "cloud"
 		let address = refusing.local_addr().unwrap();
 		let dir = tempfile::tempdir().unwrap();
 		let config = format!(
-			"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = ''\ndiscovery = 'local'\naddress = '{address}'"
+			"[[cameras]]\nname = 'cam0'\nusername = 'u'\npassword = 'p'\ndiscovery = 'local'\naddress = '{address}'"
 		);
 		let config = write_config(dir.path(), &config).display().to_string();
 		let in_dir = |name: &str| dir.path().join(name).display().to_string();

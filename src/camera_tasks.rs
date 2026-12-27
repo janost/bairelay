@@ -851,7 +851,7 @@ const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
 const SNAPSHOT_MSG_ID: u32 = 109;
 const HA_CFG_MSG_ID: u32 = 806;
 /// Reply code an Argus returns while it finishes waking ("not yet ready").
-const NOT_READY_CODE: u16 = 400;
+pub(crate) const NOT_READY_CODE: u16 = 400;
 
 fn is_not_ready(e: &bairelay_neolink_core::Error, msg_id: u32) -> bool {
 	matches!(

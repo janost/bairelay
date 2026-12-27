@@ -35,7 +35,7 @@ pub fn classify(err: &anyhow::Error) -> i32 {
 
 fn classify_core(err: &CoreError) -> i32 {
 	match err {
-		CoreError::CameraLoginFail
+		CoreError::CameraLoginFail { .. }
 		| CoreError::AuthFailed
 		| CoreError::CloudRefused(_)
 		| CoreError::CloudRateLimited(_)
@@ -95,7 +95,14 @@ mod tests {
 				anyhow::Error::from(elapsed).context("login timed out"),
 				EXIT_CONNECTION,
 			),
-			(CoreError::CameraLoginFail.into(), EXIT_CONNECTION),
+			(
+				CoreError::CameraLoginFail {
+					code: Some(401),
+					hint: "",
+				}
+				.into(),
+				EXIT_CONNECTION,
+			),
 			(CoreError::AuthFailed.into(), EXIT_CONNECTION),
 			(
 				CoreError::CloudRefused("8200".into()).into(),

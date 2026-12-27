@@ -66,19 +66,19 @@ impl BcCamera {
 					..
 				})),
 			..
-		}) = msg.body
+		}) = &msg.body
 		{
 			log::trace!("Got snap XML {} with size {}", filename, expected_size);
 			// No 4K JPEG comes near this limit.
 			const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
-			if (expected_size as usize) > MAX_SNAPSHOT_BYTES {
-				return Err(Error::CameraServiceUnavailable {
-					id: MSG_ID_SNAP,
-					code: 200,
+			let expected_size = *expected_size as usize;
+			if expected_size > MAX_SNAPSHOT_BYTES {
+				return Err(Error::UnintelligibleReply {
+					reply: std::sync::Arc::new(msg),
+					why: "The picture is larger than 16 MiB",
 				});
 			}
 			drop(sub_get);
-			let expected_size = expected_size as usize;
 
 			let mut result: Vec<u8> = Vec::with_capacity(expected_size);
 			log::trace!("Waiting for packets on {}", msg_num);
@@ -93,14 +93,14 @@ impl BcCamera {
 						..
 					}),
 					payload: Some(BcPayloads::Binary(data)),
-				}) = msg.body
+				}) = &msg.body
 				{
-					result.extend_from_slice(&data);
+					result.extend_from_slice(data);
 					// The loop only ends when the camera says so.
 					if result.len() > expected_size {
-						return Err(Error::CameraServiceUnavailable {
-							id: MSG_ID_SNAP,
-							code: 200,
+						return Err(Error::UnintelligibleReply {
+							reply: std::sync::Arc::new(msg),
+							why: "The picture is larger than announced",
 						});
 					}
 				} else {
@@ -260,12 +260,12 @@ mod tests {
 		};
 		// The code of `CameraServiceUnavailable`, or `None` for `UnintelligibleReply`.
 		for (name, picture_size, chunks, want) in [
-			("too large", (16 << 20) + 1, vec![], Some(200)),
+			("too large", (16 << 20) + 1, vec![], None),
 			(
 				"larger than announced, without an end",
 				4,
 				vec![binary_chunk(42, 200, vec![0; 5])],
-				Some(200),
+				None,
 			),
 			(
 				"ends with an error",

@@ -1310,10 +1310,15 @@ impl CameraHandle {
 							camera = %self.config.name,
 							error = %format!("{:#}", e),
 							retry_in_secs = delay.as_secs(),
-							"Authentication failed, check credentials; retrying after a long backoff"
+							"Login refused; retrying after a long pause"
 						);
 					} else {
-						tracing::warn!(camera = %self.config.name, error = %e, "Connection failed");
+						tracing::warn!(
+							camera = %self.config.name,
+							error = %e,
+							retry_in_secs = delay.as_secs(),
+							"Connection failed"
+						);
 					}
 					delay
 				}
@@ -1347,26 +1352,18 @@ async fn grace_period_watch(gp: GracePeriod, session_cancel: CancellationToken, 
 	}
 }
 
-/// The text match catches errors that lost their type on the way. A missed one would retry bad
-/// credentials every few seconds.
+/// Whether the camera or Reolink turned the login down, not whether the camera is still waking up.
 fn is_login_failure(err: &anyhow::Error) -> bool {
 	use bairelay_neolink_core::Error as CoreError;
-	for cause in err.chain() {
-		if let Some(core) = cause.downcast_ref::<CoreError>()
-			&& matches!(
-				core,
-				CoreError::AuthFailed
-					| CoreError::CameraLoginFail
-					| CoreError::CloudRefused(_)
-					| CoreError::CloudRateLimited(_)
-			) {
-			return true;
+	err.chain().any(|cause| match cause.downcast_ref() {
+		Some(CoreError::CameraLoginFail { code, .. }) => {
+			*code != Some(camera_tasks::NOT_READY_CODE)
 		}
-	}
-	let msg = format!("{:?}", err);
-	msg.contains("AuthFailed")
-		|| msg.contains("CameraLoginFail")
-		|| msg.contains("Credential error")
+		Some(
+			CoreError::AuthFailed | CoreError::CloudRefused(_) | CoreError::CloudRateLimited(_),
+		) => true,
+		_ => false,
+	})
 }
 
 pub struct ReconnectBackoff {
@@ -1404,11 +1401,17 @@ impl ReconnectBackoff {
 /// A session that lasted this long restarts the connect ladder.
 pub(crate) const STABLE_SESSION_UPTIME: Duration = Duration::from_secs(60);
 
+/// After a 400, with pauses of 2, 4, 8 and 16 s. A camera that is not ready after these 30 s may
+/// never be, and each later try can wake it.
+const NOT_READY_TRIES: u32 = 4;
+
 /// Login failures climb their own ladder of 5 to 30 min: more tries can lock the account, and
 /// corrected credentials must work without a restart.
 pub(crate) struct ReconnectPolicy {
 	connect: ReconnectBackoff,
 	login: ReconnectBackoff,
+	/// Since the last session.
+	not_ready: u32,
 }
 
 impl ReconnectPolicy {
@@ -1416,6 +1419,7 @@ impl ReconnectPolicy {
 		Self {
 			connect: ReconnectBackoff::new(Duration::from_secs(2), Duration::from_secs(60)),
 			login: ReconnectBackoff::new(Duration::from_secs(5 * 60), Duration::from_secs(30 * 60)),
+			not_ready: 0,
 		}
 	}
 
@@ -1423,6 +1427,7 @@ impl ReconnectPolicy {
 	/// drops right after the login is not tried every 2 s.
 	pub(crate) fn after_session(&mut self, end: SessionEnd, uptime: Duration) -> Duration {
 		self.login.reset();
+		self.not_ready = 0;
 		if end == SessionEnd::Requested || uptime >= STABLE_SESSION_UPTIME {
 			self.connect.reset();
 		}
@@ -1430,7 +1435,20 @@ impl ReconnectPolicy {
 	}
 
 	pub(crate) fn after_connect_error(&mut self, err: &anyhow::Error) -> Duration {
-		if is_login_failure(err) {
+		use bairelay_neolink_core::Error as CoreError;
+		let not_ready = err.chain().any(|cause| {
+			matches!(
+				cause.downcast_ref(),
+				Some(CoreError::CameraLoginFail {
+					code: Some(camera_tasks::NOT_READY_CODE),
+					..
+				})
+			)
+		});
+		if not_ready && self.not_ready < NOT_READY_TRIES {
+			self.not_ready += 1;
+			Duration::from_secs(1 << self.not_ready)
+		} else if not_ready || is_login_failure(err) {
 			self.login.next_delay()
 		} else {
 			self.connect.next_delay()
@@ -1608,7 +1626,10 @@ mod tests {
 		for (error, want) in [
 			(CoreError::AuthFailed.into(), true),
 			(wrapped.unwrap_err(), true),
-			(CoreError::CameraLoginFail.into(), true),
+			(refused_login(None), true),
+			(refused_login(Some(401)), true),
+			(refused_login(Some(500)), true),
+			(refused_login(Some(400)), false),
 			(CoreError::CloudRefused("8200".into()).into(), true),
 			(CoreError::CloudRateLimited("429".into()).into(), true),
 			(CoreError::Cloud("503".into()).into(), false),
@@ -1621,16 +1642,66 @@ mod tests {
 
 	const MIN: Duration = Duration::from_secs(60);
 
-	fn refused_login() -> anyhow::Error {
-		bairelay_neolink_core::Error::AuthFailed.into()
+	fn refused_login(code: Option<u16>) -> anyhow::Error {
+		bairelay_neolink_core::Error::CameraLoginFail { code, hint: "" }.into()
+	}
+
+	#[test]
+	fn the_pauses_after_a_failed_connect() {
+		use bairelay_neolink_core::Error as CoreError;
+		/// The error of a try, by its number.
+		type Tries = fn(usize) -> anyhow::Error;
+		let rows: [(&str, Tries, &[u64]); 6] = [
+			(
+				"battery asleep",
+				|_| CoreError::CameraNotFound("no answer in time".into()).into(),
+				&[2, 4, 8, 16, 32, 60, 60],
+			),
+			(
+				"battery waking, found at the seventh try",
+				|i| match i {
+					0..6 => CoreError::CameraNotFound("no answer in time".into()).into(),
+					_ => refused_login(Some(400)),
+				},
+				&[2, 4, 8, 16, 32, 60, 2, 4, 8, 16],
+			),
+			(
+				"mains connected, wrong password",
+				|_| refused_login(Some(401)),
+				&[300, 600, 1200, 1800, 1800],
+			),
+			(
+				"mains with a dropped link",
+				|_| CoreError::DroppedConnection.into(),
+				&[2, 4, 8, 16, 32, 60],
+			),
+			(
+				"power unknown, never ready",
+				|_| refused_login(Some(400)),
+				&[2, 4, 8, 16, 300, 600, 1200, 1800],
+			),
+			(
+				"power unknown, never ready, not found at each second try",
+				|i| match i % 2 {
+					0 => refused_login(Some(400)),
+					_ => CoreError::DroppedConnection.into(),
+				},
+				&[2, 2, 4, 4, 8, 8, 16, 16, 300, 32, 600, 60],
+			),
+		];
+		for (row, error, want) in rows {
+			let mut p = ReconnectPolicy::new();
+			for (i, secs) in want.iter().enumerate() {
+				let pause = p.after_connect_error(&error(i));
+				assert_eq!(pause.as_secs(), *secs, "{row}, try {i}");
+			}
+		}
 	}
 
 	#[test]
 	fn login_failures_climb_the_long_ladder_without_touching_connect() {
 		let mut p = ReconnectPolicy::new();
-		let refused = refused_login();
-		let login: Vec<_> = (0..5).map(|_| p.after_connect_error(&refused)).collect();
-		assert_eq!(login, [5 * MIN, 10 * MIN, 20 * MIN, 30 * MIN, 30 * MIN]);
+		p.after_connect_error(&refused_login(Some(401)));
 		let lost = anyhow::anyhow!("Connection timed out");
 		assert_eq!(p.after_connect_error(&lost), Duration::from_secs(2));
 	}
@@ -1638,10 +1709,17 @@ mod tests {
 	#[test]
 	fn a_session_restarts_the_login_ladder() {
 		let mut p = ReconnectPolicy::new();
-		let refused = refused_login();
+		let refused = refused_login(Some(401));
 		p.after_connect_error(&refused);
 		p.after_connect_error(&refused);
+		for _ in 0..NOT_READY_TRIES {
+			p.after_connect_error(&refused_login(Some(400)));
+		}
 		p.after_session(SessionEnd::Requested, Duration::ZERO);
+		assert_eq!(
+			p.after_connect_error(&refused_login(Some(400))).as_secs(),
+			2
+		);
 		assert_eq!(p.after_connect_error(&refused), 5 * MIN);
 	}
 

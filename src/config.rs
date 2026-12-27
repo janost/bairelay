@@ -1261,6 +1261,16 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
 		if cam.password.is_none() && cam.discovery != DiscoveryMethod::Cloud {
 			return Err(format!("Camera '{}': password is required", cam.name));
 		}
+		// The camera answers this with a plain 401, which hides the mistake.
+		if cam.password.as_deref() == Some("")
+			&& cam.discovery != DiscoveryMethod::Cloud
+			&& cam.max_encryption != MaxEncryption::None
+		{
+			return Err(format!(
+				"Camera '{}': password is empty; set it, or max_encryption = \"none\" for a camera without one",
+				cam.name
+			));
+		}
 		if cam.discovery == DiscoveryMethod::Cloud
 			&& (config.cloud_account.is_none() || config.cloud_password.is_none())
 		{
@@ -1738,6 +1748,11 @@ mod tests {
 			),
 			(
 				"",
+				"name = 'cam1'\npassword = ''\nuid = 'U'",
+				"Camera 'cam1': password is empty",
+			),
+			(
+				"",
 				"name = 'cam1'\npassword = 'p'",
 				"Camera 'cam1': either address or uid",
 			),
@@ -1880,7 +1895,20 @@ mod tests {
 			),
 		]
 		.map(|(root, camera)| (root, format!("username = 'a'\npassword = 'p'\n{camera}")));
-		for (root, camera) in with_cam1.into_iter().chain(whole_camera) {
+		let without_password = [
+			("", "max_encryption = 'none'"),
+			(
+				"cloud_account = 'o'\ncloud_password = 's'",
+				"discovery = 'cloud'",
+			),
+		]
+		.map(|(root, camera)| {
+			let camera =
+				format!("name = 'cam1'\nusername = 'a'\npassword = ''\nuid = 'U'\n{camera}");
+			(root, camera)
+		});
+		let rows = with_cam1.into_iter().chain(whole_camera);
+		for (root, camera) in rows.chain(without_password) {
 			check(root, &camera).unwrap_or_else(|e| panic!("{root}\n{camera}\n-> {e}"));
 		}
 	}
