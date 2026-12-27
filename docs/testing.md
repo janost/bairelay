@@ -1,41 +1,8 @@
 # Bairelay — Testing Guide
 
-Everything testing: workspace gates, BcMedia captures, the Home Assistant compatibility rig, the manual live-verify harness, and the project's testing discipline.
+What the tests need beyond `cargo test`: captures of a camera's stream, the Home Assistant rig, and the checks on real cameras. [CONTRIBUTING.md](../CONTRIBUTING.md) lists the commands that a change must pass, `fuzz/README.md` the fuzz targets.
 
----
-
-## Workspace gates
-
-Run these locally before pushing; CI runs the equivalent set on Linux, and the tests on macOS once a day:
-
-```
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-cargo test
-```
-
-`cargo fmt` needs `--all` because it doesn't honour the workspace's `default-members` setting (unlike `clippy` and `test`); the others would, so `--workspace` is redundant. CI swaps `cargo fmt --all` for `cargo fmt --all --check` so it verifies rather than rewrites — locally you want the auto-format variant.
-
-`cargo test` exercises every unit + integration test in every workspace member (covered by `default-members` in the root `Cargo.toml`, so no `--workspace` needed).
-
-Coverage is measured via `cargo tarpaulin` from the project root — `tarpaulin.toml` at the repo root pins `workspace = true`, `all-targets = true`, `skip-clean = true`, so plain `cargo tarpaulin` reports the real number:
-
-```
-cargo tarpaulin
-```
-
-Current baseline is **~88 %**. See `docs/implementation.md` § Coverage policy for per-file targets and documented gaps.
-
-A separate `cargo-fuzz` harness lives in `fuzz/`, excluded from the workspace so `cargo test` never compiles it (libfuzzer-sys is nightly-only). Its targets (listed in `fuzz/README.md`) cover the wake-server UDP entry point, BcUdp / Bc / BcXml deserialization, the webhook request and its body, ADTS audio headers, ADPCM audio blocks, the NAL split-and-decode hot path, and the per-packet `UdpFlowState` send/recv decision table. Property tests with `proptest` run in each `cargo test`; two parsers have only those: the RTSP request with its URL, `Authorization` and `Transport` (`crates/rtsp/src/server/connection.rs`), and the BcMedia stream with its search for the next frame (`crates/core/src/bcmedia/codex.rs`). Day-to-day:
-
-```
-scripts/fuzz.sh                       # all targets, 10s each
-scripts/fuzz.sh aac_parse_adts        # one target only
-FUZZ_TIME=600 scripts/fuzz.sh         # longer window per target
-```
-
-The wrapper buries libfuzzer's per-iteration chatter in `fuzz/logs/<target>.log` and prints one verdict line per target (OK + exec count, or CRASH + panic line + reproducer path). Setup (rustup nightly + `cargo install cargo-fuzz`) and direct `cargo fuzz` invocations are in `fuzz/README.md`.
+`cargo bench -p bairelay-rtsp` measures the RTP packetisers and the last-frame buffer. Nothing compares its results, it is for measuring by hand.
 
 ---
 
@@ -51,35 +18,9 @@ What the names in `tests/` do not tell:
 
 ---
 
-## Test infrastructure crates expose
-
-`bairelay_neolink_core`'s exported test helpers are gated behind the crate's `test-util` Cargo feature; the binary's `[dev-dependencies]` opts in. Entries marked crate-internal are `cfg(test)`-only. The other crates' helpers compile unconditionally. See `docs/implementation.md` § Test infrastructure for full API:
-
-- `bairelay_neolink_core::bc_protocol::FakeCameraBuilder` + `FakeCalls`
-- `bairelay_neolink_core::bc_protocol::connection::mock::MockConnection`
-- `bairelay_neolink_core::bc_protocol::connection::discovery::test_support::ScriptedDiscoverer` (crate-internal, test-only)
-- `bairelay_mqtt::test_support::mock_client()` + `MockHandle`
-- `bairelay::stream_source::StreamSource::start_fed_for_test()` (binary, test-only)
-- `bairelay::oneshot::snapshot::MockVideoStream` (binary, test-only)
-
----
-
 ## Offline Bc-protocol decoder (`tests/scripts/decode-bc-pcap/`)
 
-Replays a `tcpdump` capture of a Reolink Baichuan-over-UDP session through `bairelay_neolink_core`'s production parsers + AES-CFB primitives and prints each Bc message's header + decrypted payload. Use it to identify message IDs and XML schemas that bairelay does not yet model.
-
-Standalone cargo project, excluded from the workspace, opts `bairelay_neolink_core` into the `pcap-decode-api` feature (off in production builds). Requires `tshark` on PATH for capture extraction.
-
-Quick invocation:
-
-```
-BAIRELAY_DECODE_PASSWORD='...' \
-  cargo run --manifest-path tests/scripts/decode-bc-pcap/Cargo.toml --quiet -- \
-  tests/logs/real-pcap/<capture>.pcap <camera-ip>:<port> \
-  --filter <msg_id>[,<msg_id>...] --brief
-```
-
-Full usage + flag table: `tests/scripts/decode-bc-pcap/README.md`. Captures go under `tests/logs/real-pcap/` (gitignored).
+Sends a `tcpdump` capture of a session (UDP or TCP) through bairelay's own parsers and prints each message with its decrypted payload. Use it to find message IDs and XML that bairelay does not model yet. [Its README](../tests/scripts/decode-bc-pcap/README.md) has the usage. Captures go under `tests/logs/real-pcap/` (gitignored).
 
 ---
 
@@ -89,13 +30,13 @@ Full usage + flag table: `tests/scripts/decode-bc-pcap/README.md`. Captures go u
 
 ### Prerequisites
 
-- A real Reolink camera. Battery cameras (Argus series, Duo Battery, Go PT) are the primary target and the ones the existing captures and live checks come from. Mains-powered (PoE, wired) cameras are supported with their own defaults (`power`), with less live coverage.
+- A real Reolink camera. Most captures and live checks so far come from battery cameras.
 - A working `config.toml`.
 - Disk space: ~10 MB per minute of 4K HEVC main-stream capture, less for sub or extern.
 
 ### Capturing
 
-Pass `--dump-bcmedia <dir>` on the `rtsp` or `mqtt-rtsp` subcommand. Every `BcMedia` packet pulled by the reader task gets mirrored to `<dir>/<camera>-<stream>.bcmedia`. With the flag absent, the hot path is a single `Option::is_some()` branch and no files are touched.
+Pass `--dump-bcmedia <dir>` on the `rtsp` or `mqtt-rtsp` subcommand. Every `BcMedia` packet pulled by the reader task gets mirrored to `<dir>/<camera>-<stream>.bcmedia`.
 
 There is **no per-capture duration flag.** Capture runs as long as the process; stop with Ctrl+C (or SIGTERM).
 
@@ -108,7 +49,7 @@ RUST_LOG=bairelay=info cargo run -- mqtt-rtsp \
 Step by step:
 
 1. Bairelay starts, connects every camera, runs the startup-wake cycle. Startup wake opens the first stream that the camera's `stream` option serves, just long enough to warm the last-frame buffer. So the first capture gets bytes immediately: `<cam>-main.bcmedia`, unless `stream` is `sub`, `extern` or `none`.
-2. Whenever any `StreamSource` is active (startup wake, MQTT wakeup, RTSP client), packets append to the matching capture file.
+2. While a stream runs (startup wake, RTSP client), its packets are appended to its file.
 3. Ctrl+C / SIGTERM triggers the graceful shutdown path; the capture buffer flushes before the camera's stop-video handshake. No packets lost on a clean exit.
 
 ### Capturing specific streams
@@ -120,7 +61,7 @@ ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/<cam>/sub
 ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/<cam>/extern
 ```
 
-Many battery cameras fall back to Sub when Extern is unavailable (`subscribe_with_extern_fallback` in `crates/rtsp/src/server/`); if you get Sub bytes in an `<cam>-extern.bcmedia` file, that's the camera's choice, not a capture-pipeline bug.
+Many battery cameras have no Extern stream. Bairelay then serves Sub in its place (`subscribe_with_extern_fallback` in `crates/rtsp/src/server/`), and the packets are in `<cam>-sub.bcmedia`.
 
 ### File layout
 
@@ -154,17 +95,17 @@ Treat captures like the camera stream itself.
 
 - **`.bcmedia` files contain raw camera bytes.** The repo's `.gitignore` excludes `tests/fixtures/`; a sample for the tests is public, so choose a picture that may be.
 - **The file name contains the camera name.** Rename the file before you share it.
-- **`RUST_LOG=bairelay=debug` prints camera IPs and UIDs.** Strip them before sharing logs. Keep `=info` for sharable runs.
+- **Logs name your cameras too**, also at info: see [Logs](../README.md#logs).
 - **Captures are not encrypted at rest.** Put `tests/fixtures/` on an encrypted volume on shared / backed-up machines.
 
-### Wire-format note: ADPCM padding
+### Old captures
 
-`BcMedia::Adpcm` round-trips byte-exact through `serialize` → `deserialize`. Dumps captured before the padding fix carry 4 extra bytes per ADPCM frame and desync at the first one; re-capture them. See `docs/implementation.md` § Wire-format gotchas.
+Captures with ADPCM sound that come from an old bairelay stop at the first sound packet, see `docs/implementation.md` § Wire-format gotchas. Record them again.
 
 ### Troubleshooting
 
 **Empty `.bcmedia` file.**
-- Camera never came online during the startup-wake window. Check bairelay's log for warnings; capture starts as soon as a later event wakes the camera.
+- Camera never came online during the startup-wake window. Check bairelay's log for warnings; the capture starts when an RTSP client opens the stream.
 - Camera never responded to `start_video`. Check for `start_video failed` / `start_video timed out` warnings.
 
 ---
@@ -186,13 +127,6 @@ sudo usermod -aG docker "$USER"   # log out / back in to take effect
 
 docker pull ghcr.io/home-assistant/home-assistant:stable
 docker pull eclipse-mosquitto:2
-
-docker run -d --name homeassistant \
-    --restart=unless-stopped \
-    -v "$(pwd)/tests/scripts/ha-config:/config" \
-    --network=host \
-    --add-host=host.docker.internal:host-gateway \
-    ghcr.io/home-assistant/home-assistant:stable
 ```
 
 **One-time install (macOS):**
@@ -205,17 +139,11 @@ tests/scripts/colima-vm-setup/install.sh     # see "Colima VM networking" below
 
 docker pull ghcr.io/home-assistant/home-assistant:stable
 docker pull eclipse-mosquitto:2
-
-docker run -d --name homeassistant \
-    --restart=unless-stopped \
-    -v "$(pwd)/tests/scripts/ha-config:/config" \
-    --network=host \
-    ghcr.io/home-assistant/home-assistant:stable
 ```
 
-`--network=host` shares the host network namespace with the container. On Linux that is the host directly; on macOS it is colima's Linux VM, which forwards `localhost:8123` to macOS, so either way HA reaches `http://localhost:8123` on the host. From inside the container, the host is `host.docker.internal` — colima resolves this natively, Linux's Docker needs the explicit `--add-host=host.docker.internal:host-gateway`. bairelay binds `0.0.0.0:8554` by default, so HA reaches it at `host.docker.internal:8554` on either OS.
+Then run `tests/scripts/ha-up.sh`. While there is no Home Assistant container, it prints the `docker run` command that creates one; run that and start the script again. It creates the `mosquitto` container by itself.
 
-The `mosquitto` container is created automatically by `ha-up.sh` on first run; no manual `docker run` is needed for it.
+Both containers use the network of the host: on macOS that is colima's Linux VM, which forwards `localhost:8123`. Home Assistant is at `http://localhost:8123`, and reaches bairelay at `host.docker.internal:8554`.
 
 ### Colima VM networking
 
@@ -259,11 +187,11 @@ tests/scripts/ha-down.sh --ha-only     # stop HA + mosquitto only
 tests/scripts/ha-down.sh --colima-only # colima only (macOS; no-op on Linux)
 ```
 
-`ha-up.sh` also: launches a `bairelay-mosquitto` docker container (image `eclipse-mosquitto:2`) alongside HA, sharing the same `--network=host` namespace so HA reaches it at `127.0.0.1:1884`; registers HA's MQTT integration pointing at the same address if not already present. Both steps are idempotent and `ha-down.sh` stops the container alongside HA. Test creds: `bairelay-test` / `bairelay-test-password`. The image must already be available locally — `docker pull eclipse-mosquitto:2` once on a machine with working outbound (on macOS, that means inside colima — `docker save | docker load` to sideload if your colima can't reach the registry). The bairelay-mosquitto container's lifecycle policy is `--restart=unless-stopped`, mirroring HA.
+The test broker listens on `127.0.0.1:1884`, login `bairelay-test` / `bairelay-test-password`. `ha-up.sh` also adds the MQTT integration to Home Assistant if it is missing. On macOS, if colima cannot reach the registry, bring the images in with `docker save | docker load`.
 
 ### Test-rig bairelay config
 
-All HA-related testing uses `tests/bairelay-test.toml` (gitignored) instead of the live `config.toml`. Seed it once from `tests/bairelay-test.toml.example` and fill in real camera UIDs / passwords. The MQTT block points at the local test broker (`127.0.0.1:1884`); `[mqtt.discovery]` is at the top level so HA discovery actually fires (a per-camera `discovery.topic` is ignored with a warning). `[cameras.mqtt]` enables every per-camera feature flag so the dashboard sees the full set.
+All HA-related testing uses `tests/bairelay-test.toml` (gitignored) instead of the live `config.toml`. Seed it once from `tests/bairelay-test.toml.example` and fill in real camera UIDs / passwords. Leave its MQTT block alone, it points at the test broker.
 
 `ha-verify.sh` defaults to `tests/bairelay-test.toml`. Pass `-c <other.toml>` to override.
 
@@ -291,10 +219,10 @@ Steps:
 7. Pulls a snapshot two ways per stream:
    - `ha` — `GET /api/camera_proxy/<entity>` (Generic Camera wraps the RTSP URL with `ffmpeg:`).
    - `g2r` — adds a temporary raw-RTSP stream to HA's bundled go2rtc via its unix socket, fetches `GET /api/frame.jpeg?src=<tmp>`, deletes the temporary stream.
-8. Asserts each JPEG is ≥ 1024 bytes and starts with `ff d8 ff`.
+8. Asserts each JPEG has more than 1024 bytes and starts with `ff d8 ff`.
 9. Stops bairelay. If `ha-up.sh` started colima this run, stops colima and removes the marker. HA container and entries stay.
 
-Flags: `-c <file>`, `--no-build`, `--keep-colima`.
+Flags: `-c <file>`, `--no-build`, `--keep-colima`, `--bairelay-as-container` (see [below](#surface-1-container-parity-colima-rig)).
 
 Expected output:
 
@@ -316,20 +244,7 @@ A stream without an entity in Home Assistant counts as failed, and so does a mis
 
 ### HA MQTT discovery
 
-Bairelay publishes HA MQTT discovery payloads when opted in. Add `[mqtt.discovery]` to `config.toml`:
-
-```toml
-[mqtt]
-broker_addr = "127.0.0.1"
-# topic_prefix = "bairelay"   # default; "neolink" for legacy migration
-
-[mqtt.discovery]
-topic = "homeassistant"        # HA's own discovery prefix (required)
-# features = ["floodlight", "camera", "motion", "led", "ir", "reboot", "pt",
-#             "pt_preset", "battery", "siren", "pir", "ai", "doorbell"]   # default: all
-```
-
-Per camera, bairelay publishes a single HA device named after the camera (underscores → spaces, title-cased: `front_door` → `Front Door`). Entities per feature:
+With `[mqtt.discovery]`, bairelay publishes one device per camera. The [README](../README.md#camera-names-and-how-they-appear-in-mqtt--home-assistant) says how the names come about. Entities per feature:
 
 | Feature    | HA entity                         | Notes                                        |
 |------------|-----------------------------------|----------------------------------------------|
@@ -341,7 +256,7 @@ Per camera, bairelay publishes a single HA device named after the camera (unders
 | Reboot     | `button`                          |                                              |
 | PT         | 4 × `button`                      | Only when camera reports PTZ support         |
 | PtPreset   | `select`                          | Once the camera has told its presets; `status/ptz/preset` |
-| Battery    | `sensor`                          | HA long-term-statistics fields               |
+| Battery    | `sensor`                          | Only when the camera is known to run on a battery |
 | Siren      | `button`                          |                                              |
 | PIR        | `switch`                          | Only with `enable_pir = true`; `status/pir`  |
 | AI         | `binary_sensor` × 3 (5 on doorbells) | person / vehicle / animal; face / package need a doorbell; `status/ai/<object>`; `unique_id` suffix `_ai_<object>` |
@@ -349,7 +264,7 @@ Per camera, bairelay publishes a single HA device named after the camera (unders
 
 Status LED, IR, PIR, Floodlight Tasks and Reboot have the entity category `config`, Battery has `diagnostic`. HA leaves both out of the generated dashboards and out of actions on a whole area.
 
-PT buttons are gated on live capability detection via `BcCamera::get_support()` — no model-class guessing. If `get_support()` fails at connect (transient protocol error, mid-wake), bairelay asks again after 5, 10, 15 and 20 s, then every 30 s, and publishes the entities as soon as the camera answers.
+Bairelay publishes them once the camera has answered the Support request. [Power source](architecture.md#power-source) says when it asks again.
 
 ### Verifying entries directly
 
@@ -377,7 +292,7 @@ UI:
 
 **`RTSP listener did not open on :8554`** or **`bairelay exited during startup`** — check `tests/logs/ha-verify/bairelay.log`.
 
-**`cannot reach host.docker.internal from HA container`** — verify with `docker exec homeassistant getent hosts host.docker.internal`. If empty: on macOS, `colima restart`; on Linux, recreate the HA container with `--add-host=host.docker.internal:host-gateway` (the create-once command in `ha-up.sh`'s error path shows the correct flags).
+**`cannot reach host.docker.internal from HA container`** — verify with `docker exec homeassistant getent hosts host.docker.internal`. If empty: on macOS, `colima restart`; on Linux, recreate the HA container with `--add-host=host.docker.internal:host-gateway` (`ha-up.sh` prints the command when the container is missing).
 
 **colima gets stopped when I didn't want it to** — pass `--keep-colima`. The script only stops colima if `ha-up.sh` started it in the same run.
 
@@ -459,33 +374,30 @@ Path: HA OS in QEMU, or HA Supervised on a spare Debian host. Not a CI gate; a m
 
 Steps:
 
-1. Boot HA OS in QEMU (see Home Assistant's "Developer install on QEMU" documentation). Alternatively, install HA Supervised on a spare Debian box. HA 2026.2+ uses the "Apps" terminology (formerly "Add-ons"); the steps below assume the current UI.
-2. Settings → Apps → Install app (bottom-right) → ⋮ (top-right) → Repositories → paste `https://github.com/mgc8/bairelay` → Add.
-3. The Bairelay app appears in the list (from the custom repo just added). Click it → Install.
-4. Configuration tab → fill in `topic_prefix`, `log_level`, and at least one camera entry (`name`, one of `address` / `uid`, `username`, `password`). Save.
-5. Optional: drop a `/config/bairelay/config.toml` overlay via the File editor app or SSH.
-6. Start. Verify the app stays running (Log tab shows `bairelay starting version=X.Y.Z` and no immediate exit).
-7. Confirm MQTT entities appear in HA exactly as `ha-verify.sh` expects (same `homeassistant/.../config` discovery payloads, same entity IDs).
-8. Stop the app. Verify the bairelay entities go unavailable but stay in HA (discovery configs remain retained). Uninstall.
+1. Boot HA OS in QEMU (see Home Assistant's "Developer install on QEMU" documentation). Or install HA Supervised on a spare Debian box.
+2. Install and configure the app as in [its documentation](../hassio/bairelay/DOCS.md#installation).
+3. Optional: add a `/config/bairelay/config.toml` overlay via the File editor app or SSH.
+4. Start. Verify the app stays running (Log tab shows `bairelay starting version=X.Y.Z` and no immediate exit).
+5. Confirm MQTT entities appear in HA exactly as `ha-verify.sh` expects (same `homeassistant/.../config` discovery payloads, same entity IDs).
+6. Stop the app. Verify the bairelay entities go unavailable but stay in HA (discovery configs remain retained). Uninstall.
 
 Issues at this surface are usually:
 
 - `services: ["mqtt:want"]` not picking up the broker — the Mosquitto broker app must run before the add-on starts.
-- `host_network: true` failing to bind — another process on the host is already on 8554/8555/9999/58200.
+- `host_network: true` failing to bind — another process on the host is already on one of [its ports](../hassio/bairelay/DOCS.md#network-ports).
 - Options form rejecting input — the regex `^[A-Za-z0-9_-]+$` on camera names doesn't allow dots or slashes; the password field type is `password` (masked) but accepts any string.
 
 ---
 
 ## Manual live-camera harness
 
-`tests/scripts/manual-verify.sh` exercises the RTSP server + MQTT bridge against real cameras. On-demand only — not wired into `cargo test`. Discovers installed client tools, parses non-secret bits of the real `config.toml` (cameras, MQTT broker, credentials), spawns bairelay with `RUST_LOG=bairelay=debug,bairelay_rtsp=debug`, runs the probe matrix, tears down. Logs go to `tests/logs/manual-verify/` (gitignored).
+`tests/scripts/manual-verify.sh` exercises the RTSP server + MQTT bridge against real cameras. On-demand only — not wired into `cargo test`. It reads the cameras and the broker from the real `config.toml`, starts bairelay with debug logs, runs the probes with the client tools that it finds, and stops bairelay. Logs go to `tests/logs/manual-verify/` (gitignored).
 
 ### Prerequisites
 
 Required:
 
-- A working `config.toml` pointing at real Reolink battery cameras on your LAN.
-- A built bairelay binary (`cargo build --release`).
+- A working `config.toml` pointing at real Reolink cameras on your LAN. The script builds bairelay, unless `NO_BUILD` is set.
 - `ffmpeg` (which also provides `ffprobe`).
 - GNU coreutils' `timeout` (the script falls back to `gtimeout` on macOS; install from Homebrew if missing).
 - The RTSP port free: stop any deployed bairelay service sharing the config's bind address first. The harness exits 2 if the port is already taken, rather than probing the other instance.
@@ -520,15 +432,20 @@ tests/scripts/manual-verify.sh --tls           # rtsps:// path; auto-runs gen-te
 
 ### Probe matrix
 
-Per camera, per stream, per transport:
+For the main stream of each camera:
 
 - `ffprobe` / `ffmpeg` / `mpv` / `vlc` over TCP-interleaved.
 - `ffprobe` / `ffmpeg` over UDP.
-- `2× ffmpeg` fanout (concurrent broadcast subscribers).
-- MQTT round-trip (`query/battery` → `status/battery`).
 - go2rtc relay (RTSP-in / RTSP-out via the local go2rtc binary).
+
+Once per run:
+
+- `2× ffmpeg` fanout on the first camera (concurrent broadcast subscribers).
+- MQTT round-trip on the first camera (`query/battery` → `status/battery`), which needs a battery.
 - Battery sleep + grace-period observation, one result per battery camera (skipped via `SKIP_BATTERY_SLEEP=1`).
 - Login on the first camera: bairelay starts again with a `[[users]]` entry, which wakes the cameras once more. `ffprobe` and `vlc` use the right password, `ffprobe` a wrong one that must get 401.
+
+`--tls` leaves out UDP, `vlc` and go2rtc.
 
 ---
 
@@ -540,11 +457,7 @@ Every change passes through:
 2. Integration tests: samples of real cameras and mock providers against the real RTSP server.
 3. **Live-verify on real battery-camera hardware before merging anything that touches the RTSP path, MQTT bridge, wake server, push listener, or webhook listener.** Mocks pre-populate state that real cameras only fill in over time; race conditions in connect / wake / disconnect cycles only surface on real hardware.
 
-The standard live-verify rig is:
-
-- A working `config.toml` pointing at one or more battery cameras on your LAN.
-- `cargo build --release`.
-- `tests/scripts/manual-verify.sh` and/or `tests/scripts/ha-verify.sh`.
+Use `tests/scripts/manual-verify.sh` and `tests/scripts/ha-verify.sh` for that.
 
 If you don't have hardware, say so on the PR — a maintainer with cameras will run the rig before merge.
 
@@ -574,26 +487,12 @@ Each `.snap.new` is a payload whose parsed or serialised form changed; review it
 
 ## Local wake server live-verify
 
-Pre-requisite: a real Argus on the same LAN as bairelay, plus a LAN DNS resolver (Pi-hole, dnsmasq, unbound, the gateway's resolver, or whatever the cameras query) that returns the bairelay box's IP for `p2p.reolink.com` and `p2p1.reolink.com` … `p2p11.reolink.com`. **The cameras' DNS resolution is the load-bearing piece** — `/etc/hosts` on the bairelay box is irrelevant because cameras don't query it; they query their configured DNS (typically DHCP-provided, which points at your LAN resolver). Bairelay's outgoing discovery uses the same DNS, so once the resolver is configured both directions land on the wake server.
+You need a real Argus on the LAN of bairelay and the DNS redirect that the [README](../README.md#wake-server-udp) describes. Bairelay's own discovery uses the same DNS.
 
-After flipping the resolver, sleeping cameras may take up to one heartbeat cycle (~10 s) to send their first `D2R_HB` here — but only after their internal DNS cache expires. Some Argus firmwares cache DNS for the lifetime of the connection; if no heartbeats arrive within a few minutes, force a re-resolution by power-cycling the camera or issuing `bairelay reboot <camera>`.
+1. Set `enable = true` under `[wake_server]` and start bairelay.
+2. Wait for `wake-server registered camera` in the log. A sleeping camera sends a heartbeat every ~10 s, one that is awake only after it has gone to sleep. If nothing comes for some minutes, the camera still has the old address: `bairelay reboot <camera>`.
+3. When the camera sleeps, wake it: `mosquitto_pub -t bairelay/<cam>/control/wakeup -m 5`.
+4. `wake-server wakes camera` follows, and soon after it `Connected`. With `RUST_LOG=bairelay=debug` the log also shows the `C2R_C` of the request and ten `R2D_C ->` lines.
+5. Run `ha-verify.sh` and `manual-verify.sh`: both must pass as before.
 
-```
-1. Configure your LAN resolver (Pi-hole / dnsmasq / unbound / ...) so that
-   p2p.reolink.com and p2p1.reolink.com ... p2p11.reolink.com resolve to
-   the bairelay box's LAN IP. Restart / reload the resolver as needed.
-2. config.toml gains:
-     [wake_server]
-     enable = true
-3. Start bairelay; tail logs for `D2R_HB src=<camera-ip>:<port> uid="<UID>"`
-   within ~25 s (sleeping cameras) or after the first sleep cycle (awake
-   cameras). If still nothing after a few minutes, the camera is likely
-   serving a stale DNS cache — `bairelay reboot <camera>` clears it.
-4. Trigger wake via MQTT: mosquitto_pub -t bairelay/<cam>/control/wakeup -m 5
-5. Tail logs for `C2R_C src=` then 10 `R2D_C ->` lines; confirm the camera
-   connects on TCP 9000 immediately after.
-6. ha-verify.sh — must remain 8/8.
-7. manual-verify.sh — should remain at its current pass count.
-```
-
-In-process correctness coverage lives in `crates/wake-server/tests/udp_loopback.rs`; the live-verify above is the integration check, not a CI gate.
+`crates/wake-server/tests/udp_loopback.rs` tests the same messages without a camera.
