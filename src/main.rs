@@ -127,8 +127,7 @@ async fn async_main() -> Result<()> {
 			let suffix = bairelay_neolink_core::ha_webhook::random_hex_token();
 			let client_id = format!("bairelay-{}", &suffix[..8]);
 			let (client, event_loop) =
-				bairelay_mqtt::connect(&broker_config, &client_id, &topic_prefix)
-					.context("Failed to create MQTT client")?;
+				bairelay_mqtt::connect(&broker_config, &client_id, &topic_prefix);
 			info!(broker = %broker_config.broker_addr, port = broker_config.port, prefix = %topic_prefix, client_id = %client_id, "MQTT client created");
 			Some((client, event_loop))
 		}
@@ -208,7 +207,6 @@ async fn async_main() -> Result<()> {
 		let shutdown_connack_stop = connack_stop.clone();
 		let shutdown_mqtt = mqtt_shared.clone();
 		let shutdown_prefix = topic_prefix.clone();
-		let shutdown_cameras = orchestrator.cameras_arc();
 		let shutdown_requested = bairelay::shutdown_signal::requested();
 		tokio::spawn(async move {
 			let signal = shutdown_requested.await;
@@ -222,12 +220,7 @@ async fn async_main() -> Result<()> {
 			if let Some(ref mqtt) = shutdown_mqtt {
 				let result = tokio::time::timeout(
 					SHUTDOWN_FANOUT_TIMEOUT,
-					publish_shutdown_fanout(
-						&camera_names_list,
-						&shutdown_cameras,
-						mqtt,
-						&shutdown_prefix,
-					),
+					publish_shutdown_fanout(&camera_names_list, mqtt, &shutdown_prefix),
 				)
 				.await;
 				if result.is_err() {

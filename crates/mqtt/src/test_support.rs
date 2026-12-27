@@ -37,13 +37,6 @@ impl MockHandle {
 			.collect()
 	}
 
-	pub fn published_payloads(&self) -> Vec<(String, Vec<u8>)> {
-		capture_lock(&self.buf)
-			.iter()
-			.map(|(t, p, _)| (t.clone(), p.clone()))
-			.collect()
-	}
-
 	pub fn count(&self) -> usize {
 		capture_lock(&self.buf).len()
 	}

@@ -470,35 +470,6 @@ impl CameraHandle {
 		Ok(())
 	}
 
-	/// Waits for running [`Self::publish_discovery`] calls; later ones do nothing. One seal covers
-	/// all cameras.
-	pub async fn seal_discovery(&self) {
-		if let Some(publisher) = self.discovery_publisher.as_ref() {
-			publisher.seal().await;
-		}
-	}
-
-	pub async fn unpublish_discovery(&self) -> Result<(), bairelay_mqtt::MqttError> {
-		let Some(publisher) = self.discovery_publisher.as_ref() else {
-			return Ok(());
-		};
-		let Some(caps) = self.capabilities() else {
-			return Ok(());
-		};
-		let flags = bairelay_mqtt::CameraEnableFlags::from(&self.config.mqtt);
-		let presets = self.preset_cache();
-		publisher
-			.unpublish(
-				&self.config.name,
-				self.config.address.as_deref(),
-				self.config.uid.as_deref(),
-				self.discovery_view(caps),
-				&flags,
-				&presets,
-			)
-			.await
-	}
-
 	pub fn state(&self) -> CameraState {
 		*self.state.borrow()
 	}
@@ -2222,7 +2193,6 @@ mod tests {
 		let cancel = CancellationToken::new();
 		let handle = CameraHandle::new(minimal_camera_config("cam-np"), cancel, None);
 		handle.publish_discovery().await.expect("ok noop");
-		handle.unpublish_discovery().await.expect("ok noop");
 	}
 
 	#[tokio::test]
@@ -2246,15 +2216,11 @@ mod tests {
 			.publish_discovery()
 			.await
 			.expect("ok noop on None caps");
-		handle
-			.unpublish_discovery()
-			.await
-			.expect("ok noop on None caps");
 		assert_eq!(mock.count(), 0);
 	}
 
 	#[tokio::test]
-	async fn discovery_publishes_and_unpublishes_with_caps() {
+	async fn discovery_publishes_with_caps() {
 		use crate::config::test_helpers::minimal_camera_config;
 		use std::collections::HashSet;
 		use tokio_util::sync::CancellationToken;
@@ -2286,13 +2252,6 @@ mod tests {
 		assert!(
 			after_pub > before,
 			"publish_discovery must emit retained payloads; before={before} after={after_pub}"
-		);
-
-		handle.unpublish_discovery().await.expect("unpublish ok");
-		let after_unpub = mock.published().len();
-		assert!(
-			after_unpub > after_pub,
-			"unpublish_discovery must emit retained-empty payloads; after_pub={after_pub} after_unpub={after_unpub}"
 		);
 	}
 

@@ -19,7 +19,7 @@ fn dummy_mqtt_client() -> bairelay_mqtt::SharedMqttClient {
 		ca: None,
 		client_auth: None,
 	};
-	let (client, _event_loop) = bairelay_mqtt::connect(&cfg, "test-dispatch", PREFIX).unwrap();
+	let (client, _event_loop) = bairelay_mqtt::connect(&cfg, "test-dispatch", PREFIX);
 	client
 }
 

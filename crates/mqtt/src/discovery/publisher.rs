@@ -1,7 +1,6 @@
 //! Shutdown leaves the retained configs in place: the bridge LWT marks the entities unavailable.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::client::SharedMqttClient;
@@ -51,12 +50,6 @@ pub struct DiscoveryPublisher {
 	sw_version: String,
 	/// By camera name. `publish` clears topics that left the set, or HA keeps a ghost entity.
 	last_published: Arc<Mutex<HashMap<String, Recorded>>>,
-	/// Set by [`Self::seal`] before it waits, so that no `publish` re-creates a config after an
-	/// `unpublish`, even if that wait is dropped.
-	sealed: Arc<AtomicBool>,
-	/// Read-held by `publish` across its sends; `seal` takes it for
-	/// writing to wait for those publishes to finish.
-	in_flight: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// `topics` may each hold a retained config on the broker. A publish forgets the topics it
@@ -82,17 +75,7 @@ impl DiscoveryPublisher {
 			features,
 			sw_version,
 			last_published: Arc::new(Mutex::new(HashMap::new())),
-			sealed: Arc::new(AtomicBool::new(false)),
-			in_flight: Arc::new(tokio::sync::RwLock::new(())),
 		}
-	}
-
-	pub fn topic_prefix(&self) -> &str {
-		&self.topic_prefix
-	}
-
-	pub fn ha_topic(&self) -> &str {
-		&self.ha_topic
 	}
 
 	pub fn compute_payloads(
@@ -223,13 +206,6 @@ impl DiscoveryPublisher {
 		enable_flags: &CameraEnableFlags,
 		presets: &[(u8, String)],
 	) -> Result<(), MqttError> {
-		if self.sealed.load(Ordering::SeqCst) {
-			return Ok(());
-		}
-		let _in_flight = self.in_flight.read().await;
-		if self.sealed.load(Ordering::SeqCst) {
-			return Ok(());
-		}
 		let payloads = self.compute_payloads(
 			camera_name,
 			camera_addr,
@@ -272,41 +248,6 @@ impl DiscoveryPublisher {
 		Ok(())
 	}
 
-	/// From the first poll on, even if then dropped, no clone's `publish` does anything; returns
-	/// once running publishes end. `unpublish` ignores the seal: a removal seals first, then clears.
-	pub async fn seal(&self) {
-		self.sealed.store(true, Ordering::SeqCst);
-		drop(self.in_flight.write().await);
-	}
-
-	/// HA then deletes the entity with its customisations (name, area, icon): only for a camera
-	/// that is gone, never on shutdown.
-	pub async fn unpublish(
-		&self,
-		camera_name: &str,
-		camera_addr: Option<&str>,
-		camera_uid: Option<&str>,
-		capabilities: CameraCapabilitiesView,
-		enable_flags: &CameraEnableFlags,
-		presets: &[(u8, String)],
-	) -> Result<(), MqttError> {
-		let payloads = self.compute_payloads(
-			camera_name,
-			camera_addr,
-			camera_uid,
-			capabilities,
-			enable_flags,
-			presets,
-		);
-		let mut to_clear: HashSet<String> = payloads.iter().map(|(t, _)| t.clone()).collect();
-		let prev = self.take_last_published(camera_name);
-		to_clear.extend(prev);
-		for topic in &to_clear {
-			self.client.publish_retained(topic, b"").await?;
-		}
-		Ok(())
-	}
-
 	/// Returns the topics to delete and the new generation. Deleted topics stay recorded until
 	/// [`Self::forget_deleted`].
 	fn swap_last_published(
@@ -325,7 +266,7 @@ impl DiscoveryPublisher {
 		(removed, entry.generation)
 	}
 
-	/// Does nothing if a later publish or `unpublish` has replaced the record since `generation`.
+	/// Does nothing if a later publish has replaced the record since `generation`.
 	fn forget_deleted(&self, camera: &str, generation: u64, deleted: &[String]) {
 		let mut guard = self.lock_last_published();
 		if let Some(entry) = guard.get_mut(camera)
@@ -335,13 +276,6 @@ impl DiscoveryPublisher {
 				entry.topics.remove(topic);
 			}
 		}
-	}
-
-	fn take_last_published(&self, camera: &str) -> HashSet<String> {
-		let mut guard = self.lock_last_published();
-		let entry = guard.entry(camera.to_string()).or_default();
-		entry.generation += 1;
-		std::mem::take(&mut entry.topics)
 	}
 
 	fn lock_last_published(&self) -> std::sync::MutexGuard<'_, HashMap<String, Recorded>> {
@@ -801,168 +735,6 @@ mod tests {
 		assert_eq!(count(true), 1, "next publish clears the preset config");
 	}
 
-	#[tokio::test]
-	async fn sealed_publish_is_a_noop_and_unpublish_still_clears() {
-		let (client, mock) = crate::test_support::mock_client();
-		let publisher = DiscoveryPublisher::new(
-			client,
-			"bairelay".to_string(),
-			"homeassistant".to_string(),
-			Feature::ALL.iter().copied().collect(),
-			"test".to_string(),
-		);
-		let caps = CameraCapabilitiesView::default();
-		let flags = all_flags_on();
-		publisher
-			.publish("cam1", None, None, caps, &flags, &[])
-			.await
-			.expect("first publish");
-		let published = mock.count();
-		assert!(published > 0, "precondition: unsealed publish sends");
-
-		publisher.clone().seal().await;
-		publisher
-			.publish("cam1", None, None, caps, &flags, &[])
-			.await
-			.expect("sealed publish");
-		assert_eq!(mock.count(), published, "sealed publish sends nothing");
-
-		publisher
-			.unpublish("cam1", None, None, caps, &flags, &[])
-			.await
-			.expect("unpublish");
-		let rows = mock.published();
-		assert!(
-			rows[published..].iter().all(|(_, p, r)| p.is_empty() && *r),
-			"unpublish sends only empty retains"
-		);
-		assert!(rows.len() > published, "unpublish clears after sealing");
-	}
-
-	/// A publisher on a one-slot channel whose event loop the test
-	/// drains by hand, with a publish in flight stalled on its 2nd send.
-	struct StalledPublish {
-		publisher: DiscoveryPublisher,
-		event_loop: rumqttc::EventLoop,
-		sink: crate::client::CaptureSink,
-		in_flight: tokio::task::JoinHandle<Result<(), MqttError>>,
-	}
-
-	impl StalledPublish {
-		async fn start() -> Self {
-			let (client, event_loop) =
-				rumqttc::AsyncClient::new(rumqttc::MqttOptions::new("seal", "127.0.0.1", 1883), 1);
-			let sink = crate::client::CaptureSink::default();
-			let shared = SharedMqttClient::__test_new_with_capture(client, Arc::clone(&sink))
-				.assume_connected();
-			let publisher = DiscoveryPublisher::new(
-				shared,
-				"bairelay".to_string(),
-				"homeassistant".to_string(),
-				Feature::ALL.iter().copied().collect(),
-				"test".to_string(),
-			);
-			let in_flight = tokio::spawn({
-				let publisher = publisher.clone();
-				async move { publisher.publish_default("cam1").await }
-			});
-			let stalled = Self {
-				publisher,
-				event_loop,
-				sink,
-				in_flight,
-			};
-			for _ in 0..100 {
-				if stalled.recorded() >= 2 {
-					break;
-				}
-				tokio::task::yield_now().await;
-			}
-			assert_eq!(
-				stalled.recorded(),
-				2,
-				"precondition: publish stalls on its 2nd send"
-			);
-			stalled
-		}
-
-		fn recorded(&self) -> usize {
-			self.sink.published.lock().unwrap().len()
-		}
-	}
-
-	impl DiscoveryPublisher {
-		async fn publish_default(&self, camera: &str) -> Result<(), MqttError> {
-			let caps = CameraCapabilitiesView::default();
-			self.publish(camera, None, None, caps, &all_flags_on(), &[])
-				.await
-		}
-	}
-
-	/// Poll `fut` once; `true` if it completed.
-	async fn poll_once(fut: impl std::future::Future) -> bool {
-		tokio::select! {
-			biased;
-			_ = fut => true,
-			_ = std::future::ready(()) => false,
-		}
-	}
-
-	/// The shutdown fan-out drops a seal that takes too long.
-	#[tokio::test]
-	async fn dropped_seal_still_seals() {
-		let stalled = StalledPublish::start().await;
-		assert!(
-			!poll_once(stalled.publisher.seal()).await,
-			"precondition: seal waits for the in-flight publish"
-		);
-		let before = stalled.recorded();
-		assert!(
-			poll_once(stalled.publisher.publish_default("cam1")).await,
-			"later publish returns at once"
-		);
-		assert_eq!(stalled.recorded(), before, "later publish sends nothing");
-	}
-
-	#[tokio::test]
-	async fn seal_waits_for_in_flight_publish() {
-		let StalledPublish {
-			publisher,
-			mut event_loop,
-			sink,
-			in_flight,
-		} = StalledPublish::start().await;
-		let recorded = move || sink.published.lock().unwrap().len();
-
-		let seal = tokio::spawn({
-			let publisher = publisher.clone();
-			async move { publisher.seal().await }
-		});
-		for _ in 0..10 {
-			tokio::task::yield_now().await;
-		}
-		assert!(!seal.is_finished(), "seal waits for the in-flight publish");
-
-		let mut drained = 0;
-		for _ in 0..1000 {
-			if seal.is_finished() {
-				break;
-			}
-			event_loop.clean();
-			drained += event_loop.pending.drain(..).count();
-			tokio::task::yield_now().await;
-		}
-		assert!(seal.is_finished(), "seal returns once the publish drains");
-		assert!(
-			in_flight.is_finished(),
-			"publish finished before seal returned"
-		);
-		in_flight.await.unwrap().expect("in-flight publish ok");
-		event_loop.clean();
-		drained += event_loop.pending.drain(..).count();
-		assert_eq!(drained, recorded(), "every recorded publish was sent");
-	}
-
 	#[test]
 	fn forget_deleted_skips_superseded_generation() {
 		let publisher = publisher_with_features(&[]);
@@ -973,14 +745,7 @@ mod tests {
 		assert_eq!(removed, vec!["a".to_string()]);
 		publisher.swap_last_published("cam1", set(&["a"]), &none);
 		publisher.forget_deleted("cam1", generation, &removed);
-		assert_eq!(publisher.take_last_published("cam1"), set(&["a"]));
-
-		let (removed, generation) = publisher.swap_last_published("cam1", set(&[]), &none);
-		assert!(removed.is_empty(), "unpublish emptied the record");
-		publisher.swap_last_published("cam1", set(&["b"]), &none);
-		let (removed, _) = publisher.swap_last_published("cam1", set(&[]), &none);
-		publisher.forget_deleted("cam1", generation, &removed);
-		assert_eq!(publisher.take_last_published("cam1"), set(&["b"]));
+		assert_eq!(publisher.lock_last_published()["cam1"].topics, set(&["a"]));
 	}
 
 	#[tokio::test]
@@ -1067,72 +832,5 @@ mod tests {
 		assert_eq!(cleared(face), 0, "face hidden by Unknown only: kept");
 		assert_eq!(cleared(package), 0, "package hidden by Unknown only: kept");
 		assert_eq!(cleared(ai), 0, "person still emitted: kept");
-	}
-
-	#[tokio::test]
-	async fn unpublish_clears_topics_recorded_from_prior_publish() {
-		let (client, mock) = crate::test_support::mock_client();
-		let features: HashSet<Feature> = Feature::ALL.iter().copied().collect();
-		let publisher = DiscoveryPublisher::new(
-			client,
-			"bairelay".to_string(),
-			"homeassistant".to_string(),
-			features,
-			"test".to_string(),
-		);
-		let caps_with = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
-			..Default::default()
-		};
-		let caps_without = CameraCapabilitiesView {
-			has_ptz: false,
-			status_led: crate::discovery::Presence::Present,
-			ir_leds: crate::discovery::Presence::Present,
-			..Default::default()
-		};
-		let flags = all_flags_on();
-		let presets = vec![(1u8, "Home".to_string())];
-
-		publisher
-			.publish(
-				"cam-flip",
-				Some("10.0.0.1:9000"),
-				None,
-				caps_with,
-				&flags,
-				&presets,
-			)
-			.await
-			.expect("publish ok");
-		let after_publish = mock.published().len();
-
-		publisher
-			.unpublish(
-				"cam-flip",
-				Some("10.0.0.1:9000"),
-				None,
-				caps_without,
-				&flags,
-				&[],
-			)
-			.await
-			.expect("unpublish ok");
-		let unpub_rows: Vec<_> = mock.published().into_iter().skip(after_publish).collect();
-
-		for (topic, payload, retained) in &unpub_rows {
-			assert!(
-				payload.is_empty() && *retained,
-				"unpublish row not empty-retained: topic={topic} retained={retained}"
-			);
-		}
-		// `caps_without` alone does not name this topic.
-		let preset_config_topic = "homeassistant/select/bairelay_cam-flip_preset/config";
-		assert!(
-			unpub_rows.iter().any(|(t, _, _)| t == preset_config_topic),
-			"unpublish must clear the PtPreset config topic recorded from prior publish; \
-			 got {unpub_rows:?}"
-		);
 	}
 }

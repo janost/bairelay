@@ -126,11 +126,6 @@ impl<'a> StatusPublisher<'a> {
 			.publish_retained(&topic, payload.as_bytes())
 			.await
 	}
-
-	pub async fn publish_ptz_preset(&self, json: &str) -> Result<(), MqttError> {
-		let topic = topics::status_ptz_preset(&self.topic_prefix, &self.camera_name);
-		self.client.publish_retained(&topic, json.as_bytes()).await
-	}
 }
 
 #[cfg(test)]
@@ -170,7 +165,6 @@ mod tests {
 		status.publish_ir(IrMode::Auto).await.unwrap();
 		status.publish_led(true).await.unwrap();
 		status.publish_led(false).await.unwrap();
-		status.publish_ptz_preset("Gate").await.unwrap();
 
 		let want = [
 			("", "connected", true),
@@ -200,7 +194,6 @@ mod tests {
 			("/ir", "auto", true),
 			("/led", "on", true),
 			("/led", "off", true),
-			("/ptz/preset", "Gate", true),
 		]
 		.map(|(leaf, payload, retained)| {
 			let topic = format!("neolink/cam1/status{leaf}");

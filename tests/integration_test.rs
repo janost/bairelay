@@ -112,7 +112,6 @@ async fn publish_discovery_without_publisher_is_a_noop() {
 	let cancel = CancellationToken::new();
 	let cam = bairelay::camera::CameraHandle::new(config, cancel.clone(), None);
 	assert!(cam.publish_discovery().await.is_ok());
-	assert!(cam.unpublish_discovery().await.is_ok());
 	cancel.cancel();
 }
 
@@ -125,7 +124,6 @@ async fn publish_discovery_without_capabilities_is_a_noop() {
 		.with_discovery_publisher(dummy_discovery_publisher());
 	assert!(cam.capabilities().is_none());
 	assert!(cam.publish_discovery().await.is_ok());
-	assert!(cam.unpublish_discovery().await.is_ok());
 	cancel.cancel();
 }
 
@@ -146,29 +144,6 @@ async fn publish_discovery_with_capabilities_emits_ok() {
 	assert!(cam.capabilities().is_some());
 	if let Err(e) = cam.publish_discovery().await {
 		panic!("publish_discovery failed: {e}");
-	}
-	if let Err(e) = cam.unpublish_discovery().await {
-		panic!("unpublish_discovery failed: {e}");
-	}
-	cancel.cancel();
-}
-
-#[tokio::test]
-async fn unpublish_discovery_without_prior_publish_is_ok() {
-	use bairelay::capabilities::CameraCapabilities;
-
-	let config = bairelay::config::test_helpers::minimal_camera_config("shutdown-path");
-	let cancel = CancellationToken::new();
-	let cam = bairelay::camera::CameraHandle::new(config, cancel.clone(), None)
-		.with_discovery_publisher(dummy_discovery_publisher());
-	cam.set_capabilities_for_test(CameraCapabilities {
-		has_ptz: false,
-		status_led: bairelay_mqtt::discovery::Presence::Present,
-		ir_leds: bairelay_mqtt::discovery::Presence::Present,
-		..Default::default()
-	});
-	if let Err(e) = cam.unpublish_discovery().await {
-		panic!("unpublish_discovery failed: {e}");
 	}
 	cancel.cancel();
 }

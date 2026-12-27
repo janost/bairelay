@@ -64,13 +64,9 @@ pub fn build_broker_config(config: &Config) -> anyhow::Result<Option<bairelay_mq
 /// settings on every restart.
 pub async fn publish_shutdown_fanout(
 	camera_names: &[String],
-	cameras: &HashMap<String, Arc<CameraHandle>>,
 	mqtt: &SharedMqttClient,
 	topic_prefix: &str,
 ) {
-	for cam in cameras.values() {
-		cam.seal_discovery().await;
-	}
 	for name in camera_names {
 		let publisher = StatusPublisher::new(mqtt, topic_prefix, name);
 		let _ = publisher.publish_connection(false).await;
@@ -490,20 +486,10 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn publish_shutdown_fanout_is_noop_on_empty_input() {
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
-		publish_shutdown_fanout(&[], &cameras, &mqtt, "bairelay").await;
-		assert_eq!(mock.count(), 0);
-	}
-
-	#[tokio::test]
 	async fn publish_shutdown_fanout_publishes_one_disconnect_per_camera_name() {
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cameras: HashMap<String, Arc<CameraHandle>> = HashMap::new();
 		publish_shutdown_fanout(
 			&["cam-a".to_string(), "cam-b".to_string()],
-			&cameras,
 			&mqtt,
 			"bairelay",
 		)

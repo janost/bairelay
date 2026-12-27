@@ -5,19 +5,18 @@ use std::time::Duration;
 use rumqttc::{
 	AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, Publish, QoS, Request,
 };
-use serde::{Deserialize, Serialize};
 use tracing;
 
 use crate::error::MqttError;
 use crate::topics;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ClientAuth {
 	pub cert_pem: String,
 	pub key_pem: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MqttConfig {
 	pub broker_addr: String,
 	pub port: u16,
@@ -43,23 +42,16 @@ impl MqttConfig {
 		}
 
 		if let Some(ref ca_pem) = self.ca {
-			let mut tls_config = rumqttc::TlsConfiguration::Simple {
+			let tls_config = rumqttc::TlsConfiguration::Simple {
 				ca: ca_pem.as_bytes().to_vec(),
 				alpn: None,
-				client_auth: None,
-			};
-
-			if let Some(ref auth) = self.client_auth {
-				tls_config = rumqttc::TlsConfiguration::Simple {
-					ca: ca_pem.as_bytes().to_vec(),
-					alpn: None,
-					client_auth: Some((
+				client_auth: self.client_auth.as_ref().map(|auth| {
+					(
 						auth.cert_pem.as_bytes().to_vec(),
 						auth.key_pem.as_bytes().to_vec(),
-					)),
-				};
-			}
-
+					)
+				}),
+			};
 			opts.set_transport(rumqttc::Transport::Tls(tls_config));
 		}
 
@@ -272,7 +264,7 @@ pub fn connect(
 	config: &MqttConfig,
 	client_id: &str,
 	topic_prefix: &str,
-) -> Result<(SharedMqttClient, MqttEventLoop), MqttError> {
+) -> (SharedMqttClient, MqttEventLoop) {
 	let mut opts = config.to_mqtt_options(client_id);
 	let bridge_status_topic = topics::bridge_status(topic_prefix);
 	opts.set_last_will(LastWill::new(
@@ -284,14 +276,14 @@ pub fn connect(
 	let (client, event_loop) = AsyncClient::new(opts, 256);
 	let client = SharedMqttClient::new(client, None);
 	let link = Arc::clone(&client.link);
-	Ok((
+	(
 		client,
 		MqttEventLoop {
 			event_loop,
 			bridge_status_topic,
 			link,
 		},
-	))
+	)
 }
 
 fn retained(topic: &str, payload: impl Into<Vec<u8>>) -> Request {
@@ -344,7 +336,7 @@ mod tests {
 			port: listener.local_addr().unwrap().port(),
 			..loopback_config()
 		};
-		let (client, mut event_loop) = connect(&cfg, "lwt-test", "neolink").unwrap();
+		let (client, mut event_loop) = connect(&cfg, "lwt-test", "neolink");
 		client
 			.publish_retained("neolink/cam/status", b"connected")
 			.await
@@ -391,7 +383,7 @@ mod tests {
 			port: listener.local_addr().unwrap().port(),
 			..loopback_config()
 		};
-		let (client, mut event_loop) = connect(&cfg, "cut-test", "bairelay").unwrap();
+		let (client, mut event_loop) = connect(&cfg, "cut-test", "bairelay");
 		for n in 0..1000 {
 			let topic = format!("bairelay/cam{n}/status");
 			client.publish_retained(&topic, b"connected").await.unwrap();
@@ -438,7 +430,7 @@ mod tests {
 	/// 256 is the channel size given to rumqttc in `connect`.
 	#[tokio::test]
 	async fn publish_while_disconnected_never_waits() {
-		let (client, _event_loop) = connect(&loopback_config(), "drop-test", "bairelay").unwrap();
+		let (client, _event_loop) = connect(&loopback_config(), "drop-test", "bairelay");
 		for _ in 0..256 {
 			client.publish("bairelay/cam/reply", b"x").await.unwrap();
 		}
@@ -458,7 +450,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn publish_while_connected_times_out_on_full_queue() {
-		let (client, _event_loop) = connect(&loopback_config(), "stall-test", "bairelay").unwrap();
+		let (client, _event_loop) = connect(&loopback_config(), "stall-test", "bairelay");
 		for _ in 0..256 {
 			client.publish("bairelay/cam/reply", b"x").await.unwrap();
 		}
