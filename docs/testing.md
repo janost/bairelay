@@ -54,8 +54,6 @@ tests/
 ├── ha-token               # long-lived HA access token (ships with rig)
 ├── fixtures/              # captured BcMedia (gitignored)
 ├── cli_oneshot_test.rs    # CLI subprocess integration tests
-├── connection_test.rs     # MQTT connection scenarios
-├── dispatch_test.rs       # control-command dispatch
 ├── docs_match_the_code.rs # config and command examples of the docs parse
 ├── fixture_replay.rs      # BcMedia fixture replay against real RtspServer
 ├── sample_config_parses.rs
