@@ -243,7 +243,7 @@ RTSP client disconnects
   → no new clients: camera disconnects and sleeps
 ```
 
-The RTSP crate exposes connect/disconnect callbacks; the binary hooks these to the wake-lock system. The RTSP crate knows nothing about cameras.
+The RTSP server asks the binary for a stream through `StreamProvider::subscribe`. The answer holds a guard, and dropping it at the end of the RTSP session releases the wake lock. The RTSP crate knows nothing about cameras.
 
 ### Last-frame buffer
 
