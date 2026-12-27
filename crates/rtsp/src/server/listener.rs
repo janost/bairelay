@@ -130,12 +130,11 @@ impl RtspServer {
 					}
 					peers.insert(peer_ip, Arc::downgrade(&held));
 					let _ = stream.set_nodelay(true);
-					let local_ip = stream
+					let local = stream
 						.local_addr()
-						.map(|a| a.ip())
 						.unwrap_or_else(|e| {
 							tracing::warn!(error = %e, "local_addr() failed; falling back to loopback");
-							IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+							(std::net::Ipv4Addr::LOCALHOST, 0).into()
 						});
 					let provider = Arc::clone(&provider);
 					let users = config.users.clone();
@@ -153,8 +152,8 @@ impl RtspServer {
 									realm,
 									pool,
 									server_bind_ip,
-									peer_ip,
-									local_ip,
+									peer,
+									local,
 									false,
 									conn_cancel,
 								)
@@ -180,8 +179,8 @@ impl RtspServer {
 											realm,
 											pool,
 											server_bind_ip,
-											peer_ip,
-											local_ip,
+											peer,
+											local,
 											true,
 											conn_cancel,
 										)

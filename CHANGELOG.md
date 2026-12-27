@@ -137,6 +137,11 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a player that starts TLS on the plain RTSP port is refused at once, with the reason in the log; it hung for 30 s, and the log spoke of a slow-loris attack
 - SETUP takes the first supported transport of a list, `OPTIONS *` gets 200 (was 400), and the `Server` header names the running version (was always 0.1.0)
 - when a stream ends on the server (camera reconnect, slow player, failed write), the RTSP connection closes with it, so players over TCP reconnect at once; they showed a frozen picture for up to 30 s or for ever
+- a UDP stream goes on after a short network gap of the host; the first packet that could not be sent ended it
+- a player over UDP that shows only with RTCP that it is alive (openRTSP) keeps its stream; it ended after 30 to 35 s
+- a player that connects over a link-local IPv6 address gets its stream over UDP; SETUP answered 500
+- when no UDP port is free, SETUP answers 461 in place of 500, so players use TCP
+- the log says why a player was lost: the error of the failed write, or no keepalive for 30 s with the name of the camera; a player that vanished was reported as a slow-loris
 - each refused player leaves a log line with the reason: login, camera name, path, permission, transport, UDP ports
 - a wrong password gets 401 with a new challenge after a pause of 1 s (was 403 at once); a user outside `permitted_users` gets 403 on DESCRIBE (was 503)
 - 501 for unsupported methods, 454 for SETUP on an unknown session, SET_PARAMETER keepalive

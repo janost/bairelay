@@ -1,6 +1,7 @@
 //! No RTCP Sender Reports: each one made mpv and ffmpeg re-anchor their clock, which showed as an
 //! audio-video hitch.
 
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
@@ -23,11 +24,12 @@ async fn send_all(
 	packets: &[Vec<u8>],
 	transport: &Arc<dyn Transport>,
 	cancel: &CancellationToken,
-) -> Result<(), ()> {
+) -> io::Result<()> {
 	for pkt in packets {
-		if cancel.is_cancelled() || transport.send_rtp(pkt).await.is_err() {
-			return Err(());
+		if cancel.is_cancelled() {
+			break;
 		}
+		transport.send_rtp(pkt).await?;
 	}
 	Ok(())
 }
@@ -36,7 +38,7 @@ async fn dispatch_one(
 	frame: &Frame,
 	track: &mut RuntimeTrack,
 	cancel: &CancellationToken,
-) -> Result<(), ()> {
+) -> io::Result<()> {
 	let packets = crate::server::packetizer::dispatch(frame, &mut track.counters);
 	send_all(&packets, &track.transport, cancel).await
 }
@@ -106,7 +108,12 @@ async fn send_until_the_end(
 	tokio::select! {
 		biased;
 		_ = cancel.cancelled() => {}
-		_ = joinset.join_next() => connection.cancel(),
+		ended = joinset.join_next() => {
+			if let Some(Ok(Err(e))) = ended {
+				tracing::info!(error = %e, "cannot write to the player; its session ends");
+			}
+			connection.cancel();
+		}
 	}
 	cancel.cancel();
 	while joinset.join_next().await.is_some() {}
@@ -144,7 +151,7 @@ async fn video_dispatch_loop(
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
 	play: Arc<PlayGate>,
 	cancel: CancellationToken,
-) {
+) -> io::Result<()> {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Video);
 
 	// While set, live P-frames lack their reference: only a keyframe after this timestamp goes out.
@@ -152,11 +159,9 @@ async fn video_dispatch_loop(
 	if let Some(t) = track.as_mut()
 		&& let Some(burst) = replay
 	{
-		match replay_burst(&burst, t, &cancel).await {
-			// An empty burst must not hold live P-frames back until the next IDR.
-			Ok(sent) => awaiting_live_keyframe = sent.then_some(burst.captured_pts_90khz),
-			Err(()) => return,
-		}
+		let sent = replay_burst(&burst, t, &cancel).await?;
+		// An empty burst must not hold live P-frames back until the next IDR.
+		awaiting_live_keyframe = sent.then_some(burst.captured_pts_90khz);
 	}
 
 	while let Some(frame) = next_frame(
@@ -203,10 +208,9 @@ async fn video_dispatch_loop(
 			}
 		}
 
-		if dispatch_one(&frame, track, &cancel).await.is_err() {
-			return;
-		}
+		dispatch_one(&frame, track, &cancel).await?;
 	}
+	Ok(())
 }
 
 async fn audio_dispatch_loop(
@@ -214,7 +218,7 @@ async fn audio_dispatch_loop(
 	session_tracks: Arc<Mutex<Vec<TrackEntry>>>,
 	play: Arc<PlayGate>,
 	cancel: CancellationToken,
-) {
+) -> io::Result<()> {
 	let mut track: Option<RuntimeTrack> = build_runtime_for_kind(&session_tracks, TrackKind::Audio);
 
 	while let Some(frame) = next_frame(&mut frames, &cancel, "audio", false).await {
@@ -229,10 +233,9 @@ async fn audio_dispatch_loop(
 			continue;
 		};
 
-		if dispatch_one(&frame, track, &cancel).await.is_err() {
-			return;
-		}
+		dispatch_one(&frame, track, &cancel).await?;
 	}
+	Ok(())
 }
 
 /// Keeps the camera's pts: a jump from 0 to the live pts made go2rtc drop the feed. Sends no
@@ -241,7 +244,7 @@ async fn replay_burst(
 	burst: &VideoBurst,
 	track: &mut RuntimeTrack,
 	cancel: &CancellationToken,
-) -> Result<bool, ()> {
+) -> io::Result<bool> {
 	let pkts = crate::server::packetizer::packetize_video(
 		burst.codec,
 		&burst.iframe_nals,
@@ -590,11 +593,9 @@ mod tests {
 		let transport: Arc<dyn Transport> = Arc::clone(&rec) as Arc<dyn Transport>;
 		let cancel = CancellationToken::new();
 		cancel.cancel();
-		assert!(
-			send_all(&[vec![0u8; 12]], &transport, &cancel)
-				.await
-				.is_err()
-		);
+		send_all(&[vec![0u8; 12]], &transport, &cancel)
+			.await
+			.unwrap();
 		assert!(rec.timestamps().is_empty());
 	}
 

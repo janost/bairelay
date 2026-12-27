@@ -1,4 +1,5 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rtsp_types::StatusCode;
@@ -19,12 +20,12 @@ pub(crate) struct ConnectionState {
 	pub current_nonce: Mutex<Nonce>,
 	pub sessions: Arc<SessionRegistry>,
 	pub udp_pool: Arc<UdpPortPool>,
-	pub server_bind_ip: std::net::IpAddr,
-	/// Destination of UDP media.
-	pub peer_ip: std::net::IpAddr,
+	pub server_bind_ip: IpAddr,
+	/// UDP media goes to this host.
+	pub peer: SocketAddr,
 	/// Source address of UDP media when the listener is bound to a wildcard: firewalls drop RTP
 	/// that does not come from the address of the RTSP connection.
-	pub local_ip: std::net::IpAddr,
+	pub local: SocketAddr,
 	pub is_tls: bool,
 	pub writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
 	/// Closes the connection. A send loop that ends by itself cancels it, so that the player
@@ -47,18 +48,18 @@ const MAX_SESSIONS: usize = 2;
 /// not hold an accept slot.
 const INITIAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `peer_ip` and `local_ip` come from the bare TCP socket: a TLS stream does not expose them.
+/// `peer` and `local` come from the bare TCP socket: a TLS stream does not expose them.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip_all, fields(peer = %peer_ip, tls = is_tls))]
+#[tracing::instrument(skip_all, fields(peer = %peer.ip().to_canonical(), tls = is_tls))]
 pub async fn handle_connection<S>(
 	stream: S,
 	provider: Arc<dyn StreamProvider>,
 	users: Vec<UserCred>,
 	realm: String,
 	udp_pool: Arc<UdpPortPool>,
-	server_bind_ip: std::net::IpAddr,
-	peer_ip: std::net::IpAddr,
-	local_ip: std::net::IpAddr,
+	server_bind_ip: IpAddr,
+	peer: SocketAddr,
+	local: SocketAddr,
 	is_tls: bool,
 	cancel: CancellationToken,
 ) where
@@ -68,8 +69,6 @@ pub async fn handle_connection<S>(
 	let writer: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>> =
 		Arc::new(Mutex::new(Box::new(write_half)));
 
-	// A dual-stack `[::]` listener reports IPv4 clients as `::ffff:a.b.c.d`. SDP and the UDP
-	// sockets need the plain IPv4 form.
 	let state = Arc::new(ConnectionState {
 		provider,
 		users,
@@ -78,8 +77,8 @@ pub async fn handle_connection<S>(
 		sessions: Arc::new(SessionRegistry::new()),
 		udp_pool,
 		server_bind_ip: server_bind_ip.to_canonical(),
-		peer_ip: peer_ip.to_canonical(),
-		local_ip: local_ip.to_canonical(),
+		peer: canonical(peer),
+		local: canonical(local),
 		is_tls,
 		writer: Arc::clone(&writer),
 		closing: cancel.child_token(),
@@ -89,6 +88,7 @@ pub async fn handle_connection<S>(
 	let mut keepalive_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
 	keepalive_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	let mut last_activity = tokio::time::Instant::now();
+	let mut last_tick = last_activity;
 	loop {
 		let pre_session = state.sessions.is_empty();
 		let deadline = last_activity + INITIAL_REQUEST_TIMEOUT;
@@ -100,10 +100,16 @@ pub async fn handle_connection<S>(
 				);
 				break;
 			}
-			_ = keepalive_ticker.tick() => {
-				let removed = state.sessions.sweep_expired(std::time::Duration::from_secs(30));
-				for id in removed {
-					tracing::debug!(session = %id, "session timed out");
+			tick = keepalive_ticker.tick() => {
+				state.sessions.touch_alive(last_tick);
+				last_tick = tick;
+				let lost = state.sessions.sweep_expired(std::time::Duration::from_secs(30));
+				for camera in &lost {
+					tracing::info!(camera, "no keepalive from the player for 30 s; its session ends");
+				}
+				// Not left to the deadline above, which blames a slow-loris.
+				if !lost.is_empty() && state.sessions.is_empty() {
+					break;
 				}
 			}
 			_ = state.closing.cancelled() => {
@@ -132,6 +138,13 @@ pub async fn handle_connection<S>(
 
 	// The send loops hold the registry too, so clear it to release the wake locks.
 	state.sessions.clear();
+}
+
+/// A dual-stack `[::]` listener reports IPv4 clients as `::ffff:a.b.c.d`. SDP and the UDP sockets
+/// need the plain IPv4 form.
+fn canonical(mut addr: SocketAddr) -> SocketAddr {
+	addr.set_ip(addr.ip().to_canonical());
+	addr
 }
 
 async fn read_once_or_more<R>(read_half: &mut R, buf: &mut Vec<u8>) -> io::Result<usize>
@@ -402,7 +415,7 @@ async fn handle_describe(
 
 	let sdp = crate::sdp::build(
 		&sub.sdp_params,
-		advertised_server_ip(state),
+		server_addr(state).ip(),
 		generate_session_id_for_sdp(),
 	);
 	// Release the wake lock before the write.
@@ -429,12 +442,12 @@ async fn handle_describe(
 	.await
 }
 
-fn advertised_server_ip(state: &Arc<ConnectionState>) -> std::net::IpAddr {
-	if state.server_bind_ip.is_unspecified() {
-		state.local_ip
-	} else {
-		state.server_bind_ip
+fn server_addr(state: &ConnectionState) -> SocketAddr {
+	let mut addr = state.local;
+	if !state.server_bind_ip.is_unspecified() {
+		addr.set_ip(state.server_bind_ip);
 	}
+	addr
 }
 
 /// RFC 4566 only asks for uniqueness, so Unix seconds will do.
@@ -708,22 +721,17 @@ async fn build_transport(
 			client_rtp_port,
 			client_rtcp_port,
 		} => {
-			use std::net::SocketAddr;
-			let client_rtp_addr = SocketAddr::new(state.peer_ip, client_rtp_port);
-			let udp_bind_ip = if state.server_bind_ip.is_unspecified() {
-				state.local_ip
-			} else {
-				state.server_bind_ip
-			};
-			let t = crate::server::transport::UdpUnicastTransport::bind(
-				udp_bind_ip,
+			use crate::server::transport::{UdpUnicastTransport, with_port};
+			let t = UdpUnicastTransport::bind(
+				server_addr(state),
 				Arc::clone(&state.udp_pool),
-				client_rtp_addr,
+				with_port(state.peer, client_rtp_port),
 			)
 			.await
 			.map_err(|e| {
 				tracing::info!(error = %e, "no UDP port pair could be bound");
-				StatusCode::InternalServerError
+				// Players try TCP after a 461.
+				StatusCode::UnsupportedTransport
 			})?;
 			let response = transport_mod::build_udp_response(
 				client_rtp_port,
@@ -1002,9 +1010,9 @@ mod tests {
 			current_nonce: Mutex::new(Nonce::random()),
 			sessions: Arc::new(SessionRegistry::new()),
 			udp_pool: Arc::new(UdpPortPool::new()),
-			server_bind_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-			peer_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-			local_ip: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+			server_bind_ip: Ipv4Addr::LOCALHOST.into(),
+			peer: (Ipv4Addr::LOCALHOST, 0).into(),
+			local: (Ipv4Addr::LOCALHOST, 0).into(),
 			is_tls,
 			writer,
 			closing: CancellationToken::new(),
@@ -1096,6 +1104,12 @@ mod tests {
 			(1, 36, "", false),
 			(3, 20, get_parameter, true),
 			(3, 20, "$\x01\x00\x04RTCP", true),
+			(
+				2,
+				18,
+				"OPTIONS rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\n\r\n",
+				false,
+			),
 		] {
 			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
 			let mut rr = ResponseReader::default();
@@ -1107,9 +1121,8 @@ mod tests {
 			let message = message.replace("{sid}", &sid);
 			for _ in 0..times {
 				tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-				client.write_all(message.as_bytes()).await.unwrap();
+				let _ = client.write_all(message.as_bytes()).await;
 			}
-			// The sweep leaves the connection past its request deadline, so it closes too.
 			assert_eq!(task.is_finished(), !alive, "{secs} s, {message:?}");
 			if alive {
 				client
@@ -1130,6 +1143,44 @@ mod tests {
 		}
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn rtcp_over_udp_holds_a_session_and_35_s_without_it_end_it() {
+		use tokio::io::AsyncWriteExt;
+		use tokio::time::{Duration, Instant, sleep, timeout};
+		let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+		let mut rr = ResponseReader::default();
+		let mut session = String::new();
+		let mut rtcp_ports = Vec::new();
+		for track in 0..2 {
+			let setup = format!(
+				"SETUP rtsp://x/cam1/main/trackID={track} RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port=5000-5001\r\n{session}\r\n"
+			);
+			client.write_all(setup.as_bytes()).await.unwrap();
+			let head = rr.next(&mut client).await;
+			session = format!("Session: {}\r\n", session_of(&head));
+			let (_, ports) = head.split_once("server_port=").unwrap();
+			let (_, port) = ports.split(';').next().unwrap().split_once('-').unwrap();
+			rtcp_ports.push(port.parse::<u16>().unwrap());
+		}
+		let player = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		// The reports come between two ticks of the sweep.
+		sleep(Duration::from_secs(1)).await;
+		for n in 0..=6 {
+			for port in &rtcp_ports {
+				player.send_to(b"RTCP", ("127.0.0.1", *port)).unwrap();
+			}
+			if n < 6 {
+				sleep(Duration::from_secs(10)).await;
+			}
+			assert!(!task.is_finished(), "{} s with RTCP", n * 10);
+		}
+		let last = Instant::now();
+		let ended = timeout(Duration::from_secs(120), task).await;
+		ended.expect("the session never ends").unwrap();
+		let secs = last.elapsed().as_secs();
+		assert!((25..=35).contains(&secs), "ended after {secs} s");
+	}
+
 	fn spawn_connection(
 		provider: Arc<dyn crate::provider::StreamProvider>,
 	) -> (
@@ -1137,14 +1188,14 @@ mod tests {
 		CancellationToken,
 		tokio::task::JoinHandle<()>,
 	) {
-		let lo = std::net::IpAddr::V4(Ipv4Addr::LOCALHOST);
-		spawn_connection_with_ips(provider, lo, lo)
+		let lo = Ipv4Addr::LOCALHOST;
+		spawn_connection_with_addrs(provider, lo.into(), (lo, 0).into())
 	}
 
-	fn spawn_connection_with_ips(
+	fn spawn_connection_with_addrs(
 		provider: Arc<dyn crate::provider::StreamProvider>,
-		server_bind_ip: std::net::IpAddr,
-		local_ip: std::net::IpAddr,
+		server_bind_ip: IpAddr,
+		local: SocketAddr,
 	) -> (
 		tokio::io::DuplexStream,
 		CancellationToken,
@@ -1159,8 +1210,8 @@ mod tests {
 			"test".into(),
 			Arc::new(crate::server::udp_pool::UdpPortPool::new()),
 			server_bind_ip,
-			local_ip,
-			local_ip,
+			local,
+			local,
 			false,
 			cancel.clone(),
 		));
@@ -1171,10 +1222,10 @@ mod tests {
 	async fn sdp_names_the_bind_address_or_the_local_one_as_plain_ipv4() {
 		use tokio::io::AsyncWriteExt;
 		for (bind, advertised) in [("::", "127.0.0.1"), ("10.0.0.5", "10.0.0.5")] {
-			let (mut client, cancel, task) = spawn_connection_with_ips(
+			let (mut client, cancel, task) = spawn_connection_with_addrs(
 				MockProv::with_cameras(&["cam1"]),
 				bind.parse().unwrap(),
-				"::ffff:127.0.0.1".parse().unwrap(),
+				"[::ffff:127.0.0.1]:554".parse().unwrap(),
 			);
 			client
 				.write_all(b"DESCRIBE rtsp://x/cam1/main RTSP/1.0\r\nCSeq: 1\r\n\r\n")
@@ -1859,14 +1910,31 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn setup_udp_over_tls_returns_461() {
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (state, mut client) = make_state_full(provider.clone(), vec![], true);
-		let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
-		dispatch_request(&state, req).await.unwrap();
-		let (head, _) = read_response(&mut client).await;
-		assert_eq!(status_of(&head), 461);
-		assert!(provider.requested.lock().unwrap().is_empty());
+	async fn udp_gets_461_over_tls_and_without_a_free_port() {
+		for is_tls in [true, false] {
+			let provider = MockProv::with_cameras(&["cam1"]);
+			let (state, mut client) = make_state_full(provider.clone(), vec![], is_tls);
+			let _ports: Vec<_> = std::iter::from_fn(|| state.udp_pool.acquire().ok()).collect();
+			let req = b"SETUP rtsps://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP;unicast;client_port=50000-50001\r\n\r\n";
+			dispatch_request(&state, req).await.unwrap();
+			let (head, _) = read_response(&mut client).await;
+			assert_eq!(status_of(&head), 461, "TLS: {is_tls}");
+			assert!(state.sessions.is_empty(), "TLS: {is_tls}");
+			let subscribed = provider.requested.lock().unwrap().len();
+			assert_eq!(subscribed, usize::from(!is_tls), "TLS: {is_tls}");
+		}
+	}
+
+	#[test]
+	fn udp_media_goes_to_the_plain_and_the_link_local_address_of_a_player() {
+		for (peer, client) in [
+			("[::ffff:10.0.0.9]:554", "10.0.0.9:5000"),
+			("[fe80::9%3]:554", "[fe80::9%3]:5000"),
+		] {
+			let peer = canonical(peer.parse().unwrap());
+			let addr = crate::server::transport::with_port(peer, 5000);
+			assert_eq!(addr, client.parse().unwrap());
+		}
 	}
 
 	use proptest::collection::vec;

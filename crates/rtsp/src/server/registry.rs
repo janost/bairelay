@@ -231,7 +231,25 @@ impl SessionRegistry {
 		}
 	}
 
-	/// Returns the IDs of the removed sessions. Their entries are dropped after the lock is
+	/// Renews the sessions whose player sent RTCP over UDP since `last_call`. Counts from there,
+	/// so that a player that vanishes is swept no later than one that sent a request.
+	pub fn touch_alive(&self, last_call: Instant) {
+		let entries = self.entries.lock().expect("registry lock poisoned");
+		for entry in entries.values() {
+			let tracks = entry.tracks.lock().expect("tracks lock poisoned");
+			// Not `any`: it stops at the first track, and the reports for the other would count later.
+			let alive = tracks.iter().filter(|t| t.transport.client_alive()).count() > 0;
+			if alive {
+				let mut last_activity = entry
+					.last_activity
+					.lock()
+					.expect("last_activity lock poisoned");
+				*last_activity = last_call.max(*last_activity);
+			}
+		}
+	}
+
+	/// Returns the cameras of the removed sessions. Their entries are dropped after the lock is
 	/// released, because that drop also releases the wake lock.
 	pub fn sweep_expired(&self, max_idle: Duration) -> Vec<String> {
 		let expired: Vec<(String, SessionEntry)> = {
@@ -255,12 +273,12 @@ impl SessionRegistry {
 				.filter_map(|id| entries.remove(&id).map(|e| (id, e)))
 				.collect()
 		};
-		let mut removed_ids = Vec::with_capacity(expired.len());
-		for (id, entry) in expired {
+		let mut cameras = Vec::with_capacity(expired.len());
+		for (_, entry) in expired {
 			entry.cancel.cancel();
-			removed_ids.push(id);
+			cameras.push(entry.path.camera.clone());
 		}
-		removed_ids
+		cameras
 	}
 }
 
@@ -309,7 +327,7 @@ pub(crate) mod tests {
 		registry.insert("sess-1".to_string(), entry);
 
 		let removed = registry.sweep_expired(Duration::from_nanos(0));
-		assert_eq!(removed, vec!["sess-1".to_string()]);
+		assert_eq!(removed, ["cam"]);
 		assert!(cancel.is_cancelled(), "expired entry's cancel token fires");
 	}
 
