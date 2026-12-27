@@ -376,17 +376,17 @@ async fn handle_describe(
 	cseq: u32,
 	parsed: &crate::rtsp::message::ParsedRequest,
 ) -> io::Result<()> {
-	let path = crate::url::uri_path(&parsed.uri);
-	let Some(resolved) = crate::url::resolve(path) else {
-		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
-		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
-	};
-
 	let user = match require_user(state, parsed).await {
 		Ok(user) => user,
 		Err(headers) => {
 			return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 		}
+	};
+
+	let path = crate::url::uri_path(&parsed.uri);
+	let Some(resolved) = crate::url::resolve(path) else {
+		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
+		return respond(state, cseq, StatusCode::NotFound, &[], None).await;
 	};
 
 	// Only for the SDP parameters; the real subscription happens in SETUP.
@@ -479,7 +479,8 @@ fn stream_error_status(
 	}
 }
 
-/// `None` when no users are configured. The error is the headers of the 401.
+/// `None` when no users are configured. The error is the headers of the 401. Comes before each reply
+/// that logs its reason: without a login, a client could fill the log with thousands of lines a second.
 async fn require_user(
 	state: &ConnectionState,
 	parsed: &crate::rtsp::message::ParsedRequest,
@@ -545,6 +546,13 @@ async fn handle_setup(
 	use crate::rtsp::session::random_hex_id;
 	use crate::server::registry::{SessionEntry, SessionShared, TrackEntry, TrackKind};
 
+	let user = match require_user(state, parsed).await {
+		Ok(user) => user,
+		Err(headers) => {
+			return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
+		}
+	};
+
 	let (path, track_id_num) = crate::url::split_track(crate::url::uri_path(&parsed.uri));
 	let Some(resolved) = crate::url::resolve(path) else {
 		tracing::info!(path = ?clip(path), "no stream at this path (use main, sub or extern)");
@@ -557,13 +565,6 @@ async fn handle_setup(
 		track => {
 			tracing::info!(track, "no such track (video is 0, audio is 1)");
 			return respond(state, cseq, StatusCode::NotFound, &[], None).await;
-		}
-	};
-
-	let user = match require_user(state, parsed).await {
-		Ok(user) => user,
-		Err(headers) => {
-			return respond(state, cseq, StatusCode::Unauthorized, &headers, None).await;
 		}
 	};
 
@@ -1575,12 +1576,18 @@ mod tests {
 		use crate::url::StreamKind::Main;
 		// `alice:wrong`
 		let wrong = "Basic YWxpY2U6d3Jvbmc=";
-		for (method, path) in [("DESCRIBE", "main"), ("SETUP", "main/trackID=0")] {
+		for (method, path, logged_in) in [
+			("DESCRIBE", "main", 200),
+			("SETUP", "main/trackID=0", 200),
+			("DESCRIBE", "nosuch", 404),
+			("SETUP", "nosuch/trackID=0", 404),
+			("SETUP", "main/trackID=9", 404),
+		] {
 			for (login, status, pause_secs) in [
 				("", 401, 0),
 				("Bearer x", 401, 0),
 				(wrong, 401, 1),
-				(ALICE, 200, 0),
+				(ALICE, logged_in, 0),
 			] {
 				let provider = MockProv::with_cameras(&["cam1"]);
 				let (state, mut client) = make_state_with_users(provider.clone(), alice());
@@ -1597,27 +1604,27 @@ mod tests {
 				assert_eq!(
 					started.elapsed().as_secs(),
 					pause_secs,
-					"{method} {login:?}"
+					"{method} {path} {login:?}"
 				);
 				let reply = client.reply().await;
-				assert_eq!(status_of(&reply), status, "{method} {login:?}");
+				assert_eq!(status_of(&reply), status, "{method} {path} {login:?}");
 				let served = if status == 200 {
 					vec![(Main, Some("alice".to_string()))]
 				} else {
 					vec![]
 				};
 				let requested = provider.requested.lock().unwrap().clone();
-				assert_eq!(requested, served, "{method} {login:?}");
+				assert_eq!(requested, served, "{method} {path} {login:?}");
 				let challenge = header(&reply, &WWW_AUTHENTICATE);
 				let offers_digest = challenge.starts_with("Digest");
 				assert_eq!(
 					offers_digest,
 					status == 401,
-					"{method} {login:?}: {challenge}"
+					"{method} {path} {login:?}: {challenge}"
 				);
 				assert!(
 					!challenge.contains("Basic realm"),
-					"{method} {login:?}: Basic must not be offered over plain TCP: {challenge}"
+					"{method} {path} {login:?}: Basic must not be offered over plain TCP: {challenge}"
 				);
 			}
 		}

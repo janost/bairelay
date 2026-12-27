@@ -153,7 +153,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a player that connects over a link-local IPv6 address gets its stream over UDP; SETUP answered 500
 - when no UDP port is free, SETUP answers 461 in place of 500, so players use TCP
 - the log says why a player was lost: the error of the failed write, or no keepalive for 30 s with the name of the camera; a player that vanished was reported as a slow-loris
-- each refused player leaves a log line with the reason: login, camera name, path, permission, transport, UDP ports
+- each refused player leaves a log line with the reason: login, camera name, path, permission, transport, UDP ports. With `[[users]]`, the login comes before the path (401 before 404), and a request without one leaves no line
 - a wrong password gets 401 with a new challenge after a pause of 1 s (was 403 at once); a user outside `permitted_users` gets 403 on DESCRIBE (was 503)
 - 501 for unsupported methods, 454 for SETUP on an unknown session, SET_PARAMETER keepalive
 - SDP uses `IN IP6` for IPv6; AAC track omitted without a config; H.264 FU-A keeps the F bit; no marker on every PCMU packet; CRC-protected ADTS headers stripped correctly
