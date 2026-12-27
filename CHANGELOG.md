@@ -128,6 +128,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
+- docs: the guide for cloud cameras said that video never takes Reolink's relay, but it can, for them and for every camera with only a `uid`; README.md lists the discovery modes and how to keep bairelay off Reolink's servers
 - docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
 - nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
 - set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings

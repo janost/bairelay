@@ -101,7 +101,8 @@ address = "192.168.1.187:9000"   # ip or hostname, optional :port
 # uid = "ABCDEF1234567890"
 # channel_id = 0
 # stream = "all"              # none | all | main | sub | extern
-# discovery = "relay"         # local | remote | map | relay | cellular | cloud
+# discovery = "relay"         # local | remote | map | relay | cellular | cloud,
+#                             # see "Discovery modes" in README.md
 # max_encryption = "aes"      # none | aes | bcencrypt
 # power = "auto"              # auto | battery | mains; auto reads the camera's
 #                             # Support XML. Unset knobs marked "power-based"

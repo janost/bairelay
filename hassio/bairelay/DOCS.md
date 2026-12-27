@@ -83,7 +83,7 @@ Check that the MQTT integration is installed and enabled in HA: **Settings → D
 
 ### Battery cameras never wake or never connect
 
-Bairelay reaches cameras one of two ways: by LAN address (`address = "<ip>"` with `discovery = "remote"`), or by Reolink P2P UID (`uid = "..."` with `discovery = "relay"`). Either path can fail depending on your network — the LAN-direct route needs the camera awake and reachable on the same subnet as Home Assistant, while the P2P route needs both your host and the camera to reach Reolink's cloud servers. If one combination doesn't connect, swap to the other and restart the app.
+Bairelay reaches a camera at its `address`, or by its Reolink P2P `uid`. By default it looks for the `uid` on the local network and through Reolink's servers, and the video can take Reolink's relay; `discovery` changes that, see [Discovery modes](https://github.com/janost/bairelay#discovery-modes). Either path can fail depending on your network: the `address` needs a camera that is awake and reachable from Home Assistant, the search through Reolink's servers needs both your host and the camera to reach them. If one doesn't connect, swap to the other and restart the app.
 
 ### Logs
 

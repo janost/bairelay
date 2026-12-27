@@ -273,6 +273,23 @@ Key recommended defaults and why. Several follow the camera's power source when 
 - **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.
 - **MQTT discovery `features`** — the listed features cover every entity HA understands (the `ai` and `doorbell` entries add the AI object sensors and the doorbell press event). Drop `pt` for non-PTZ cameras, drop `floodlight` / `siren` for models without that hardware. Bairelay omits the entities for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive; the list is an opt-in cap.
 
+### Discovery modes
+
+`discovery` says how bairelay looks for a camera by its `uid`. It tries all ways of the mode side by side, the relay with half a second of delay, and uses the first that answers. The `Connected` log line names that way as `path`.
+
+| `discovery` | How the camera is found | What reaches Reolink's servers |
+|---|---|---|
+| `local` | broadcast on the local network, and a packet to the `address` | nothing |
+| `remote` | as `local`, or Reolink's servers wake the camera and give its address | the search |
+| `map` | as `remote`, or the camera connects to bairelay from its public address | the search |
+| `relay` (default) | as `map`, or through Reolink's relay | the search, and the video when it takes the relay |
+| `cellular` | only what `map` and `relay` add, for cameras on a mobile network | as `relay` |
+| `cloud` | as `relay`, for a [camera bound to a Reolink account](#cloud-account-device-cameras) | as `relay`, and the account login |
+
+- **A configured `address` comes first in every mode**, over TCP. The search by `uid` starts only when that fails.
+- **Mains cameras with an `address`** are searched on the local network only, whatever the mode, and a camera found there is asked over TCP once more. With `discovery = "cloud"` there is no search. This needs the power source, which bairelay detects at the first connect and a one-shot command never does: set `power = "mains"` to have it always.
+- **To keep bairelay off Reolink's servers**, set `discovery = "local"`, or redirect `p2p*.reolink.com` to the [wake server](#wake-server-udp), also for the host that runs bairelay. The login of a `cloud` camera still goes to Reolink. A sleeping battery camera does not answer a local search: it needs the wake server and a mode other than `local`. The camera itself also talks to Reolink's servers, which only the redirect or a firewall stops.
+
 ### Camera names and how they appear in MQTT / Home Assistant
 
 Camera names (`name = "..."` in `[[cameras]]`) are restricted to `[A-Za-z0-9_-]+` so they're safe in MQTT topics, HA unique IDs, and URL paths. The name flows into three different places, with one transform along the way:
@@ -312,10 +329,11 @@ Bairelay assumes a **trusted LAN** as its deployment context. That assumption sh
 
 - **RTSP authentication is opt-in.** Without a `[[users]]` block, the RTSP server accepts anonymous connections. Add a `[[users]]` with name + pass (and optional per-camera `permitted_users` allow-list) to require Digest / Basic auth. Digest enforces a 5-minute nonce TTL and binds the digest to the camera and stream of the request; Digest accepts both the `qop=auth` form and the RFC 2069 no-qop form that VLC/openRTSP (live555) send. Basic is only offered in the challenge on `rtsps://` connections; a client that sends Basic unprompted over plain TCP is still accepted, but its password crosses the network in cleartext.
 - **Push listener trusts source IP.** Any TCP connection from a known camera's IP (wake-server registry or the camera's `address`) is treated as motion, unless several cameras share that IP. This is correct on a trusted LAN behind NAT, and the listener refuses to start when it has no way to match a camera: `[wake_server]` disabled and no camera with an `address`.
+- **Cloud cameras are not verified.** Anyone on the camera's network can pose as a camera with `discovery = "cloud"` and get a short-lived access token for it; see [Gotchas and limitations](docs/cloud-account.md#gotchas-and-limitations).
 
 ### Cloud ("account device") cameras
 
-A camera added to a Reolink account stops accepting local-password logins and demands Reolink's cloud-signed **sigV3** login. Bairelay supports this, but it's **discouraged**: it makes a local-only bridge depend on Reolink's cloud (internet needed at every connect, a short-lived token Reolink can revoke, no fallback if the API changes). **Prefer unbinding the camera from the Reolink account** so it logs in with a normal local password.
+A camera added to a Reolink account stops accepting local-password logins and demands Reolink's cloud-signed **sigV3** login. Bairelay supports this, but it's **discouraged**: it makes a local-only bridge depend on Reolink's cloud (internet needed for the first connect and each time the short-lived token has expired, a token Reolink can revoke, no fallback if the API changes). **Prefer unbinding the camera from the Reolink account** so it logs in with a normal local password.
 
 If you can't unbind, put the account credentials once at the top level and mark each cloud camera `discovery = "cloud"` (no per-camera `password` needed — the cloud token authenticates it):
 
