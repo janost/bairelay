@@ -232,10 +232,6 @@ impl Drop for UdpPayloadSource {
 /// peer could grow without limit.
 pub const REORDER_CAP: usize = 1024;
 
-/// How long delivery waits on a missing packet. Without the skip a packet that the camera
-/// never resends stalls the stream for good.
-const GAP_SKIP_AFTER: Duration = Duration::from_millis(500);
-
 const ACK_BITMAP_CAP: u32 = 200;
 
 /// Send and receive state of one UDP session, without I/O or timers, so that tests and the
@@ -248,7 +244,6 @@ pub struct UdpFlowState {
 	sent: BTreeMap<u32, UdpData>,
 	received: BTreeMap<u32, Vec<u8>>,
 	delivered_any: bool,
-	stalled_since: Option<Instant>,
 	recv_rate: RecvRate,
 }
 
@@ -263,7 +258,6 @@ impl UdpFlowState {
 			sent: BTreeMap::new(),
 			received: BTreeMap::new(),
 			delivered_any: false,
-			stalled_since: None,
 			recv_rate: RecvRate::default(),
 		}
 	}
@@ -323,35 +317,9 @@ impl UdpFlowState {
 		log::trace!("sent: {}", self.sent.len());
 	}
 
-	/// Take the payloads that are next in order. After [`GAP_SKIP_AFTER`] on a gap the missing
-	/// ids are given up and delivery goes on at the lowest buffered one.
-	pub fn drain_contiguous(&mut self, now: Instant) -> Vec<Vec<u8>> {
-		let mut out = self.drain_in_order();
-		if out.is_empty() && !self.received.is_empty() {
-			let since = *self.stalled_since.get_or_insert(now);
-			if now.saturating_duration_since(since) >= GAP_SKIP_AFTER {
-				let want = self.packets_want;
-				let lowest = self
-					.received
-					.keys()
-					.copied()
-					.min_by_key(|&k| k.wrapping_sub(want))
-					.expect("received is non-empty");
-				log::warn!(
-					"BcUdp packet {want} missing for {GAP_SKIP_AFTER:?}; skipping {} packet(s) to {lowest}",
-					lowest.wrapping_sub(want)
-				);
-				self.packets_want = lowest;
-				out = self.drain_in_order();
-			}
-		}
-		if !out.is_empty() || self.received.is_empty() {
-			self.stalled_since = None;
-		}
-		out
-	}
-
-	fn drain_in_order(&mut self) -> Vec<Vec<u8>> {
+	/// Take the payloads that are next in order. A missing packet is waited for: the camera resends
+	/// it until it is acked, and a hole in the byte stream would break the next message.
+	pub fn drain_in_order(&mut self) -> Vec<Vec<u8>> {
 		let mut out = Vec::new();
 		while let Some(payload) = self.received.remove(&self.packets_want) {
 			self.packets_want = self.packets_want.wrapping_add(1);
@@ -667,10 +635,11 @@ impl UdpPayloadInner {
 			},
 		}?;
 		log::trace!("Send");
-		let now = Instant::now();
-		let delivered = self.flow.drain_contiguous(now);
+		let delivered = self.flow.drain_in_order();
 		if !delivered.is_empty() {
-			self.recv_deadline.as_mut().reset(now + RECV_TIMEOUT);
+			self.recv_deadline
+				.as_mut()
+				.reset(Instant::now() + RECV_TIMEOUT);
 		}
 		for payload in delivered {
 			log::trace!("  + {}", self.flow.packets_want());
@@ -848,6 +817,8 @@ async fn connect_try_port(port: u16) -> Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::bc::crypto::EncryptionProtocol;
+	use crate::bc::xml::{BcPayloads, Extension};
 	use crate::bcudp::xml::{C2dHb, UdpXml};
 	use bytes::BytesMut;
 	use futures::StreamExt;
@@ -1289,6 +1260,66 @@ mod tests {
 		camera.abort();
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn a_packet_that_comes_a_second_late_damages_no_message() {
+		let camera = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+		let camera_addr = camera.local_addr().unwrap();
+		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let client_addr = client.local_addr().unwrap();
+		let mut source =
+			UdpSource::new_from_socket(client, camera_addr, 1, 2, 0, "admin", Some("pw"), false)
+				.await
+				.unwrap();
+
+		let message = |msg_num: u16, len: usize| {
+			let meta = BcMeta {
+				msg_id: MSG_ID_VIDEO,
+				channel_id: 0,
+				stream_type: 0,
+				response_code: 200,
+				msg_num,
+				class: 0x6414,
+			};
+			let binary = Extension {
+				binary_data: Some(1),
+				..Default::default()
+			};
+			let payload = BcPayloads::Binary(vec![msg_num as u8; len]);
+			Bc::new(meta, Some(binary), Some(payload))
+		};
+		// The first message fills three packets, the second has its own.
+		let bytes = message(7, 3000)
+			.serialize(vec![], &EncryptionProtocol::Unencrypted)
+			.unwrap();
+		let mut packets: Vec<Vec<u8>> = bytes
+			.chunks(bytes.len().div_ceil(3))
+			.map(Vec::from)
+			.collect();
+		packets.push(
+			message(8, 1200)
+				.serialize(vec![], &EncryptionProtocol::Unencrypted)
+				.unwrap(),
+		);
+		let send = |id: u32| {
+			let mut out = BytesMut::new();
+			BcUdpCodex::new()
+				.encode(data_packet(1, id, packets[id as usize].clone()), &mut out)
+				.unwrap();
+			camera.send_to(&out, client_addr).unwrap();
+		};
+		for id in [0, 2, 3] {
+			send(id);
+		}
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		// A paused clock would run through the 10 s limit while the packet is on its way.
+		tokio::time::resume();
+		send(1);
+
+		for want in [message(7, 3000), message(8, 1200)] {
+			assert_eq!(source.next().await.unwrap().unwrap(), want);
+		}
+	}
+
 	#[tokio::test]
 	async fn bcudp_source_sink_sends_c2d_hb() {
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1344,7 +1375,7 @@ mod tests {
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert!(s.handle_data(data_pkt(1), now()));
-		let drained = s.drain_contiguous(now());
+		let drained = s.drain_in_order();
 		assert_eq!(drained.len(), 2);
 		assert_eq!(s.packets_want(), 2);
 		assert_eq!(s.received_len(), 0);
@@ -1355,10 +1386,10 @@ mod tests {
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(2), now()));
 		assert!(s.handle_data(data_pkt(1), now()));
-		assert!(s.drain_contiguous(now()).is_empty());
+		assert!(s.drain_in_order().is_empty());
 		assert_eq!(s.packets_want(), 0);
 		assert!(s.handle_data(data_pkt(0), now()));
-		let drained = s.drain_contiguous(now());
+		let drained = s.drain_in_order();
 		assert_eq!(drained.len(), 3);
 		assert_eq!(s.packets_want(), 3);
 	}
@@ -1380,7 +1411,7 @@ mod tests {
 		}
 		assert!(!s.handle_data(data_pkt(REORDER_CAP as u32), now()));
 		assert!(s.handle_data(data_pkt(0), now()));
-		assert_eq!(s.drain_contiguous(now()).len(), REORDER_CAP);
+		assert_eq!(s.drain_in_order().len(), REORDER_CAP);
 		assert_eq!(s.received_len(), 0);
 	}
 
@@ -1392,7 +1423,7 @@ mod tests {
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert!(s.handle_data(data_pkt(u32::MAX - 1), now()));
 		assert!(s.handle_data(data_pkt(u32::MAX), now()));
-		assert_eq!(s.drain_contiguous(now()).len(), 3);
+		assert_eq!(s.drain_in_order().len(), 3);
 		assert_eq!(s.packets_want(), 1);
 		assert!(!s.handle_data(data_pkt(u32::MAX), now()));
 		assert!(s.handle_data(data_pkt(3), now()));
@@ -1402,26 +1433,11 @@ mod tests {
 	}
 
 	#[test]
-	fn drain_skips_gap_after_timeout() {
-		let t0 = now();
-		let mut s = fresh();
-		assert!(s.handle_data(data_pkt(1), t0));
-		assert!(s.handle_data(data_pkt(2), t0));
-		assert!(s.drain_contiguous(t0).is_empty());
-		assert!(
-			s.drain_contiguous(t0 + Duration::from_millis(499))
-				.is_empty()
-		);
-		assert_eq!(s.drain_contiguous(t0 + GAP_SKIP_AFTER).len(), 2);
-		assert_eq!(s.packets_want(), 3);
-	}
-
-	#[test]
 	fn handle_data_drops_already_consumed_duplicate() {
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert!(s.handle_data(data_pkt(1), now()));
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		assert!(!s.handle_data(data_pkt(0), now()));
 		assert_eq!(s.received_len(), 0);
 	}
@@ -1438,7 +1454,7 @@ mod tests {
 	fn build_send_ack_reflects_in_order_progress() {
 		let mut s = fresh();
 		s.handle_data(data_pkt(0), now());
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		let ack = s.build_send_ack();
 		assert_eq!(ack.packet_id, 0);
 		assert!(ack.payload.is_empty());
@@ -1449,7 +1465,7 @@ mod tests {
 		// Found by the udp_flow_state fuzz target: such an id used to build a multi-GiB ack.
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(0), now()));
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		assert!(!s.handle_data(data_pkt(0xCA01_0000), now()));
 		assert!(s.build_send_ack().payload.is_empty());
 	}
@@ -1458,7 +1474,7 @@ mod tests {
 	fn build_send_ack_caps_truth_table() {
 		let mut s = fresh();
 		s.handle_data(data_pkt(0), now());
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		// Hold 2 and the window's far end: the full table would be ~1 KiB.
 		s.handle_data(data_pkt(2), now());
 		s.handle_data(data_pkt(REORDER_CAP as u32), now());
@@ -1471,7 +1487,7 @@ mod tests {
 	fn build_send_ack_marks_received_and_missing() {
 		let mut s = fresh();
 		s.handle_data(data_pkt(0), now());
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		s.handle_data(data_pkt(2), now());
 		s.handle_data(data_pkt(4), now());
 		let ack = s.build_send_ack();
@@ -1498,15 +1514,15 @@ mod tests {
 				t0 + Duration::from_millis(i as u64 * 50)
 			));
 		}
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		assert_eq!(s.build_send_ack().recv_bytes_per_sec, 0);
 		s.handle_data(data_bytes(10, 1000), t0 + Duration::from_secs(1));
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		assert_eq!(s.build_send_ack().recv_bytes_per_sec, 10_000);
 		// Traffic stops: the value holds, including across a packet that
 		// closes a window spanning the idle gap.
 		s.handle_data(data_bytes(11, 1000), t0 + Duration::from_secs(10));
-		s.drain_contiguous(now());
+		s.drain_in_order();
 		assert_eq!(s.build_send_ack().recv_bytes_per_sec, 10_000);
 	}
 

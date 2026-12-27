@@ -109,7 +109,7 @@ pub mod fuzz_api {
 					p += take;
 				}
 				_ => {
-					let _ = s.drain_contiguous(now);
+					let _ = s.drain_in_order();
 					let _ = s.build_send_ack();
 				}
 			}
