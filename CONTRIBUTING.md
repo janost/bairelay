@@ -1,70 +1,41 @@
 # Contributing to Bairelay
 
-Thanks for your interest. This file is the orientation page — it covers how to get a local build going, what gates a change has to clear, and where to read next. The deeper docs in `docs/` are the source of truth for everything past that.
+Thanks for your interest. This page says how to build, which checks a change has to pass, and where to read next.
 
 ## TL;DR
 
 ```bash
-git clone https://github.com/mgc8/bairelay
+git clone https://github.com/janost/bairelay
 cd bairelay
 cargo build
 cargo test
 ```
 
-That's it for the read-only contributor experience. No GStreamer, no OpenSSL, no system MQTT library.
-
-## Prerequisites
-
-- A recent stable Rust toolchain (1.101+). Install via [rustup](https://rustup.rs/).
-- A C toolchain for `aws-lc-rs` (the rustls crypto provider):
-  - **Linux**: `build-essential` (Debian / Ubuntu) or `base-devel` (Arch) or the equivalent in your distro.
-  - **macOS**: Xcode Command Line Tools (`xcode-select --install`).
-- `git`.
-
-Linux and macOS are first-class platforms; CI runs on Linux for every push and on macOS once a day. Windows is build-only — no CI, no live-verify, at least at the moment; contributions welcome.
-
-## Workspace shape
-
-```
-bairelay/
-├── src/                # binary: CLI, config, orchestrator, lifecycle
-├── crates/
-│   ├── core/           # bairelay_neolink_core: Baichuan protocol (vendored)
-│   ├── rtsp/           # bairelay_rtsp: pure-Rust RTSP server + RTP packetisers
-│   ├── mqtt/           # bairelay_mqtt: MQTT bridge + HA discovery
-│   └── wake-server/    # bairelay_wake_server: local BcUdp wake server
-├── fuzz/               # cargo-fuzz harness (excluded from the workspace)
-├── docs/               # specification, architecture, build history, etc.
-└── tests/              # integration tests, fixtures, scripts
-```
-
-`docs/architecture.md` has the full crate-responsibility breakdown and the runtime patterns (per-camera task tree, wake lock, watchdog, per-kind RTSP dispatch).
+The [README](README.md#prerequisites) lists what this needs: rustup and a C compiler.
 
 ## What has to pass before a PR merges
-
-Three commands. CI runs them on Linux for every push, and the tests on macOS once a day:
 
 ```bash
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 cargo test
-```
-
-Coverage is also gated. `tarpaulin.toml` pins `fail-under = 87` against the full workspace; the current baseline is ~90%. New code is expected to keep that headroom:
-
-```bash
 cargo tarpaulin
 ```
 
-Pure-logic modules aim for ≥95%; command modules / pollers ≥90%; I/O-adjacent modules ≥85% via test seams. See `docs/implementation.md` § Coverage policy for documented exceptions.
+CI runs them on Linux for every push and pull request that changes more than the docs, and the tests on macOS once a day. Windows is built for the nightly but not tested. CI also runs clippy without `--all-targets`, checks the two crates outside the workspace, and lints the Home Assistant app.
+
+`cargo fmt` needs `--all`; clippy, doc and test take all crates from `default-members` in the root `Cargo.toml`.
+
+`cargo tarpaulin` fails below the `fail-under` of `tarpaulin.toml`. `docs/implementation.md` § Coverage policy has the targets for new code.
 
 ## Coding standards
 
 - **Tabs, not spaces** — enforced by `rustfmt.toml`'s `hard_tabs = true`.
 - **DRY** — three similar lines is the threshold to refactor; two is fine.
 - **No half-finished implementations** — don't add error handling, fallbacks, or feature flags for scenarios that can't happen. Trust internal code; only validate at system boundaries.
-- **Default to no comments** — well-named identifiers say *what*; only add a comment when the *why* is non-obvious (a hidden constraint, a workaround, a subtle invariant). Don't reference the current task or PR.
-- **Portability**: Linux + macOS are primary; any OS-specific code goes in a separate file/module.
+- **Default to no comments** — well-named identifiers say *what*; only add a comment when the *why* is non-obvious (a hidden constraint, a workaround, a subtle invariant), in at most two lines. Don't reference the current task or PR. `tests/it/tree_rules.rs` checks the length.
+- **Portability**: Linux and macOS come first; any OS-specific code goes in a separate file/module.
 - **Definition of done**: code review + lint clean + tests + relevant docs updated. No exceptions.
 
 ## Reproducible build expectations
@@ -85,7 +56,7 @@ For binary releases, build with:
 cargo build --release --locked
 ```
 
-Before releases, check with `reprotest` where available.
+Before releases, check with `reprotest` where available. `docs/architecture.md` § Reproducible builds says how far the project gets.
 
 ## Commit style
 
@@ -102,28 +73,11 @@ session_task: split video and audio dispatch loops
 - audio bursting fix needs the pacer change too (see #...)
 ```
 
-## Test rigs
+## Real cameras
 
-Two layers, in order of cost:
+`cargo test` needs no camera. A change to the RTSP path, the MQTT bridge or one of the listeners also needs a run against a real one, see `docs/testing.md`. **If you don't have hardware, say so in the PR**; a maintainer will run it before merge.
 
-1. **Unit + integration tests** — `cargo test`. Hermetic, runs in seconds. `src/replay_tests.rs` sends packets of real cameras through the real RTSP server; see `docs/testing.md` § BcMedia captures to add yours.
-2. **Live-verify on real camera hardware** — `tests/scripts/manual-verify.sh` (RTSP/MQTT compat matrix) and `tests/scripts/ha-verify.sh` (Home Assistant ingestion). On-demand only; not wired into `cargo test`.
-
-Live-verify is the load-bearing one for any change touching the RTSP path, MQTT bridge, or wake-server protocol. **If you don't have hardware, say so in the PR**; a maintainer will run the rig before merge.
-
-`docs/testing.md` has the full setup walkthrough for both rigs, on Linux and macOS.
-
-## Fuzzing
-
-`fuzz/` is a detached cargo project (libfuzzer-sys, nightly-only). Its targets are listed in `fuzz/README.md`. The RTSP request parsers and the media stream reader have no target: property tests cover them in each `cargo test`. Day-to-day:
-
-```bash
-scripts/fuzz.sh                    # all targets, 10s each
-scripts/fuzz.sh aac_parse_adts     # one target only
-FUZZ_TIME=600 scripts/fuzz.sh      # longer window
-```
-
-Setup (rustup nightly + `cargo install cargo-fuzz`) and direct `cargo fuzz` invocations are in `fuzz/README.md`. New parsers / state machines for untrusted bytes should land with a fuzz target or a property test; new bug fixes against fuzz crashes should land with the reproducer pinned as a regression test.
+New parsers and state machines for untrusted bytes land with a fuzz target (`fuzz/README.md`) or a property test, and the fix of a fuzz crash with its input as a regression test.
 
 ## Where to read next
 
@@ -131,13 +85,13 @@ In rough order of "I want to understand the system":
 
 1. **`README.md`** — what bairelay is, who it's for, how to run it.
 2. **`docs/architecture.md`** — workspace structure, crate responsibilities, runtime patterns (the *how-it's-shaped*).
-3. **`docs/implementation.md`** — API gotchas, design decisions, test infrastructure (the *what-bites-you*).
-4. **`docs/testing.md`** — BcMedia captures, HA rig, manual-verify, live-verify discipline.
+3. **`docs/implementation.md`** — API gotchas, design decisions, test helpers (the *what-bites-you*).
+4. **`docs/testing.md`** — captures of a camera's stream, the Home Assistant rig, the checks on real cameras.
 5. **`docs/cloud-interception.md`** — wire-level protocol reference for the wake server + push listener.
 
 ## Scope
 
-Bairelay's exclusive design target is **Reolink battery cameras** (e.g. Argus). Always-on Reolinks work incidentally; doorbells / NVRs / non-Reolink hardware are explicitly out of scope. Changes that broaden scope past battery cameras are unlikely to be accepted.
+Bairelay is built for Reolink battery cameras first. Battery doorbells and mains-powered Reolink cameras are supported. NVRs and other vendors are out of scope.
 
 ## Reporting issues
 

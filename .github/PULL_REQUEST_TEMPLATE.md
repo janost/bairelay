@@ -12,17 +12,15 @@
 ## Testing
 
 <!--
-How did you validate this? Workspace gates are required:
-  cargo fmt --all
-  cargo clippy --all-targets -- -D warnings
-  cargo test
-RTSP-adjacent changes also need live-verify against real camera
+How did you validate this? The checks in
+CONTRIBUTING.md are required. RTSP-adjacent changes also need live-verify against real camera
 hardware (`tests/scripts/manual-verify.sh`); HA-adjacent changes
-need `tests/scripts/ha-verify.sh` 8/8.
+need `tests/scripts/ha-verify.sh`.
 -->
 
 - [ ] `cargo fmt --all` ran clean
 - [ ] `cargo clippy --all-targets -- -D warnings` passes
+- [ ] `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` passes
 - [ ] `cargo test` passes
 - [ ] Live-verify on real camera hardware (RTSP / HA changes only)
 
