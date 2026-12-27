@@ -29,7 +29,7 @@ Each camera entry:
 |-----------|----------|-------------|
 | `name` | yes | Alphanumeric, underscore, or hyphen. Used as the camera's MQTT topic segment and HA entity name. |
 | `address` | one of address/uid | LAN IP or hostname (e.g. `192.168.1.50`). Tried first; UID discovery is the fallback when `uid` is also set. |
-| `uid` | one of address/uid | Reolink P2P UID (16 alphanumeric characters, e.g. `9527000ABCDEF123`). Used for discovery when `address` is blank or fails. |
+| `uid` | one of address/uid | Reolink P2P UID (16 alphanumeric characters, e.g. `9527000ABCDEF123`). A battery camera needs it: bairelay cannot wake it by address. Used for discovery when `address` is blank or fails. |
 | `username` | no | Camera account username. Defaults to `admin` (Reolink's stock account). |
 | `password` | yes | The camera account password. |
 | `idle_disconnect` | no | Drop the camera connection when no clients are streaming, letting battery cameras sleep. Unset follows the power source the camera reports: on for battery, off for mains. Set it to override. |
@@ -46,7 +46,7 @@ The full, editable configuration lives at `/config/bairelay/config.toml`. On the
 - Bairelay reads certificate files at startup. After a renewal, write the combined PEM for `certificate` again and restart the app.
 - HA MQTT discovery is enabled with topic prefix `homeassistant`. To change the prefix, set `topic` under `[mqtt.discovery]`. With `features = []` there, bairelay publishes no entities, and those of a camera from before disappear when it connects.
 - The exact merged configuration bairelay loaded is written to `/config/bairelay/effective.toml` on every start (read-only diagnostic; only what the form, the file and the Mosquitto broker app set). Don't edit that file — your changes will be overwritten next restart. It holds the passwords of your cameras, the broker and the Reolink account, so don't share it or put it into a Git repository.
-- For the canonical reference, see `sample_config.toml` in the bairelay repo: <https://github.com/mgc8/bairelay/blob/main/sample_config.toml>.
+- [sample_config.toml](https://github.com/janost/bairelay/blob/main/sample_config.toml) lists every key with its default.
 
 ## Worked example
 
@@ -110,7 +110,7 @@ Check that the MQTT integration is installed and enabled in HA: **Settings → D
 
 ### Battery cameras never wake or never connect
 
-Give the camera a fixed `address`, or a `uid`. A sleeping battery camera can only be woken through its `uid`, over Reolink's servers or bairelay's own wake server. By default the video can also take Reolink's relay; set `discovery` in the TOML file to limit the ways, see [Discovery modes](https://github.com/janost/bairelay#discovery-modes).
+Give the camera its `uid`. A sleeping battery camera can only be woken through it, over Reolink's servers or bairelay's own wake server. By default the video can also take Reolink's relay; set `discovery` in the TOML file to limit the ways, see [Discovery modes](https://github.com/janost/bairelay#discovery-modes).
 
 ### Logs
 

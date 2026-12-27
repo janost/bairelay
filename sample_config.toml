@@ -116,7 +116,7 @@ uid = "ABCDEF1234567890"
 # idle_disconnect = true      # power-based: true for battery, else false
 # idle_disconnect_timeout_secs = 45  # awake after the last viewer; at most 15 s
 #                                    # after a command, 5 s after an event
-#                                    # every *_secs setting: at most 86400 (1 day)
+#                                    # every *_secs key of a camera: at most 86400 (1 day)
 # motion_wake_hold_secs = 30  # wake-lock hold after motion stops
 # stream_latency_ms = 1500    # stream startup buffer, 0..5000, 0 disables pacing;
 #                             # power-based: 200 for mains, else 1500

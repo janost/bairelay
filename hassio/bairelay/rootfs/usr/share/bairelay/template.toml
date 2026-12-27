@@ -122,7 +122,7 @@ bind = "0.0.0.0"
 # idle_disconnect = true             # default by power: battery true, else false
 # idle_disconnect_timeout_secs = 45  # awake after the last viewer; at most 15 s
 #                                    # after a command, 5 s after an event
-#                                    # every *_secs setting: at most 86400 (1 day)
+#                                    # every *_secs key of a camera: at most 86400 (1 day)
 # motion_wake_hold_secs = 30         # wake-lock hold after motion stops
 # stream_latency_ms = 1500           # stream startup buffer, 0..5000; default by power: mains 200, else 1500
 # enabled = true

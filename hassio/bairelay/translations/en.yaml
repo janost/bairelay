@@ -17,7 +17,7 @@ configuration:
         description: LAN IP or hostname of the camera, e.g. "192.168.1.50". Tried first; UID discovery is the fallback when a UID is also set.
       uid:
         name: UID
-        description: Reolink P2P UID (16 alphanumeric characters). Used for discovery when the Address is blank or fails.
+        description: Reolink P2P UID (16 alphanumeric characters). A battery camera needs it. Used for discovery when the Address is blank or fails.
       username:
         name: Username
         description: Camera account username. Defaults to "admin" (Reolink's stock account).
