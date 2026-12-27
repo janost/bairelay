@@ -91,7 +91,7 @@ async fn handle(
 					port: reg_port,
 				}),
 			});
-			send_reply(sock, src, tid, reply, "M2C_Q_R").await;
+			send_reply(sock, src, tid, reply, "M2C_Q_R", true).await;
 		}
 		UdpXml::D2mQ(q) => {
 			let Some(uid) = cfg.configured_uid(&q.uid) else {
@@ -126,7 +126,7 @@ async fn handle(
 				token: anchor.token,
 				ac: anchor.ac,
 			});
-			send_reply(sock, src, tid, reply, "M2D_Q_R").await;
+			send_reply(sock, src, tid, reply, "M2D_Q_R", true).await;
 		}
 		other => debug!(%src, ?other, "middleman: unexpected payload"),
 	}

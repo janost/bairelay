@@ -26,12 +26,14 @@ pub fn encode_discovery(tid: u32, payload: UdpXml) -> Result<Vec<u8>, WakeServer
 	Ok(buf)
 }
 
+/// Without `known_uid` any host can ask, and a warning would be one per packet.
 pub(crate) async fn send_reply(
 	sock: &UdpSocket,
 	dst: SocketAddr,
 	tid: u32,
 	payload: UdpXml,
 	name: &'static str,
+	known_uid: bool,
 ) {
 	let bytes = match encode_discovery(tid, payload) {
 		Ok(bytes) => bytes,
@@ -39,6 +41,7 @@ pub(crate) async fn send_reply(
 	};
 	match sock.send_to(&bytes, dst).await {
 		Ok(_) => debug!(%dst, "{name} ->"),
+		Err(e) if !known_uid => debug!(%dst, error = %e, "send {name}"),
 		Err(e) => warn!(%dst, error = %e, "send {name}"),
 	}
 }

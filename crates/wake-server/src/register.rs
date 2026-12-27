@@ -129,7 +129,7 @@ async fn handle(
 				sid: disc.sid,
 				rsp: 0,
 			});
-			send_reply(sock, src, tid, reply, "R2D_DC_R").await;
+			send_reply(sock, src, tid, reply, "R2D_DC_R", false).await;
 		}
 		UdpXml::D2rCr(cr) => {
 			debug!(%src, sid = cr.sid, rsp = cr.rsp, "D2R_C_R (camera awake)");
@@ -174,7 +174,7 @@ async fn handle_register(
 	};
 	debug!(%src, uid = ?r.uid, ac, "D2R_R");
 	let reply = UdpXml::R2dRr(R2dRr { rsp: -4, ac });
-	send_reply(sock, src, tid, reply, "R2D_R_R").await;
+	send_reply(sock, src, tid, reply, "R2D_R_R", true).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,7 +210,7 @@ async fn handle_connect(
 				rsp: -1,
 				ac: 0,
 			});
-			send_reply(sock, src, tid, reply, "R2C_C_R").await;
+			send_reply(sock, src, tid, reply, "R2C_C_R", false).await;
 		}
 		Some(entry) => {
 			let cam_addr = entry.addr;
@@ -282,7 +282,7 @@ async fn handle_connect(
 				rsp: 0,
 				ac: 0,
 			});
-			send_reply(sock, src, tid, reply, "R2C_C_R").await;
+			send_reply(sock, src, tid, reply, "R2C_C_R", true).await;
 
 			let r2t = UdpXml::R2cT(R2cT {
 				dev: Some(IpPort {
@@ -296,7 +296,7 @@ async fn handle_connect(
 				sid,
 				cid: c.cid,
 			});
-			send_reply(sock, src, tid, r2t, "R2C_T").await;
+			send_reply(sock, src, tid, r2t, "R2C_T", true).await;
 		}
 	}
 }
@@ -373,6 +373,89 @@ async fn handle_heartbeat(
 				hb: cfg.heartbeat_ms,
 			},
 		});
-		send_reply(sock, src, tid, reply, "R2D_HB_R").await;
+		send_reply(sock, src, tid, reply, "R2D_HB_R", true).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use bairelay_neolink_core::bcudp::xml::{C2rC, D2rDisc};
+	use std::io::Read;
+
+	#[tokio::test]
+	async fn a_reply_that_cannot_go_out_is_a_warning_only_for_a_known_uid() {
+		const CAM: &str = "9527000TESTCAM01";
+		let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let cfg = RuntimeConfig {
+			bind: "127.0.0.1".parse().unwrap(),
+			middleman_port: 0,
+			register_port: 0,
+			heartbeat_ms: 20000,
+			stale_after_ms: 80000,
+			allowed_uids: vec![CAM.into()],
+		};
+		let (mut logged, log) = std::io::pipe().unwrap();
+		let guard = tracing::subscriber::set_default(
+			tracing_subscriber::fmt()
+				.with_ansi(false)
+				.without_time()
+				.with_max_level(tracing::Level::DEBUG)
+				.with_writer(Arc::new(log))
+				.finish(),
+		);
+		for packet in [
+			UdpXml::D2rDisc(D2rDisc { sid: 1 }),
+			UdpXml::C2rC(C2rC {
+				uid: "9527000NOTMINE01".into(),
+				cli: IpPort::default(),
+				relay: IpPort::default(),
+				cid: 1,
+				debug: false,
+				family: 4,
+				os: "MAC".into(),
+				revision: None,
+			}),
+			UdpXml::D2rHb(D2rHb {
+				uid: CAM.into(),
+				needrsp: Some(1),
+				token: 1,
+			}),
+		] {
+			handle(
+				&sock,
+				&Arc::default(),
+				&Arc::default(),
+				&mut Bursts::default(),
+				&mut Heard::default(),
+				&cfg,
+				// No packet can go to port 0.
+				"127.0.0.1:0".parse().unwrap(),
+				&encode_discovery(1, packet).unwrap(),
+				&CancellationToken::new(),
+			)
+			.await;
+		}
+		drop(guard);
+		let mut log = String::new();
+		logged.read_to_string(&mut log).unwrap();
+		let failed: Vec<_> = log
+			.lines()
+			.filter_map(|line| {
+				let (level, message) = line
+					.trim()
+					.split_once(" bairelay_wake_server::packet: send ")?;
+				Some((level, message.split(' ').next()?))
+			})
+			.collect();
+		assert_eq!(
+			failed,
+			[
+				("DEBUG", "R2D_DC_R"),
+				("DEBUG", "R2C_C_R"),
+				("WARN", "R2D_HB_R")
+			],
+			"{log}"
+		);
 	}
 }
