@@ -1653,6 +1653,40 @@ impl CameraHandle {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::config::PowerSource::{self, Battery, Mains};
+	use crate::config::test_helpers::minimal_camera_config;
+	use bairelay_mqtt::SharedMqttClient;
+	use bairelay_neolink_core::bc::xml::{LinkType, Support, SupportItem};
+	use bairelay_neolink_core::bc_protocol::{AiObject, Error, FakeCamera, FakeCameraBuilder};
+
+	fn test_camera(
+		mqtt: Option<SharedMqttClient>,
+		edit: impl FnOnce(&mut CameraConfig),
+	) -> Arc<CameraHandle> {
+		let mut config = minimal_camera_config("cam");
+		edit(&mut config);
+		Arc::new(CameraHandle::new(config, CancellationToken::new(), mqtt))
+	}
+
+	/// Its keepalive fails, so the session ends on its own.
+	fn short_session_camera(
+		builder: FakeCameraBuilder,
+		support: impl Fn() -> Support + Send + Sync + 'static,
+	) -> Arc<FakeCamera> {
+		builder
+			.with_support(move || Ok(support()))
+			.with_linktype(|| Err(Error::Other("link fail")))
+			.build()
+	}
+
+	async fn run_short_session(handle: &Arc<CameraHandle>, driver: Arc<dyn CameraDriver>) {
+		tokio::time::timeout(
+			Duration::from_secs(30),
+			handle.run_connected_session_for_test(driver, None),
+		)
+		.await
+		.expect("session must exit after keepalive failures");
+	}
 
 	#[tokio::test]
 	async fn grace_period_watch_exits_on_session_cancel() {
@@ -1670,7 +1704,6 @@ mod tests {
 
 	#[test]
 	fn an_old_picture_is_sleeping_only_while_the_connect_loop_waits() {
-		use crate::config::PowerSource::{self, Battery, Mains};
 		use CameraState::{Connected, Connecting, Disconnected};
 		type Row = (Option<PowerSource>, CameraState, bool, PreviewState);
 		let rows: [Row; 6] = [
@@ -1682,9 +1715,7 @@ mod tests {
 			(None, Disconnected, false, PreviewState::Connecting),
 		];
 		for (power, state, in_use, want) in rows {
-			let mut config = crate::config::test_helpers::minimal_camera_config("cam");
-			config.power = power;
-			let handle = CameraHandle::new(config, CancellationToken::new(), None);
+			let handle = test_camera(None, |config| config.power = power);
 			handle.set_state_for_test(state);
 			let _lock = in_use.then(|| handle.wake_lock().acquire(Linger::Viewer));
 			let got = handle.cached_preview_state();
@@ -1740,10 +1771,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn keepalive_loop_ends_after_five_failures_in_a_row_or_a_dead_link() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::LinkType;
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
 		for (dead_link, intervals, why) in [
 			(false, 9, "error=Other error: no answer"),
 			(true, 0, "error=Dropped connection"),
@@ -1757,8 +1784,7 @@ mod tests {
 					_ => Err(Error::Other("no answer")),
 				})
 				.build();
-			let handle =
-				CameraHandle::new(minimal_camera_config("cam"), CancellationToken::new(), None);
+			let handle = test_camera(None, |_| {});
 			let started = tokio::time::Instant::now();
 			let end = handle
 				.keepalive_loop(&*fake, &CancellationToken::new())
@@ -1925,10 +1951,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn run_parks_until_the_wake_lock_is_taken() {
-		use crate::config::PowerSource::{Battery, Mains};
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
 		for (name, power, reached_before, parks) in [
 			("battery camera that sleeps", Some(Battery), true, true),
 			(
@@ -1946,11 +1968,10 @@ mod tests {
 			("mains camera with a dropped link", Some(Mains), true, false),
 			("power unknown", None, true, false),
 		] {
-			let mut config = minimal_camera_config("cam-park");
-			config.address = Some("127.0.0.1:1".to_string());
-			config.power = power;
-			let cancel = CancellationToken::new();
-			let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+			let handle = test_camera(None, |config| {
+				config.address = Some("127.0.0.1:1".to_string());
+				config.power = power;
+			});
 			if reached_before {
 				let camera = FakeCameraBuilder::new()
 					.with_support(|| Err(Error::Other("refused")))
@@ -1982,7 +2003,7 @@ mod tests {
 				.unwrap_or_else(|_| panic!("{name}: a wake lock must start a connect"))
 				.unwrap();
 			}
-			cancel.cancel();
+			handle.cancel_token().cancel();
 			run.await.unwrap();
 		}
 	}
@@ -2013,7 +2034,7 @@ mod tests {
 	/// seconds after the start.
 	fn run_without_success(
 		config: &CameraConfig,
-		mqtt: &bairelay_mqtt::SharedMqttClient,
+		mqtt: &SharedMqttClient,
 		failure: Failure,
 	) -> (
 		Arc<CameraHandle>,
@@ -2046,9 +2067,6 @@ mod tests {
 	/// The camera never lets bairelay in. The startup wake needs it for 30 s, nobody after that.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_battery_camera_without_a_login_is_left_asleep_until_somebody_needs_it() {
-		use crate::config::PowerSource::{self, Battery, Mains};
-		use crate::config::test_helpers::minimal_camera_config;
-
 		const HOUR: Duration = Duration::from_secs(3600);
 		struct Row {
 			name: &'static str,
@@ -2191,9 +2209,6 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_sign_of_life_ends_the_pause_before_the_next_try() {
-		use crate::config::PowerSource::{self, Battery, Mains};
-		use crate::config::test_helpers::minimal_camera_config;
-
 		type Row = (
 			&'static str,
 			Option<PowerSource>,
@@ -2292,16 +2307,13 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_push_during_a_session_does_not_shorten_the_pause_after_it() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc::model::MSG_ID_GET_SUPPORT;
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
 		let mut seen = vec![];
 		for push in [true, false] {
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
-			let mut config = minimal_camera_config("cam");
-			config.power = Some(crate::config::PowerSource::Mains);
-			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let handle = test_camera(None, |config| config.power = Some(Mains));
 			let tries = Arc::new(Mutex::new(vec![]));
 			let run = {
 				let (handle, tries) = (Arc::clone(&handle), Arc::clone(&tries));
@@ -2345,14 +2357,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_publishes_initial_disconnected_status_when_mqtt_present() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let mut config = minimal_camera_config("cam-init");
-		config.idle_disconnect = Some(true);
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), Some(mqtt)));
+		let handle = test_camera(Some(mqtt), |config| config.idle_disconnect = Some(true));
 
 		let run_handle = {
 			let h = Arc::clone(&handle);
@@ -2364,7 +2370,7 @@ mod tests {
 				let rows = mock.published();
 				let has_conn = rows
 					.iter()
-					.any(|(t, p, _)| t == "bairelay/cam-init/status" && p == b"disconnected");
+					.any(|(t, p, _)| t == "bairelay/cam/status" && p == b"disconnected");
 				if has_conn {
 					return true;
 				}
@@ -2374,7 +2380,7 @@ mod tests {
 		.await
 		.unwrap_or(false);
 
-		cancel.cancel();
+		handle.cancel_token().cancel();
 		let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
 		assert!(
 			saw_init,
@@ -2385,15 +2391,12 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_waits_after_a_failed_connect_and_exits_on_cancel() {
-		use crate::config::test_helpers::minimal_camera_config;
-
 		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
-		let mut config = minimal_camera_config("cam-fail");
-		config.idle_disconnect = Some(false);
-		config.power = Some(crate::config::PowerSource::Battery);
-		config.address = Some("127.0.0.1:1".to_string());
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+		let handle = test_camera(None, |config| {
+			config.idle_disconnect = Some(false);
+			config.power = Some(Battery);
+			config.address = Some("127.0.0.1:1".to_string());
+		});
 		let run = tokio::spawn({
 			let handle = Arc::clone(&handle);
 			async move { handle.run().await }
@@ -2403,7 +2406,7 @@ mod tests {
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert_eq!(handle.cached_preview_state(), PreviewState::Connecting);
-		cancel.cancel();
+		handle.cancel_token().cancel();
 		tokio::time::timeout(Duration::from_secs(1), run)
 			.await
 			.expect("cancel must end the wait")
@@ -2418,14 +2421,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_cancelled_mid_connect_still_ends_disconnected() {
-		use crate::config::test_helpers::minimal_camera_config;
-
 		let camera = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let mut config = minimal_camera_config("cam-midconnect");
-		config.idle_disconnect = Some(false);
-		config.address = Some(camera.local_addr().unwrap().to_string());
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(config, cancel.clone(), None));
+		let handle = test_camera(None, |config| {
+			config.idle_disconnect = Some(false);
+			config.address = Some(camera.local_addr().unwrap().to_string());
+		});
 		let run = tokio::spawn({
 			let handle = Arc::clone(&handle);
 			async move { handle.run().await }
@@ -2434,7 +2434,7 @@ mod tests {
 		// Never answered, so that the login stays in flight.
 		let _socket = camera.accept().await.unwrap();
 		assert_eq!(handle.state(), CameraState::Connecting);
-		cancel.cancel();
+		handle.cancel_token().cancel();
 		tokio::time::timeout(Duration::from_secs(1), run)
 			.await
 			.expect("cancel must break an in-flight connect")
@@ -2444,7 +2444,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_failed_try_tells_whether_it_reached_the_camera() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		// An answer of the login message without a body: enough for the search, not for the login.
@@ -2463,9 +2462,7 @@ mod tests {
 			}
 		});
 		for (address, found) in [(reached, true), ("127.0.0.1:1".to_string(), false)] {
-			let mut config = minimal_camera_config("cam");
-			config.address = Some(address);
-			let handle = CameraHandle::new(config, CancellationToken::new(), None);
+			let handle = test_camera(None, |config| config.address = Some(address));
 			let failure = handle.try_connect().await.err().expect("no login");
 			assert_eq!(failure.found, found, "{:#}", failure.error);
 		}
@@ -2473,13 +2470,7 @@ mod tests {
 
 	#[test]
 	fn request_disconnect_between_sessions_does_not_end_the_next() {
-		use crate::config::test_helpers::minimal_camera_config;
-
-		let handle = CameraHandle::new(
-			minimal_camera_config("cam-rd"),
-			CancellationToken::new(),
-			None,
-		);
+		let handle = test_camera(None, |_| {});
 		handle.request_disconnect();
 		let session = handle.begin_session_for_test();
 		assert!(!session.is_cancelled());
@@ -2513,7 +2504,7 @@ mod tests {
 			[bairelay_mqtt::discovery::Feature::PtPreset].into(),
 			"test".to_string(),
 		);
-		let config = crate::config::test_helpers::minimal_camera_config("cam");
+		let config = minimal_camera_config("cam");
 		let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt))
 			.with_discovery_publisher(publisher);
 		handle.set_capabilities_for_test(CameraCapabilities {
@@ -2548,7 +2539,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn discovery_publishes_once_the_capabilities_are_known() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_mqtt::discovery::Feature;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
@@ -2588,16 +2578,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn stream_source_returns_unavailable_when_cancelled() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use tokio_util::sync::CancellationToken;
-
-		let parent = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-sc"),
-			parent.clone(),
-			None,
-		));
-		parent.cancel();
+		let handle = test_camera(None, |_| {});
+		handle.cancel_token().cancel();
 
 		let err = handle
 			.stream_source(RtspStreamKind::Main)
@@ -2610,9 +2592,7 @@ mod tests {
 	/// It answers neither the two `stop_video`, which wait 5 s, nor the logout, which waits 1 s.
 	#[tokio::test(start_paused = true)]
 	async fn the_end_of_a_session_with_a_silent_camera_closes_the_connection() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc::model::*;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
 		let mut mock = MockConnection::new();
@@ -2631,8 +2611,7 @@ mod tests {
 			.with_support(|| Ok(Default::default()))
 			.with_linktype(|| Ok(Default::default()))
 			.build();
-		let config = minimal_camera_config("cam");
-		let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+		let handle = test_camera(None, |_| {});
 		let session = {
 			let (handle, camera) = (Arc::clone(&handle), Arc::clone(&camera));
 			tokio::spawn(async move {
@@ -2661,20 +2640,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn stream_source_fast_path_returns_preregistered_source() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use crate::stream_source::StreamSource;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-		use tokio_util::sync::CancellationToken;
 
-		let fake = FakeCameraBuilder::new().build();
-		let driver: Arc<dyn CameraDriver> = fake;
-		let cancel = CancellationToken::new();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-fast"),
-			cancel,
-			None,
-		));
-		handle.set_driver_for_test(driver);
+		let handle = test_camera(None, |_| {});
+		handle.set_driver_for_test(FakeCameraBuilder::new().build());
 
 		let source = StreamSource::start_inert_for_test();
 		handle.insert_stream_source_for_test(RtspStreamKind::Main, Arc::clone(&source));
@@ -2692,9 +2661,7 @@ mod tests {
 		use bairelay_neolink_core::bc_protocol::connection::mock::MockConnection;
 
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
-		let mut config = crate::config::test_helpers::minimal_camera_config("cam");
-		config.power = Some(crate::config::PowerSource::Battery);
-		let handle = CameraHandle::new(config, CancellationToken::new(), None);
+		let handle = test_camera(None, |config| config.power = Some(Battery));
 		let connection = MockConnection::new().expect_msg(MSG_ID_VIDEO).reply_none();
 		let camera = BcCamera::from_mock_connection(connection.build().await).await;
 		let camera = Arc::new(camera);
@@ -2717,16 +2684,10 @@ mod tests {
 	/// The call fails only because the fake has no concrete `BcCamera`.
 	#[tokio::test]
 	async fn stream_source_replaces_a_dead_source() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use crate::stream_source::StreamSource;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 		use tokio::sync::broadcast::error::TryRecvError;
 
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-dead"),
-			CancellationToken::new(),
-			None,
-		));
+		let handle = test_camera(None, |_| {});
 		handle.set_driver_for_test(FakeCameraBuilder::new().build());
 		let dead = StreamSource::start_inert_for_test();
 		let mut frames = dead.subscribe();
@@ -2750,9 +2711,7 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_covers_full_lifecycle() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{FloodlightStatusList, RfAlarmCfg, Support};
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_neolink_core::bc::xml::{FloodlightStatusList, RfAlarmCfg};
 
 		let mut config = minimal_camera_config("cam-sess");
 		config.mqtt.enable_motion = true;
@@ -2800,7 +2759,7 @@ mod tests {
 			.with_support(|| {
 				Ok(Support {
 					ptz_mode: Some("pt".to_string()),
-					items: vec![bairelay_neolink_core::bc::xml::SupportItem {
+					items: vec![SupportItem {
 						chn_id: 0,
 						led_ctrl: Some(0x4047),
 						..Default::default()
@@ -2809,11 +2768,7 @@ mod tests {
 				})
 			})
 			.with_ptz_preset(|| Ok(bairelay_neolink_core::bc::xml::PtzPreset::default()))
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"scripted link fail",
-				))
-			})
+			.with_linktype(|| Err(Error::Other("link fail")))
 			.build();
 		let driver: Arc<dyn CameraDriver> = fake.clone();
 
@@ -2832,12 +2787,7 @@ mod tests {
 			handle.insert_stream_source_for_test(kind, StreamSource::start_inert_for_test());
 		}
 
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("session must exit after MAX_FAILURES consecutive keepalive errors");
+		run_short_session(&handle, driver).await;
 
 		assert_eq!(handle.state(), CameraState::Disconnected);
 		assert!(handle.bc_camera().is_none());
@@ -2887,17 +2837,10 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_new_state_is_cached_before_its_publish_waits_for_the_broker() {
 		use crate::capabilities::Presence::Present;
-		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc::xml::{
 			BatteryInfo, FloodlightStatus, FloodlightStatusList, RfAlarmCfg,
 		};
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-		let mut config = minimal_camera_config("cam");
-		config.power = Some(crate::config::PowerSource::Battery);
-		config.mqtt.enable_motion = false;
-		config.mqtt.enable_floodlight = true;
-		config.mqtt.enable_pir = true;
 		let (light, light_rx) = tokio::sync::mpsc::channel(1);
 		let fake: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
 			.with_battery_info(|| {
@@ -2917,11 +2860,12 @@ mod tests {
 			.with_ledstate(|| Ok(crate::test_values::led_state("open", "open")))
 			.build();
 		let mqtt = bairelay_mqtt::test_support::stalled_client();
-		let handle = Arc::new(CameraHandle::new(
-			config,
-			CancellationToken::new(),
-			Some(mqtt),
-		));
+		let handle = test_camera(Some(mqtt), |config| {
+			config.power = Some(Battery);
+			config.mqtt.enable_motion = false;
+			config.mqtt.enable_floodlight = true;
+			config.mqtt.enable_pir = true;
+		});
 		handle.set_capabilities_for_test(CameraCapabilities {
 			status_led: Present,
 			ir_leds: Present,
@@ -2950,17 +2894,10 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_battery_camera_is_polled_until_it_answers() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
-		let mut config = minimal_camera_config("cam-bat");
-		config.power = Some(crate::config::PowerSource::Battery);
-		config.mqtt.enable_battery = true;
-		config.mqtt.battery_update = 10;
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 
 		let polls = std::sync::atomic::AtomicU32::new(0);
-		let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
+		let builder = FakeCameraBuilder::new()
 			.with_battery_info(move || {
 				if polls.fetch_add(1, Ordering::Relaxed) < 5 {
 					return Err(camera_tasks::battery_refused());
@@ -2970,29 +2907,18 @@ mod tests {
 					..Default::default()
 				})
 			})
-			.with_support(|| Ok(bairelay_neolink_core::bc::xml::Support::default()))
-			.with_ledstate(|| Ok(bairelay_neolink_core::bc::xml::LedState::default()))
-			.with_linktype(|| Err(Error::Other("scripted link fail")))
-			.build();
-		let handle = Arc::new(CameraHandle::with_bcmedia_dump_and_prefix(
-			config,
-			None,
-			CancellationToken::new(),
-			Some(mqtt),
-			"bairelay".to_string(),
-			None,
-		));
+			.with_ledstate(|| Ok(bairelay_neolink_core::bc::xml::LedState::default()));
+		let handle = test_camera(Some(mqtt), |config| {
+			config.power = Some(Battery);
+			config.mqtt.enable_battery = true;
+			config.mqtt.battery_update = 10;
+		});
 		assert!(
 			handle.capabilities_or_unknown().idle_disconnect,
 			"a sleeping battery camera stays available in HA"
 		);
 
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("session ends");
+		run_short_session(&handle, short_session_camera(builder, Support::default)).await;
 
 		assert!(
 			mock.published()
@@ -3003,12 +2929,9 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_session_asks_again_until_the_camera_answers() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use bairelay_neolink_core::bc::xml::{
-			BatteryInfo, LedState, LinkType, Preset, PresetList, PtzPreset, RfAlarmCfg, Support,
-			SupportItem,
+			BatteryInfo, LedState, Preset, PresetList, PtzPreset, RfAlarmCfg,
 		};
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 		use std::sync::atomic::AtomicU32;
 
 		const HOUR: Duration = Duration::from_secs(3600);
@@ -3179,9 +3102,7 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_failed_support_request_is_repeated_during_the_session() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{LedState, LinkType, Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+		use bairelay_neolink_core::bc::xml::LedState;
 		use std::sync::atomic::AtomicUsize;
 
 		struct Row {
@@ -3254,17 +3175,13 @@ mod tests {
 		for row in rows {
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let name = row.name;
-			let mut config = minimal_camera_config("cam");
-			config.mqtt.enable_motion = false;
-			config.mqtt.battery_update = 3_600_000;
-			config.mqtt.enable_floodlight = false;
-			config.mqtt.enable_pir = false;
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let handle = Arc::new(CameraHandle::new(
-				config,
-				CancellationToken::new(),
-				Some(mqtt),
-			));
+			let handle = test_camera(Some(mqtt), |config| {
+				config.mqtt.enable_motion = false;
+				config.mqtt.battery_update = 3_600_000;
+				config.mqtt.enable_floodlight = false;
+				config.mqtt.enable_pir = false;
+			});
 			*handle.detected_power.lock_recover() = row.known;
 
 			let asked = Arc::new(AtomicUsize::new(0));
@@ -3337,16 +3254,8 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_detects_power_and_keeps_it() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
 		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam"),
-			CancellationToken::new(),
-			None,
-		));
+		let handle = test_camera(None, |_| {});
 		assert_eq!(handle.power(), Power::Unknown);
 		assert_eq!(
 			handle.capabilities_or_unknown().battery,
@@ -3354,18 +3263,14 @@ mod tests {
 			"a battery entity of an earlier run stays, a new one does not come"
 		);
 
-		let mains = FakeCameraBuilder::new()
-			.with_support(|| {
-				Ok(Support {
-					items: vec![SupportItem {
-						battery: Some(0),
-						..Default::default()
-					}],
-					..Default::default()
-				})
-			})
-			.with_linktype(|| Err(Error::Other("link fail")))
-			.build();
+		let support = move || Support {
+			items: vec![SupportItem {
+				battery: Some(0),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let mains = short_session_camera(FakeCameraBuilder::new(), support);
 		handle.run_connected_session_for_test(mains, None).await;
 		assert_eq!(handle.power(), Power::Mains);
 		assert!(!handle.idle_disconnect());
@@ -3396,11 +3301,6 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_doubtful_power_source_is_logged_once() {
-		use crate::config::PowerSource::{Battery, Mains};
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
-
 		for (power, battery, connected, warning) in [
 			(
 				Some(Mains),
@@ -3434,9 +3334,7 @@ mod tests {
 			),
 		] {
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
-			let mut config = minimal_camera_config("cam");
-			config.power = power;
-			let handle = Arc::new(CameraHandle::new(config, CancellationToken::new(), None));
+			let handle = test_camera(None, |config| config.power = power);
 			for _session in 0..2 {
 				let camera = FakeCameraBuilder::new()
 					.with_support(move || {
@@ -3466,43 +3364,23 @@ mod tests {
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_detects_ai_and_doorbell_presence() {
 		use crate::capabilities::Presence;
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{AiObject, FakeCameraBuilder};
 
 		let run = |ai_type: u32, doorbell_version: u32| async move {
-			let fake = FakeCameraBuilder::new()
-				.with_support(move || {
-					Ok(Support {
-						items: vec![SupportItem {
-							chn_id: 0,
-							ai_type: Some(ai_type),
-							doorbell_version: Some(doorbell_version),
-							..Default::default()
-						}],
-						..Default::default()
-					})
-				})
-				.with_linktype(|| {
-					Err(bairelay_neolink_core::bc_protocol::Error::Other(
-						"link fail",
-					))
-				})
-				.build();
-			let handle = Arc::new(CameraHandle::new(
-				minimal_camera_config("front_door"),
-				CancellationToken::new(),
-				None,
-			));
+			let support = move || Support {
+				items: vec![SupportItem {
+					chn_id: 0,
+					ai_type: Some(ai_type),
+					doorbell_version: Some(doorbell_version),
+					..Default::default()
+				}],
+				..Default::default()
+			};
+			let fake = short_session_camera(FakeCameraBuilder::new(), support);
+			let handle = test_camera(None, |_| {});
 			handle
 				.status_cache()
 				.set_ai_objects([AiObject::Person].into_iter().collect());
-			tokio::time::timeout(
-				Duration::from_secs(30),
-				handle.run_connected_session_for_test(fake, None),
-			)
-			.await
-			.expect("session must exit");
+			run_short_session(&handle, fake).await;
 			handle
 		};
 
@@ -3525,10 +3403,6 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_clears_ai_cache_under_publish_lock() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{AiObject, FakeCameraBuilder};
-
 		let probed = Arc::new(AtomicBool::new(false));
 		let fake = FakeCameraBuilder::new()
 			.with_support({
@@ -3545,17 +3419,9 @@ mod tests {
 					})
 				}
 			})
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"link fail",
-				))
-			})
+			.with_linktype(|| Err(Error::Other("link fail")))
 			.build();
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("front_door"),
-			CancellationToken::new(),
-			None,
-		));
+		let handle = test_camera(None, |_| {});
 		let cache = handle.status_cache();
 		cache.set_ai_objects([AiObject::Person].into_iter().collect());
 		let guard = cache.lock_ai_publish().await;
@@ -3595,33 +3461,14 @@ mod tests {
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn run_connected_session_threads_device_type_to_doorbell_presence() {
 		use crate::capabilities::Presence;
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let run = |device_type: Option<&'static str>| async move {
-			let fake = FakeCameraBuilder::new()
-				.with_support(|| {
-					Ok(Support {
-						items: vec![SupportItem {
-							chn_id: 0,
-							doorbell_version: None,
-							..Default::default()
-						}],
-						..Default::default()
-					})
-				})
-				.with_linktype(|| {
-					Err(bairelay_neolink_core::bc_protocol::Error::Other(
-						"link fail",
-					))
-				})
-				.build();
-			let handle = Arc::new(CameraHandle::new(
-				minimal_camera_config("cam1"),
-				CancellationToken::new(),
-				None,
-			));
+			let support = move || Support {
+				items: vec![SupportItem::default()],
+				..Default::default()
+			};
+			let fake = short_session_camera(FakeCameraBuilder::new(), support);
+			let handle = test_camera(None, |_| {});
 			tokio::time::timeout(
 				Duration::from_secs(30),
 				handle.run_connected_session_for_test(fake, device_type),
@@ -3637,22 +3484,17 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn an_idle_session_ends_after_the_grace_period_without_a_wake_lock() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{LinkType, Support};
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
 		for (lock_held, ends) in [(false, true), (true, false)] {
-			let mut config = minimal_camera_config("cam-idle");
-			config.idle_disconnect = Some(true);
-			config.idle_disconnect_timeout_secs = Some(1.0);
-			config.mqtt.enable_motion = false;
 			let fake = FakeCameraBuilder::new()
 				.with_support(|| Ok(Support::default()))
 				.with_linktype(|| Ok(LinkType::default()))
 				.build();
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt));
-			let handle = Arc::new(handle);
+			let handle = test_camera(Some(mqtt), |config| {
+				config.idle_disconnect = Some(true);
+				config.idle_disconnect_timeout_secs = Some(1.0);
+				config.mqtt.enable_motion = false;
+			});
 			handle.status_cache().set_floodlight(true);
 			let _lock = lock_held.then(|| handle.wake_lock().acquire(Linger::Viewer));
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
@@ -3663,7 +3505,7 @@ mod tests {
 			assert_eq!(session.await.is_ok(), ends, "wake lock held: {lock_held}");
 			let logs = logs.text();
 			assert_eq!(logs.contains(r#"reason="not in use""#), ends, "{logs}");
-			let light = mock.on("bairelay/cam-idle/status/floodlight");
+			let light = mock.on("bairelay/cam/status/floodlight");
 			let off = (br#"{"state":"off"}"#.to_vec(), true);
 			assert_eq!(light, vec![off; ends.into()], "wake lock held: {lock_held}");
 		}
@@ -3672,7 +3514,7 @@ mod tests {
 	const EVENT_HOLD: Duration = Duration::from_secs(30);
 
 	/// Returns at once: what needs the camera holds it from a task.
-	fn need_camera(what: &str, handle: &Arc<CameraHandle>, mqtt: &bairelay_mqtt::SharedMqttClient) {
+	fn need_camera(what: &str, handle: &Arc<CameraHandle>, mqtt: &SharedMqttClient) {
 		use crate::mqtt_dispatch::{Request, dispatch_control};
 		use crate::wake_events::{push_edge, spawn_wake_hold};
 		use bairelay_mqtt::control::ControlCommand;
@@ -3715,9 +3557,7 @@ mod tests {
 	/// In seconds from the use to the end of the session, 2 of them for the connect.
 	#[tokio::test(start_paused = true)]
 	async fn each_use_keeps_a_battery_camera_awake_for_its_own_time() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{BatteryInfo, LinkType, Support};
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+		use bairelay_neolink_core::bc::xml::BatteryInfo;
 
 		for (name, awake) in [
 			("battery query", 17),
@@ -3726,12 +3566,11 @@ mod tests {
 			("doorbell press", 35),
 			("viewer for 60 s", 105),
 		] {
-			let mut config = minimal_camera_config("cam");
-			config.power = Some(crate::config::PowerSource::Battery);
-			config.mqtt.enable_motion = false;
 			let (mqtt, _mock) = bairelay_mqtt::test_support::mock_client();
-			let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt.clone()));
-			let handle = Arc::new(handle);
+			let handle = test_camera(Some(mqtt.clone()), |config| {
+				config.power = Some(Battery);
+				config.mqtt.enable_motion = false;
+			});
 			let used = tokio::time::Instant::now();
 			if name == "viewer for 60 s" {
 				let guard = handle.wake_lock().acquire(Linger::Viewer);
@@ -3756,16 +3595,9 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn disconnect_preempts_a_stalled_session_setup() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
 		let fake = FakeCameraBuilder::new().with_support_pending().build();
 		let driver: Arc<dyn CameraDriver> = fake;
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam-stall"),
-			CancellationToken::new(),
-			None,
-		));
+		let handle = test_camera(None, |_| {});
 
 		let started = tokio::time::Instant::now();
 		let requester = {
@@ -3793,15 +3625,7 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_records_the_last_direct_camera_ip() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::Support;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
-		let handle = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam1"),
-			CancellationToken::new(),
-			None,
-		));
+		let handle = test_camera(None, |_| {});
 		assert_eq!(handle.camera_ip(), None);
 
 		let first: IpAddr = "192.0.2.10".parse().unwrap();
@@ -3811,39 +3635,13 @@ mod tests {
 			(None, Some(first)),
 			(Some(second), Some(second)),
 		] {
-			let mut builder = FakeCameraBuilder::new()
-				.with_support(|| Ok(Support::default()))
-				.with_linktype(|| {
-					Err(bairelay_neolink_core::bc_protocol::Error::Other(
-						"link fail",
-					))
-				});
+			let mut builder = FakeCameraBuilder::new();
 			if let Some(ip) = ip {
 				builder = builder.with_camera_ip(ip);
 			}
-			let driver: Arc<dyn CameraDriver> = builder.build();
-			tokio::time::timeout(
-				Duration::from_secs(30),
-				handle.run_connected_session_for_test(driver, None),
-			)
-			.await
-			.expect("session must exit after keepalive failures");
+			run_short_session(&handle, short_session_camera(builder, Support::default)).await;
 			assert_eq!(handle.camera_ip(), want, "after a session with {ip:?}");
 		}
-	}
-
-	/// Its keepalive fails, so the session ends on its own.
-	fn short_session_camera(
-		builder: bairelay_neolink_core::bc_protocol::FakeCameraBuilder,
-	) -> Arc<bairelay_neolink_core::bc_protocol::FakeCamera> {
-		builder
-			.with_support(|| Ok(bairelay_neolink_core::bc::xml::Support::default()))
-			.with_linktype(|| {
-				Err(bairelay_neolink_core::bc_protocol::Error::Other(
-					"link fail",
-				))
-			})
-			.build()
 	}
 
 	fn webhook_handle(opt_in: bool, bind: &str) -> Arc<CameraHandle> {
@@ -3851,7 +3649,7 @@ mod tests {
 	}
 
 	fn webhook_handle_at(opt_in: bool, bind: &str, address: &str) -> Arc<CameraHandle> {
-		let mut config = crate::config::test_helpers::minimal_camera_config("cam1");
+		let mut config = minimal_camera_config("cam1");
 		config.webhook = opt_in;
 		config.address = Some(address.into());
 		let block = crate::config::WebhookConfig {
@@ -3863,15 +3661,6 @@ mod tests {
 		Arc::new(
 			CameraHandle::new(config, CancellationToken::new(), None).with_webhook_target(target),
 		)
-	}
-
-	async fn run_short_session(handle: &Arc<CameraHandle>, driver: Arc<dyn CameraDriver>) {
-		tokio::time::timeout(
-			Duration::from_secs(30),
-			handle.run_connected_session_for_test(driver, None),
-		)
-		.await
-		.expect("session must exit after keepalive failures");
 	}
 
 	fn counted_ha_cfg(
@@ -3894,7 +3683,6 @@ mod tests {
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_arms_an_opted_in_webhook() {
 		use bairelay_neolink_core::bc::xml::HaCfg;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let handle = webhook_handle(true, "192.0.2.5");
 		let url = format!(
@@ -3909,20 +3697,20 @@ mod tests {
 		};
 		let back = want.clone();
 		let reads = std::sync::atomic::AtomicUsize::new(0);
-		let fake = short_session_camera(FakeCameraBuilder::new().with_ha_cfg(move || {
+		let builder = FakeCameraBuilder::new().with_ha_cfg(move || {
 			match reads.fetch_add(1, Ordering::SeqCst) {
 				0 => Ok(Some(HaCfg::default())),
 				_ => Ok(Some(back.clone())),
 			}
-		}));
-		run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
+		});
+		let fake = short_session_camera(builder, Support::default);
+		run_short_session(&handle, fake.clone()).await;
 		assert_eq!(*fake.calls().set_ha_cfg.lock().unwrap(), vec![want]);
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn a_webhook_is_armed_later_when_the_camera_does_not_answer_at_once() {
-		use bairelay_neolink_core::bc::xml::{HaCfg, LinkType, Support, SupportItem};
-		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
+		use bairelay_neolink_core::bc::xml::HaCfg;
 		use std::sync::atomic::AtomicUsize;
 
 		const HOUR: Duration = Duration::from_secs(3600);
@@ -4076,7 +3864,6 @@ mod tests {
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_arms_a_literal_ip_camera_on_a_wildcard_bind() {
 		use bairelay_neolink_core::bc::xml::HaCfg;
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
 		let handle = webhook_handle_at(true, "0.0.0.0", "127.0.0.1:9000");
 		assert_eq!(handle.camera_ip(), None);
@@ -4086,8 +3873,9 @@ mod tests {
 			handle.webhook_token().unwrap()
 		);
 		let (_, read) = counted_ha_cfg(Some(HaCfg::default()));
-		let fake = short_session_camera(FakeCameraBuilder::new().with_ha_cfg(read));
-		run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
+		let builder = FakeCameraBuilder::new().with_ha_cfg(read);
+		let fake = short_session_camera(builder, Support::default);
+		run_short_session(&handle, fake.clone()).await;
 		let written = fake.calls().set_ha_cfg.lock().unwrap().clone();
 		assert_eq!(written.len(), 1, "{written:?}");
 		assert_eq!(written[0].url, url);
@@ -4102,17 +3890,15 @@ mod tests {
 			Some(hold)
 		);
 		assert_eq!(webhook_handle(false, "192.0.2.5").held_press_window(), None);
-		let config = crate::config::test_helpers::minimal_camera_config("cam1");
-		let plain = CameraHandle::new(config, CancellationToken::new(), None);
+		let plain = test_camera(None, |_| {});
 		assert_eq!(plain.held_press_window(), None);
 	}
 
 	#[test]
 	fn configured_ip_is_the_literal_address_only() {
 		let ip_of = |address: Option<&str>| {
-			let mut config = crate::config::test_helpers::minimal_camera_config("cam1");
-			config.address = address.map(str::to_string);
-			CameraHandle::new(config, CancellationToken::new(), None).configured_ip()
+			let camera = test_camera(None, |config| config.address = address.map(str::to_string));
+			camera.configured_ip()
 		};
 		assert_eq!(
 			ip_of(Some("192.0.2.10:9000")),
@@ -4132,12 +3918,11 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_never_touches_a_camera_without_webhook() {
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
 		let handle = webhook_handle(false, "192.0.2.5");
 		let (reads, read) = counted_ha_cfg(Some(Default::default()));
-		let fake = short_session_camera(FakeCameraBuilder::new().with_ha_cfg(read));
-		run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
+		let builder = FakeCameraBuilder::new().with_ha_cfg(read);
+		let fake = short_session_camera(builder, Support::default);
+		run_short_session(&handle, fake.clone()).await;
 		assert_eq!(reads.load(Ordering::SeqCst), 0);
 		assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
 	}
@@ -4145,16 +3930,15 @@ mod tests {
 	/// The skip warns on the first session only; later ones log at debug.
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn connected_session_skips_arming_without_a_reachable_host() {
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let handle = webhook_handle(true, "0.0.0.0");
 		let (reads, read) = counted_ha_cfg(Some(Default::default()));
 		let read = Arc::new(read);
 		for _ in 0..3 {
 			let read = Arc::clone(&read);
-			let fake = short_session_camera(FakeCameraBuilder::new().with_ha_cfg(move || read()));
-			run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
+			let builder = FakeCameraBuilder::new().with_ha_cfg(move || read());
+			let fake = short_session_camera(builder, Support::default);
+			run_short_session(&handle, fake.clone()).await;
 			assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
 		}
 		assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -4174,16 +3958,15 @@ mod tests {
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn missing_ha_cfg_logs_once_across_sessions() {
-		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
-
 		let logs = crate::test_logs::capture_at(tracing::Level::DEBUG);
 		let handle = webhook_handle(true, "192.0.2.5");
 		let (reads, read) = counted_ha_cfg(None);
 		let read = Arc::new(read);
 		for _ in 0..3 {
 			let read = Arc::clone(&read);
-			let fake = short_session_camera(FakeCameraBuilder::new().with_ha_cfg(move || read()));
-			run_short_session(&handle, Arc::clone(&fake) as Arc<dyn CameraDriver>).await;
+			let builder = FakeCameraBuilder::new().with_ha_cfg(move || read());
+			let fake = short_session_camera(builder, Support::default);
+			run_short_session(&handle, fake.clone()).await;
 			assert!(fake.calls().set_ha_cfg.lock().unwrap().is_empty());
 		}
 		assert_eq!(reads.load(Ordering::SeqCst), 3);
@@ -4193,14 +3976,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn republish_cached_status_emits_each_set_field_as_retained() {
-		use crate::config::test_helpers::minimal_camera_config;
 		use crate::status_cache::SentPreview;
 		use bairelay_mqtt::control::IrMode;
-		use bairelay_neolink_core::bc_protocol::AiObject;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, Some(mqtt));
+		let cam = test_camera(Some(mqtt), |_| {});
 		let cache = cam.status_cache();
 		cache.set_battery_level(73);
 		cache.set_motion(true);
@@ -4239,7 +4019,7 @@ mod tests {
 			("status/ptz/preset", "Home"),
 		]
 		.map(|(topic, payload)| {
-			let topic = format!("bairelay/cam1/{topic}");
+			let topic = format!("bairelay/cam/{topic}");
 			(topic, payload.as_bytes().to_vec(), true)
 		});
 		assert_eq!(published, want);
@@ -4248,12 +4028,8 @@ mod tests {
 	/// A cached `on` is replayed all the same: it proves that the camera has the object.
 	#[tokio::test]
 	async fn republish_cached_status_skips_retracted_ai_off() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::AiObject;
-
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, Some(mqtt));
+		let cam = test_camera(Some(mqtt), |_| {});
 		cam.set_capabilities_for_test(CameraCapabilities {
 			ai: Presence::Present,
 			doorbell: Presence::Absent,
@@ -4269,14 +4045,11 @@ mod tests {
 		let ai: Vec<(String, Vec<u8>)> = mock
 			.published()
 			.into_iter()
-			.filter(|(t, _, _)| t.starts_with("bairelay/cam1/status/ai/"))
+			.filter(|(t, _, _)| t.starts_with("bairelay/cam/status/ai/"))
 			.map(|(t, p, _)| (t, p))
 			.collect();
 		let row = |object: &str, payload: &[u8]| {
-			(
-				format!("bairelay/cam1/status/ai/{object}"),
-				payload.to_vec(),
-			)
+			(format!("bairelay/cam/status/ai/{object}"), payload.to_vec())
 		};
 		assert_eq!(
 			ai,
@@ -4291,15 +4064,10 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn republish_cached_status_reads_ai_cache_under_publish_lock() {
-		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc_protocol::{AiObject, AiObjects};
+		use bairelay_neolink_core::bc_protocol::AiObjects;
 
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cam = Arc::new(CameraHandle::new(
-			minimal_camera_config("cam1"),
-			CancellationToken::new(),
-			Some(mqtt),
-		));
+		let cam = test_camera(Some(mqtt), |_| {});
 		let cache = cam.status_cache();
 		cache.set_ai_objects([AiObject::Vehicle].into_iter().collect());
 
@@ -4321,7 +4089,7 @@ mod tests {
 		let ai: Vec<(String, Vec<u8>)> = mock
 			.published()
 			.into_iter()
-			.filter(|(t, _, _)| t.starts_with("bairelay/cam1/status/ai/"))
+			.filter(|(t, _, _)| t.starts_with("bairelay/cam/status/ai/"))
 			.map(|(t, p, _)| (t, p))
 			.collect();
 		assert_eq!(ai.len(), 5, "{ai:?}");
@@ -4333,18 +4101,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn republish_cached_status_sends_only_the_connection_when_cache_empty() {
-		use crate::config::test_helpers::minimal_camera_config;
-
 		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cancel = CancellationToken::new();
-		let cam = CameraHandle::new(minimal_camera_config("cam1"), cancel, Some(mqtt));
+		let cam = test_camera(Some(mqtt), |_| {});
 
 		cam.republish_cached_status()
 			.await
 			.expect("empty-cache republish must succeed");
 
 		let connection = (
-			"bairelay/cam1/status".to_string(),
+			"bairelay/cam/status".to_string(),
 			b"disconnected".to_vec(),
 			true,
 		);
