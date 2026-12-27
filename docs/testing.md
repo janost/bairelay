@@ -480,6 +480,8 @@ Prerequisites:
       ]
     }
     ```
+
+    The image asks Supervisor for `log_level` and stops without an answer. `ha-verify.sh` mounts this file also as `/tmp/.bashio/addons.self.options.config.cache`, where the image looks first; do the same when you start it by hand.
 - `tests/logs/addon-test/config/bairelay/config.toml` — the TOML overlay. Should mirror the existing on-host test config shape so the merged result matches what `tests/bairelay-test.toml` produces. The overlay must include `[mqtt]` (since the container has no Supervisor injecting it) and any per-camera knobs not exposed by the form (channel, discovery method, etc.). `username` is supplied by the form so doesn't need to be restated.
 
 Run:

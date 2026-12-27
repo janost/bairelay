@@ -243,10 +243,13 @@ if [ "$AS_CONTAINER" = 1 ]; then
 		|| { fail "$ADDON_CONFIG_DIR/bairelay/config.toml missing — see docs/testing.md § HA Add-on verification"; exit 2; }
 
 	log "starting bairelay add-on container ($ADDON_IMAGE)..."
+	# The image stops when nobody answers for `log_level`: options.json is mounted as the answer that
+	# bashio has cached from Supervisor.
 	docker run --rm -d --network host \
 		--name bairelay-test \
 		-v "$ADDON_DATA_DIR:/data" \
-		-v "$ADDON_CONFIG_DIR:/homeassistant_config" \
+		-v "$ADDON_DATA_DIR/options.json:/tmp/.bashio/addons.self.options.config.cache:ro" \
+		-v "$ADDON_CONFIG_DIR:/homeassistant" \
 		"$ADDON_IMAGE" >/dev/null \
 		|| { fail "failed to launch add-on container"; exit 2; }
 	# Pipe container logs into bairelay.log so the rest of the script
