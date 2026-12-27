@@ -1014,10 +1014,14 @@ impl Discovery {
 			debug!("Also sending to {:?}", optional_addrs);
 			dests.append(&mut optional_addrs);
 		}
+		self.local_to(uid, dests).await
+	}
+
+	async fn local_to(&self, uid: &str, dests: Vec<SocketAddr>) -> Result<DiscoveryResult> {
 		let discoverer_ref = &self.discoverer;
 		let client_id = self.client_id;
 		let mut futures = FuturesUnordered::new();
-		for addr in dests.iter().copied() {
+		for addr in dests {
 			futures.push(async move {
 				discoverer_ref
 					.client_initiated_direct(uid, client_id, addr)
@@ -1934,8 +1938,8 @@ mod internal_tests {
 		let client_id = 0xABCDi32;
 
 		let camera = tokio::spawn(async move {
-			// It has no free session at first.
-			for (rsp, did) in [(-3, -1), (0, 99)] {
+			// It answers another client and has no free session at first.
+			for (cid, rsp, did) in [(9999, 0, 11), (client_id, -3, -1), (client_id, 0, 99)] {
 				let (pkt, from) = peer_recv(&peer).await;
 				let tid = match pkt {
 					BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
@@ -1955,7 +1959,7 @@ mod internal_tests {
 					payload: UdpXml::D2cCr(D2cCr {
 						timer: Timer::default(),
 						rsp,
-						cid: client_id,
+						cid,
 						did,
 						pl: None,
 						nc: None,
@@ -1983,46 +1987,6 @@ mod internal_tests {
 		assert_eq!(res.addr, peer_addr);
 
 		camera.await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn client_initiated_direct_ignores_wrong_client_id() {
-		tokio::time::pause();
-		let (peer, peer_addr) = scripted_peer().await;
-		let d = Discoverer::new(false).await.unwrap();
-
-		let camera = tokio::spawn(async move {
-			let (pkt, from) = peer_recv(&peer).await;
-			let tid = match pkt {
-				BcUdp::Discovery(UdpDiscovery { tid, .. }) => tid,
-				_ => unreachable!(),
-			};
-			let reply = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::D2cCr(D2cCr {
-					timer: Timer::default(),
-					rsp: 0,
-					cid: 9999, // wrong
-					did: 11,
-					pl: None,
-					nc: None,
-				}),
-			});
-			peer_send(&peer, reply, from).await;
-		});
-
-		let fut = d.client_initiated_direct("XX", 1234, peer_addr);
-		tokio::pin!(fut);
-		tokio::task::yield_now().await;
-		for _ in 0..30 {
-			tokio::time::advance(Duration::from_secs(1)).await;
-			if camera.is_finished() {
-				break;
-			}
-		}
-		tokio::time::advance(Duration::from_secs(60)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
 	#[tokio::test]
@@ -2200,6 +2164,58 @@ mod internal_tests {
 		}
 		assert!(!tids.is_empty());
 		assert!(tids.iter().all(|tid| *tid == tids[0]), "{tids:?}");
+	}
+
+	#[tokio::test]
+	async fn a_register_server_that_two_relays_name_is_asked_once() {
+		let (first, first_addr) = scripted_peer().await;
+		let (second, second_addr) = scripted_peer().await;
+		let (register, register_addr) = scripted_peer().await;
+		let d = Discovery::new(false).await.unwrap();
+		let answer = async |peer: &UdpSocket, payload: UdpXml| {
+			let (request, from) = peer_recv(peer).await;
+			let BcUdp::Discovery(UdpDiscovery { tid, .. }) = request else {
+				panic!("unexpected: {request:?}");
+			};
+			let reply = UdpDiscovery { tid, payload };
+			peer_send(peer, BcUdp::Discovery(reply), from).await;
+			tid
+		};
+		let address = Some(IpPort {
+			ip: "127.0.0.1".into(),
+			port: register_addr.port(),
+		});
+		let registration = |rsp, sid| {
+			UdpXml::R2cCr(R2cCr {
+				dev: address.clone(),
+				dmap: None,
+				relay: None,
+				relayt: None,
+				nat: "NULL".into(),
+				sid,
+				rsp,
+				ac: 0,
+			})
+		};
+		let servers = async {
+			for relay in [&first, &second] {
+				let servers = UdpXml::M2cQr(M2cQr {
+					reg: address.clone(),
+					relay: address.clone(),
+					log: None,
+					t: None,
+				});
+				answer(relay, servers).await;
+			}
+			// After a refusal the next packet is the repeat, or the request for the second relay.
+			let refused = answer(&register, registration(-1, None)).await;
+			let accepted = answer(&register, registration(0, Some(42))).await;
+			assert_eq!(refused, accepted, "one request");
+		};
+		let relays = [first_addr, second_addr].map(|addr| ("127.0.0.1", addr.port()));
+		let (found, ()) = tokio::join!(d.register_via("UID", &relays), servers);
+		let found = found.unwrap();
+		assert_eq!((found.reg, found.sid), (register_addr, 42));
 	}
 
 	#[test]
@@ -2494,63 +2510,6 @@ mod internal_tests {
 	}
 
 	#[tokio::test]
-	async fn discovery_local_returns_first_good_address() {
-		let (peer, peer_addr) = scripted_peer().await;
-		let discovery = Discovery::new(false).await.unwrap();
-
-		let camera = tokio::spawn(async move {
-			let (pkt, from) = peer_recv(&peer).await;
-			let tid = match pkt {
-				BcUdp::Discovery(UdpDiscovery { tid, .. }) => tid,
-				_ => unreachable!(),
-			};
-			let reply = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::D2cCr(D2cCr {
-					timer: Timer::default(),
-					rsp: 0,
-					cid: discovery_client_id_hack(&peer),
-					did: 1001,
-					pl: None,
-					nc: None,
-				}),
-			});
-			let _ = (tid, reply);
-			peer_send(
-				&peer,
-				BcUdp::Discovery(UdpDiscovery {
-					tid,
-					payload: UdpXml::D2cCr(D2cCr {
-						timer: Timer::default(),
-						rsp: 0,
-						cid: 0, // placeholder; see extracted fn
-						did: 1001,
-						pl: None,
-						nc: None,
-					}),
-				}),
-				from,
-			)
-			.await;
-		});
-
-		// The client id is random, so the camera above cannot answer with it: this only tests the
-		// timeout. The test below covers the success.
-		camera.abort();
-		let _ = peer_addr;
-		tokio::time::pause();
-		let fut = discovery.local("UNREACH-UID", Some(vec![]));
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(120)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
-	}
-
-	fn discovery_client_id_hack(_: &UdpSocket) -> i32 {
-		0
-	}
-
-	#[tokio::test]
 	async fn discovery_local_with_scripted_camera_succeeds() {
 		let (peer, peer_addr) = scripted_peer().await;
 		let discovery = Discovery::new(false).await.unwrap();
@@ -2581,7 +2540,7 @@ mod internal_tests {
 		// Longer than MAXIMUM_WAIT, for the loopback stalls described at `T`.
 		let res = t_timeout(
 			Duration::from_secs(30),
-			discovery.local("UIDZ", Some(vec![peer_addr])),
+			discovery.local_to("UIDZ", vec![peer_addr]),
 		)
 		.await
 		.unwrap()
@@ -2756,15 +2715,12 @@ mod internal_tests {
 		assert!(r.is_err());
 	}
 
-	#[tokio::test]
-	async fn discovery_trait_local_errors_without_valid_targets() {
-		tokio::time::pause();
+	#[tokio::test(start_paused = true)]
+	async fn discovery_local_times_out_when_no_camera_answers() {
+		let (_silent, addr) = scripted_peer().await;
 		let d = Discovery::new(false).await.unwrap();
-		let fut = <Discovery as CameraDiscoverer>::local(&d, "U", Some(vec![]));
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(30)).await;
-		let r = fut.await;
-		assert!(matches!(r, Err(Error::DiscoveryTimeout)));
+		let r = d.local_to("U", vec![addr]).await;
+		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
 	#[tokio::test]
