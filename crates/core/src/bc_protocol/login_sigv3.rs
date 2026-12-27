@@ -8,19 +8,14 @@
 //! the legacy login fields, its public key plus an AES-encrypted proof
 //! (`cipherContent`).
 //!
-//! Two separate things are proven. The PASSWORD is proven via the
-//! unchanged legacy `<password>` = `md5(password+nonce)` field the login
-//! still carries — the firmware did not change the password hash, it just
-//! additionally requires the ECDHE layer. The ECDHE SESSION BINDING is the
-//! `cipherContent`: AES-encrypted under a key derived from `PBKDF2(nonce,
-//! salt = X25519 shared secret)`. Both sides compute that from public
-//! values (nonce + ECDH), so it does NOT prove the password; it proves we
-//! hold the private key for the `publicKey` we sent (anti-replay/MITM).
+//! The cloud token authenticates the login. It is part of `cipherContent`,
+//! AES-encrypted under a key derived from `PBKDF2(nonce, salt = X25519
+//! shared secret)`; that key proves that we hold the private key for the
+//! `publicKey` we sent (anti-replay/MITM). The legacy `<password>` field is
+//! only `md5(nonce)` and proves nothing.
 //!
-//! This is fully camera-local: the camera's ECDHE material rides its
-//! unauthenticated Encryption reply, and nothing here needs a Reolink
-//! cloud account. Construction recovered by reverse-engineering the
-//! official app (`BaichuanDevice::signatureLoginV3`).
+//! Construction recovered by reverse-engineering the official app
+//! (`BaichuanDevice::signatureLoginV3`).
 
 use base64::Engine as _;
 use cfb_mode::cipher::KeyIvInit;

@@ -351,18 +351,15 @@ pub struct LoginUser {
 	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// `getAccesskey` (asks for the authLogin challenge) or `authLogin` (answers it); else absent
-	#[serde(default, rename = "authType", skip_serializing_if = "Option::is_none")]
-	pub auth_type: Option<String>,
 	/// Username to login as
-	#[serde(default, rename = "userName", skip_serializing_if = "String::is_empty")]
+	#[serde(default, rename = "userName")]
 	pub user_name: String,
 	/// Truncated MD5 in a login. The logout has the password itself, or nothing when the session key
 	/// does not come from it.
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub password: String,
 	/// Unknown always `1`
-	#[serde(default, rename = "userVer", skip_serializing_if = "is_zero_u32")]
+	#[serde(default, rename = "userVer")]
 	pub user_ver: u32,
 	/// Client kind, e.g. `"app"`; sigV3 login only
 	#[serde(
@@ -388,48 +385,15 @@ pub struct LoginUser {
 	/// sigV3 only: PEM chain against which the camera validates the cloud token
 	#[serde(default, rename = "certChain", skip_serializing_if = "Option::is_none")]
 	pub cert_chain: Option<String>,
-	/// `getAccesskey` step only: the `<AuthInfo>` carrying `authCode`.
-	#[serde(default, rename = "AuthInfo", skip_serializing_if = "Option::is_none")]
-	pub auth_info: Option<AuthInfo>,
 	/// sigV3 only, never sent: the AES `(key, iv)` of the session after the login
 	#[serde(skip)]
 	pub session_aes: Option<([u8; 16], [u8; 16])>,
-}
-
-/// Sent with `authType=getAccesskey`. `Debug` is written by hand: `auth_code` is a password proof.
-#[derive(PartialEq, Eq, Default, Deserialize, Serialize)]
-pub struct AuthInfo {
-	/// `md5(password + nonce)` cut to 31 hex characters
-	#[serde(default, rename = "authCode")]
-	pub auth_code: String,
-	/// Client model. The app sends the phone model; the camera does not need it.
-	#[serde(
-		default,
-		rename = "phoneModel",
-		skip_serializing_if = "Option::is_none"
-	)]
-	pub phone_model: Option<String>,
-}
-
-/// The `getAccesskey` request must not contain a `<userVer>`.
-fn is_zero_u32(v: &u32) -> bool {
-	*v == 0
-}
-
-impl std::fmt::Debug for AuthInfo {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("AuthInfo")
-			.field("auth_code", &"<redacted>")
-			.field("phone_model", &self.phone_model)
-			.finish()
-	}
 }
 
 impl std::fmt::Debug for LoginUser {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("LoginUser")
 			.field("version", &self.version)
-			.field("auth_type", &self.auth_type)
 			.field("user_name", &self.user_name)
 			.field(
 				"password",
@@ -446,7 +410,6 @@ impl std::fmt::Debug for LoginUser {
 			// tokenKey is cloud-issued session-key material — length only.
 			.field("token_key", &self.token_key.as_ref().map(|k| k.len()))
 			.field("cert_chain", &self.cert_chain.as_ref().map(|c| c.len()))
-			.field("auth_info", &self.auth_info)
 			.field("session_aes", &self.session_aes.map(|_| "<redacted>"))
 			.finish()
 	}
@@ -2808,20 +2771,6 @@ fn login_user_debug_redacts_password() {
 		!dbg.contains("hunter2"),
 		"BcXml Debug must inherit LoginUser's redaction; got {dbg}"
 	);
-}
-
-#[test]
-fn login_user_debug_redacts_auth_code() {
-	let user = LoginUser {
-		auth_info: Some(AuthInfo {
-			auth_code: "0123456789abcdef".to_string(),
-			phone_model: None,
-		}),
-		..Default::default()
-	};
-	let dbg = format!("{user:?}");
-	assert!(!dbg.contains("0123456789abcdef"), "{dbg}");
-	assert!(dbg.contains("AuthInfo"), "{dbg}");
 }
 
 #[test]

@@ -28,7 +28,6 @@ mod keepalive;
 mod ledstate;
 mod link;
 mod login;
-mod login_authlogin;
 mod login_sigv3;
 mod logout;
 mod motion;
@@ -85,9 +84,8 @@ pub struct BcCamera {
 	message_num: AtomicU16,
 	credentials: Credentials,
 	abilities: RwLock<HashMap<String, ReadKind>>,
-	/// `discovery = "cloud"`: log in with this token, not the local password. `Err` only for a camera
-	/// that also has a password: why there is no token, should the camera ask for it.
-	cloud: Option<Result<Sigv3Bundle>>,
+	/// `discovery = "cloud"`: log in with this token, not the local password.
+	cloud: Option<Sigv3Bundle>,
 	/// Cloud cameras only: the sigV3 `(nonce, pl)` from the discovery handshake
 	sigv3_handshake: Option<(i64, String)>,
 	/// `None` when the session runs through remote, map or relay discovery
@@ -471,16 +469,9 @@ impl BcCamera {
 
 		// Discovery wakes the camera, so first get what comes from Reolink alone.
 		let cloud = match options.discovery {
-			DiscoveryMethods::Cloud => Some(Self::mint_cloud_bundle(options).await),
+			DiscoveryMethods::Cloud => Some(Self::mint_cloud_bundle(options).await?),
 			_ => None,
 		};
-		if let Some(Err(e)) = &cloud {
-			// A camera that offers `getAccesskey` takes the password instead of the token.
-			if passwd.as_deref().is_none_or(str::is_empty) {
-				return Err(e.clone());
-			}
-			warn!("{}: {e}; trying the camera password", options.name);
-		}
 
 		let mut sigv3_handshake: Option<(i64, String)> = None;
 		let location = BcCamera::find_camera(options).await?;
@@ -895,20 +886,15 @@ mod find_camera_guardrail_tests {
 		}
 	}
 
-	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. The
-	/// account comes from the root of the config, so it does not make a cloud camera.
+	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. Every
+	/// camera gets the account from the root of the config, and a password does not replace the token.
 	#[tokio::test]
 	async fn new_wants_the_cloud_token_before_discovery() {
 		use DiscoveryMethods::{Cloud, Local};
-		for (discovery, password, stops_at_token) in [
-			(Cloud, None, true),
-			(Cloud, Some(""), true),
-			(Cloud, Some("pw"), false),
-			(Local, None, false),
-		] {
+		for (discovery, stops_at_token) in [(Cloud, true), (Local, false)] {
 			let mut opts = base_opts();
 			opts.discovery = discovery;
-			opts.credentials = Credentials::new("admin", password);
+			opts.credentials = Credentials::new("admin", Some("pw"));
 			opts.cloud_account = Some("you@example.com".into());
 			let err = BcCamera::new(&opts).await.err().expect("no uid");
 			assert!(
@@ -917,7 +903,7 @@ mod find_camera_guardrail_tests {
 					Error::CannotInitCamera => !stops_at_token,
 					_ => false,
 				},
-				"{discovery:?}, password {password:?}: {err:?}"
+				"{discovery:?}: {err:?}"
 			);
 		}
 	}

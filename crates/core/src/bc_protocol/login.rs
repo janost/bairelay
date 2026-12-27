@@ -1,4 +1,3 @@
-use super::credentials::Credentials;
 use super::{BcCamera, Error, Result, Truncate, md5_string};
 use crate::bc::{model::*, xml::*};
 use std::sync::atomic::Ordering;
@@ -37,11 +36,10 @@ impl BcCamera {
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
 		// After an lver=3 handshake the camera does not answer a LoginUpgrade: send the sigV3 login
 		// at once, with the nonce of the handshake.
-		if let Some(cloud) = &self.cloud
+		if let Some(bundle) = &self.cloud
 			&& let Some((nonce, pl)) = &self.sigv3_handshake
 			&& let Some((cam_pub, iters)) = super::login_sigv3::parse_pl(pl)
 		{
-			let bundle = cloud.as_ref().map_err(Clone::clone)?;
 			let di = self
 				.run_sigv3_login(&nonce.to_string(), &cam_pub, iters, bundle)
 				.await?;
@@ -145,26 +143,20 @@ impl BcCamera {
 
 			// Discovery without the lver=3 handshake (remote, map, relay): the nonce and the key offer
 			// come with the Encryption reply instead.
-			if let Some(cloud) = &self.cloud {
-				// Other cameras advertise these methods too, but take the password.
+			if let Some(bundle) = &self.cloud {
+				// Other cameras advertise sigV3 too, but take the password.
 				if let Some((cam_pub, iters)) = sigv3.clone() {
 					drop(sub_login);
-					let bundle = cloud.as_ref().map_err(Clone::clone)?;
 					let di = self
 						.run_sigv3_login(&nonce, &cam_pub, iters, bundle)
 						.await?;
 					return Ok(self.finish_cloud_login(di).await);
 				}
-				if auth_types.iter().any(|t| t == "getAccesskey") {
-					let di = self
-						.run_authlogin(&mut sub_login, credentials, &nonce, msg_num)
-						.await?;
-					return Ok(self.finish_cloud_login(di).await);
-				}
-				return Err(Error::Cloud(format!(
-					"cloud camera offered neither sigV3 nor authLogin over the login \
-					 negotiation (auth types {auth_types:?}); cannot complete a cloud login"
-				)));
+				log::warn!(
+					"cloud camera did not offer sigV3 over the login negotiation \
+					 (auth types {auth_types:?}); cannot complete a cloud login"
+				);
+				return Err(Error::CameraLoginFail);
 			}
 
 			// The nonce stops a replay, but not offline guessing: use a long random password.
@@ -310,8 +302,6 @@ impl BcCamera {
 			cipher_content: Some(extras.cipher_content),
 			token_key: Some(bundle.token_k.clone()),
 			cert_chain: Some(bundle.cert_chain.clone()),
-			auth_type: None,
-			auth_info: None,
 			session_aes,
 		};
 		let modern_login = Bc::new_from_xml(
@@ -363,169 +353,6 @@ impl BcCamera {
 			}),
 		}
 	}
-
-	async fn run_authlogin(
-		&self,
-		sub_login: &mut super::connection::BcSubscription<'_>,
-		credentials: &Credentials,
-		nonce: &str,
-		msg_num: u16,
-	) -> Result<DeviceInfo> {
-		let password = credentials.password.clone().unwrap_or_default();
-		log::info!(
-			"login: using camera-local authLogin (camera offered getAccesskey; no cloud bundle needed)"
-		);
-
-		let auth_code = super::login_authlogin::auth_code(&password, nonce);
-		let getaccesskey = Bc::new_from_xml(
-			BcMeta {
-				msg_id: MSG_ID_LOGIN,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: MSG_CLASS_MODERN_LOGIN,
-			},
-			BcXml {
-				login_user: Some(LoginUser {
-					version: xml_ver(),
-					auth_type: Some("getAccesskey".to_string()),
-					auth_info: Some(AuthInfo {
-						auth_code,
-						phone_model: None,
-					}),
-					..Default::default()
-				}),
-				login_net: Some(LoginNet::default()),
-				..Default::default()
-			},
-		);
-		log::debug!(
-			"authLogin: sending getAccesskey LoginUser: {:?}",
-			getaccesskey.body
-		);
-		sub_login.send(getaccesskey).await?;
-		let challenge_reply = sub_login.recv().await?;
-		log::info!(
-			"authLogin: getAccesskey reply response_code={}",
-			challenge_reply.meta.response_code
-		);
-		log::debug!(
-			"authLogin: getAccesskey reply body: {:?}",
-			challenge_reply.body
-		);
-
-		let payload: Vec<u8> = match &challenge_reply.body {
-			BcBody::ModernMsg(ModernMsg {
-				payload: Some(BcPayloads::Binary(bytes)),
-				..
-			}) => bytes.clone(),
-			other => {
-				log::warn!(
-					"authLogin: getAccesskey reply was not a binary challenge \
-					 (response_code={}); body: {:?}",
-					challenge_reply.meta.response_code,
-					other
-				);
-				return Err(Error::CameraLoginFail);
-			}
-		};
-		log::info!(
-			"authLogin: challenge payload = {} bytes: {}",
-			payload.len(),
-			hex_preview(&payload)
-		);
-
-		let (token_a, token_b) = match super::login_authlogin::parse_challenge(&payload) {
-			Some(tokens) => tokens,
-			None => {
-				log::warn!(
-					"authLogin: challenge payload ({} bytes) did not hold two tokens: {}",
-					payload.len(),
-					hex_preview(&payload)
-				);
-				return Err(Error::CameraLoginFail);
-			}
-		};
-		let dec_a = super::login_authlogin::decrypt_token(&token_a, credentials, nonce)?;
-		let dec_b = super::login_authlogin::decrypt_token(&token_b, credentials, nonce)?;
-		log::debug!(
-			"authLogin: decrypted challenge tokens (lengths {} / {})",
-			dec_a.len(),
-			dec_b.len()
-		);
-
-		let authlogin = Bc::new_from_xml(
-			BcMeta {
-				msg_id: MSG_ID_LOGIN,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: MSG_CLASS_MODERN_LOGIN,
-			},
-			BcXml {
-				login_user: Some(LoginUser {
-					version: xml_ver(),
-					auth_type: Some("authLogin".to_string()),
-					user_name: super::login_authlogin::authlogin_field(&dec_a, nonce),
-					password: super::login_authlogin::authlogin_field(&dec_b, nonce),
-					user_ver: 1,
-					..Default::default()
-				}),
-				login_net: Some(LoginNet::default()),
-				..Default::default()
-			},
-		);
-		log::info!("authLogin: sending final authLogin login");
-		log::debug!("authLogin: final LoginUser: {:?}", authlogin.body);
-		sub_login.send(authlogin).await?;
-		let final_reply = sub_login.recv().await?;
-		log::info!(
-			"authLogin: final reply response_code={}",
-			final_reply.meta.response_code
-		);
-		if final_reply.meta.response_code != 200 {
-			log::warn!(
-				"login rejected: camera replied response_code={} to the authLogin login",
-				final_reply.meta.response_code
-			);
-			return Err(Error::CameraLoginFail);
-		}
-		match final_reply.body {
-			BcBody::ModernMsg(ModernMsg {
-				payload:
-					Some(BcPayloads::BcXml(BcXml {
-						device_info: Some(info),
-						..
-					})),
-				..
-			}) => {
-				log::info!("authLogin: login accepted by camera (response_code=200)");
-				self.logged_in.store(true, Ordering::Relaxed);
-				Ok(info)
-			}
-			other => Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(Bc {
-					meta: final_reply.meta,
-					body: other,
-				}),
-				why: "Expected a DeviceInfo message back from authLogin",
-			}),
-		}
-	}
-}
-
-fn hex_preview(bytes: &[u8]) -> String {
-	use std::fmt::Write as _;
-	let mut s = String::new();
-	for b in bytes.iter().take(64) {
-		let _ = write!(s, "{:02x}", b);
-	}
-	if bytes.len() > 64 {
-		s.push_str("...");
-	}
-	s
 }
 
 #[cfg(test)]
@@ -553,21 +380,6 @@ mod tests {
 				version: "1".into(),
 				nonce: nonce.into(),
 				type_: "md5".into(),
-				..Default::default()
-			}),
-			..Default::default()
-		}
-	}
-
-	fn encryption_reply_with_authtypes(nonce: &str, types: &[&str]) -> BcXml {
-		BcXml {
-			encryption: Some(Encryption {
-				version: "1".into(),
-				nonce: nonce.into(),
-				type_: "md5".into(),
-				auth_type_list: Some(AuthTypeList {
-					auth_type: types.iter().map(|s| s.to_string()).collect(),
-				}),
 				..Default::default()
 			}),
 			..Default::default()
@@ -696,60 +508,6 @@ mod tests {
 			.await
 			.expect("ok");
 		assert_eq!(info.version.as_deref(), Some("1"));
-		assert!(cam.logged_in.load(Ordering::Relaxed));
-	}
-
-	#[tokio::test]
-	async fn non_cloud_camera_advertising_getaccesskey_uses_normal_login() {
-		// An advertised getAccesskey must not divert a password camera: authLogin would refuse this
-		// plain DeviceInfo as its challenge.
-		use crate::bc_protocol::Credentials;
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					encryption_reply_with_authtypes(
-						"nonce-xyz",
-						&["password", "sigV1", "sigV3", "authLogin", "getAccesskey"],
-					),
-				)
-			})
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("9".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let creds = Credentials::new("admin", Some("hunter2"));
-		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("non-cloud camera must use the plain modern login, not authLogin");
-		assert_eq!(info.version.as_deref(), Some("9"));
 		assert!(cam.logged_in.load(Ordering::Relaxed));
 	}
 
@@ -899,19 +657,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn cloud_camera_without_sigv3_offer_errors_clearly() {
+	async fn cloud_camera_without_sigv3_offer_is_a_failed_login() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(Ok(test_bundle()));
-		let err = cam
-			.login()
-			.await
-			.expect_err("no sigV3 offer -> cloud error");
-		assert!(matches!(err, Error::Cloud(_)), "got {err:?}");
+		cam.cloud = Some(test_bundle());
+		let err = cam.login().await.expect_err("no sigV3 offer");
+		// Not `Error::Cloud`: the camera is awake, and that error would wake it again every minute.
+		assert!(matches!(err, Error::CameraLoginFail), "got {err:?}");
 	}
 
 	#[tokio::test]
@@ -948,195 +704,12 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(Ok(test_bundle()));
+		cam.cloud = Some(test_bundle());
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
 			.expect("cloud login over Encryption negotiation");
 		assert_eq!(info.version.as_deref(), Some("5"));
 		assert!(cam.logged_in.load(Ordering::Relaxed));
-	}
-
-	#[tokio::test]
-	async fn cloud_camera_prefers_sigv3_over_getaccesskey() {
-		// authLogin would refuse the plain DeviceInfo as its challenge, so success proves sigV3.
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						encryption: Some(Encryption {
-							version: "1".into(),
-							nonce: "987654321".into(),
-							type_: "md5".into(),
-							auth_type_list: Some(AuthTypeList {
-								auth_type: vec!["sigV3".into(), "getAccesskey".into()],
-							}),
-							sig_ver: Some("v3".into()),
-							ecdhe: Some(Ecdhe {
-								public_key_algo: "X25519".into(),
-								public_key: CAM_PUB.into(),
-								public_key_sign: String::new(),
-								iterations: 1000,
-							}),
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("5".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(Ok(test_bundle()));
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("sigV3 must win over getAccesskey");
-		assert_eq!(info.version.as_deref(), Some("5"));
-	}
-
-	#[tokio::test]
-	async fn login_authlogin_path_full_round_trip() {
-		use crate::bc::crypto::EncryptionProtocol;
-		use crate::bc_protocol::Credentials;
-		use crate::bc_protocol::connection::mock::reply_200_xml;
-		use base64::Engine as _;
-
-		let b64 = base64::engine::general_purpose::STANDARD;
-		let nonce = "noncexyz";
-		let creds = Credentials::new("admin", Some("pw".to_string()));
-		let key = creds.make_aeskey(nonce);
-		let token = |plain: &[u8]| b64.encode(EncryptionProtocol::aes(key).encrypt(0, plain));
-		let (ta, tb) = (token(b"TOKENA"), token(b"TOKENB"));
-		let mut challenge = vec![0u8; 0x80];
-		challenge[..ta.len()].copy_from_slice(ta.as_bytes());
-		challenge[0x40..0x40 + tb.len()].copy_from_slice(tb.as_bytes());
-
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(move |req| {
-				reply_200_xml(
-					req,
-					encryption_reply_with_authtypes(nonce, &["password", "getAccesskey"]),
-				)
-			})
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(move |req| Bc {
-				meta: BcMeta {
-					msg_id: req.meta.msg_id,
-					channel_id: req.meta.channel_id,
-					msg_num: req.meta.msg_num,
-					stream_type: 0,
-					response_code: 200,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg {
-					extension: None,
-					payload: Some(BcPayloads::Binary(challenge.clone())),
-				}),
-			})
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						device_info: Some(DeviceInfo {
-							version: Some("7".into()),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.expect_msg(MSG_ID_ABILITY_INFO)
-			.reply_with(|req| {
-				reply_200_xml(
-					req,
-					BcXml {
-						ability_info: Some(AbilityInfo {
-							username: "admin".into(),
-							..Default::default()
-						}),
-						..Default::default()
-					},
-				)
-			})
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		cam.cloud = Some(Err(Error::Cloud("no token".into())));
-		let info = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect("authLogin login ok");
-		assert_eq!(info.version.as_deref(), Some("7"));
-		assert!(cam.logged_in.load(Ordering::Relaxed));
-	}
-
-	#[tokio::test]
-	async fn run_authlogin_rejects_non_binary_challenge() {
-		use crate::bc_protocol::Credentials;
-		use crate::bc_protocol::connection::mock::reply_200_xml;
-		let nonce = "n";
-		let creds = Credentials::new("admin", Some("pw".to_string()));
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(move |req| {
-				reply_200_xml(
-					req,
-					encryption_reply_with_authtypes(nonce, &["getAccesskey"]),
-				)
-			})
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, BcXml::default()))
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		cam.cloud = Some(Err(Error::Cloud("no token".into())));
-		let err = cam
-			.login_with_maxenc(MaxEncryption::None)
-			.await
-			.expect_err("non-binary challenge -> err");
-		assert!(matches!(err, Error::CameraLoginFail));
-	}
-
-	#[tokio::test]
-	async fn sigv3_camera_without_a_token_reports_why_there_is_none() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| reply_200_xml(req, encryption_reply_sigv3("1", CAM_PUB)))
-			.build()
-			.await;
-		let mut cam = BcCamera::from_mock_connection(mock).await;
-		cam.cloud = Some(Err(Error::CloudRefused("8208".into())));
-		let err = cam.login().await.expect_err("no token");
-		assert!(matches!(err, Error::CloudRefused(_)), "got {err:?}");
 	}
 }
