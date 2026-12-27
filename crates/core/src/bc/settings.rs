@@ -113,7 +113,7 @@ impl Serialize for Settings {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::bc::xml::HttpPort;
+	use crate::bc::xml::RfAlarmCfg;
 
 	#[test]
 	fn a_change_leaves_the_rest_of_the_block_alone() {
@@ -139,13 +139,13 @@ mod tests {
 
 	#[test]
 	fn debug_and_a_failed_read_hide_the_values() {
-		let xml = "<HttpPort><httpPort>hunter2</httpPort><ap><psk>hunter2</psk></ap></HttpPort>";
+		let xml = "<rfAlarmCfg><enable>hunter2</enable><ap><psk>hunter2</psk></ap></rfAlarmCfg>";
 		let block: Settings = quick_xml::de::from_str(xml).unwrap();
-		assert_eq!(format!("{block:?}"), r#"{"httpPort", "ap"}"#);
-		let (read, logs) = crate::test_logs::capture(|| block.read::<HttpPort>());
+		assert_eq!(format!("{block:?}"), r#"{"enable", "ap"}"#);
+		let (read, logs) = crate::test_logs::capture(|| block.read::<RfAlarmCfg>());
 		assert!(read.is_err());
 		assert!(
-			logs.contains("httpPort") && !logs.contains("hunter2"),
+			logs.contains("enable") && !logs.contains("hunter2"),
 			"{logs}"
 		);
 	}

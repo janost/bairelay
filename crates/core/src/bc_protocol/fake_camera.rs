@@ -10,18 +10,21 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::Receiver;
 
 use crate::bc::xml::{
-	AbilityInfo, BatteryInfo, FloodlightStatusList, HaCfg, HttpPort, HttpsPort, LedState, LinkType,
-	OnvifPort, PtzPreset, RfAlarmCfg, RtmpPort, RtspPort, ServerPort, Support, TalkAbility,
-	TalkConfig, UserList, VersionInfo,
+	AbilityInfo, BatteryInfo, FloodlightStatusList, HaCfg, LedState, LinkType, PtzPreset,
+	RfAlarmCfg, Support, TalkAbility, TalkConfig, UserList, VersionInfo,
 };
 
 use super::camera_driver::CameraDriver;
 use super::{
-	BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath, retry_while_waking,
+	BcCameraOpt, Direction, Error, LightState, MotionData, Result, Service, ServicePort,
+	SessionPath, retry_while_waking,
 };
 
 type BoxFn<T> = Box<dyn Fn() -> Result<T> + Send + Sync>;
 type CheckTcpFn = Box<dyn Fn(&BcCameraOpt) -> Result<()> + Send + Sync>;
+
+/// The arguments of [`CameraDriver::set_service_port`].
+pub type ServiceChange = (Service, Option<bool>, Option<u32>);
 
 /// The calls that change something on the camera, for assertions.
 #[derive(Default)]
@@ -56,18 +59,8 @@ pub struct FakeCalls {
 	pub modify_user: Mutex<Vec<(String, String)>>,
 	/// Each `delete_user(name)` call appended.
 	pub delete_user: Mutex<Vec<String>>,
-	/// Each `set_serverport(on, port)` call appended.
-	pub set_serverport: Mutex<Vec<(Option<bool>, Option<u32>)>>,
-	/// Each `set_http(on, port)` call appended.
-	pub set_http: Mutex<Vec<(Option<bool>, Option<u32>)>>,
-	/// Each `set_https(on, port)` call appended.
-	pub set_https: Mutex<Vec<(Option<bool>, Option<u32>)>>,
-	/// Each `set_rtsp(on, port)` call appended.
-	pub set_rtsp: Mutex<Vec<(Option<bool>, Option<u32>)>>,
-	/// Each `set_rtmp(on, port)` call appended.
-	pub set_rtmp: Mutex<Vec<(Option<bool>, Option<u32>)>>,
-	/// Each `set_onvif(on, port)` call appended.
-	pub set_onvif: Mutex<Vec<(Option<bool>, Option<u32>)>>,
+	/// Each `set_service_port(service, on, port)` call appended.
+	pub set_service_port: Mutex<Vec<ServiceChange>>,
 	/// Each `set_ha_cfg(cfg)` call appended.
 	pub set_ha_cfg: Mutex<Vec<HaCfg>>,
 	/// Each `talk(adpcm, cfg)` call appended as `(adpcm bytes, cfg)`.
@@ -105,12 +98,7 @@ struct FakeState {
 	moveto_ptz_preset: Option<BoxFn<()>>,
 	version: Option<BoxFn<VersionInfo>>,
 	get_users: Option<BoxFn<UserList>>,
-	get_serverport: Option<BoxFn<ServerPort>>,
-	get_http: Option<BoxFn<HttpPort>>,
-	get_https: Option<BoxFn<HttpsPort>>,
-	get_rtsp: Option<BoxFn<RtspPort>>,
-	get_rtmp: Option<BoxFn<RtmpPort>>,
-	get_onvif: Option<BoxFn<OnvifPort>>,
+	get_service_ports: Option<BoxFn<Vec<(Service, ServicePort)>>>,
 	get_linktype: Option<BoxFn<LinkType>>,
 	get_support: Option<BoxFn<Support>>,
 	get_support_pending: bool,
@@ -303,57 +291,12 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Install the closure invoked on [`CameraDriver::get_serverport`].
-	pub fn with_serverport<F>(mut self, f: F) -> Self
+	/// Install the closure invoked on [`CameraDriver::get_service_ports`].
+	pub fn with_service_ports<F>(mut self, f: F) -> Self
 	where
-		F: Fn() -> Result<ServerPort> + Send + Sync + 'static,
+		F: Fn() -> Result<Vec<(Service, ServicePort)>> + Send + Sync + 'static,
 	{
-		self.state.get_serverport = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_http`].
-	pub fn with_http<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<HttpPort> + Send + Sync + 'static,
-	{
-		self.state.get_http = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_https`].
-	pub fn with_https<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<HttpsPort> + Send + Sync + 'static,
-	{
-		self.state.get_https = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_rtsp`].
-	pub fn with_rtsp<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<RtspPort> + Send + Sync + 'static,
-	{
-		self.state.get_rtsp = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_rtmp`].
-	pub fn with_rtmp<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<RtmpPort> + Send + Sync + 'static,
-	{
-		self.state.get_rtmp = Some(Box::new(f));
-		self
-	}
-
-	/// Install the closure invoked on [`CameraDriver::get_onvif`].
-	pub fn with_onvif<F>(mut self, f: F) -> Self
-	where
-		F: Fn() -> Result<OnvifPort> + Send + Sync + 'static,
-	{
-		self.state.get_onvif = Some(Box::new(f));
+		self.state.get_service_ports = Some(Box::new(f));
 		self
 	}
 
@@ -794,94 +737,20 @@ impl CameraDriver for FakeCamera {
 		Ok(())
 	}
 
-	async fn get_serverport(&self) -> Result<ServerPort> {
-		match self.inner.get_serverport.as_ref() {
+	async fn get_service_ports(&self) -> Result<Vec<(Service, ServicePort)>> {
+		match self.inner.get_service_ports.as_ref() {
 			Some(f) => f(),
-			None => unset("get_serverport"),
+			None => unset("get_service_ports"),
 		}
 	}
-	async fn set_serverport(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_serverport
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
-		Ok(())
-	}
-	async fn get_http(&self) -> Result<HttpPort> {
-		match self.inner.get_http.as_ref() {
-			Some(f) => f(),
-			None => unset("get_http"),
-		}
-	}
-	async fn set_http(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_http
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
-		Ok(())
-	}
-	async fn get_https(&self) -> Result<HttpsPort> {
-		match self.inner.get_https.as_ref() {
-			Some(f) => f(),
-			None => unset("get_https"),
-		}
-	}
-	async fn set_https(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_https
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
-		Ok(())
-	}
-	async fn get_rtsp(&self) -> Result<RtspPort> {
-		match self.inner.get_rtsp.as_ref() {
-			Some(f) => f(),
-			None => unset("get_rtsp"),
-		}
-	}
-	async fn set_rtsp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_rtsp
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
-		Ok(())
-	}
-	async fn get_rtmp(&self) -> Result<RtmpPort> {
-		match self.inner.get_rtmp.as_ref() {
-			Some(f) => f(),
-			None => unset("get_rtmp"),
-		}
-	}
-	async fn set_rtmp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_rtmp
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
-		Ok(())
-	}
-	async fn get_onvif(&self) -> Result<OnvifPort> {
-		match self.inner.get_onvif.as_ref() {
-			Some(f) => f(),
-			None => unset("get_onvif"),
-		}
-	}
-	async fn set_onvif(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		self.inner
-			.calls
-			.set_onvif
-			.lock()
-			.unwrap()
-			.push((set_on, set_port));
+	async fn set_service_port(
+		&self,
+		service: Service,
+		on: Option<bool>,
+		port: Option<u32>,
+	) -> Result<()> {
+		let calls = &self.inner.calls.set_service_port;
+		calls.lock().unwrap().push((service, on, port));
 		Ok(())
 	}
 

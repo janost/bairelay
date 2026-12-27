@@ -1,5 +1,5 @@
 use super::NOT_READY_CODE;
-use super::bc::model::{Bc, BcXml, MSG_ID_SNAP, MSG_ID_TALKCONFIG};
+use super::bc::model::{Bc, MSG_ID_SNAP, MSG_ID_TALKCONFIG};
 use crate::NomErrorType;
 use thiserror::Error;
 
@@ -16,15 +16,6 @@ pub enum Error {
 	UnintelligibleReply {
 		/// The Bc packet that was not understood
 		reply: std::sync::Arc<Bc>,
-		/// The message attached to the error
-		why: &'static str,
-	},
-
-	/// Raised when a BcXml reply was not understood
-	#[error("unexpected camera reply: {why}")]
-	UnintelligibleXml {
-		/// The Bc packet that was not understood
-		reply: std::sync::Arc<BcXml>,
 		/// The message attached to the error
 		why: &'static str,
 	},
@@ -260,7 +251,6 @@ impl Error {
 			| Error::Cloud(_) => ErrorClass::Connection,
 			Error::MissingAbility { .. } => ErrorClass::Unsupported,
 			Error::UnintelligibleReply { .. }
-			| Error::UnintelligibleXml { .. }
 			| Error::CameraServiceUnavailable { .. }
 			| Error::UnknownTalkEncoding
 			| Error::UserAlreadyExists { .. }
@@ -358,7 +348,6 @@ impl<'a> From<nom::Err<NomErrorType<'a>>> for Error {
 mod tests {
 	use super::*;
 	use crate::bc::model::{Bc, BcMeta};
-	use crate::bc::xml::BcXml;
 	use std::sync::Arc;
 
 	fn bare_bc() -> Bc {
@@ -380,13 +369,8 @@ mod tests {
 	fn an_unintelligible_reply_says_why() {
 		let why = "the camera did not return a valid PtzPreset xml";
 		let reply = Arc::new(bare_bc());
-		let xml = Arc::new(BcXml::default());
-		for err in [
-			Error::UnintelligibleReply { reply, why },
-			Error::UnintelligibleXml { reply: xml, why },
-		] {
-			assert!(err.to_string().contains(why), "{err}");
-		}
+		let err = Error::UnintelligibleReply { reply, why };
+		assert!(err.to_string().contains(why), "{err}");
 	}
 
 	#[test]

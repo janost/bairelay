@@ -7,12 +7,14 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::Receiver;
 
 use crate::bc::xml::{
-	AbilityInfo, BatteryInfo, FloodlightStatusList, HaCfg, HttpPort, HttpsPort, LedState, LinkType,
-	OnvifPort, PtzPreset, RfAlarmCfg, RtmpPort, RtspPort, ServerPort, Support, TalkAbility,
-	TalkConfig, UserList, VersionInfo,
+	AbilityInfo, BatteryInfo, FloodlightStatusList, HaCfg, LedState, LinkType, PtzPreset,
+	RfAlarmCfg, Support, TalkAbility, TalkConfig, UserList, VersionInfo,
 };
 
-use super::{BcCamera, BcCameraOpt, Direction, Error, LightState, MotionData, Result, SessionPath};
+use super::{
+	BcCamera, BcCameraOpt, Direction, Error, LightState, MotionData, Result, Service, ServicePort,
+	SessionPath,
+};
 
 /// Each method has the name and signature of its `BcCamera` method, so that the
 /// forwarding blanket impl reads as one line per method.
@@ -109,30 +111,15 @@ pub trait CameraDriver: Send + Sync {
 	/// Remove a user account.
 	async fn delete_user(&self, user_name: String) -> Result<()>;
 
-	/// Read the config of the Baichuan port.
-	async fn get_serverport(&self) -> Result<ServerPort>;
-	/// Update the config of the Baichuan port.
-	async fn set_serverport(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
-	/// Read the HTTP service config.
-	async fn get_http(&self) -> Result<HttpPort>;
-	/// Update the HTTP service config.
-	async fn set_http(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
-	/// Read the HTTPS service config.
-	async fn get_https(&self) -> Result<HttpsPort>;
-	/// Update the HTTPS service config.
-	async fn set_https(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
-	/// Read the RTSP service config.
-	async fn get_rtsp(&self) -> Result<RtspPort>;
-	/// Update the RTSP service config.
-	async fn set_rtsp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
-	/// Read the RTMP service config.
-	async fn get_rtmp(&self) -> Result<RtmpPort>;
-	/// Update the RTMP service config.
-	async fn set_rtmp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
-	/// Read the ONVIF service config.
-	async fn get_onvif(&self) -> Result<OnvifPort>;
-	/// Update the ONVIF service config.
-	async fn set_onvif(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
+	/// The services with a port in the camera's reply; older firmwares lack some.
+	async fn get_service_ports(&self) -> Result<Vec<(Service, ServicePort)>>;
+	/// Change the port of a service, or switch it on or off; `None` leaves the value alone.
+	async fn set_service_port(
+		&self,
+		service: Service,
+		on: Option<bool>,
+		port: Option<u32>,
+	) -> Result<()>;
 
 	/// Request how the camera is connected; also a cheap liveness probe.
 	async fn get_linktype(&self) -> Result<LinkType>;
@@ -277,41 +264,16 @@ impl CameraDriver for BcCamera {
 		BcCamera::delete_user(self, user_name).await
 	}
 
-	async fn get_serverport(&self) -> Result<ServerPort> {
-		BcCamera::get_serverport(self).await
+	async fn get_service_ports(&self) -> Result<Vec<(Service, ServicePort)>> {
+		BcCamera::get_service_ports(self).await
 	}
-	async fn set_serverport(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_serverport(self, set_on, set_port).await
-	}
-	async fn get_http(&self) -> Result<HttpPort> {
-		BcCamera::get_http(self).await
-	}
-	async fn set_http(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_http(self, set_on, set_port).await
-	}
-	async fn get_https(&self) -> Result<HttpsPort> {
-		BcCamera::get_https(self).await
-	}
-	async fn set_https(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_https(self, set_on, set_port).await
-	}
-	async fn get_rtsp(&self) -> Result<RtspPort> {
-		BcCamera::get_rtsp(self).await
-	}
-	async fn set_rtsp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_rtsp(self, set_on, set_port).await
-	}
-	async fn get_rtmp(&self) -> Result<RtmpPort> {
-		BcCamera::get_rtmp(self).await
-	}
-	async fn set_rtmp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_rtmp(self, set_on, set_port).await
-	}
-	async fn get_onvif(&self) -> Result<OnvifPort> {
-		BcCamera::get_onvif(self).await
-	}
-	async fn set_onvif(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
-		BcCamera::set_onvif(self, set_on, set_port).await
+	async fn set_service_port(
+		&self,
+		service: Service,
+		on: Option<bool>,
+		port: Option<u32>,
+	) -> Result<()> {
+		BcCamera::set_service_port(self, service, on, port).await
 	}
 
 	async fn get_linktype(&self) -> Result<LinkType> {
@@ -334,17 +296,7 @@ mod tests {
 	use crate::bc::xml::*;
 	use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 	use Ext::*;
-	use Fails::*;
 	use Silence::*;
-
-	/// The error of a command whose first reply lacks its block
-	#[derive(Clone, Copy, Debug)]
-	enum Fails {
-		/// `UnintelligibleReply`
-		Message,
-		/// `UnintelligibleXml`
-		Xml,
-	}
 
 	/// What a command does when its request gets no reply
 	#[derive(Clone, Copy, Debug, PartialEq)]
@@ -394,14 +346,14 @@ mod tests {
 	type Request = (u32, Ext);
 
 	/// (name, reads before its request, its request, ability as the camera lists it, what no reply to
-	/// the request means, error when the first reply lacks its block)
+	/// the request means, whether it fails when the first reply lacks its block)
 	type Command = (
 		&'static str,
 		&'static [Request],
 		Request,
 		&'static str,
 		Silence,
-		Option<Fails>,
+		bool,
 	);
 
 	const PIR: Request = (MSG_ID_GET_PIR_ALARM, Rf);
@@ -418,49 +370,39 @@ mod tests {
 
 	#[rustfmt::skip]
 	const COMMANDS: &[Command] = &[
-		("listen_on_motion", &[], (MSG_ID_MOTION_REQUEST, Bare), "motion_rw", TimesOut, None),
-		("battery_info", &[], (MSG_ID_BATTERY_INFO, Channel), "", TimesOut, Some(Message)),
-		("get_pirstate", &[], PIR, "rfAlarm_ro", TimesOut, Some(Message)),
-		("pir_set", &[PIR], (MSG_ID_START_PIR_ALARM, Rf), "rfAlarm_rw", Accepted, Some(Message)),
-		("is_floodlight_tasks_enabled", &[], LIGHT_TASKS, "", TimesOut, Some(Message)),
-		("floodlight_tasks_enable", &[LIGHT_TASKS], (MSG_ID_FLOODLIGHT_TASKS_WRITE, Channel), "", TimesOut, Some(Message)),
-		("set_floodlight_manual", &[], (MSG_ID_FLOODLIGHT_MANUAL, Channel), "", Accepted, None),
-		("send_ptz", &[], (MSG_ID_PTZ_CONTROL, Channel), "control_rw", TimesOut, None),
-		("get_ptz_preset", &[], (MSG_ID_GET_PTZ_PRESET, Channel), "control_ro", TimesOut, Some(Message)),
-		("set_ptz_preset", &[], PRESET, "control_rw", TimesOut, None),
-		("moveto_ptz_preset", &[], PRESET, "control_rw", TimesOut, None),
-		("zoom_to", &[(MSG_ID_GET_ZOOM_FOCUS, Channel)], (MSG_ID_SET_ZOOM_FOCUS, Channel), "control_rw", TimesOut, Some(Message)),
-		("get_snapshot", &[], (MSG_ID_SNAP, Channel), "preview_ro", TimesOut, Some(Message)),
-		("get_ledstate", &[], LED, "", TimesOut, Some(Message)),
-		("led_light_set", &[LED], SET_LED, "", Accepted, Some(Message)),
-		("irled_light_set", &[LED], SET_LED, "", Accepted, Some(Message)),
-		("reboot", &[], (MSG_ID_REBOOT, Bare), "reboot_rw", TimesOut, None),
-		("siren", &[], (MSG_ID_PLAY_AUDIO, Channel), "siren_rw", TimesOut, None),
-		("talk_ability", &[], (MSG_ID_TALKABILITY, Channel), "two_way_audio_ro", TimesOut, Some(Message)),
-		("talk", &[], (MSG_ID_TALKCONFIG, Channel), "", TimesOut, None),
-		("get_ha_cfg", &[], HA_CFG, "", TimesOut, None),
-		("set_ha_cfg", &[HA_CFG], (MSG_ID_SET_HA_CFG, Channel), "", Accepted, None),
-		("version", &[], (MSG_ID_VERSION, Bare), "version_ro", TimesOut, Some(Message)),
-		("set_time", SET_TIME_READS, (MSG_ID_SET_GENERAL, Bare), "general_rw", TimesOut, Some(Message)),
-		("get_users", &[], USERS, "user_ro", TimesOut, Some(Message)),
-		("add_user", &[USERS], SET_USERS, "user_rw", Accepted, Some(Message)),
-		("modify_user", &[USERS], SET_USERS, "user_rw", Accepted, Some(Message)),
-		("delete_user", &[USERS], SET_USERS, "user_rw", Accepted, Some(Message)),
-		("get_serverport", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("get_http", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("get_https", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("get_rtsp", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("get_rtmp", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("get_onvif", &[], PORTS, "port_ro", TimesOut, Some(Xml)),
-		("set_serverport", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("set_http", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("set_https", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("set_rtsp", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("set_rtmp", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("set_onvif", &[PORTS], SET_PORTS, "port_rw", Accepted, Some(Xml)),
-		("get_linktype", &[], (MSG_ID_PING, Bare), "", TimesOut, Some(Message)),
-		("get_support", &[], (MSG_ID_GET_SUPPORT, Bare), "", TimesOut, Some(Message)),
-		("get_abilityinfo", &[], (MSG_ID_ABILITY_INFO, Areas), "", TimesOut, Some(Message)),
+		("listen_on_motion", &[], (MSG_ID_MOTION_REQUEST, Bare), "motion_rw", TimesOut, false),
+		("battery_info", &[], (MSG_ID_BATTERY_INFO, Channel), "", TimesOut, true),
+		("get_pirstate", &[], PIR, "rfAlarm_ro", TimesOut, true),
+		("pir_set", &[PIR], (MSG_ID_START_PIR_ALARM, Rf), "rfAlarm_rw", Accepted, true),
+		("is_floodlight_tasks_enabled", &[], LIGHT_TASKS, "", TimesOut, true),
+		("floodlight_tasks_enable", &[LIGHT_TASKS], (MSG_ID_FLOODLIGHT_TASKS_WRITE, Channel), "", TimesOut, true),
+		("set_floodlight_manual", &[], (MSG_ID_FLOODLIGHT_MANUAL, Channel), "", Accepted, false),
+		("send_ptz", &[], (MSG_ID_PTZ_CONTROL, Channel), "control_rw", TimesOut, false),
+		("get_ptz_preset", &[], (MSG_ID_GET_PTZ_PRESET, Channel), "control_ro", TimesOut, true),
+		("set_ptz_preset", &[], PRESET, "control_rw", TimesOut, false),
+		("moveto_ptz_preset", &[], PRESET, "control_rw", TimesOut, false),
+		("zoom_to", &[(MSG_ID_GET_ZOOM_FOCUS, Channel)], (MSG_ID_SET_ZOOM_FOCUS, Channel), "control_rw", TimesOut, true),
+		("get_snapshot", &[], (MSG_ID_SNAP, Channel), "preview_ro", TimesOut, true),
+		("get_ledstate", &[], LED, "", TimesOut, true),
+		("led_light_set", &[LED], SET_LED, "", Accepted, true),
+		("irled_light_set", &[LED], SET_LED, "", Accepted, true),
+		("reboot", &[], (MSG_ID_REBOOT, Bare), "reboot_rw", TimesOut, false),
+		("siren", &[], (MSG_ID_PLAY_AUDIO, Channel), "siren_rw", TimesOut, false),
+		("talk_ability", &[], (MSG_ID_TALKABILITY, Channel), "two_way_audio_ro", TimesOut, true),
+		("talk", &[], (MSG_ID_TALKCONFIG, Channel), "", TimesOut, false),
+		("get_ha_cfg", &[], HA_CFG, "", TimesOut, false),
+		("set_ha_cfg", &[HA_CFG], (MSG_ID_SET_HA_CFG, Channel), "", Accepted, false),
+		("version", &[], (MSG_ID_VERSION, Bare), "version_ro", TimesOut, true),
+		("set_time", SET_TIME_READS, (MSG_ID_SET_GENERAL, Bare), "general_rw", TimesOut, true),
+		("get_users", &[], USERS, "user_ro", TimesOut, true),
+		("add_user", &[USERS], SET_USERS, "user_rw", Accepted, true),
+		("modify_user", &[USERS], SET_USERS, "user_rw", Accepted, true),
+		("delete_user", &[USERS], SET_USERS, "user_rw", Accepted, true),
+		("get_service_ports", &[], PORTS, "port_ro", TimesOut, false),
+		("set_service_port", &[PORTS], SET_PORTS, "port_rw", Accepted, false),
+		("get_linktype", &[], (MSG_ID_PING, Bare), "", TimesOut, true),
+		("get_support", &[], (MSG_ID_GET_SUPPORT, Bare), "", TimesOut, true),
+		("get_abilityinfo", &[], (MSG_ID_ABILITY_INFO, Areas), "", TimesOut, true),
 	];
 
 	async fn run(name: &str, cam: &dyn CameraDriver) -> Result<()> {
@@ -499,18 +441,8 @@ mod tests {
 			"add_user" => cam.add_user("guest".to_string(), admin(), 0).await,
 			"modify_user" => cam.modify_user(admin(), admin()).await,
 			"delete_user" => cam.delete_user(admin()).await,
-			"get_serverport" => cam.get_serverport().await.map(drop),
-			"get_http" => cam.get_http().await.map(drop),
-			"get_https" => cam.get_https().await.map(drop),
-			"get_rtsp" => cam.get_rtsp().await.map(drop),
-			"get_rtmp" => cam.get_rtmp().await.map(drop),
-			"get_onvif" => cam.get_onvif().await.map(drop),
-			"set_serverport" => cam.set_serverport(Some(true), None).await,
-			"set_http" => cam.set_http(Some(true), None).await,
-			"set_https" => cam.set_https(Some(true), None).await,
-			"set_rtsp" => cam.set_rtsp(Some(true), None).await,
-			"set_rtmp" => cam.set_rtmp(Some(true), None).await,
-			"set_onvif" => cam.set_onvif(Some(true), None).await,
+			"get_service_ports" => cam.get_service_ports().await.map(drop),
+			"set_service_port" => cam.set_service_port(Service::Http, Some(true), None).await,
 			"get_linktype" => cam.get_linktype().await.map(drop),
 			"get_support" => cam.get_support().await.map(drop),
 			"get_abilityinfo" => cam.get_abilityinfo().await.map(drop),
@@ -535,12 +467,7 @@ mod tests {
 				}]),
 				..Default::default()
 			}),
-			server_port: Some(Settings::default()),
 			http_port: Some(Settings::default()),
-			https_port: Some(Settings::default()),
-			rtsp_port: Some(Settings::default()),
-			rtmp_port: Some(Settings::default()),
-			onvif_port: Some(Settings::default()),
 			..Default::default()
 		}
 	}
@@ -640,17 +567,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_reply_without_its_block_fails_the_command() {
-		for &(name, reads, request, _, _, without_block) in COMMANDS {
-			let Some(fails) = without_block else {
+		for &(name, reads, request, _, _, needs_block) in COMMANDS {
+			if !needs_block {
 				continue;
-			};
+			}
 			let (n, read) = needed_reads(reads).next().unwrap_or((0, request));
 			let cam = camera(&reads[..n], read, &[NO_BLOCK]).await;
 			let err = run(name, &cam).await.expect_err(name);
-			let ok = match fails {
-				Message => matches!(err, Error::UnintelligibleReply { .. }),
-				Xml => matches!(err, Error::UnintelligibleXml { .. }),
-			};
+			let ok = matches!(err, Error::UnintelligibleReply { .. });
 			assert!(ok, "{name}: {err:?}");
 		}
 	}

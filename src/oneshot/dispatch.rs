@@ -166,11 +166,12 @@ mod tests {
 	use super::*;
 	use crate::cli::OneShotArgs;
 	use bairelay_neolink_core::bc::xml::{
-		AbilityInfo, BatteryInfo, FloodlightStatus, FloodlightStatusList, HttpPort, HttpsPort,
-		LedState, OnvifPort, Preset, PresetList, PtzPreset, RfAlarmCfg, RtmpPort, RtspPort,
-		ServerPort, User, UserList, VersionInfo,
+		AbilityInfo, BatteryInfo, FloodlightStatus, FloodlightStatusList, LedState, Preset,
+		PresetList, PtzPreset, RfAlarmCfg, User, UserList, VersionInfo,
 	};
-	use bairelay_neolink_core::bc_protocol::{FakeCalls, FakeCamera, FakeCameraBuilder};
+	use bairelay_neolink_core::bc_protocol::{
+		FakeCalls, FakeCamera, FakeCameraBuilder, Service, ServicePort,
+	};
 	use std::sync::Arc;
 
 	fn args() -> OneShotArgs {
@@ -225,17 +226,13 @@ mod tests {
 					..Default::default()
 				})
 			})
-			.with_serverport(|| Ok(ServerPort::default()))
-			.with_http(|| {
-				Ok(HttpPort {
+			.with_service_ports(|| {
+				let http = ServicePort {
 					port: 80,
-					..Default::default()
-				})
+					enabled: None,
+				};
+				Ok(vec![(Service::Http, http)])
 			})
-			.with_https(|| Ok(HttpsPort::default()))
-			.with_rtmp(|| Ok(RtmpPort::default()))
-			.with_rtsp(|| Ok(RtspPort::default()))
-			.with_onvif(|| Ok(OnvifPort::default()))
 			.with_users(|| {
 				let alice = User {
 					user_name: "alice".into(),
@@ -340,8 +337,8 @@ mod tests {
 			("ptz cam1 zoom 1.5", |c| sent(&c.zoom_to), "[1500]"),
 			(
 				"services cam1 http on",
-				|c| sent(&c.set_http),
-				"[(Some(true), None)]",
+				|c| sent(&c.set_service_port),
+				"[(Http, Some(true), None)]",
 			),
 			(
 				"users cam1 delete bob",

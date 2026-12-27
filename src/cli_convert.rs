@@ -1,5 +1,6 @@
 //! From the clap enums to the `oneshot` and core types, so that neither side knows the other.
 
+use bairelay_neolink_core::bc_protocol::Service;
 use tracing_subscriber::EnvFilter;
 
 use crate::cli;
@@ -46,9 +47,8 @@ pub fn ptz_direction_to_core(
 	}
 }
 
-pub fn service_name_to_core(s: cli::ServiceName) -> oneshot::services::Service {
+pub fn service_name_to_core(s: cli::ServiceName) -> Service {
 	use cli::ServiceName;
-	use oneshot::services::Service;
 	match s {
 		ServiceName::Baichuan => Service::Baichuan,
 		ServiceName::Http => Service::Http,
@@ -172,7 +172,6 @@ mod tests {
 
 	#[test]
 	fn service_name_to_core_maps_every_variant() {
-		use oneshot::services::Service;
 		assert!(matches!(
 			service_name_to_core(cli::ServiceName::Baichuan),
 			Service::Baichuan

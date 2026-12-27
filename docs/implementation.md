@@ -90,7 +90,7 @@ A SET replaces a whole settings block on the camera. So the blocks that a comman
 - `MissingAbility` — camera doesn't expose the feature. Maps to CLI exit code 6 ("unsupported"), distinct from a real protocol bug. Display: `camera does not support 'X': requested Y permission, has Z`. Raised only after the login-time `abilityInfo` report arrived. Without one (account cameras get 421) gated calls go to the camera, which answers for itself.
 - `Error::class()` sorts every variant into `LoginRefused`, `Connection`, `Unsupported` or `Protocol`. The pause before the next connect and the exit code of a one-shot follow from it.
 - `CameraServiceUnavailable { id, code }` — the camera refused request `id`. Every command returns it for a code other than 200.
-- `UnintelligibleReply { reply, why }` / `UnintelligibleXml { reply, why }` — camera replied but the bytes don't parse. Display surfaces `why` (`unexpected camera reply: {why}`).
+- `UnintelligibleReply { reply, why }` — camera replied but the bytes don't parse. Display surfaces `why` (`unexpected camera reply: {why}`).
 
 ### `ptzMode = "none"` is fixed-mount, not PTZ
 

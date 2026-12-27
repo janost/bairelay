@@ -1189,66 +1189,6 @@ pub struct AudioPlayInfo {
 	pub on_off: u32,
 }
 
-/// Server port for baichaun defaults 9000
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct ServerPort {
-	/// The port number
-	#[serde(default, rename = "serverPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`
-	pub enable: Option<u32>,
-}
-
-/// Server port for http defaults to 80
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct HttpPort {
-	/// The port number
-	#[serde(default, rename = "httpPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`
-	pub enable: Option<u32>,
-}
-
-/// Server port for https defaults to 443
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct HttpsPort {
-	/// The port number
-	#[serde(default, rename = "httpsPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`
-	pub enable: Option<u32>,
-}
-
-/// Server port for Rtsp defaults to 554
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct RtspPort {
-	/// The port number
-	#[serde(default, rename = "rtspPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`
-	pub enable: Option<u32>,
-}
-
-/// Server port for Rtmp defaults to 1935
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct RtmpPort {
-	/// The port number
-	#[serde(default, rename = "rtmpPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`, can be `None` on cameras that can't change it
-	pub enable: Option<u32>,
-}
-
-/// Server port for Onvif defaults to 8000
-#[derive(PartialEq, Eq, Default, Debug, Deserialize)]
-pub struct OnvifPort {
-	/// The port number
-	#[serde(default, rename = "onvifPort")]
-	pub port: u32,
-	/// The enable status known values are `1`, `0`
-	pub enable: Option<u32>,
-}
-
 /// List of users
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct UserList {

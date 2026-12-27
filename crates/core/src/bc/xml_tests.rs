@@ -367,13 +367,7 @@ fn read_settings(xml: &BcXml) -> Result<(), crate::Error> {
 	}
 	read::<LedState>(&xml.led_state)?;
 	read::<HaCfg>(&xml.ha_cfg)?;
-	read::<RfAlarmCfg>(&xml.rf_alarm_cfg)?;
-	read::<ServerPort>(&xml.server_port)?;
-	read::<HttpPort>(&xml.http_port)?;
-	read::<HttpsPort>(&xml.https_port)?;
-	read::<RtspPort>(&xml.rtsp_port)?;
-	read::<RtmpPort>(&xml.rtmp_port)?;
-	read::<OnvifPort>(&xml.onvif_port)
+	read::<RfAlarmCfg>(&xml.rf_alarm_cfg)
 }
 
 /// Firmwares leave elements out. One that is missing must not cost the rest of the message.
