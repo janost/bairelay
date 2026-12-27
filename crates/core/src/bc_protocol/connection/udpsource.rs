@@ -547,7 +547,6 @@ impl UdpPayloadInner {
 				for resend in self.flow.resend_packets() {
 					self.socket_in.feed(BcUdp::Data(resend)).await?;
 				}
-				self.ack_tx.send_replace(self.flow.build_send_ack()); // Ensure we update the ack packet sometimes too
 				Result::Ok(())
 			},
 			v = self.thread_sink.next() => {
@@ -611,10 +610,8 @@ impl UdpPayloadInner {
 							self.flow.handle_ack(ack);
 						}
 					},
-					BcUdp::Data(data)  => {
-						if self.flow.handle_data(data, Instant::now()) {
-							self.ack_tx.send_replace(self.flow.build_send_ack());
-						}
+					BcUdp::Data(data) => {
+						self.flow.handle_data(data, Instant::now());
 					},
 				}
 				log::trace!("Got packet");
@@ -623,6 +620,8 @@ impl UdpPayloadInner {
 		}?;
 		log::trace!("Send");
 		let delivered = self.flow.drain_in_order();
+		// Not before: until packet 0 is delivered the ack says that nothing came.
+		self.ack_tx.send_replace(self.flow.build_send_ack());
 		if !delivered.is_empty() {
 			self.recv_deadline
 				.as_mut()
@@ -1006,8 +1005,8 @@ mod tests {
 		assert_eq!(camera_gets(&camera, sent_data).await, want);
 		assert_eq!(psource.next().await.unwrap().unwrap(), [0xaa, 0xbb]);
 
-		tokio::time::sleep(2 * T).await;
-		assert_eq!(camera_gets(&camera, sent_data).await, want, "resend");
+		// Not at the next event, which is the resend timer.
+		tokio::time::sleep(Duration::from_millis(20)).await;
 		let ack = camera_gets(&camera, |packet| match packet {
 			// Until the first data the acks carry u32::MAX.
 			BcUdp::Ack(ack) if ack.packet_id != u32::MAX => {
@@ -1016,6 +1015,9 @@ mod tests {
 			_ => None,
 		});
 		assert_eq!(ack.await, (88, 0));
+
+		tokio::time::sleep(2 * T).await;
+		assert_eq!(camera_gets(&camera, sent_data).await, want, "resend");
 	}
 
 	/// Without SO_BROADCAST Linux refuses the broadcast address of the loopback interface, which
