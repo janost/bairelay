@@ -452,14 +452,15 @@ discovery = "cloud"
 
 	#[test]
 	fn emit_failure_to_json_writes_to_stdout_only() {
-		let err_in = anyhow::anyhow!("boom");
+		let err_in = anyhow::anyhow!("boom \u{9b}2J");
 		let mut out = Vec::new();
 		let mut errbuf = Vec::new();
 		emit_failure_to(Mode::Json, &err_in, "protocol", &mut out, &mut errbuf);
 		assert!(errbuf.is_empty(), "Json mode must not touch stderr");
 		let got: serde_json::Value = serde_json::from_slice(&out).unwrap();
-		let want = serde_json::json!({ "ok": false, "kind": "protocol", "error": "boom" });
+		let want = serde_json::json!({ "ok": false, "kind": "protocol", "error": "boom \u{9b}2J" });
 		assert_eq!(got, want);
+		assert!(!String::from_utf8(out).unwrap().contains('\u{9b}'));
 	}
 
 	#[test]

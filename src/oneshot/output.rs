@@ -390,21 +390,29 @@ fn format_json_success(outcome: &Outcome) -> String {
 		m.remove("kind");
 		m.insert("ok".into(), serde_json::Value::Bool(true));
 	}
-	serde_json::to_string_pretty(&v).expect("value must serialize") + "\n"
+	json_text(&v)
+}
+
+/// serde_json escapes U+0000 to U+001F only, and some terminals obey U+0080 to U+009F too.
+fn json_text(value: &serde_json::Value) -> String {
+	let text = serde_json::to_string_pretty(value).expect("value must serialize") + "\n";
+	text.chars()
+		.map(|c| match c {
+			'\u{7f}'..='\u{9f}' => format!("\\u{:04x}", u32::from(c)),
+			_ => c.to_string(),
+		})
+		.collect()
 }
 
 pub fn format_failure(mode: Mode, err: &anyhow::Error, kind: &str) -> String {
 	match mode {
 		// Split, because some config errors have several lines.
 		Mode::Human => printable(format!("error: {err:#}").lines()),
-		Mode::Json => {
-			let obj = serde_json::json!({
-				"ok": false,
-				"kind": kind,
-				"error": format!("{:#}", err),
-			});
-			serde_json::to_string_pretty(&obj).expect("JSON must serialize") + "\n"
-		}
+		Mode::Json => json_text(&serde_json::json!({
+			"ok": false,
+			"kind": kind,
+			"error": format!("{:#}", err),
+		})),
 	}
 }
 
@@ -705,10 +713,10 @@ mod tests {
 			),
 			(
 				Outcome::UserChanged {
-					name: "bob".into(),
+					name: "bob \u{7f}\u{9b}2J".into(),
 					action: UserChange::PasswordChanged,
 				},
-				json!({ "ok": true, "name": "bob", "action": "password_changed" }),
+				json!({ "ok": true, "name": "bob \u{7f}\u{9b}2J", "action": "password_changed" }),
 			),
 			(
 				webhook_unsupported(None),
@@ -736,6 +744,7 @@ mod tests {
 			let got: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 			assert_eq!(got, want);
 			assert!(stdout.ends_with("}\n"), "{stdout:?}");
+			assert!(!stdout.contains(['\u{7f}', '\u{9b}']), "{stdout:?}");
 			assert_eq!(stderr, "", "{want}");
 		}
 	}
