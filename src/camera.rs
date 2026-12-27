@@ -306,7 +306,7 @@ impl CameraHandle {
 			return Ok(());
 		};
 		let flags = bairelay_mqtt::CameraEnableFlags::from(&self.config.mqtt);
-		let presets = self.preset_cache().unwrap_or_default();
+		let presets = self.preset_cache();
 		publisher
 			.publish(
 				&self.config.name,
@@ -314,7 +314,7 @@ impl CameraHandle {
 				self.config.uid.as_deref(),
 				self.discovery_view(caps),
 				&flags,
-				&presets,
+				presets.as_deref(),
 			)
 			.await
 	}
@@ -1079,7 +1079,11 @@ impl CameraHandle {
 
 	async fn read_presets(&self, driver: &dyn CameraDriver, session: &CancellationToken) {
 		// Cameras without PTZ answer this with invalid XML.
-		if self.mqtt_client.is_none() || !self.capabilities().is_some_and(|caps| caps.has_ptz) {
+		if self.mqtt_client.is_none()
+			|| !self
+				.capabilities()
+				.is_some_and(|caps| caps.ptz.is_present())
+		{
 			return;
 		}
 		let request = || driver.get_ptz_preset();
@@ -2030,7 +2034,7 @@ mod tests {
 		}
 
 		let caps = handle.capabilities().expect("caps populated from fake");
-		assert!(caps.has_ptz);
+		assert!(caps.ptz.is_present());
 
 		let pubs = mock.published();
 		let conn_on = pubs

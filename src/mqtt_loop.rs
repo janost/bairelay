@@ -516,6 +516,45 @@ mod tests {
 		);
 	}
 
+	#[tokio::test]
+	async fn a_broker_restart_deletes_no_entity_of_a_sleeping_camera() {
+		use crate::capabilities::{CameraCapabilities, Presence};
+		use crate::config::test_helpers::minimal_camera_config;
+
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let discovery = bairelay_mqtt::DiscoveryPublisher::new(
+			mqtt.clone(),
+			"bairelay".to_string(),
+			"homeassistant".to_string(),
+			bairelay_mqtt::discovery::Feature::ALL.into(),
+			"test".to_string(),
+		);
+		let mut cameras = HashMap::new();
+		for name in ["asleep", "not_seen_yet"] {
+			let mut config = minimal_camera_config(name);
+			config.mqtt.enable_floodlight = true;
+			config.mqtt.enable_pir = true;
+			let cam = CameraHandle::new(config, CancellationToken::new(), Some(mqtt.clone()));
+			let cam = cam.with_discovery_publisher(discovery.clone());
+			cameras.insert(name.to_string(), Arc::new(cam));
+		}
+		cameras["asleep"].set_capabilities_for_test(CameraCapabilities {
+			ptz: Presence::Present,
+			..Default::default()
+		});
+		handle_connack(&cameras, &mqtt, "bairelay").await;
+
+		let mut configs = 0;
+		for (topic, payload, _) in mock.published() {
+			if topic.starts_with("homeassistant/") {
+				assert!(topic.contains("/bairelay_asleep_"), "{topic}");
+				assert!(!payload.is_empty(), "{topic} is deleted");
+				configs += 1;
+			}
+		}
+		assert_eq!(configs, 18, "all but the presets, face and package");
+	}
+
 	type Polls = Arc<std::sync::Mutex<Vec<Instant>>>;
 
 	/// Pends forever once the script runs dry.

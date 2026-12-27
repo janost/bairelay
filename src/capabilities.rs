@@ -2,10 +2,9 @@ pub use bairelay_mqtt::discovery::Presence;
 
 use bairelay_neolink_core::bc::xml::{Support, SupportItem};
 
-/// `Default` (a failed `get_support`) gives no PTZ entities, but retracts nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CameraCapabilities {
-	pub has_ptz: bool,
+	pub ptz: Presence,
 	/// `ledCtrl` bit 0 of the channel's `<Support>` item.
 	pub status_led: Presence,
 	/// IR night-vision LEDs: the `ledState` login ability.
@@ -42,7 +41,7 @@ pub async fn camera_capabilities(
 ) -> CameraCapabilities {
 	let (status_led, ir_leds) = led_presence(driver, support, channel).await;
 	CameraCapabilities {
-		has_ptz: ptz_mode_indicates_ptz(support.ptz_mode.as_deref(), support.ptz_cfg),
+		ptz: ptz_presence(support.ptz_mode.as_deref(), support.ptz_cfg),
 		status_led,
 		ir_leds,
 		ai: support_ai(support, channel),
@@ -85,7 +84,7 @@ pub fn doorbell_presence(support: &Support, channel: u8, device_type: Option<&st
 impl From<CameraCapabilities> for bairelay_mqtt::discovery::CameraCapabilitiesView {
 	fn from(caps: CameraCapabilities) -> Self {
 		Self {
-			has_ptz: caps.has_ptz,
+			ptz: caps.ptz,
 			status_led: caps.status_led,
 			ir_leds: caps.ir_leds,
 			ai: caps.ai,
@@ -98,14 +97,16 @@ impl From<CameraCapabilities> for bairelay_mqtt::discovery::CameraCapabilitiesVi
 }
 
 /// Fixed cameras (e.g. Altas) report `ptzMode=none`, so a non-empty string does not mean PTZ.
-pub fn ptz_mode_indicates_ptz(ptz_mode: Option<&str>, ptz_cfg: Option<u32>) -> bool {
-	let mode_active = ptz_mode
-		.map(|s| {
-			let t = s.trim().to_ascii_lowercase();
-			!t.is_empty() && t != "none" && t != "0" && t != "false"
-		})
-		.unwrap_or(false);
-	mode_active || ptz_cfg.map(|v| v != 0).unwrap_or(false)
+pub fn ptz_presence(ptz_mode: Option<&str>, ptz_cfg: Option<u32>) -> Presence {
+	if ptz_cfg.is_some_and(|v| v != 0) {
+		return Presence::Present;
+	}
+	let mode = ptz_mode.map(|mode| mode.trim().to_ascii_lowercase());
+	match mode.as_deref() {
+		None | Some("") => Presence::Unknown,
+		Some("none" | "0" | "false") => Presence::Absent,
+		Some(_) => Presence::Present,
+	}
 }
 
 #[cfg(test)]
@@ -113,21 +114,21 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn ptz_mode_or_ptz_cfg_indicates_ptz() {
+	fn ptz_presence_reads_the_mode_and_the_cfg() {
+		use Presence::*;
 		for (mode, cfg, want) in [
-			(Some("pt"), None, true),
-			(Some("PTZ"), None, true),
-			(Some(" 3d "), None, true),
-			(Some("none"), None, false),
-			(Some("None"), None, false),
-			(Some(" NONE "), None, false),
-			(Some("0"), None, false),
-			(Some(""), None, false),
-			(None, None, false),
-			(Some("none"), Some(1), true),
-			(None, Some(0), false),
+			(Some("pt"), None, Present),
+			(Some("PTZ"), None, Present),
+			(Some(" 3d "), None, Present),
+			(Some("none"), None, Absent),
+			(Some(" NONE "), Some(0), Absent),
+			(Some("0"), None, Absent),
+			(Some("none"), Some(1), Present),
+			(Some(""), None, Unknown),
+			(None, Some(0), Unknown),
+			(None, None, Unknown),
 		] {
-			assert_eq!(ptz_mode_indicates_ptz(mode, cfg), want, "{mode:?}, {cfg:?}");
+			assert_eq!(ptz_presence(mode, cfg), want, "{mode:?}, {cfg:?}");
 		}
 	}
 
@@ -248,7 +249,7 @@ mod tests {
 		let fake = FakeCameraBuilder::new().with_abilities(&["motion"]).build();
 
 		let caps = camera_capabilities(&*fake, &support, 0, Some("smart_bell")).await;
-		assert!(caps.has_ptz);
+		assert_eq!(caps.ptz, Present);
 		assert_eq!(
 			(caps.status_led, caps.ir_leds, caps.ai, caps.doorbell),
 			(Present, Absent, Present, Present)
@@ -258,7 +259,7 @@ mod tests {
 		assert_eq!(caps.doorbell, Absent);
 
 		let caps = camera_capabilities(&*fake, &Support::default(), 0, None).await;
-		assert!(!caps.has_ptz);
+		assert_eq!(caps.ptz, Unknown);
 		assert_eq!((caps.ai, caps.doorbell), (Unknown, Unknown));
 	}
 
@@ -266,13 +267,13 @@ mod tests {
 	fn capabilities_view_keeps_each_field() {
 		use Presence::*;
 		let view = bairelay_mqtt::discovery::CameraCapabilitiesView::from(CameraCapabilities {
-			has_ptz: true,
+			ptz: Present,
 			status_led: Present,
 			ir_leds: Absent,
 			ai: Absent,
 			doorbell: Present,
 		});
-		assert!(view.has_ptz);
+		assert_eq!(view.ptz, Present);
 		assert_eq!((view.status_led, view.ir_leds), (Present, Absent));
 		assert_eq!((view.ai, view.doorbell), (Absent, Present));
 	}

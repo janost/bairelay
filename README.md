@@ -272,7 +272,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 - **`stream_latency_ms`** — how long the pacers buffer before a stream starts playing, and so the latency bairelay adds. Battery cams send video in bursts with ~1.1 s gaps and need 1500; mains cams stream steadily and default to 200. `0` turns pacing off; at most 5000. Audio uses the same value capped at 500 ms.
 - **`[cameras.pause] bridge_gaps`** — on for battery cams: a silent camera is covered with the last frame. Off for mains: instead, a stream with no video for 30 s is ended so clients reconnect to a fresh one, at most 3 times a minute per camera.
 - **`gap_threshold_secs = 3.0`** (per-camera, in `[cameras.pause]`) — the placeholder/bridging trigger when the upstream stalls. Sub streams with a naturally low fps may need this raised. Default is fine for main streams.
-- **MQTT discovery `features`** — the listed features cover every entity HA understands (the `ai` and `doorbell` entries add the AI object sensors and the doorbell press event). Drop `pt` for non-PTZ cameras, drop `floodlight` / `siren` for models without that hardware. Bairelay omits the entities for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive; the list is an opt-in cap.
+- **MQTT discovery `features`** — the listed features cover every entity HA understands (the `ai` and `doorbell` entries add the AI object sensors and the doorbell press event). Drop `pt` for non-PTZ cameras, drop `floodlight` / `siren` for models without that hardware. Bairelay omits the entities for hardware it detects as absent (PTZ, status LED, IR, AI, doorbell) and keeps them when detection is inconclusive; the list is an opt-in cap. The entities of a feature that you drop disappear at the next connect of the camera.
 
 ### Discovery modes
 
@@ -296,7 +296,7 @@ Key recommended defaults and why. Several follow the camera's power source when 
 Camera names (`name = "..."` in `[[cameras]]`) are restricted to `[A-Za-z0-9_-]+` so they're safe in MQTT topics, HA unique IDs, and URL paths. The name flows into three different places, with one transform along the way:
 
 - **MQTT topic paths** — verbatim. `name = "front_door"` publishes to `bairelay/front_door/status/...`; `name = "Front-Door"` publishes to `bairelay/Front-Door/status/...`. Topics are case-sensitive.
-- **HA `unique_id` / device identifier** — verbatim, joined with the topic prefix and a per-entity suffix using `_`. `name = "front_door"` produces `bairelay_front_door_floodlight` etc. These are stable across renames in the HA UI; never edit the camera name once Home Assistant has discovered the device or you'll orphan the existing entity history.
+- **HA `unique_id` / device identifier** — verbatim, joined with the topic prefix and a per-entity suffix using `_`. `name = "front_door"` produces `bairelay_front_door_floodlight` etc. These are stable across renames in the HA UI; never edit the camera name once Home Assistant has discovered the device or you'll orphan the existing entity history. After you remove or rename a camera, delete its device on the device page of Home Assistant.
 - **HA display labels** (the friendly name shown on dashboards) — title-cased. `_` and `-` are treated as word separators and replaced with a space; the first character of each word is uppercased; **embedded caps are preserved** so an operator-chosen casing is not flattened. Examples:
 
   | Camera name   | HA display label   |

@@ -50,7 +50,7 @@ pub(crate) fn ai_object_publishes(
 		.filter(move |&o| prev.is_none_or(|p| p.contains(o) != next.contains(o)))
 		.map(move |o| (o, mqtt_ai_object(o), next.contains(o)))
 		.filter(move |&(core, object, detected)| {
-			detected || seen_on.contains(core) || !caps.retracts_ai_object(object)
+			detected || seen_on.contains(core) || !caps.ai_object(object).is_absent()
 		})
 		.map(|(_, object, detected)| (object, detected))
 }

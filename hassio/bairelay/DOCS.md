@@ -44,7 +44,7 @@ The full, editable configuration lives at `/config/bairelay/config.toml`. On the
 - On every start, bairelay merges the options form (base) with this file (overlay). Each key in the file overrides the form, also when it has the default value; cameras are matched by `name`. An empty `username` or `broker_addr` counts as not set.
 - MQTT broker credentials from HA's Mosquitto integration are auto-injected at startup. To use an external broker instead, add a full `[mqtt]` block to the file; `topic_prefix` and discovery stay as they are unless you set them there. For TLS to it, set `tls = true` (system CAs) or `ca` (a private CA), plus `client_auth` for mutual TLS; keep certificate files under `/ssl` so the app can read them.
 - Bairelay reads certificate files at startup. After a renewal, write the combined PEM for `certificate` again and restart the app.
-- HA MQTT discovery is enabled with topic prefix `homeassistant`. To change the prefix, set `topic` under `[mqtt.discovery]`. With `features = []` there, bairelay publishes no entities; those from before stay until you delete them in Home Assistant.
+- HA MQTT discovery is enabled with topic prefix `homeassistant`. To change the prefix, set `topic` under `[mqtt.discovery]`. With `features = []` there, bairelay publishes no entities, and those of a camera from before disappear when it connects.
 - The exact merged configuration bairelay loaded is written to `/config/bairelay/effective.toml` on every start (read-only diagnostic; only what the form, the file and the Mosquitto integration set). Don't edit that file — your changes will be overwritten next restart.
 - For the canonical reference, see `sample_config.toml` in the bairelay repo: <https://github.com/mgc8/bairelay/blob/main/sample_config.toml>.
 

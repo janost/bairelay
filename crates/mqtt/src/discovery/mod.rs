@@ -49,7 +49,7 @@ impl Feature {
 /// The binary's `CameraCapabilities`; this crate cannot depend on the binary.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CameraCapabilitiesView {
-	pub has_ptz: bool,
+	pub ptz: Presence,
 	pub status_led: Presence,
 	pub ir_leds: Presence,
 	pub ai: Presence,
@@ -62,27 +62,13 @@ pub struct CameraCapabilitiesView {
 }
 
 impl CameraCapabilitiesView {
-	/// Not the inverse of [`Self::retracts_ai_object`]: an unknown `doorbell` neither emits nor
-	/// retracts face/package.
-	pub fn emits_ai_object(&self, object: AiObject) -> bool {
-		!self.ai.is_absent() && (!object.is_doorbell_only() || self.doorbell.is_present())
-	}
-
-	/// The entity set that could exist once the unknowns resolve.
-	pub fn unknown_as_present(&self) -> Self {
-		Self {
-			has_ptz: self.has_ptz,
-			status_led: self.status_led.unknown_as_present(),
-			ir_leds: self.ir_leds.unknown_as_present(),
-			ai: self.ai.unknown_as_present(),
-			doorbell: self.doorbell.unknown_as_present(),
-			battery: self.battery.unknown_as_present(),
-			idle_disconnect: self.idle_disconnect,
+	/// An unknown `ai` still shows the common objects; face and package follow the doorbell.
+	pub fn ai_object(&self, object: AiObject) -> Presence {
+		match self.ai {
+			Presence::Absent => Presence::Absent,
+			_ if object.is_doorbell_only() => self.doorbell,
+			_ => Presence::Present,
 		}
-	}
-
-	pub fn retracts_ai_object(&self, object: AiObject) -> bool {
-		self.ai.is_absent() || (object.is_doorbell_only() && self.doorbell.is_absent())
 	}
 }
 
@@ -149,6 +135,26 @@ struct AvailabilityTopic {
 	payload_not_available: &'static str,
 }
 
+struct Entity {
+	config_topic: String,
+	payload: Vec<u8>,
+	/// `Unknown` leaves the config on the broker as it is.
+	presence: Presence,
+	/// Goes with the config of absent hardware, but not with that of a feature that is switched off:
+	/// its poller still runs.
+	status_topic: Option<String>,
+}
+
+impl Entity {
+	fn with_presence(self, presence: Presence, status_topic: Option<String>) -> Self {
+		Self {
+			presence,
+			status_topic,
+			..self
+		}
+	}
+}
+
 struct DiscoveryContext<'a> {
 	topic_prefix: &'a str,
 	ha_topic: &'a str,
@@ -157,8 +163,8 @@ struct DiscoveryContext<'a> {
 	camera_uid: Option<&'a str>,
 	sw_version: &'a str,
 	capabilities: &'a CameraCapabilitiesView,
-	/// `(id, name)`, empty until the camera's presets have been read.
-	presets: &'a [(u8, String)],
+	/// `(id, name)`, `None` until the camera has told them.
+	presets: Option<&'a [(u8, String)]>,
 }
 
 /// `front_door` and `front-door` become `Front Door`; other capitals stay as they are.
@@ -198,26 +204,15 @@ impl DiscoveryContext<'_> {
 		availability
 	}
 
-	fn config_topic(&self, component: &str, suffix: &str) -> String {
-		let (ha_topic, prefix, cam) = (self.ha_topic, self.topic_prefix, self.camera_name);
-		format!("{ha_topic}/{component}/{prefix}_{cam}_{suffix}/config")
-	}
-
-	/// The config topic and payload. `kind` is an object with the fields of the HA component.
-	fn entity(
-		&self,
-		component: &str,
-		suffix: &str,
-		name: &str,
-		icon: &str,
-		kind: Value,
-	) -> (String, Vec<u8>) {
+	/// `kind` is an object with the fields of the HA component.
+	fn entity(&self, component: &str, suffix: &str, name: &str, icon: &str, kind: Value) -> Entity {
 		let identifier = format!("{}_{}", self.topic_prefix, self.camera_name);
+		let unique_id = format!("{identifier}_{suffix}");
 		let addr = self.camera_addr.map(|addr| ("camera_addr", addr));
 		let uid = self.camera_uid.map(|uid| ("camera_uid", uid));
 		let config = EntityConfig {
 			name,
-			unique_id: &format!("{identifier}_{suffix}"),
+			unique_id: &unique_id,
 			icon,
 			device: Device {
 				name: title_case(self.camera_name),
@@ -231,8 +226,12 @@ impl DiscoveryContext<'_> {
 			availability_mode: "all",
 			kind,
 		};
-		let payload = serde_json::to_vec(&config).expect("discovery payload serialises to JSON");
-		(self.config_topic(component, suffix), payload)
+		Entity {
+			config_topic: format!("{}/{component}/{unique_id}/config", self.ha_topic),
+			payload: serde_json::to_vec(&config).expect("discovery payload serialises to JSON"),
+			presence: Presence::Present,
+			status_topic: None,
+		}
 	}
 
 	fn switch(
@@ -242,7 +241,7 @@ impl DiscoveryContext<'_> {
 		icon: &str,
 		command_topic: String,
 		state_topic: Option<String>,
-	) -> (String, Vec<u8>) {
+	) -> Entity {
 		let mut kind = json!({
 			"command_topic": command_topic,
 			"payload_on": "on",
@@ -257,8 +256,8 @@ impl DiscoveryContext<'_> {
 	}
 }
 
-/// The config topic and payload of each entity of `feature`.
-fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Vec<u8>)> {
+/// Also the entities that the camera does not have: their configs may be left from an earlier run.
+fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 	let (prefix, cam, caps) = (ctx.topic_prefix, ctx.camera_name, ctx.capabilities);
 	match feature {
 		Feature::Floodlight => {
@@ -299,31 +298,31 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Vec<u8>)> 
 			let icon = "mdi:motion-sensor";
 			vec![ctx.entity("binary_sensor", "md", "MD", icon, kind)]
 		}
-		Feature::Led if caps.status_led.is_absent() => vec![],
 		// No state for unknown hardware: the camera's reply may be a placeholder.
 		Feature::Led => {
-			let present = caps.status_led.is_present();
-			let state_topic = present.then(|| topics::status_led(prefix, cam));
+			let status_topic = topics::status_led(prefix, cam);
+			let state_topic = (caps.status_led.is_present()).then(|| status_topic.clone());
 			let command_topic = topics::control_led(prefix, cam);
-			vec![ctx.switch("led", "LED", "mdi:led-on", command_topic, state_topic)]
+			let led = ctx.switch("led", "LED", "mdi:led-on", command_topic, state_topic);
+			vec![led.with_presence(caps.status_led.unknown_as_present(), Some(status_topic))]
 		}
-		Feature::Ir if caps.ir_leds.is_absent() => vec![],
 		// The state is the configured mode, not the live day/night switch.
 		Feature::Ir => {
 			let mut kind = json!({
 				"command_topic": topics::control_ir(prefix, cam),
 				"options": ["on", "off", "auto"],
 			});
+			let status_topic = topics::status_ir(prefix, cam);
 			if caps.ir_leds.is_present() {
-				kind["state_topic"] = topics::status_ir(prefix, cam).into();
+				kind["state_topic"] = status_topic.as_str().into();
 			}
-			vec![ctx.entity("select", "ir", "IR", "mdi:lightbulb-night", kind)]
+			let ir = ctx.entity("select", "ir", "IR", "mdi:lightbulb-night", kind);
+			vec![ir.with_presence(caps.ir_leds.unknown_as_present(), Some(status_topic))]
 		}
 		Feature::Reboot => {
 			let kind = json!({ "command_topic": topics::control_reboot(prefix, cam) });
 			vec![ctx.entity("button", "reboot", "Reboot", "mdi:restart", kind)]
 		}
-		Feature::Pt if !caps.has_ptz => vec![],
 		Feature::Pt => ["left", "right", "up", "down"]
 			.into_iter()
 			.map(|dir| {
@@ -333,33 +332,40 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Vec<u8>)> 
 				});
 				let (suffix, name) = (format!("pan_{dir}"), format!("Pan {dir}"));
 				let icon = format!("mdi:pan-{dir}");
-				ctx.entity("button", &suffix, &name, &icon, kind)
+				let button = ctx.entity("button", &suffix, &name, &icon, kind);
+				button.with_presence(caps.ptz, None)
 			})
 			.collect(),
-		// HA rejects a `select` without options.
-		Feature::PtPreset if !caps.has_ptz || ctx.presets.is_empty() => vec![],
 		Feature::PtPreset => {
+			let presence = match ctx.presets {
+				// HA rejects a `select` without options, and half a reply reads as an empty list.
+				None | Some([]) if caps.ptz.is_present() => Presence::Unknown,
+				_ => caps.ptz,
+			};
 			// Cameras sometimes return the same preset twice.
 			let mut seen = std::collections::HashSet::new();
-			let names = ctx.presets.iter().map(|(_, name)| name);
+			let names = ctx.presets.unwrap_or_default().iter().map(|(_, name)| name);
 			let options: Vec<&String> = names.filter(|name| seen.insert(*name)).collect();
+			let status_topic = topics::status_ptz_preset(prefix, cam);
 			let kind = json!({
 				"command_topic": topics::control_ptz_preset(prefix, cam),
 				"options": options,
-				"state_topic": topics::status_ptz_preset(prefix, cam),
+				"state_topic": status_topic,
 			});
-			vec![ctx.entity("select", "preset", "Preset", "mdi:target", kind)]
+			let preset = ctx.entity("select", "preset", "Preset", "mdi:target", kind);
+			vec![preset.with_presence(presence, Some(status_topic))]
 		}
-		Feature::Battery if caps.battery.is_absent() => vec![],
 		// The three fields after the topic are what HA's long-term statistics need.
 		Feature::Battery => {
+			let status_topic = topics::status_battery_level(prefix, cam);
 			let kind = json!({
-				"state_topic": topics::status_battery_level(prefix, cam),
+				"state_topic": status_topic,
 				"state_class": "measurement",
 				"unit_of_measurement": "%",
 				"device_class": "battery",
 			});
-			vec![ctx.entity("sensor", "battery", "Battery", "mdi:battery", kind)]
+			let battery = ctx.entity("sensor", "battery", "Battery", "mdi:battery", kind);
+			vec![battery.with_presence(caps.battery.unknown_as_present(), Some(status_topic))]
 		}
 		Feature::Siren => {
 			let kind = json!({
@@ -378,20 +384,20 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Vec<u8>)> 
 		)],
 		Feature::Ai => AiObject::ALL
 			.into_iter()
-			.filter(|&object| caps.emits_ai_object(object))
 			.map(|object| {
+				let status_topic = topics::status_ai(prefix, cam, object);
 				let kind = json!({
-					"state_topic": topics::status_ai(prefix, cam, object),
+					"state_topic": status_topic,
 					"payload_on": "on",
 					"payload_off": "off",
 					"device_class": object.device_class(),
 				});
 				let suffix = format!("ai_{}", object.topic_name());
 				let (name, icon) = (object.display_name(), object.icon());
-				ctx.entity("binary_sensor", &suffix, name, icon, kind)
+				let sensor = ctx.entity("binary_sensor", &suffix, name, icon, kind);
+				sensor.with_presence(caps.ai_object(object), Some(status_topic))
 			})
 			.collect(),
-		Feature::Doorbell if caps.doorbell.is_absent() => vec![],
 		// HA's event platform expects JSON, so the template wraps the plain `press` payload.
 		Feature::Doorbell => {
 			let kind = json!({
@@ -400,39 +406,10 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Vec<u8>)> 
 				"value_template": r#"{"event_type":"{{ value }}"}"#,
 				"device_class": "doorbell",
 			});
-			vec![ctx.entity("event", "doorbell", "Doorbell", "mdi:doorbell", kind)]
+			let doorbell = ctx.entity("event", "doorbell", "Doorbell", "mdi:doorbell", kind);
+			vec![doorbell.with_presence(caps.doorbell.unknown_as_present(), None)]
 		}
 	}
-}
-
-/// Retained topics to clear for hardware the camera is confirmed to lack. An earlier version, or
-/// a run in which the presence was `Unknown`, may have published them.
-fn absent_hardware_retractions(ctx: &DiscoveryContext) -> Vec<String> {
-	let (prefix, cam, caps) = (ctx.topic_prefix, ctx.camera_name, ctx.capabilities);
-	let mut out = Vec::new();
-	if caps.status_led.is_absent() {
-		out.push(ctx.config_topic("switch", "led"));
-		out.push(topics::status_led(prefix, cam));
-	}
-	if caps.ir_leds.is_absent() {
-		out.push(ctx.config_topic("select", "ir"));
-		out.push(topics::status_ir(prefix, cam));
-	}
-	if caps.doorbell.is_absent() {
-		out.push(ctx.config_topic("event", "doorbell"));
-	}
-	if caps.battery.is_absent() {
-		out.push(ctx.config_topic("sensor", "battery"));
-		out.push(topics::status_battery_level(prefix, cam));
-	}
-	for object in AiObject::ALL {
-		if caps.retracts_ai_object(object) {
-			let suffix = format!("ai_{}", object.topic_name());
-			out.push(ctx.config_topic("binary_sensor", &suffix));
-			out.push(topics::status_ai(prefix, cam, object));
-		}
-	}
-	out
 }
 
 #[cfg(test)]
@@ -467,7 +444,7 @@ mod tests {
 				camera_uid: None,
 				sw_version: &self.sw,
 				capabilities: caps,
-				presets: &[],
+				presets: None,
 			}
 		}
 	}
@@ -476,7 +453,9 @@ mod tests {
 	fn parsed(ctx: &DiscoveryContext, feature: Feature) -> Vec<(String, Value)> {
 		let parse = |json: Vec<u8>| serde_json::from_slice(&json).expect("payload is valid JSON");
 		let entities = entities(ctx, feature).into_iter();
-		entities.map(|(topic, json)| (topic, parse(json))).collect()
+		entities
+			.map(|e| (e.config_topic, parse(e.payload)))
+			.collect()
 	}
 
 	fn first(ctx: &DiscoveryContext, feature: Feature) -> (String, Value) {
@@ -568,24 +547,8 @@ mod tests {
 	fn ptz_presets_state_topic_matches_canonical_status_ptz_preset_builder() {
 		// Must be the topic that `topics::status_ptz_preset` publishes on.
 		let f = Fixture::new("bairelay");
-		let caps = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: Presence::Present,
-			ir_leds: Presence::Present,
-			..Default::default()
-		};
-		let presets: Vec<(u8, String)> = vec![(1, "Home".to_string()), (2, "Sky".to_string())];
-		let ctx = DiscoveryContext {
-			topic_prefix: &f.prefix,
-			ha_topic: &f.ha,
-			camera_name: &f.cam,
-			camera_addr: Some(&f.addr),
-			camera_uid: None,
-			sw_version: &f.sw,
-			capabilities: &caps,
-			presets: &presets,
-		};
-		let (_, v) = first(&ctx, Feature::PtPreset);
+		let caps = CameraCapabilitiesView::default();
+		let (_, v) = first(&f.ctx(&caps), Feature::PtPreset);
 		assert_eq!(
 			v["state_topic"],
 			crate::topics::status_ptz_preset(&f.prefix, &f.cam),
@@ -609,26 +572,6 @@ mod tests {
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/motion");
 	}
 
-	fn caps(status_led: Presence, ir_leds: Presence) -> CameraCapabilitiesView {
-		CameraCapabilitiesView {
-			status_led,
-			ir_leds,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn led_and_ir_gated_independently() {
-		use Presence::*;
-		let f = Fixture::new("bairelay");
-		let led_only = caps(Present, Absent);
-		assert_eq!(entities(&f.ctx(&led_only), Feature::Led).len(), 1);
-		assert!(entities(&f.ctx(&led_only), Feature::Ir).is_empty());
-		let ir_only = caps(Absent, Present);
-		assert!(entities(&f.ctx(&ir_only), Feature::Led).is_empty());
-		assert_eq!(entities(&f.ctx(&ir_only), Feature::Ir).len(), 1);
-	}
-
 	/// No state topic for unknown hardware: the camera's value may be a placeholder.
 	#[test]
 	fn led_and_ir_have_a_state_only_when_present() {
@@ -641,7 +584,11 @@ mod tests {
 			),
 			(Presence::Unknown, None, None),
 		] {
-			let caps = caps(presence, presence);
+			let caps = CameraCapabilitiesView {
+				status_led: presence,
+				ir_leds: presence,
+				..Default::default()
+			};
 			let (_, led) = first(&f.ctx(&caps), Feature::Led);
 			let (_, ir) = first(&f.ctx(&caps), Feature::Ir);
 			assert_eq!(led["state_topic"].as_str(), led_state, "{presence:?}");
@@ -653,85 +600,9 @@ mod tests {
 	}
 
 	#[test]
-	fn battery_absent_retracts_sensor_and_level() {
-		let f = Fixture::new("bairelay");
-		let mains = CameraCapabilitiesView {
-			battery: Presence::Absent,
-			..Default::default()
-		};
-		assert!(entities(&f.ctx(&mains), Feature::Battery).is_empty());
-		assert_eq!(
-			absent_hardware_retractions(&f.ctx(&mains)),
-			vec![
-				"homeassistant/sensor/bairelay_frontdoor_battery/config".to_string(),
-				"bairelay/frontdoor/status/battery_level".to_string(),
-			]
-		);
-		let unknown = CameraCapabilitiesView::default();
-		assert_eq!(entities(&f.ctx(&unknown), Feature::Battery).len(), 1);
-		assert!(absent_hardware_retractions(&f.ctx(&unknown)).is_empty());
-	}
-
-	#[test]
-	fn absent_hardware_retractions_cover_config_and_status() {
-		use Presence::*;
-		let f = Fixture::new("bairelay");
-		assert_eq!(
-			absent_hardware_retractions(&f.ctx(&caps(Present, Absent))),
-			vec![
-				"homeassistant/select/bairelay_frontdoor_ir/config".to_string(),
-				"bairelay/frontdoor/status/ir".to_string(),
-			]
-		);
-		assert!(absent_hardware_retractions(&f.ctx(&caps(Present, Present))).is_empty());
-		assert_eq!(
-			absent_hardware_retractions(&f.ctx(&caps(Absent, Absent))).len(),
-			4
-		);
-		// Unknown never retracts: a failed probe must not delete entities.
-		assert!(absent_hardware_retractions(&f.ctx(&caps(Unknown, Unknown))).is_empty());
-	}
-
-	fn ai_caps(ai: Presence, doorbell: Presence) -> CameraCapabilitiesView {
-		CameraCapabilitiesView {
-			ai,
-			doorbell,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn unknown_as_present_lifts_only_unknown() {
-		use Presence::*;
-		let c = CameraCapabilitiesView {
-			has_ptz: true,
-			status_led: Unknown,
-			ir_leds: Absent,
-			ai: Unknown,
-			doorbell: Present,
-			battery: Unknown,
-			idle_disconnect: false,
-		}
-		.unknown_as_present();
-		assert!(c.has_ptz);
-		assert_eq!(
-			(c.status_led, c.ir_leds, c.ai, c.doorbell, c.battery),
-			(Present, Absent, Present, Present, Present)
-		);
-	}
-
-	fn ai_unique_ids(caps: &CameraCapabilitiesView) -> Vec<String> {
-		let f = Fixture::new("bairelay");
-		parsed(&f.ctx(caps), Feature::Ai)
-			.iter()
-			.map(|(_, v)| v["unique_id"].as_str().unwrap().to_string())
-			.collect()
-	}
-
-	#[test]
 	fn ai_sensor_payload_shape() {
 		let f = Fixture::new("bairelay");
-		let caps = ai_caps(Presence::Present, Presence::Present);
+		let caps = CameraCapabilitiesView::default();
 		let sensors = parsed(&f.ctx(&caps), Feature::Ai);
 		let (topic, v) = &sensors[0];
 		assert_eq!(
@@ -754,27 +625,9 @@ mod tests {
 	}
 
 	#[test]
-	fn ai_sensor_gating_by_presence() {
-		use Presence::*;
-		let base = |o: &str| format!("bairelay_frontdoor_ai_{o}");
-		let three = vec![base("person"), base("vehicle"), base("animal")];
-		let mut five = three.clone();
-		five.push(base("face"));
-		five.push(base("package"));
-		assert_eq!(ai_unique_ids(&ai_caps(Present, Present)), five);
-		assert_eq!(ai_unique_ids(&ai_caps(Present, Unknown)), three);
-		assert_eq!(ai_unique_ids(&ai_caps(Present, Absent)), three);
-		assert_eq!(ai_unique_ids(&ai_caps(Unknown, Unknown)), three);
-		assert_eq!(ai_unique_ids(&ai_caps(Unknown, Present)), five);
-		assert!(ai_unique_ids(&ai_caps(Absent, Present)).is_empty());
-		assert!(ai_unique_ids(&ai_caps(Absent, Unknown)).is_empty());
-	}
-
-	#[test]
-	fn doorbell_event_payload_and_gating() {
-		use Presence::*;
+	fn doorbell_event_payload() {
 		let f = Fixture::new("bairelay");
-		let caps = ai_caps(Unknown, Present);
+		let caps = CameraCapabilitiesView::default();
 		let (topic, v) = first(&f.ctx(&caps), Feature::Doorbell);
 		assert_eq!(
 			topic,
@@ -789,48 +642,6 @@ mod tests {
 		assert_eq!(v["icon"], "mdi:doorbell");
 		assert!(v.get("availability").is_some());
 		assert!(v.get("device").is_some());
-		assert_eq!(
-			parsed(&f.ctx(&ai_caps(Unknown, Unknown)), Feature::Doorbell).len(),
-			1
-		);
-		assert!(parsed(&f.ctx(&ai_caps(Present, Absent)), Feature::Doorbell).is_empty());
-	}
-
-	#[test]
-	fn ai_and_doorbell_retractions() {
-		use Presence::*;
-		let f = Fixture::new("bairelay");
-		let cfg = |o: &str| format!("homeassistant/binary_sensor/bairelay_frontdoor_ai_{o}/config");
-		let st = |o: &str| format!("bairelay/frontdoor/status/ai/{o}");
-		let door_cfg = "homeassistant/event/bairelay_frontdoor_doorbell/config".to_string();
-		let r = |a, d| absent_hardware_retractions(&f.ctx(&ai_caps(a, d)));
-		assert!(r(Present, Present).is_empty());
-		assert!(r(Unknown, Unknown).is_empty());
-		assert!(r(Present, Unknown).is_empty());
-		// Doorbell absent: doorbell entity + face/package only.
-		let door_only = [
-			door_cfg.clone(),
-			cfg("face"),
-			st("face"),
-			cfg("package"),
-			st("package"),
-		];
-		assert_eq!(r(Present, Absent), door_only);
-		assert_eq!(r(Unknown, Absent), door_only);
-		// AI absent: all five objects, doorbell untouched.
-		let all_ai: Vec<String> = ["person", "vehicle", "animal", "face", "package"]
-			.iter()
-			.flat_map(|o| [cfg(o), st(o)])
-			.collect();
-		assert_eq!(r(Absent, Present), all_ai);
-		assert_eq!(r(Absent, Unknown), all_ai);
-		let both = r(Absent, Absent);
-		assert_eq!(both.len(), all_ai.len() + 1);
-		assert!(both.contains(&door_cfg));
-		let mut dedup = both.clone();
-		dedup.sort();
-		dedup.dedup();
-		assert_eq!(dedup.len(), both.len());
 	}
 
 	#[test]
