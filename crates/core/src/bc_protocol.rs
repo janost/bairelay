@@ -1,7 +1,7 @@
 use crate::bc;
 use crate::cloud::Sigv3Bundle;
 use crate::redact::UidTail;
-use futures::future::{BoxFuture, FutureExt};
+use futures::future::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use log::*;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use std::{
 	sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::{Duration, sleep, timeout};
+use tokio::time::{Duration, sleep};
 
 use Md5Trunc::*;
 
@@ -66,10 +66,6 @@ use std::sync::Arc;
 pub use stream::{StreamData, StreamKind, VideoStream};
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-
-/// A live relay answers in well under a second. Without this limit a dead one holds the round for
-/// its 15 s socket timeout.
-const REGISTRATION_ROUND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// With pauses of 1, 2, 4, 8 and 16 s: enough for a late registration or a waking camera.
 const REGISTRATION_RETRIES: u32 = 5;
@@ -259,13 +255,16 @@ pub(crate) fn pick_udp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<Socke
 /// `Err` holds one `way: reason` for each way that was tried.
 type Search = std::result::Result<CameraLocation, Vec<String>>;
 
-/// The first way that finds the camera ends the search, a failed one does not.
-async fn first_found(ways: Vec<BoxFuture<'_, Search>>) -> Search {
+/// The first way that succeeds ends the search, a failed one does not.
+async fn first_found<T, E, F>(ways: impl IntoIterator<Item = F>) -> std::result::Result<T, Vec<E>>
+where
+	F: Future<Output = std::result::Result<T, Vec<E>>>,
+{
 	let mut ways: FuturesUnordered<_> = ways.into_iter().collect();
 	let mut failures = vec![];
 	while let Some(outcome) = ways.next().await {
 		match outcome {
-			Ok(location) => return Ok(location),
+			Ok(found) => return Ok(found),
 			Err(mut why) => failures.append(&mut why),
 		}
 	}
@@ -365,11 +364,9 @@ async fn register_with_retry(
 	loop {
 		// Each round needs a new client id.
 		let disc = reg_factory().await.map_err(|e| e.to_string())?;
-		let round = disc.get_registration(uid);
-		let why = match timeout(REGISTRATION_ROUND_TIMEOUT, round).await {
-			Ok(Ok(registered)) => return Ok((disc, registered)),
-			Ok(Err(why)) => why,
-			Err(_) => "no answer in time".to_string(),
+		let why = match disc.get_registration(uid).await {
+			Ok(registered) => return Ok((disc, registered)),
+			Err(why) => why,
 		};
 		if retry == REGISTRATION_RETRIES {
 			return Err(why);
@@ -922,7 +919,7 @@ mod find_camera_tests {
 			let disc = same.clone();
 			Box::pin(async move { Ok(disc) })
 		});
-		let found = timeout(
+		let found = tokio::time::timeout(
 			Duration::from_secs(100),
 			BcCamera::find_camera_with_discoverer(opts, disc, factory),
 		)
@@ -978,7 +975,8 @@ mod find_camera_tests {
 				"---xxx",
 				Err("camera not found: 192.0.2.1:9000: Dropped connection; \
 				 udp-local: Timed out while waiting for camera reply; \
-				 Reolink's servers: Register refuses to accept us"),
+				 Reolink's servers: the register server does not know this uid, \
+				 or the camera has not registered with it yet"),
 			),
 			(
 				TcpUdp,
@@ -1048,14 +1046,12 @@ mod find_camera_tests {
 	/// Reolink updates a registration only when someone tries to connect, so the first can fail.
 	#[tokio::test(start_paused = true)]
 	async fn registration_is_tried_six_times_with_growing_pauses() {
-		for (outcomes, secs) in [("x--xxx", 31), ("x-.xxx", 31 + 6 * 8)] {
-			let start = tokio::time::Instant::now();
-			let (found, asked) = search(&opts(Udp, Relay), outcomes).await;
-			assert!(found.is_err(), "{outcomes}");
-			let rounds = asked.iter().filter(|m| **m == "get_registration");
-			assert_eq!(rounds.count(), 6, "{outcomes}");
-			assert_eq!(start.elapsed().as_secs(), secs, "{outcomes}");
-		}
+		let start = tokio::time::Instant::now();
+		let (found, asked) = search(&opts(Udp, Relay), "x--xxx").await;
+		assert!(found.is_err());
+		let rounds = asked.iter().filter(|m| **m == "get_registration");
+		assert_eq!(rounds.count(), 6);
+		assert_eq!(start.elapsed().as_secs(), 31);
 	}
 
 	/// Discovery wakes the camera. Without an address and a uid it fails, and needs no network. Every

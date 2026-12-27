@@ -1,7 +1,7 @@
 //! Finds the address of a camera from its UID.
 use super::DiscoveryResult;
 use crate::bc::model::*;
-use crate::bc_protocol::{Md5Trunc, TcpSource, md5_string};
+use crate::bc_protocol::{Md5Trunc, TcpSource, first_found, md5_string};
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::model::*;
 use crate::bcudp::xml::*;
@@ -15,17 +15,18 @@ use log::*;
 use rand::seq::SliceRandom;
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::convert::TryInto;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::time::MissedTickBehavior;
 use tokio::{
-	net::UdpSocket,
+	net::{UdpSocket, lookup_host},
 	sync::{
 		RwLock, Semaphore,
 		mpsc::{Receiver, Sender, channel},
 	},
 	task::JoinSet,
-	time::{Duration, interval, timeout},
+	time::{Duration, Instant, interval, timeout, timeout_at},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -79,6 +80,10 @@ const P2P_RELAY_HOSTNAMES: [&str; 12] = [
 const MAXIMUM_WAIT: Duration = Duration::from_secs(15);
 pub(crate) const TCP_WAIT: Duration = Duration::from_secs(4);
 const RESEND_WAIT: Duration = Duration::from_millis(500);
+
+/// A live relay answers in well under a second. Without this limit a dead one holds the round for
+/// its 15 s socket timeout.
+const REGISTRATION_ROUND_TIMEOUT: Duration = Duration::from_secs(8);
 
 type Subscriber = Arc<RwLock<BTreeMap<u32, Sender<Result<(UdpDiscovery, SocketAddr)>>>>>;
 type Handlers = Arc<RwLock<Vec<Sender<Result<(UdpDiscovery, SocketAddr)>>>>>;
@@ -400,25 +405,6 @@ impl Discoverer {
 		Ok(result)
 	}
 
-	/// Resolve every relay host name: the addresses with their host, and the failures.
-	async fn resolve_relay_addrs(
-		&self,
-	) -> Result<(Vec<(&'static str, SocketAddr)>, Vec<(&'static str, String)>)> {
-		let task = tokio::task::spawn_blocking(move || {
-			let mut addrs: Vec<(&'static str, SocketAddr)> = vec![];
-			let mut errors: Vec<(&'static str, String)> = vec![];
-			for p2p_relay in P2P_RELAY_HOSTNAMES.iter() {
-				match format!("{}:9999", p2p_relay).to_socket_addrs() {
-					Ok(it) => addrs.extend(it.map(|a| (*p2p_relay, a))),
-					Err(e) => errors.push((p2p_relay, e.to_string())),
-				}
-			}
-			(addrs, errors)
-		});
-		let out = timeout(MAXIMUM_WAIT, task).await??;
-		trace!("Uid lookup to: {:?}", out.0);
-		Ok(out)
-	}
 	/// Ask one relay for the register and relay servers of a UID.
 	async fn uid_lookup(&self, uid: &str, addr: SocketAddr) -> Result<UidLookupResults> {
 		let msg = UdpDiscovery {
@@ -450,12 +436,14 @@ impl Discoverer {
 		})
 	}
 
-	/// Register our local address, so that the camera can contact us.
+	/// Register our local address, so that the camera can contact us. The server refuses a camera
+	/// that it has not heard from yet, so a refusal counts only when the time is up.
 	async fn register_address(
 		&self,
 		uid: &str,
 		client_id: i32,
 		lookup: &UidLookupResults,
+		deadline: Instant,
 	) -> Result<RegisterResult> {
 		let tid = generate_tid();
 		let local_ip = get_local_ip_for_target(Some(lookup.relay.ip()))?;
@@ -489,50 +477,31 @@ impl Discoverer {
 			trace!("Registering: {:?}", c2r_c);
 		}
 
-		let (sid, dev, dmap, relay) = self
-			.retry_send(msg, lookup.reg, |bc, socket| {
-				trace!("{}", socket.ip());
-				match bc {
-					UdpDiscovery {
-						tid: _,
-						payload:
-							UdpXml::R2cCr(R2cCr {
-								dmap,
-								dev,
-								relay,
-								sid: Some(sid),
-								rsp,
-								..
-							}),
-					} if (dev.as_ref().map(valid_addr).unwrap_or(false)
-						|| dmap.as_ref().map(valid_addr).unwrap_or(false)
-						|| relay.as_ref().map(valid_addr).unwrap_or(false))
-						&& rsp != -1
-						&& rsp != -3 =>
-					{
-						Some(Ok((sid, dev, dmap, relay)))
-					}
-					UdpDiscovery {
-						tid: _,
-						payload:
-							UdpXml::R2cCr(R2cCr {
-								dev,
-								dmap,
-								relay,
-								rsp,
-								..
-							}),
-					} if (dev.as_ref().map(valid_addr).unwrap_or(false)
-						|| dmap.as_ref().map(valid_addr).unwrap_or(false)
-						|| relay.as_ref().map(valid_addr).unwrap_or(false))
-						&& (rsp == -1 || rsp == -3) =>
-					{
-						Some(Err(Error::RegisterError))
-					}
-					_ => None,
-				}
-			})
-			.await??;
+		let refused = AtomicBool::new(false);
+		let answer = self.retry_send(msg, lookup.reg, |bc, _| match bc.payload {
+			UdpXml::R2cCr(R2cCr { rsp: -1 | -3, .. }) => {
+				refused.store(true, Ordering::Relaxed);
+				None
+			}
+			UdpXml::R2cCr(R2cCr {
+				dev,
+				dmap,
+				relay,
+				sid: Some(sid),
+				..
+			}) if [&dev, &dmap, &relay].into_iter().flatten().any(valid_addr) => {
+				Some((sid, dev, dmap, relay))
+			}
+			_ => None,
+		});
+		let answer = timeout_at(deadline, answer).await.map_err(Error::from);
+		let (sid, dev, dmap, relay) = answer.flatten().map_err(|e| {
+			if refused.load(Ordering::Relaxed) {
+				Error::RegisterError
+			} else {
+				e
+			}
+		})?;
 
 		Ok(RegisterResult {
 			reg: lookup.reg,
@@ -952,6 +921,26 @@ impl Drop for Discoverer {
 	}
 }
 
+/// What failed, why, and for which host.
+type RelayFailure = (&'static str, String, &'static str);
+
+/// One entry for each reason, with the number of hosts that share it.
+fn describe_failures(mut failures: Vec<RelayFailure>) -> String {
+	failures.sort();
+	failures.dedup();
+	let entries = failures
+		.chunk_by(|a, b| (a.0, &a.1) == (b.0, &b.1))
+		.map(|group| {
+			let (step, why, host) = &group[0];
+			let more = match group.len() - 1 {
+				0 => String::new(),
+				n => format!(" and {n} more"),
+			};
+			format!("{step} failed for {host}{more}: {why}")
+		});
+	entries.collect::<Vec<_>>().join("; ")
+}
+
 pub(crate) struct Discovery {
 	discoverer: Discoverer,
 	client_id: i32,
@@ -965,66 +954,50 @@ impl Discovery {
 		})
 	}
 
-	/// `Err` says for each server why it did not help.
+	/// `Err` says why each server did not help.
 	pub(crate) async fn get_registration(
 		&self,
 		uid: &str,
 	) -> std::result::Result<RegisterResult, String> {
-		let resolved = self.discoverer.resolve_relay_addrs().await;
-		let (targets, dns_errors) = resolved.map_err(|e| e.to_string())?;
-		for (host, err) in &dns_errors {
-			log::warn!("Discovery: DNS lookup failed for {host}:9999 — {err}");
-		}
+		self.register_via(uid, &P2P_RELAY_HOSTNAMES.map(|host| (host, 9999)))
+			.await
+	}
 
-		let checked_reg = Arc::new(RwLock::new(HashSet::new()));
-		let discoverer = &self.discoverer;
-		let client_id = self.client_id;
-
-		let mut attempts = targets
-			.into_iter()
-			.map(|(host, addr)| {
-				let checked_reg = checked_reg.clone();
-				async move {
-					let lookup = discoverer
-						.uid_lookup(uid, addr)
-						.await
-						.map_err(|e| (host, format!("query failed: {e}")))?;
-					{
-						let mut checked = checked_reg.write().await;
-						if !checked.insert(lookup.reg) {
-							return Err((host, "duplicate reg server".to_string()));
-						}
-					}
-					trace!("lookup: {:?}", lookup);
-					discoverer
-						.register_address(uid, client_id, &lookup)
-						.await
-						.map_err(|e| (host, format!("register refused: {e}")))
+	async fn register_via(
+		&self,
+		uid: &str,
+		relays: &[(&'static str, u16)],
+	) -> std::result::Result<RegisterResult, String> {
+		let deadline = Instant::now() + REGISTRATION_ROUND_TIMEOUT;
+		// With a DNS redirect to the wake server every name gives the same address.
+		let asked_relays = &Mutex::new(HashSet::new());
+		let asked_registers = &Mutex::new(HashSet::new());
+		first_found(relays.iter().map(|&(host, port)| async move {
+			let addrs = timeout_at(deadline, lookup_host((host, port)))
+				.await
+				.map_err(Error::from)
+				.and_then(|found| Ok(found?))
+				.map_err(|e| vec![("DNS lookup", e.to_string(), host)])?;
+			let new = addrs.filter(|addr| asked_relays.lock().unwrap().insert(*addr));
+			first_found(new.map(|addr| async move {
+				let lookup = timeout_at(deadline, self.discoverer.uid_lookup(uid, addr))
+					.await
+					.map_err(Error::from)
+					.flatten()
+					.map_err(|e| vec![("uid lookup", e.to_string(), host)])?;
+				trace!("lookup: {:?}", lookup);
+				if !asked_registers.lock().unwrap().insert(lookup.reg) {
+					return Err(vec![]);
 				}
-			})
-			.collect::<FuturesUnordered<_>>();
-
-		let mut failures: Vec<(&'static str, String)> = vec![];
-		while let Some(outcome) = attempts.next().await {
-			match outcome {
-				Ok(reg_result) => {
-					trace!("reg_result: {:?}", reg_result);
-					return Ok(reg_result);
-				}
-				Err(failure) => failures.push(failure),
-			}
-		}
-
-		let detail = failures
-			.iter()
-			.map(|(host, why)| format!("{host} ({why})"))
-			.collect::<Vec<_>>()
-			.join(", ");
-		Err(if detail.is_empty() {
-			"no relays resolved".to_string()
-		} else {
-			detail
-		})
+				self.discoverer
+					.register_address(uid, self.client_id, &lookup, deadline)
+					.await
+					.map_err(|e| vec![("registration", e.to_string(), host)])
+			}))
+			.await
+		}))
+		.await
+		.map_err(describe_failures)
 	}
 
 	// Send a dummy login: any Bc packet in reply means that TCP works.
@@ -2235,9 +2208,9 @@ mod internal_tests {
 			camera.abort();
 			return;
 		}
-		let res = t_timeout(T, d.register_address("UIDABC", 1000, &lookup))
+		let res = d
+			.register_address("UIDABC", 1000, &lookup, Instant::now() + T)
 			.await
-			.unwrap()
 			.unwrap();
 		assert_eq!(res.sid, 42);
 		assert_eq!(res.client_id, 1000);
@@ -2247,51 +2220,98 @@ mod internal_tests {
 		camera.await.unwrap();
 	}
 
+	/// A camera that has just registered is found in the same round, so a refusal does not end it.
 	#[tokio::test]
-	async fn register_address_rejects_rsp_minus_one() {
-		// The error arm of register_address needs a valid dev, dmap or relay too.
-		let (peer, peer_addr) = scripted_peer().await;
-		let d = Discoverer::new(false).await.unwrap();
-		let lookup = UidLookupResults {
-			reg: peer_addr,
-			relay: peer_addr,
-		};
-
-		let camera = tokio::spawn(async move {
-			let (pkt, from) = peer_recv(&peer).await;
-			let tid = match pkt {
-				BcUdp::Discovery(UdpDiscovery {
-					tid,
-					payload: UdpXml::C2rC(_),
-				}) => tid,
-				other => panic!("unexpected: {other:?}"),
-			};
-			let reply = BcUdp::Discovery(UdpDiscovery {
-				tid,
-				payload: UdpXml::R2cCr(R2cCr {
-					dev: Some(IpPort {
-						ip: "10.0.0.5".into(),
-						port: 45678,
-					}),
-					dmap: None,
-					relay: None,
-					relayt: None,
-					nat: "NULL".into(),
-					sid: Some(1),
-					rsp: -1,
-					ac: 0,
-				}),
-			});
-			peer_send(&peer, reply, from).await;
-		});
-
+	async fn register_address_reports_a_refusal_when_the_time_is_up() {
 		if get_local_ip().is_err() {
-			camera.abort();
 			return;
 		}
-		let res = t_timeout(T, d.register_address("UIDABC", 1, &lookup)).await;
-		assert!(matches!(res, Ok(Err(Error::RegisterError))), "got {res:?}");
-		camera.await.unwrap();
+		let dev = IpPort {
+			ip: "10.0.0.5".into(),
+			port: 45678,
+		};
+		for (dev, sid) in [(Some(dev), Some(1)), (None, None)] {
+			let (peer, peer_addr) = scripted_peer().await;
+			let d = Discoverer::new(false).await.unwrap();
+			let lookup = UidLookupResults {
+				reg: peer_addr,
+				relay: peer_addr,
+			};
+			let row = format!("{dev:?}");
+			let server = async {
+				// The second request shows that the client went on, and had time to read the first answer.
+				for _ in 0..2 {
+					let (request, from) = peer_recv(&peer).await;
+					let BcUdp::Discovery(UdpDiscovery { tid, .. }) = request else {
+						panic!("unexpected: {request:?}");
+					};
+					let refusal = UdpXml::R2cCr(R2cCr {
+						dev: dev.clone(),
+						dmap: None,
+						relay: None,
+						relayt: None,
+						nat: "NULL".into(),
+						sid,
+						rsp: -1,
+						ac: 0,
+					});
+					let refusal = UdpDiscovery {
+						tid,
+						payload: refusal,
+					};
+					peer_send(&peer, BcUdp::Discovery(refusal), from).await;
+				}
+				tokio::time::pause();
+				std::future::pending::<()>().await;
+			};
+			tokio::select! {
+				res = d.register_address("UIDABC", 1, &lookup, Instant::now() + T) => {
+					assert!(matches!(res, Err(Error::RegisterError)), "{row}: {res:?}");
+				}
+				_ = server => unreachable!(),
+			}
+			tokio::time::resume();
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_registration_round_asks_an_address_once_and_ends_after_eight_seconds() {
+		let (silent, addr) = scripted_peer().await;
+		let d = Discovery::new(false).await.unwrap();
+		let start = Instant::now();
+		let relays = [("127.0.0.1", addr.port()); 2];
+		let why = d.register_via("UID", &relays).await.unwrap_err();
+		assert_eq!(why, "uid lookup failed for 127.0.0.1: no answer in time");
+		assert_eq!(start.elapsed().as_secs(), 8);
+
+		tokio::time::resume();
+		let mut tids = vec![];
+		while let Ok((packet, _)) = t_timeout(Duration::from_millis(200), peer_recv(&silent)).await
+		{
+			let BcUdp::Discovery(UdpDiscovery { tid, .. }) = packet else {
+				panic!("unexpected: {packet:?}");
+			};
+			tids.push(tid);
+		}
+		assert!(!tids.is_empty());
+		assert!(tids.iter().all(|tid| *tid == tids[0]), "{tids:?}");
+	}
+
+	#[test]
+	fn equal_reasons_of_relays_are_one_entry() {
+		let mut failures = P2P_RELAY_HOSTNAMES
+			.map(|host| ("DNS lookup", "no such name".to_string(), host))
+			.to_vec();
+		assert_eq!(
+			describe_failures(failures.clone()),
+			"DNS lookup failed for p2p.reolink.com and 11 more: no such name"
+		);
+		failures[3].1 = "no answer in time".into();
+		assert_eq!(
+			describe_failures(failures),
+			"DNS lookup failed for p2p3.reolink.com: no answer in time; \
+			 DNS lookup failed for p2p.reolink.com and 10 more: no such name"
+		);
 	}
 
 	#[tokio::test]
@@ -2729,18 +2749,6 @@ mod internal_tests {
 	async fn discovery_new_binds_ok_and_has_client_id() {
 		let d = Discovery::new(false).await.unwrap();
 		let _ = d.client_id;
-	}
-
-	#[tokio::test]
-	async fn discovery_trait_get_registration_rejects_no_resolves() {
-		// Without network either DNS fails or every UID lookup times out.
-		tokio::time::pause();
-		let d = Discovery::new(false).await.unwrap();
-		let fut = <Discovery as CameraDiscoverer>::get_registration(&d, "XZZZZZZZZZZZZZZZZ");
-		tokio::pin!(fut);
-		tokio::time::advance(Duration::from_secs(60)).await;
-		let r = fut.await;
-		assert!(r.is_err(), "expected error, got {r:?}");
 	}
 
 	#[tokio::test]

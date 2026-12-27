@@ -159,7 +159,9 @@ pub enum Error {
 	NoDev,
 
 	/// Raised when a discovery fails to be accepted by the register
-	#[error("Register refuses to accept us")]
+	#[error(
+		"the register server does not know this uid, or the camera has not registered with it yet"
+	)]
 	RegisterError,
 
 	/// Raised when a the relay terminates the connection by sending a R2C_DISC
@@ -399,10 +401,6 @@ mod tests {
 		assert_eq!(
 			format!("{}", Error::NoDev),
 			"Cannot perform lookup with this camera against reolink servers"
-		);
-		assert_eq!(
-			format!("{}", Error::RegisterError),
-			"Register refuses to accept us"
 		);
 		assert_eq!(
 			format!("{}", Error::RelayTerminate),
