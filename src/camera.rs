@@ -329,7 +329,6 @@ impl CameraHandle {
 			.publish(
 				&self.config.name,
 				self.config.address.as_deref(),
-				self.config.uid.as_deref(),
 				self.discovery_view(caps),
 				&flags,
 				presets.as_deref(),

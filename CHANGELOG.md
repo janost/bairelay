@@ -66,6 +66,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - entity names carry only the feature; HA adds the device name (upstream #13)
 - the entities of a feature that is switched off, by `features` or an `enable_*` option, disappear from Home Assistant at the next connect of the camera, and so do the pan buttons and presets of a camera without PTZ; they used to stay for ever
 - Home Assistant shows the motion of a camera as unknown after a start of bairelay, and no preset after a start or once the camera no longer has it; it ignored both messages and kept the old value
+- the discovery messages no longer hold the UID of the camera, which every client of the broker could read
 - a preview picture with a side over 8192 pixels goes out without the CONNECTING / SLEEPING caption, and the caption is never larger than on a 4K picture; drawing it could take gigabytes of memory and minutes of CPU
 - a preview picture is published when it or its caption changes, and once after a reconnect to the broker; the unchanged picture of a sleeping camera went out every 2 s, about 21 GB a day at 0.5 MB a picture
 - the caption of a preview follows the picture: only a new picture goes out without one. The old picture of a camera that refused a new one looked live, and a new one could say CONNECTING; `query/preview` never draws a caption

@@ -1,5 +1,7 @@
 //! Home Assistant discovery payloads. With `topic_prefix = "neolink"` the `unique_id`s are the same
 //! as neolink's, so HA keeps its entities. HA puts the device name in front of `name` itself.
+//! Unlike neolink's, no payload holds the UID: every client of the broker can read it, and it
+//! addresses the camera in Reolink's cloud.
 
 use crate::ai::AiObject;
 use crate::topics;
@@ -160,7 +162,6 @@ struct DiscoveryContext<'a> {
 	ha_topic: &'a str,
 	camera_name: &'a str,
 	camera_addr: Option<&'a str>,
-	camera_uid: Option<&'a str>,
 	sw_version: &'a str,
 	capabilities: &'a CameraCapabilitiesView,
 	/// `(id, name)`, `None` until the camera has told them.
@@ -209,14 +210,13 @@ impl DiscoveryContext<'_> {
 		let identifier = format!("{}_{}", self.topic_prefix, self.camera_name);
 		let unique_id = format!("{identifier}_{suffix}");
 		let addr = self.camera_addr.map(|addr| ("camera_addr", addr));
-		let uid = self.camera_uid.map(|uid| ("camera_uid", uid));
 		let config = EntityConfig {
 			name,
 			unique_id: &unique_id,
 			icon,
 			device: Device {
 				name: title_case(self.camera_name),
-				connections: addr.into_iter().chain(uid).collect(),
+				connections: addr.into_iter().collect(),
 				identifiers: [identifier],
 				manufacturer: "Reolink",
 				model: "Bairelay",
@@ -444,7 +444,6 @@ mod tests {
 				ha_topic: &self.ha,
 				camera_name: &self.cam,
 				camera_addr: Some(&self.addr),
-				camera_uid: None,
 				sw_version: &self.sw,
 				capabilities: caps,
 				presets: None,

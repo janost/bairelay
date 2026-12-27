@@ -65,7 +65,6 @@ impl DiscoveryPublisher {
 		&self,
 		camera_name: &str,
 		camera_addr: Option<&str>,
-		camera_uid: Option<&str>,
 		capabilities: CameraCapabilitiesView,
 		enable_flags: &CameraEnableFlags,
 		presets: Option<&[(u8, String)]>,
@@ -75,7 +74,6 @@ impl DiscoveryPublisher {
 			ha_topic: &self.ha_topic,
 			camera_name,
 			camera_addr,
-			camera_uid,
 			sw_version: &self.sw_version,
 			capabilities: &capabilities,
 			presets,
@@ -146,7 +144,7 @@ mod tests {
 			features.iter().copied().collect(),
 			"1.2.3".to_string(),
 		);
-		let sent = publisher.publish("cam1", None, None, caps, &flags, presets);
+		let sent = publisher.publish("cam1", None, caps, &flags, presets);
 		sent.await.unwrap();
 		mock.published()
 			.into_iter()
