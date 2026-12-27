@@ -123,7 +123,7 @@ async fn stop_dropped(camera: &BcCamera, cmd: &Command) -> Result<()> {
 }
 
 /// For an `op` that goes on for seconds without a question to the camera: a UDP session ends after
-/// 10 s without data from it. A lost session fails `op` too, so the probe's error is dropped.
+/// 14 s without data from it. A lost session fails `op` too, so the probe's error is dropped.
 pub(super) async fn with_probes<T>(cam: &dyn CameraDriver, op: impl Future<Output = T>) -> T {
 	let probes = async {
 		loop {

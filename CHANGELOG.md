@@ -9,7 +9,7 @@ Two-way audio (talk), ported from the neolink talk client:
 - MQTT `<prefix>/<cam>/control/talk` (payload: absolute host path to a WAV) with progress on `<prefix>/<cam>/status/talk` (`playing`, `done`, `error: <code>`).
 - `[cameras.talk_config]` pins the `TalkConfig` (duplex, stream mode, ADPCM rate and block size). Required for battery doorbells, which neither answer `TalkAbility` nor advertise `two_way_audio`.
 - Top-level `talk_dir` enables MQTT talk and confines its paths to one directory; without it `control/talk` replies `error: disabled`.
-- one-shots: `talk` and `ptz` probe the camera every 5 s, so that a UDP session does not end after 10 s, in the middle of a clip or before the stop of a long move
+- one-shots: `talk` and `ptz` probe the camera every 5 s, so that a UDP session does not end after 14 s, in the middle of a clip or before the stop of a long move
 - talk: read a `TalkAbility` reply with several stream modes; pace the audio against a schedule so that late timers do not add up
 - talk: three-tier `TalkConfig` resolver (config table, camera `TalkAbility`, Reolink defaults)
 - talk: WAV reader and linear resampler; DVI4 IMA ADPCM encoder in `bairelay-rtsp` next to the decoder
@@ -96,7 +96,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the logout carries the camera password only in a session whose key is made from the password; before, whoever posed as the camera could pick a weak cipher and read it
 - a camera that picks login cipher 0x03, such as an Argus 2, is read as AES; the login ended with `Unknown encryption: 3` (known from one captured reply, not tried on such a camera)
 - UDP: ACKs report the measured receive rate in bytes/s (the field the camera's congestion control reads, see neolink #428); we sent ACK spacing in µs, which throttled high-bitrate streams on UID/P2P connections
-- UDP: reorder buffer can no longer deadlock when full; wrap-aware sequence handling; a missing packet is waited for as long as the 10 s timeout, which resets only on in-order progress (skipping it broke the next message, and with it the session)
+- UDP: reorder buffer can no longer deadlock when full; wrap-aware sequence handling; a missing packet is waited for as long as the 14 s timeout, which resets only on in-order progress (skipping it broke the next message, and with it the session)
 - UDP: a packet that the host cannot send, for example while its network restarts, counts as lost and gets a warning; it ended the session with an unrelated error, and some sessions went on from a new port that the camera did not know
 - UDP: packets from other hosts no longer take places in the queue of the camera, and a relay disconnect ends only a session that runs over the relay
 - UDP: on Windows a closed port at the camera's address no longer stops the local search or ends the session (not tried on Windows)
@@ -218,6 +218,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - a request that the camera refuses is reported as `the camera refused request 109 with code 400`, no longer as `Service Unavailable`
 - a refused pan, zoom, preset, reboot, clock, motion or talk request names the code of the camera too; the message said only `unexpected camera reply`
 - a request that the camera never answers fails after 10 s, so an MQTT command replies `FAIL` after 10 s and not after 30 s. When the camera does not answer the question for its abilities, the session starts without them; the login failed
+- UDP: a session without data from the camera ends after 14 s, no longer after 10 s, which is as long as a request waits. A battery camera that did not answer the question for its abilities, also after a refusal while it was waking up, was connected and woken again and again, and a one-shot without an answer could not log out
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag

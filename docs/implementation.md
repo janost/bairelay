@@ -37,7 +37,7 @@ Day-to-day implementation knowledge: API gotchas, design decisions and their rea
 
 ### Calls that can hang
 
-A command sends its requests through `BcCamera::request` (`bc_protocol/request.rs`), which gives up after 10 s without a reply (`Timeout`). `request_set` counts 500 ms without a reply as accepted, because some firmwares stay silent after a changed setting. The login has no limit of its own: it hangs indefinitely when the camera drops the TCP connection without sending RST. A command can also send several requests, so its caller has a limit too. A task of the session needs none, it only drops its request when the session ends:
+A command sends its requests through `BcCamera::request` (`bc_protocol/request.rs`), which gives up after 10 s without a reply (`Timeout`). A UDP session ends after 14 s without data (`RECV_TIMEOUT`): the 2 s pause after a refusal, these 10 s, and 2 s for the next request or the logout. `request_set` counts 500 ms without a reply as accepted, because some firmwares stay silent after a changed setting. The login has no limit of its own: it hangs indefinitely when the camera drops the TCP connection without sending RST. A command can also send several requests, so its caller has a limit too. A task of the session needs none, it only drops its request when the session ends:
 
 | Operation         | Deadline |
 |-------------------|----------|

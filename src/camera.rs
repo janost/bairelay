@@ -823,7 +823,7 @@ impl CameraHandle {
 			self.record_power(evidence);
 		}
 		if let Some(path) = self.path_to_leave(searched_as, &*driver) {
-			// Beside the probes: a UDP session ends after 10 s without an answer.
+			// Beside the probes: a UDP session ends after 14 s without an answer.
 			let end = tokio::select! {
 				end = self.keepalive_loop(&*driver, &session) => Some(end),
 				answers = self.answers_over_tcp(path, &*driver) => answers.then_some(SessionEnd::Moved),

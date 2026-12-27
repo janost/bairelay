@@ -2,6 +2,7 @@ use super::{DiscoveryResult, is_port_unreachable, send};
 use crate::bc::codex::BcCodex;
 use crate::bc_protocol::SessionPath;
 use crate::bc_protocol::errors::BcUdpDropReceiverKind;
+use crate::bc_protocol::request::{NOT_READY_BACKOFF, REQUEST_TIMEOUT};
 use crate::bcudp::codex::BcUdpCodex;
 use crate::bcudp::{model::*, xml::*};
 use crate::{Credentials, Error, Result};
@@ -239,8 +240,11 @@ impl UdpFlowState {
 	}
 }
 
-/// The keepalive probe makes the camera reply every few seconds, also while it is idle.
-const RECV_TIMEOUT: Duration = Duration::from_secs(10);
+/// The keepalive probe makes the camera reply every few seconds, also while it is idle. A request
+/// repeated after a refusal, and then not answered, leaves 2 s for the next one or the logout.
+const RECV_TIMEOUT: Duration = NOT_READY_BACKOFF
+	.saturating_add(REQUEST_TIMEOUT)
+	.saturating_add(Duration::from_secs(2));
 
 /// The socket task receives nothing while a send waits.
 const SEND_TIMEOUT: Duration = Duration::from_millis(250);
@@ -973,7 +977,7 @@ mod tests {
 			send(id);
 		}
 		tokio::time::sleep(Duration::from_secs(1)).await;
-		// A paused clock would run through the 10 s limit while the packet is on its way.
+		// A paused clock would run through `RECV_TIMEOUT` while the packet is on its way.
 		tokio::time::resume();
 		send(1);
 

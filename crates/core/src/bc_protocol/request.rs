@@ -5,13 +5,13 @@ use crate::bc::{model::*, xml::*};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cameras that answer a SET at all do so within tens of ms; the rest is for slow replies on a
 /// busy session.
 const SET_TIMEOUT: Duration = Duration::from_millis(500);
 /// A camera that refuses later than this after the first attempt is not asked again.
 const NOT_READY_WINDOW: Duration = Duration::from_secs(12);
-const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
+pub(super) const NOT_READY_BACKOFF: Duration = Duration::from_secs(2);
 /// The reply code of an Argus that finishes waking up. For some requests it can also mean that the
 /// camera lacks the feature.
 pub const NOT_READY_CODE: u16 = 400;
