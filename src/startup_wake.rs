@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
+use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
 
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,7 +97,7 @@ async fn warm_one(
 
 	let has_audio = tokio::select! {
 		_ = cancel.cancelled() => anyhow::bail!("cancelled"),
-		has_audio = source.await_audio(AUDIO_WAIT) => has_audio,
+		has_audio = source.await_audio() => has_audio,
 	};
 	// A stream that ended says nothing about audio, and another stream may have sent some.
 	let presence = handle.audio_presence();

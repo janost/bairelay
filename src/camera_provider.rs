@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bairelay_rtsp::provider::{StreamError, StreamProvider, SubscriptionHandle};
 use bairelay_rtsp::url::StreamKind;
 
-use crate::audio_presence::{AUDIO_WAIT, AudioPresence};
+use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
 use crate::config::StreamConfig;
 use crate::wake_lock::WakeLockGuard;
@@ -69,7 +69,7 @@ impl StreamProvider for CameraProvider {
 			.read()
 			.expect("presence lock poisoned");
 		if presence != AudioPresence::Absent {
-			source.await_audio(AUDIO_WAIT).await;
+			source.await_audio().await;
 		}
 
 		Ok(SubscriptionHandle {
@@ -162,6 +162,13 @@ mod tests {
 			assert_eq!(handle.wake_lock().count(), 1, "{row}");
 			drop(sub);
 			assert_eq!(handle.wake_lock().count(), 0, "{row}");
+
+			// A SETUP after the DESCRIBE, or the next viewer.
+			let started = tokio::time::Instant::now();
+			let again = provider.subscribe("cam", StreamKind::Main, None).await;
+			assert!(again.is_ok(), "{row}");
+			let elapsed = started.elapsed().as_secs_f64();
+			assert!(elapsed < 0.2, "{row}: waited {elapsed} s again");
 		}
 	}
 

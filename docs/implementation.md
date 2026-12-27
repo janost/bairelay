@@ -47,7 +47,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Pollers           | 10 s     |
 | Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, `listen_on_motion`, PIR read, LED read), abandoned on session cancel |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
-| SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, skipped when none came at startup. The last two end with the stream |
+| SETUP waits       | `Connected`: 30 s, 10 s for mains. First SDP: 15 s, 5 s for mains. Audio after that: 3 s, once per stream, skipped when none came at startup. The last two end with the stream |
 | Media stall       | 30 s without video ends the reader when gap bridging is off |
 | Control commands  | 30 s; the wait for `Connected` before it 30 s, 15 s for mains, 120 s for `control/wakeup` |
 | Talk `TalkAbility` query | 5 s (falls back to defaults) |

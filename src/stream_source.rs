@@ -133,6 +133,8 @@ pub struct StreamSource {
 	tx: broadcast::WeakSender<Frame>,
 	last_frame: Arc<LastFrameBuffer>,
 	sdp_params: Arc<RwLock<SdpParams>>,
+	/// The first `await_audio` sets it, right after the first keyframe.
+	audio_deadline: std::sync::OnceLock<tokio::time::Instant>,
 	cancel: CancellationToken,
 	// `stop_and_wait` takes it, so that the next `start_video` cannot overlap this reader's
 	// `stop_video`. `Drop` only cancels.
@@ -187,6 +189,7 @@ impl StreamSourceParts {
 			tx: self.tx.downgrade(),
 			last_frame: self.last_frame,
 			sdp_params: self.sdp_params,
+			audio_deadline: std::sync::OnceLock::new(),
 			cancel: self.cancel,
 			task: Mutex::new(Some(task)),
 			last_idle_since: Mutex::new(None),
@@ -389,9 +392,16 @@ impl StreamSource {
 		}
 	}
 
-	/// `false` when no audio came within `timeout` or the stream ended.
-	pub async fn await_audio(&self, timeout: Duration) -> bool {
-		self.await_sdp(timeout, |p| p.audio.is_some()).await
+	/// `false` when no audio came or the stream ended. All calls together wait `AUDIO_WAIT`.
+	pub async fn await_audio(&self) -> bool {
+		let now = tokio::time::Instant::now();
+		let deadline = *self
+			.audio_deadline
+			.get_or_init(|| now + crate::audio_presence::AUDIO_WAIT);
+		self.await_sdp(deadline.saturating_duration_since(now), |p| {
+			p.audio.is_some()
+		})
+		.await
 	}
 
 	async fn await_sdp(&self, timeout: Duration, ready: fn(&SdpParams) -> bool) -> bool {
