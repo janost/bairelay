@@ -226,13 +226,13 @@ struct ReaderTaskArgs {
 /// `detected_codec` is the first I-frame's tag until a parameter set says otherwise; `aac_aot`
 /// limits the warnings about an AAC type to one.
 #[derive(Debug, Default)]
-pub struct StreamTranslatorState {
-	pub detected_codec: Option<VideoCodec>,
+struct StreamTranslatorState {
+	detected_codec: Option<VideoCodec>,
 	/// In samples at `audio_rate`.
 	audio_pts_next: u32,
 	audio_rate: u32,
 	audio_since_video: Duration,
-	pub aac_aot: Option<u8>,
+	aac_aot: Option<u8>,
 	last_video_raw_us: Option<u32>,
 	video_us: u64,
 	/// PTS of the last replay; `None` again with the next keyframe of the camera.
@@ -346,7 +346,7 @@ impl StreamSource {
 		parts.into_source(task)
 	}
 
-	#[cfg(any(test, feature = "test-util"))]
+	#[cfg(test)]
 	#[allow(private_bounds)]
 	pub(crate) fn start_with_packet_source<S>(
 		camera_name: String,
@@ -498,13 +498,9 @@ impl StreamSource {
 	pub(crate) fn set_sdp_params_for_test(&self, params: SdpParams) {
 		*wlock_recover(&self.sdp_params) = params;
 	}
-}
 
-/// Public behind `test-util` because `tests/fixture_replay.rs` uses it.
-#[cfg(any(test, feature = "test-util"))]
-impl StreamSource {
 	/// A source that gets its packets from the returned sender. It stays silent when that is dropped.
-	pub fn start_fed_for_test(
+	pub(crate) fn start_fed_for_test(
 		gap_threshold: Duration,
 	) -> (Arc<Self>, mpsc::UnboundedSender<BcMedia>) {
 		let (packets, rx) = mpsc::unbounded_channel();
@@ -518,10 +514,10 @@ impl StreamSource {
 	}
 }
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 struct PacketChannel(mpsc::UnboundedReceiver<BcMedia>);
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 #[async_trait::async_trait]
 impl PacketSource for PacketChannel {
 	async fn get_data(
@@ -1096,7 +1092,7 @@ fn process_stream_result(
 ) -> bool {
 	match result {
 		Ok(Ok(packet)) => {
-			// First, so that a bug further down cannot lose fixture bytes.
+			// First, so that a bug further down cannot lose captured bytes.
 			if let Some(dump_cfg) = bcmedia_dump {
 				maybe_capture_packet(
 					dump_cfg,
@@ -1185,7 +1181,7 @@ fn maybe_capture_packet(
 /// Returns the PTS of the video frame that it sent, if any. Use one `state` for all packets of a
 /// stream: codec detection and the audio PTS depend on it.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_bcmedia_packet(
+fn apply_bcmedia_packet(
 	packet: &BcMedia,
 	tx: &broadcast::Sender<Frame>,
 	audio_pace_tx: Option<&mpsc::Sender<PacedFrame>>,

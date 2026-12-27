@@ -104,11 +104,10 @@ session_task: split video and audio dispatch loops
 
 ## Test rigs
 
-Three layers, in order of cost:
+Two layers, in order of cost:
 
-1. **Unit + integration tests** — `cargo test`. Hermetic, >2000 tests, runs in seconds.
-2. **Fixture replay** (`tests/fixture_replay.rs`) — replays captured `BcMedia` packets through the real `RtspServer`. Drop `.bcmedia` files into `tests/fixtures/` to exercise; without fixtures the test is a no-op pass. See `docs/testing.md` § BcMedia fixture pipeline.
-3. **Live-verify on real camera hardware** — `tests/scripts/manual-verify.sh` (RTSP/MQTT compat matrix) and `tests/scripts/ha-verify.sh` (Home Assistant ingestion). On-demand only; not wired into `cargo test`.
+1. **Unit + integration tests** — `cargo test`. Hermetic, runs in seconds. `src/replay_tests.rs` sends packets of real cameras through the real RTSP server; see `docs/testing.md` § BcMedia captures to add yours.
+2. **Live-verify on real camera hardware** — `tests/scripts/manual-verify.sh` (RTSP/MQTT compat matrix) and `tests/scripts/ha-verify.sh` (Home Assistant ingestion). On-demand only; not wired into `cargo test`.
 
 Live-verify is the load-bearing one for any change touching the RTSP path, MQTT bridge, or wake-server protocol. **If you don't have hardware, say so in the PR**; a maintainer will run the rig before merge.
 
@@ -133,7 +132,7 @@ In rough order of "I want to understand the system":
 1. **`README.md`** — what bairelay is, who it's for, how to run it.
 2. **`docs/architecture.md`** — workspace structure, crate responsibilities, runtime patterns (the *how-it's-shaped*).
 3. **`docs/implementation.md`** — API gotchas, design decisions, test infrastructure (the *what-bites-you*).
-4. **`docs/testing.md`** — fixture pipeline, HA rig, manual-verify, live-verify discipline.
+4. **`docs/testing.md`** — BcMedia captures, HA rig, manual-verify, live-verify discipline.
 5. **`docs/cloud-interception.md`** — wire-level protocol reference for the wake server + push listener.
 
 ## Scope

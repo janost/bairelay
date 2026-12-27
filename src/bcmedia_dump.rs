@@ -1,10 +1,9 @@
-//! `--dump-bcmedia <dir>`: appends every `BcMedia` packet to a file per stream, for the fixture
-//! replay. An error is logged once and never disturbs the live stream.
+//! `--dump-bcmedia <dir>`: appends every `BcMedia` packet to a file per stream. An error is logged
+//! once and never disturbs the live stream.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
 use bairelay_neolink_core::bcmedia::model::BcMedia;
 use bairelay_rtsp::url::StreamKind as RtspStreamKind;
@@ -25,14 +24,6 @@ impl BcMediaDumpConfig {
 			"camera name failed alphabet check: {camera:?}"
 		);
 		self.root.join(format!("{camera}-{kind}.bcmedia"))
-	}
-
-	pub fn meta_path(&self, camera: &str, kind: RtspStreamKind) -> PathBuf {
-		debug_assert!(
-			is_safe_camera_name(camera),
-			"camera name failed alphabet check: {camera:?}"
-		);
-		self.root.join(format!("{camera}-{kind}.meta.json"))
 	}
 }
 
@@ -60,10 +51,6 @@ impl FrameDumper {
 		kind: RtspStreamKind,
 	) -> io::Result<Self> {
 		fs::create_dir_all(&config.root)?;
-
-		// The sidecar first: if it fails, the capture file is untouched.
-		let meta_path = config.meta_path(camera, kind);
-		write_meta_sidecar(&meta_path, camera, kind)?;
 
 		let file = OpenOptions::new()
 			.create(true)
@@ -156,42 +143,12 @@ pub(crate) fn dump_frame<W: Write>(
 	Ok(())
 }
 
-pub(crate) fn write_meta_sidecar(
-	path: &Path,
-	camera: &str,
-	kind: RtspStreamKind,
-) -> io::Result<()> {
-	if let Some(parent) = path.parent() {
-		fs::create_dir_all(parent)?;
-	}
-	let json = serde_json::json!({
-		"camera": camera,
-		"stream_kind": kind.to_string(),
-		"capture_started_at": format_utc_iso8601(SystemTime::now()),
-		"bairelay_version": crate::VERSION,
-	});
-	let mut file = File::create(path)?;
-	file.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?;
-	file.write_all(b"\n")?;
-	Ok(())
-}
-
-/// RFC 3339 in whole seconds; empty if the year is outside 0..=9999.
-pub(crate) fn format_utc_iso8601(now: SystemTime) -> String {
-	let utc = time::OffsetDateTime::from(now);
-	utc.replace_nanosecond(0)
-		.unwrap_or(utc)
-		.format(&time::format_description::well_known::Rfc3339)
-		.unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bcmedia::model::{BcMediaIframe, BcMediaPframe, VideoType};
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
-	use std::time::UNIX_EPOCH;
 
 	fn sample_iframe() -> BcMedia {
 		BcMedia::Iframe(BcMediaIframe {
@@ -208,40 +165,6 @@ mod tests {
 			microseconds: 133_333,
 			data: (0..56u8).collect(),
 		})
-	}
-
-	#[test]
-	fn dump_frame_appends_each_packet_as_the_camera_sent_it() {
-		let (mut dumped, mut expected, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
-		for frame in [sample_iframe(), sample_pframe()] {
-			dump_frame(&mut dumped, &frame, &mut scratch).expect("serialize ok");
-			expected = frame.serialize(expected).expect("serialize ok");
-		}
-		assert_eq!(dumped, expected);
-	}
-
-	#[test]
-	fn meta_sidecar_roundtrips_via_serde_json() {
-		let tmp = tempfile::tempdir().expect("tempdir");
-		let path = tmp.path().join("cam-main.meta.json");
-		write_meta_sidecar(&path, "living-room", RtspStreamKind::Main).expect("write meta");
-
-		let contents = std::fs::read_to_string(&path).expect("read meta");
-		let parsed: serde_json::Value = serde_json::from_str(&contents).expect("parse meta");
-
-		assert_eq!(parsed["camera"].as_str(), Some("living-room"));
-		assert_eq!(parsed["stream_kind"].as_str(), Some("main"));
-		assert_eq!(parsed["bairelay_version"].as_str(), Some(crate::VERSION));
-
-		let captured = parsed["capture_started_at"]
-			.as_str()
-			.expect("capture_started_at is a string");
-		assert_eq!(captured.len(), 20);
-		assert!(captured.ends_with('Z'));
-		assert_eq!(&captured[4..5], "-");
-		assert_eq!(&captured[7..8], "-");
-		assert_eq!(&captured[10..11], "T");
-		assert_eq!(&captured[13..14], ":");
 	}
 
 	#[test]
@@ -285,34 +208,18 @@ mod tests {
 	}
 
 	#[test]
-	fn frame_dumper_create_writes_meta_sidecar_and_opens_file() {
+	fn a_restart_appends_to_the_packets_as_the_camera_sent_them() {
 		let tmp = tempfile::tempdir().expect("tempdir");
 		let cfg = BcMediaDumpConfig::new(tmp.path());
-		let dumper = FrameDumper::create(&cfg, "cam-c", RtspStreamKind::Extern)
-			.expect("create succeeds on empty dir");
-		let meta = tmp.path().join("cam-c-extern.meta.json");
-		assert!(meta.exists(), "meta sidecar missing");
-		let bcmedia = tmp.path().join("cam-c-extern.bcmedia");
-		assert!(bcmedia.exists(), "bcmedia file not opened");
-		drop(dumper);
-	}
-
-	#[test]
-	fn format_utc_iso8601_pre_epoch_does_not_panic() {
-		let pre = UNIX_EPOCH - std::time::Duration::from_secs(86_400);
-		let s = format_utc_iso8601(pre);
-		assert_eq!(s.len(), 20);
-		assert!(s.ends_with('Z'));
-	}
-
-	#[test]
-	fn format_utc_iso8601_known_value() {
-		let ts = UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200);
-		assert_eq!(format_utc_iso8601(ts), "2024-01-01T00:00:00Z");
-
-		let ts = UNIX_EPOCH + std::time::Duration::from_secs(1_713_529_845);
-		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
-		let ts = ts + std::time::Duration::from_millis(500);
-		assert_eq!(format_utc_iso8601(ts), "2024-04-19T12:30:45Z");
+		let mut expected = vec![];
+		for _ in 0..2 {
+			let mut dumper = FrameDumper::create(&cfg, "cam-c", RtspStreamKind::Extern).unwrap();
+			for frame in [sample_iframe(), sample_pframe()] {
+				dumper.write_frame(&frame);
+				expected = frame.serialize(expected).unwrap();
+			}
+		}
+		let dumped = std::fs::read(tmp.path().join("cam-c-extern.bcmedia")).unwrap();
+		assert_eq!(dumped, expected);
 	}
 }

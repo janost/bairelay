@@ -4,11 +4,11 @@ Hand-captured artifacts from real Argus cameras. The whole directory is gitignor
 
 ## BcMedia stream dumps
 
-Replay material for the translator + RTSP-server path:
+The packets of each stream as the camera sent them, to look into a codec problem or to make a test sample (see `docs/testing.md`, "BcMedia captures"):
 
 	cargo run -- mqtt-rtsp --dump-bcmedia tests/fixtures -c config.toml
 
-Each stream produces `<cam>-<kind>.bcmedia` and a sibling `<cam>-<kind>.meta.json`. `tests/fixture_replay.rs::fake_provider_replays_real_fixtures_if_present` skips when no `.bcmedia` files are present and asserts H.264 / H.265 with matching parameter sets when they are.
+Each stream produces `<cam>-<kind>.bcmedia`. No test reads this directory.
 
 ## abilityInfo XML
 

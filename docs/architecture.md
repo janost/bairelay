@@ -340,7 +340,7 @@ A stale MQTT preview has a caption (`PreviewState { Live, Connecting, Sleeping }
 | `EventSource`      | `bairelay::mqtt_loop` (binary)                      | scripted MQTT events for `run_event_loop` tests      |
 | `StreamProvider`   | `bairelay_rtsp::provider`                           | RTSP server's view of a camera                       |
 
-Production impls forward to the concrete types (`BcCamera`, `Discovery`, `StreamData`, etc.); test impls (`FakeCamera`, `ScriptedDiscoverer`, `MockVideoStream`, `FakeStreamProvider`) live alongside and let unit tests exercise the same code paths a live camera would drive.
+Production impls forward to the concrete types (`BcCamera`, `Discovery`, `StreamData`, etc.); test impls (`FakeCamera`, `ScriptedDiscoverer`, `MockVideoStream`) live alongside and let unit tests exercise the same code paths a live camera would drive.
 
 ## Error handling strategy
 

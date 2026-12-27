@@ -1,6 +1,6 @@
 # Bairelay — Testing Guide
 
-Everything testing: workspace gates, the BcMedia fixture pipeline, the Home Assistant compatibility rig, the manual live-verify harness, and the project's testing discipline.
+Everything testing: workspace gates, BcMedia captures, the Home Assistant compatibility rig, the manual live-verify harness, and the project's testing discipline.
 
 ---
 
@@ -59,7 +59,7 @@ What the names in `tests/` do not tell:
 - `bairelay_neolink_core::bc_protocol::connection::mock::MockConnection`
 - `bairelay_neolink_core::bc_protocol::connection::discovery::test_support::ScriptedDiscoverer` (crate-internal, test-only)
 - `bairelay_mqtt::test_support::mock_client()` + `MockHandle`
-- `bairelay::stream_source::PacketSource` (binary)
+- `bairelay::stream_source::StreamSource::start_fed_for_test()` (binary, test-only)
 - `bairelay::oneshot::snapshot::MockVideoStream` (binary, test-only)
 
 ---
@@ -83,9 +83,9 @@ Full usage + flag table: `tests/scripts/decode-bc-pcap/README.md`. Captures go u
 
 ---
 
-## BcMedia fixture pipeline
+## BcMedia captures
 
-Captures real-camera `BcMedia` streams into files the test harness can replay later — no live camera in the loop. Drives `tests/fixture_replay.rs`.
+`--dump-bcmedia <dir>` writes the `BcMedia` packets of a real camera to files, to look into a codec problem or to make a test sample. `src/replay_tests.rs` sends the samples in `crates/core/src/bcmedia/samples/` through the real reader and RTSP server to a client. To add a camera to that test, cut a capture down to a keyframe and the few packets after it, put it there and add a row to the test.
 
 ### Prerequisites
 
@@ -108,7 +108,7 @@ RUST_LOG=bairelay=info cargo run -- mqtt-rtsp \
 Step by step:
 
 1. Bairelay starts, connects every camera, runs the startup-wake cycle. Startup wake subscribes to Main just long enough to warm the last-frame buffer, so the first `<cam>-main.bcmedia` gets bytes immediately.
-2. Whenever any `StreamSource` is active (startup wake, MQTT wakeup, RTSP client), packets append to the matching capture file. A sidecar `.meta.json` lands next to the first write.
+2. Whenever any `StreamSource` is active (startup wake, MQTT wakeup, RTSP client), packets append to the matching capture file.
 3. Ctrl+C / SIGTERM triggers the graceful shutdown path; the capture buffer flushes before the camera's stop-video handshake. No packets lost on a clean exit.
 
 ### Capturing specific streams
@@ -124,14 +124,11 @@ Many battery cameras fall back to Sub when Extern is unavailable (`subscribe_wit
 
 ### File layout
 
-For each `(camera, stream_kind)` pair the dump writer (`src/bcmedia_dump.rs`) produces two files under the capture root:
-
-- `<root>/<camera>-<kind>.bcmedia` — concatenated `BcMedia` packets in the wire format. Appends across runs; never truncates.
-- `<root>/<camera>-<kind>.meta.json` — sidecar with `camera`, `stream_kind` (`main` / `sub` / `extern`), `capture_started_at` (ISO-8601 UTC), `bairelay_version`. Rewritten on every process start.
+For each `(camera, stream_kind)` pair the dump writer (`src/bcmedia_dump.rs`) produces `<root>/<camera>-<kind>.bcmedia` — concatenated `BcMedia` packets in the wire format. Appends across runs; never truncates. Each I-frame carries the camera's clock.
 
 ### Argus codec mix
 
-Argus emits **H.265 on main, H.264 on sub.** The replay test asserts the codec is one of the two with matching parameter sets (SPS+PPS for H.264, VPS+SPS+PPS for H.265), not a specific codec.
+Argus emits **H.265 on main, H.264 on sub.**
 
 ### Reader pattern
 
@@ -151,36 +148,14 @@ loop {
 }
 ```
 
-`FakeStreamProvider` in `tests/fixture_replay.rs` does exactly this.
-
 ### Privacy
 
-Treat fixtures like the camera stream itself.
+Treat captures like the camera stream itself.
 
-- **`.bcmedia` files contain raw camera bytes.** The repo's `.gitignore` excludes `tests/fixtures/*.bcmedia` and `*.meta.json`; confirm before committing.
-- **Sidecar JSON contains camera names verbatim.** Sanitise camera names in `config.toml` before sharing a fixture file.
+- **`.bcmedia` files contain raw camera bytes.** The repo's `.gitignore` excludes `tests/fixtures/`; a sample for the tests is public, so choose a picture that may be.
+- **The file name contains the camera name.** Rename the file before you share it.
 - **`RUST_LOG=bairelay=debug` prints camera IPs and UIDs.** Strip them before sharing logs. Keep `=info` for sharable runs.
-- **Fixtures are not encrypted at rest.** Put `tests/fixtures/` on an encrypted volume on shared / backed-up machines.
-
-### Replay usage
-
-Drop `.bcmedia` (and `.meta.json`) files into `tests/fixtures/`. Naming must match `<camera>-<kind>.bcmedia` (what `--dump-bcmedia` produces) — the loader splits on the last `-` to recover the stream kind.
-
-```
-cargo test --test fixture_replay fake_provider_replays_real
-```
-
-With no fixtures, the test exits early with a stderr message and PASSes as a no-op. With at least one file, it drives `FakeStreamProvider` through the real `apply_bcmedia_packet` translator, subscribes, and asserts codec detection + keyframe-first delivery.
-
-For ad-hoc inspection:
-
-```rust
-let provider = FakeStreamProvider::from_dir(Path::new("tests/fixtures"))?;
-let sub = provider.subscribe("cam1", StreamKind::Main, None).await?;
-// sub.sdp_params.video is populated before the first frame.recv().
-```
-
-`FakeStreamProvider::from_dir` skips malformed filenames with a `tracing::warn!` rather than failing the scan.
+- **Captures are not encrypted at rest.** Put `tests/fixtures/` on an encrypted volume on shared / backed-up machines.
 
 ### Wire-format note: ADPCM padding
 
@@ -191,15 +166,6 @@ let sub = provider.subscribe("cam1", StreamKind::Main, None).await?;
 **Empty `.bcmedia` file.**
 - Camera never came online during the startup-wake window. Check bairelay's log for warnings; capture starts as soon as a later event wakes the camera.
 - Camera never responded to `start_video`. Check for `start_video failed` / `start_video timed out` warnings.
-
-**Huge `.bcmedia` file (> 256 MiB).** The replay harness caps fixture size (`tests/fixture_replay.rs::MAX_FIXTURE_BYTES`). Larger files reject on subscribe.
-- Re-capture for a shorter duration.
-- If you must truncate, use `head -c <bytes>`. **Do NOT use `dd`** — its default 512-byte block splits packets across the boundary.
-
-**Test says "no fixture files" though I just captured some.**
-- Confirm the file ends in `.bcmedia` (not `.bcmedia.bak`).
-- Confirm the stem is `<cam>-<kind>` with `kind` exactly `main` / `sub` / `extern` (case-insensitive).
-- Run with `RUST_LOG=info cargo test --test fixture_replay` — malformed- filename skips log at `warn`.
 
 ---
 
@@ -571,7 +537,7 @@ Per camera, per stream, per transport:
 Every change passes through:
 
 1. Unit tests for pure logic — `cargo test`.
-2. Integration tests via mock providers / fixture replay against real RTSP clients.
+2. Integration tests: samples of real cameras and mock providers against the real RTSP server.
 3. **Live-verify on real battery-camera hardware before merging anything that touches the RTSP path, MQTT bridge, wake server, push listener, or webhook listener.** Mocks pre-populate state that real cameras only fill in over time; race conditions in connect / wake / disconnect cycles only surface on real hardware.
 
 The standard live-verify rig is:

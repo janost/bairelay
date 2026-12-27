@@ -127,19 +127,11 @@ rcgen = "0.14"
 # camera.
 bairelay-neolink-core = { workspace = true, features = ["test-util"] }
 
-# tests/fixture_replay.rs drives the real RTSP server over a TCP
-# socket and hand-parses RTP bytes off the wire. That requires
-# tokio's net + io-util feature flags (not pulled in by the runtime
-# crate's default feature set). `test-util` enables the virtual-time
-# clock (`tokio::time::advance`, `start_paused = true`) used by the
+# src/replay_tests.rs drives the real RTSP server over a TCP socket and
+# reads the RTP bytes off the wire. That requires tokio's net + io-util
+# feature flags (not pulled in by the runtime crate's default feature
+# set). `test-util` enables the virtual-time clock
+# (`tokio::time::advance`, `start_paused = true`) used by the
 # gap-detection unit tests.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
-# Self-reference so integration tests in tests/ see the `test-util`
-# helpers (`StreamSource::start_fed_for_test`);
-# release builds never enable the feature.
-bairelay = { path = ".", features = ["test-util"] }
-
-[features]
-# Test scaffolding for integration tests; see the dev-dependency above.
-test-util = []

@@ -249,6 +249,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - users: `--json` returns `added`, `password_changed` or `deleted` in `action`; a changed password was `password changed for`
 - users: `password` says that the new password was sent and how to check it; it said `password changed` also when the camera did not answer. `--json` still returns `password_changed`
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
+- `--dump-bcmedia` no longer writes a `.meta.json` file next to each capture; nothing read it, and its start time was wrong after a reconnect
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
 - docs: the guide for cloud cameras said that video never takes Reolink's relay, but it can, for them and for every camera with only a `uid`; README.md lists the discovery modes and how to keep bairelay off Reolink's servers
 - docs: `docs/architecture.md` lists every MQTT topic with its payload and reply; until now most of them could only be read from the code

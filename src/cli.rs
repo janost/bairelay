@@ -201,7 +201,7 @@ pub enum Command {
 		#[arg(
 			long = "dump-bcmedia",
 			value_name = "DIR",
-			help = "Dump raw BcMedia packets to <dir>/<camera>-<stream>.bcmedia for fixture capture and replay testing. Opt-in; no effect on live streaming. See docs/testing.md for the capture playbook"
+			help = "Dump raw BcMedia packets to <dir>/<camera>-<stream>.bcmedia, to look into a stream problem or to make a test sample. Opt-in; no effect on live streaming. See docs/testing.md for the capture playbook"
 		)]
 		dump_bcmedia: Option<PathBuf>,
 	},
@@ -211,7 +211,7 @@ pub enum Command {
 		#[arg(
 			long = "dump-bcmedia",
 			value_name = "DIR",
-			help = "Dump raw BcMedia packets to <dir>/<camera>-<stream>.bcmedia for fixture capture and replay testing. Opt-in; no effect on live streaming. See docs/testing.md for the capture playbook"
+			help = "Dump raw BcMedia packets to <dir>/<camera>-<stream>.bcmedia, to look into a stream problem or to make a test sample. Opt-in; no effect on live streaming. See docs/testing.md for the capture playbook"
 		)]
 		dump_bcmedia: Option<PathBuf>,
 	},
