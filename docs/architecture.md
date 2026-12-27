@@ -282,7 +282,7 @@ Defaults for unset fields follow it, resolved through `CameraConfig::effective_*
 | battery poller and HA battery entity | yes | no (entity retracted) | no (an entity from before is left alone) |
 | UID discovery fallback with `address` set | yes | on the local network only (no with `discovery = "cloud"`) | yes |
 
-Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: when the camera was not reachable during the startup wake, it goes on trying on the connect ladder, or on the login ladder after a refused login. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
+Unknown leaves `idle_disconnect` off, so a battery camera connects once (the startup wake), is detected in that session, and parks from the next one. With `power = "battery"` or `idle_disconnect = true` the loop also parks only after a first session: a camera that was not found during the startup wake is looked for on the connect ladder. A camera that was found, and so woken, but refuses the login or gives no session in five tries, is parked without one (`ReconnectPolicy::gave_up`), since each further try would wake it again. Before the first detection only an explicit `power = "mains"` keeps the UID discovery off Reolink's servers.
 
 ### RTSP session lifecycle (battery camera)
 
