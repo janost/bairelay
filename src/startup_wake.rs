@@ -65,7 +65,9 @@ pub async fn warm_last_frame_buffers(
 	}
 
 	while set.join_next().await.is_some() {}
-	tracing::info!("Startup wake cycle complete");
+	if !cancel.is_cancelled() {
+		tracing::info!("Startup wake cycle complete");
+	}
 }
 
 async fn warm_one(
@@ -215,8 +217,8 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_shutdown_ends_the_wake_without_a_warning() {
-		let logs = crate::test_logs::capture_at(tracing::Level::WARN);
+	async fn a_shutdown_ends_the_wake_without_a_warning_or_a_success() {
+		let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 		// Many times: a `select!` without an order takes the right arm half the time.
 		for _ in 0..20 {
 			let cancel = CancellationToken::new();
@@ -230,7 +232,9 @@ mod tests {
 			let (took, ()) = tokio::join!(warm, after_1_s);
 			assert_eq!(took, 1);
 		}
-		assert_eq!(logs.text(), "");
+		let logs = logs.text();
+		assert!(!logs.contains("WARN"), "{logs}");
+		assert!(!logs.contains("complete"), "{logs}");
 	}
 
 	#[tokio::test(start_paused = true)]
