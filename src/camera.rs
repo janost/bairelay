@@ -21,12 +21,10 @@ use crate::camera_tasks;
 use crate::capabilities::{CameraCapabilities, Presence};
 use crate::config::{CameraConfig, Power};
 use crate::grace_period::GracePeriod;
+use crate::locks::{MutexPoisonRecover as _, RwLockPoisonRecover as _};
 use crate::preview_state::PreviewState;
 use crate::status_cache::StatusCache;
-use crate::stream_source::{
-	MutexPoisonRecover as _, RwLockPoisonRecover as _, SourceTuning, StallBudget, StallGuard,
-	StreamSource,
-};
+use crate::stream_source::{SourceTuning, StallBudget, StallGuard, StreamSource};
 use crate::wake_lock::{Linger, WakeLockCounter};
 use crate::webhook_listener::WebhookTarget;
 

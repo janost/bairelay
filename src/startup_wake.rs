@@ -11,6 +11,7 @@ use tracing::Instrument;
 
 use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
+use crate::locks::RwLockPoisonRecover as _;
 use crate::wake_lock::Linger;
 
 const PER_CAMERA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -96,14 +97,14 @@ async fn warm_one(
 	// A stream that ended says nothing about audio, and another stream may have sent some.
 	let presence = handle.audio_presence();
 	if !has_audio && source.is_alive() {
-		let mut presence = presence.write().expect("presence lock poisoned");
+		let mut presence = presence.write_recover();
 		if *presence == AudioPresence::Unknown {
 			*presence = AudioPresence::Absent;
 		}
 	}
 	tracing::info!(
 		camera = %name,
-		presence = ?*presence.read().expect("presence lock poisoned"),
+		presence = ?*presence.read_recover(),
 		"audio presence observed at startup"
 	);
 	Ok(())

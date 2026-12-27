@@ -7,6 +7,7 @@ use bairelay_rtsp::url::StreamKind;
 use crate::audio_presence::AudioPresence;
 use crate::camera::CameraHandle;
 use crate::config::StreamConfig;
+use crate::locks::RwLockPoisonRecover as _;
 use crate::wake_lock::{Linger, WakeLockGuard};
 
 pub struct CameraProvider {
@@ -63,10 +64,7 @@ impl StreamProvider for CameraProvider {
 			.await
 			.map_err(|e| StreamError::Unavailable(e.to_string()))?;
 
-		let presence = *handle
-			.audio_presence()
-			.read()
-			.expect("presence lock poisoned");
+		let presence = *handle.audio_presence().read_recover();
 		if presence != AudioPresence::Absent {
 			source.await_audio().await;
 		}

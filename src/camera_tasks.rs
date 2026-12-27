@@ -20,9 +20,9 @@ use crate::camera::ReconnectBackoff;
 use crate::capabilities::CameraCapabilities;
 #[cfg(test)]
 use crate::capabilities::Presence;
+use crate::locks::MutexPoisonRecover as _;
 use crate::preview_state::PreviewState;
 use crate::status_cache::{SentPreview, StatusCache};
-use crate::stream_source::MutexPoisonRecover as _;
 use crate::wake_lock::{Linger, WakeLockCounter, WakeLockGuard};
 
 fn mqtt_ai_object(object: CoreAiObject) -> AiObject {

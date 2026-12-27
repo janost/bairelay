@@ -24,8 +24,8 @@ use bairelay_wake_server::route::advertise_ip;
 use crate::camera::CameraHandle;
 use crate::camera_tasks::{AlarmReport, report_alarm_update, report_doorbell_press};
 use crate::config::{WebhookAdvertise, WebhookConfig, parse_webhook_advertise};
+use crate::locks::MutexPoisonRecover as _;
 use crate::status_cache::WakeSource;
-use crate::stream_source::MutexPoisonRecover as _;
 use crate::wake_events::{claim_wake, event_mqtt, motion_edge, motion_hold, spawn_wake_hold};
 
 pub const MAX_CONNECTIONS: usize = 16;

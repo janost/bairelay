@@ -13,6 +13,7 @@ pub mod config;
 pub mod grace_period;
 pub mod hassio;
 pub mod local_time;
+mod locks;
 pub mod mqtt_dispatch;
 pub mod mqtt_loop;
 pub mod oneshot;

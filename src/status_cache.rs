@@ -1,8 +1,8 @@
 //! Re-emitted on every broker reconnect: a broker without persistence loses the retained states, and
 //! event-driven topics (motion, floodlight) would stay unknown until the next event.
 
+use crate::locks::RwLockPoisonRecover as _;
 use crate::preview_state::PreviewState;
-use crate::stream_source::RwLockPoisonRecover as _;
 use bairelay_mqtt::control::IrMode;
 use bairelay_neolink_core::bc_protocol::AiObjects;
 use bytes::Bytes;

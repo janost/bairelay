@@ -21,6 +21,7 @@ use bairelay_neolink_core::bc_protocol::{BcCamera, StreamKind as CoreStreamKind}
 use bairelay_neolink_core::bcmedia::model::{BcMedia, BcMediaIframe, BcMediaPframe, VideoType};
 
 use crate::bcmedia_dump::{BcMediaDumpConfig, FrameDumper};
+use crate::locks::{MutexPoisonRecover as _, RwLockPoisonRecover as _};
 
 /// Video and audio frames, 1 to 2 s. Small on purpose: a session ends when it lags, and a longer
 /// queue would only hide a slow client.
@@ -68,7 +69,7 @@ impl StallBudget {
 	pub const WINDOW: Duration = Duration::from_secs(60);
 
 	pub fn try_take(&self, now: tokio::time::Instant) -> bool {
-		let mut restarts = lock_recover(&self.restarts);
+		let mut restarts = self.restarts.lock_recover();
 		while restarts
 			.front()
 			.is_some_and(|&t| now.saturating_duration_since(t) >= Self::WINDOW)
@@ -80,44 +81,6 @@ impl StallBudget {
 		}
 		restarts.push_back(now);
 		true
-	}
-}
-
-/// Takes the guard even when poisoned: the values behind these locks stay valid after a panic,
-/// and `expect` would spread one panic to every other holder.
-pub(crate) fn lock_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-	m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn rlock_recover<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-	m.read().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn wlock_recover<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-	m.write().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) trait RwLockPoisonRecover<T> {
-	fn read_recover(&self) -> std::sync::RwLockReadGuard<'_, T>;
-	fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, T>;
-}
-
-impl<T> RwLockPoisonRecover<T> for RwLock<T> {
-	fn read_recover(&self) -> std::sync::RwLockReadGuard<'_, T> {
-		rlock_recover(self)
-	}
-	fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, T> {
-		wlock_recover(self)
-	}
-}
-
-pub(crate) trait MutexPoisonRecover<T> {
-	fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
-}
-
-impl<T> MutexPoisonRecover<T> for Mutex<T> {
-	fn lock_recover(&self) -> std::sync::MutexGuard<'_, T> {
-		lock_recover(self)
 	}
 }
 
@@ -433,7 +396,7 @@ impl StreamSource {
 
 	/// `video` and `audio` are `None` until the first usable packet of each.
 	pub fn sdp_params(&self) -> SdpParams {
-		rlock_recover(&self.sdp_params).clone()
+		self.sdp_params.read_recover().clone()
 	}
 
 	/// Waits for the parameter sets of the first I-frame.
@@ -461,7 +424,7 @@ impl StreamSource {
 
 	async fn await_sdp(&self, timeout: Duration, ready: fn(&SdpParams) -> bool) -> bool {
 		let poll = async {
-			while !ready(&rlock_recover(&self.sdp_params)) {
+			while !ready(&self.sdp_params.read_recover()) {
 				tokio::time::sleep(SDP_POLL_INTERVAL).await;
 			}
 		};
@@ -488,7 +451,7 @@ impl StreamSource {
 		timeout: Duration,
 	) -> Result<(), tokio::time::error::Elapsed> {
 		self.cancel.cancel();
-		let handle = lock_recover(&self.task).take();
+		let handle = self.task.lock_recover().take();
 		if let Some(h) = handle {
 			match tokio::time::timeout(timeout, h).await {
 				Ok(_) => Ok(()),
@@ -521,7 +484,7 @@ impl StreamSource {
 	}
 
 	pub(crate) fn set_sdp_params_for_test(&self, params: SdpParams) {
-		*wlock_recover(&self.sdp_params) = params;
+		*self.sdp_params.write_recover() = params;
 	}
 
 	/// A source that gets its packets from the returned sender. It stays silent when that is dropped.
@@ -795,9 +758,9 @@ fn check_gap_and_update_state(
 	gap_state: &Mutex<GapState>,
 	gap_threshold: Duration,
 ) {
-	let last = *lock_recover(last_live_frame_at);
+	let last = *last_live_frame_at.lock_recover();
 	if last.elapsed() > gap_threshold {
-		*lock_recover(gap_state) = GapState::Bridging;
+		*gap_state.lock_recover() = GapState::Bridging;
 	}
 }
 
@@ -811,7 +774,7 @@ fn emit_replay_frame_if_bridging(
 	last_emitted_pts_90khz: &Mutex<Option<u32>>,
 	last_emit_wallclock_at: &Mutex<Option<tokio::time::Instant>>,
 ) {
-	if *lock_recover(gap_state) != GapState::Bridging {
+	if *gap_state.lock_recover() != GapState::Bridging {
 		return;
 	}
 	let Some(mut burst) = last_frame.video_snapshot() else {
@@ -826,7 +789,7 @@ fn emit_replay_frame_if_bridging(
 	// PTS, like the replay at PLAY in `session_task`.
 	let now = tokio::time::Instant::now();
 	let delta_90khz = {
-		let last_at_opt = *lock_recover(last_emit_wallclock_at);
+		let last_at_opt = *last_emit_wallclock_at.lock_recover();
 		match last_at_opt {
 			Some(last_at) => {
 				let delta = now.saturating_duration_since(last_at);
@@ -839,14 +802,14 @@ fn emit_replay_frame_if_bridging(
 		}
 	};
 	let synth_pts = {
-		let mut pts_guard = lock_recover(last_emitted_pts_90khz);
+		let mut pts_guard = last_emitted_pts_90khz.lock_recover();
 		let base = pts_guard.unwrap_or(burst.captured_pts_90khz);
 		let synth = base.wrapping_add(delta_90khz);
 		*pts_guard = Some(synth);
 		synth
 	};
-	*lock_recover(last_emit_wallclock_at) = Some(now);
-	let mut state = lock_recover(translator_state);
+	*last_emit_wallclock_at.lock_recover() = Some(now);
+	let mut state = translator_state.lock_recover();
 	state.replayed_to_90khz = Some(synth_pts);
 
 	let frame = Frame::Video {
@@ -1028,7 +991,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 					);
 				}
 				let now = tokio::time::Instant::now();
-				let video_at = *lock_recover(&last_live_frame_at);
+				let video_at = *last_live_frame_at.lock_recover();
 				if now.saturating_duration_since(video_at) >= stall.timeout {
 					if stall.budget.try_take(now) {
 						tracing::warn!(
@@ -1122,11 +1085,11 @@ fn process_stream_result(
 			// Counts as life even when every NAL in it gets filtered out, as in a packet that holds
 			// only Reolink's metadata.
 			if matches!(packet, BcMedia::Iframe(_) | BcMedia::Pframe(_)) {
-				*lock_recover(last_live_frame_at) = tokio::time::Instant::now();
+				*last_live_frame_at.lock_recover() = tokio::time::Instant::now();
 			}
 
 			let broadcast_pts = {
-				let mut s = lock_recover(translator_state);
+				let mut s = translator_state.lock_recover();
 				apply_bcmedia_packet(
 					&packet,
 					tx,
@@ -1142,11 +1105,11 @@ fn process_stream_result(
 
 			if let Some(pts_90khz) = broadcast_pts {
 				let now = tokio::time::Instant::now();
-				let mut g = lock_recover(gap_state);
+				let mut g = gap_state.lock_recover();
 				*g = GapState::Live;
 				drop(g);
-				*lock_recover(last_emitted_pts_90khz) = Some(pts_90khz);
-				*lock_recover(last_emit_wallclock_at) = Some(now);
+				*last_emitted_pts_90khz.lock_recover() = Some(pts_90khz);
+				*last_emit_wallclock_at.lock_recover() = Some(now);
 			}
 			true
 		}
@@ -1290,9 +1253,7 @@ fn handle_iframe(
 			pps: pps.clone(),
 			vps: vps_bytes.clone(),
 		};
-		if let Ok(mut guard) = sdp_params.write() {
-			guard.video = Some(video_params);
-		}
+		sdp_params.write_recover().video = Some(video_params);
 	}
 
 	// The parameter sets go out in the SDP only. In-band, Home Assistant's `ffmpeg:` re-publish
@@ -1547,13 +1508,10 @@ fn handle_aac(
 		return;
 	}
 
-	let read_sdp = || rlock_recover(sdp_params);
-	let write_sdp = || wlock_recover(sdp_params);
-
 	// Read first, to keep the write lock off the hot path.
-	let needs_sdp_write = read_sdp().audio.is_none();
+	let needs_sdp_write = sdp_params.read_recover().audio.is_none();
 	if needs_sdp_write {
-		let mut w = write_sdp();
+		let mut w = sdp_params.write_recover();
 		if w.audio.is_none() {
 			w.audio = Some(AudioParams {
 				codec: AudioCodec::Aac,
@@ -1583,7 +1541,7 @@ fn handle_aac(
 	let pts = state.audio_pts(samples, header.sample_rate);
 
 	// No sound over a frozen picture.
-	if *lock_recover(gap_state) == GapState::Bridging {
+	if *gap_state.lock_recover() == GapState::Bridging {
 		return;
 	}
 
@@ -1598,7 +1556,7 @@ fn handle_aac(
 	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
 
 	// Presence means that the camera sends audio, whether or not anybody listens.
-	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
+	*audio_presence.write_recover() = crate::audio_presence::AudioPresence::Present;
 }
 
 fn dispatch_paced_audio(
@@ -1659,10 +1617,9 @@ fn handle_adpcm(
 
 	let ulaw = bytes::Bytes::from(g711_encode(&pcm_8k));
 
-	let read_sdp = || rlock_recover(sdp_params);
-	let write_sdp = || wlock_recover(sdp_params);
-	if read_sdp().audio.is_none() {
-		let mut w = write_sdp();
+	let needs_sdp_write = sdp_params.read_recover().audio.is_none();
+	if needs_sdp_write {
+		let mut w = sdp_params.write_recover();
 		if w.audio.is_none() {
 			w.audio = Some(AudioParams {
 				codec: AudioCodec::G711Ulaw,
@@ -1676,7 +1633,7 @@ fn handle_adpcm(
 	let sample_count = ulaw.len() as u32;
 	let pts = state.audio_pts(sample_count, 8_000);
 
-	if *lock_recover(gap_state) == GapState::Bridging {
+	if *gap_state.lock_recover() == GapState::Bridging {
 		return;
 	}
 
@@ -1686,7 +1643,7 @@ fn handle_adpcm(
 	};
 	dispatch_paced_audio(audio_pace_tx, tx, frame, &mut state.audio_drops);
 
-	*wlock_recover(audio_presence) = crate::audio_presence::AudioPresence::Present;
+	*audio_presence.write_recover() = crate::audio_presence::AudioPresence::Present;
 }
 
 #[cfg(test)]
