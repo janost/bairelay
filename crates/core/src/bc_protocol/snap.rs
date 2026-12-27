@@ -9,6 +9,7 @@ impl BcCamera {
 	pub async fn get_snapshot(&self) -> Result<Vec<u8>> {
 		// Cameras with snapshots advertise `preview`. Without it the error would be a protocol error.
 		self.has_ability_ro("preview").await?;
+		let _one_at_a_time = self.snapshot_lock.lock().await;
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_SNAP, msg_num).await?;
@@ -329,6 +330,41 @@ mod tests {
 				.expect("did not hang")
 				.expect("ok");
 		assert_eq!(bytes, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn overlapping_snapshots_each_return_their_own_bytes() {
+		fn reply(req: &Bc) -> Bc {
+			crate::bc_protocol::connection::mock::reply_200_xml(
+				req,
+				BcXml {
+					snap: Some(Snap {
+						file_name: Some("snap.jpg".to_string()),
+						picture_size: Some(2),
+						..Default::default()
+					}),
+					..Default::default()
+				},
+			)
+		}
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SNAP)
+			.reply_with(reply)
+			.expect_msg(MSG_ID_SNAP)
+			.reply_with_many(|req| vec![reply(req), binary_chunk(43, 201, vec![3, 4])])
+			.build()
+			.await;
+		let injector = mock.injector();
+		let cam = BcCamera::from_mock_connection(mock).await;
+
+		let chunk_of_the_first = async {
+			tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+			injector.push(binary_chunk(42, 201, vec![1, 2])).await;
+		};
+		let (first, second, ()) =
+			tokio::join!(cam.get_snapshot(), cam.get_snapshot(), chunk_of_the_first);
+		assert_eq!(first.expect("first"), [1, 2]);
+		assert_eq!(second.expect("second"), [3, 4]);
 	}
 
 	#[tokio::test]

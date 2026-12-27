@@ -9,7 +9,7 @@ use std::{
 	collections::HashMap,
 	sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use Md5Trunc::*;
 
@@ -82,6 +82,9 @@ pub struct BcCamera {
 	message_num: AtomicU16,
 	credentials: Credentials,
 	abilities: RwLock<HashMap<String, ReadKind>>,
+	/// The chunks of a snapshot carry a msg_num that the camera picks, so only one call can wait
+	/// for them.
+	snapshot_lock: Mutex<()>,
 	/// `discovery = "cloud"`: log in with this token, not the local password.
 	cloud: Option<Sigv3Bundle>,
 	/// Cloud cameras only: the sigV3 `(nonce, pl)` from the discovery handshake
@@ -512,6 +515,7 @@ impl BcCamera {
 			logged_in: AtomicBool::new(false),
 			credentials: Credentials::new(username, passwd),
 			abilities: Default::default(),
+			snapshot_lock: Default::default(),
 			cloud,
 			sigv3_handshake,
 			camera_ip,
@@ -637,6 +641,7 @@ impl BcCamera {
 			logged_in: AtomicBool::new(true),
 			credentials,
 			abilities: Default::default(),
+			snapshot_lock: Default::default(),
 			cloud: None,
 			sigv3_handshake: None,
 			camera_ip: None,

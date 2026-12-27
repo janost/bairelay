@@ -22,6 +22,8 @@ Two-way audio (talk), ported from the neolink talk client:
 - mqtt: battery entity gated on power source; retracted for mains
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
 
+- snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
+
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - battery: a camera known to run on a battery keeps its poller after repeated refusals; three in a row used to stop polling until a restart
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
