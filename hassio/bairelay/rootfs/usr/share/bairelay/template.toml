@@ -140,7 +140,7 @@ bind = "0.0.0.0"
 #
 # [cameras.pause]
 # bridge_gaps = true                 # fill gaps with last frame; default by power: mains false, else true
-# gap_threshold_secs = 3.0           # raise for low-fps sub streams
+# gap_threshold_secs = 3.0           # raise for low-fps sub streams; keep above stream_latency_ms
 # preview_overlay = true             # CONNECTING/SLEEPING caption on preview JPEG
 #
 # [cameras.talk_config]

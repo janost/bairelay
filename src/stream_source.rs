@@ -30,8 +30,14 @@ const STOP_VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SDP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The most that `Bridging` can lag behind the silence, and the interval of the replay frames.
+/// The most that `Bridging` can lag behind the silence.
 const GAP_DETECTION_TICK: Duration = Duration::from_millis(200);
+
+/// Keeps clients from timing out. A 4K keyframe has 200 to 500 KB, and each client gets it.
+const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A longer step of the camera's clock from one video frame to the next is lost media.
+const MEDIA_HOLE: Duration = Duration::from_secs(1);
 
 /// Silence after which a [`StallGuard`] ends the reader.
 pub const MEDIA_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -217,17 +223,21 @@ struct ReaderTaskArgs {
 	stall: Option<StallGuard>,
 }
 
-/// The `*_pts_next` counters run in samples. `detected_codec` is the first I-frame's tag until a
-/// parameter set says otherwise; `aac_aot` limits the warnings about an AAC type to one.
+/// `detected_codec` is the first I-frame's tag until a parameter set says otherwise; `aac_aot`
+/// limits the warnings about an AAC type to one.
 #[derive(Debug, Default)]
 pub struct StreamTranslatorState {
 	pub detected_codec: Option<VideoCodec>,
-	pub aac_pts_next: u32,
-	pub g711_pts_next: u32,
+	/// In samples at `audio_rate`.
+	audio_pts_next: u32,
+	audio_rate: u32,
+	audio_since_video: Duration,
 	pub aac_aot: Option<u8>,
 	pub last_video_pts_90khz: Option<u32>,
 	last_video_raw_us: Option<u32>,
 	video_us: u64,
+	/// PTS of the last replay; `None` again with the next keyframe of the camera.
+	replayed_to_90khz: Option<u32>,
 }
 
 impl StreamTranslatorState {
@@ -239,11 +249,54 @@ impl StreamTranslatorState {
 			Some(prev) => {
 				let delta = raw_us.wrapping_sub(prev);
 				let delta = if delta > 1 << 31 { 0 } else { delta };
+				let step = Duration::from_micros(delta.into());
+				if step > MEDIA_HOLE {
+					self.skip_audio(step.saturating_sub(self.audio_since_video));
+				}
 				self.video_us.wrapping_add(u64::from(delta))
 			}
 		};
+		self.audio_since_video = Duration::ZERO;
 		self.last_video_raw_us = Some(raw_us);
 		(self.video_us.wrapping_mul(9) / 100) as u32
+	}
+
+	/// The replays follow the wall clock, so a camera that sends its backlog is behind them. Video
+	/// and audio then move forward together.
+	fn keyframe_pts_90khz(&mut self, raw_us: u32) -> u32 {
+		let pts = self.video_pts_90khz(raw_us);
+		let Some(replayed_to) = self.replayed_to_90khz.take() else {
+			return pts;
+		};
+		let behind = replayed_to.wrapping_sub(pts);
+		if behind > 1 << 31 {
+			return pts;
+		}
+		// 1 ms past the replay, the finest step that Matroska and FLV can store.
+		let shift = Duration::from_micros(u64::from(behind) * 100 / 9 + 1_000);
+		self.skip_audio(shift);
+		self.video_us += shift.as_micros() as u64;
+		let shifted = (self.video_us.wrapping_mul(9) / 100) as u32;
+		// Kept out of the pacer's schedule: the video would stay late by it, and the replays of the
+		// next gap would overtake the frames that wait.
+		if let Some(last) = &mut self.last_video_pts_90khz {
+			*last = last.wrapping_add(shifted.wrapping_sub(pts));
+		}
+		shifted
+	}
+
+	/// The PTS of an audio packet. Call it for dropped packets too, they count as time.
+	fn audio_pts(&mut self, samples: u32, rate: u32) -> u32 {
+		self.audio_rate = rate;
+		self.audio_since_video += paced_audio_duration(samples, rate);
+		let pts = self.audio_pts_next;
+		self.audio_pts_next = pts.wrapping_add(samples);
+		pts
+	}
+
+	fn skip_audio(&mut self, time: Duration) {
+		let samples = time.as_micros() * u128::from(self.audio_rate) / 1_000_000;
+		self.audio_pts_next = self.audio_pts_next.wrapping_add(samples as u32);
 	}
 }
 
@@ -682,6 +735,7 @@ fn check_gap_and_update_state(
 fn emit_replay_frame_if_bridging(
 	tx: &broadcast::Sender<Frame>,
 	last_frame: &Arc<LastFrameBuffer>,
+	translator_state: &Mutex<StreamTranslatorState>,
 	gap_state: &Mutex<GapState>,
 	last_emitted_pts_90khz: &Mutex<Option<u32>>,
 	last_emit_wallclock_at: &Mutex<Option<tokio::time::Instant>>,
@@ -708,6 +762,9 @@ fn emit_replay_frame_if_bridging(
 		match last_at_opt {
 			Some(last_at) => {
 				let delta = now.saturating_duration_since(last_at);
+				if delta < REPLAY_INTERVAL {
+					return;
+				}
 				(delta.as_nanos().saturating_mul(90_000) / 1_000_000_000) as u32
 			}
 			None => 0,
@@ -721,6 +778,7 @@ fn emit_replay_frame_if_bridging(
 		synth
 	};
 	*lock_recover(last_emit_wallclock_at) = Some(now);
+	lock_recover(translator_state).replayed_to_90khz = Some(synth_pts);
 
 	let frame = Frame::Video {
 		codec: burst.codec,
@@ -924,6 +982,7 @@ async fn drive_translator_loop<S: PacketSource>(args: TranslatorLoopArgs, source
 				emit_replay_frame_if_bridging(
 					&tx,
 					&last_frame,
+					&translator_state,
 					&gap_state,
 					&last_emitted_pts_90khz,
 					&last_emit_wallclock_at,
@@ -1193,16 +1252,6 @@ fn handle_iframe(
 		}
 	}
 
-	let burst_pts = state.video_pts_90khz(iframe.microseconds);
-	let burst = VideoBurst {
-		codec,
-		iframe_nals,
-		captured_pts_90khz: burst_pts,
-		// A stream has one audio codec, so one of the two counters stays 0.
-		audio_pts: state.aac_pts_next.max(state.g711_pts_next).max(1),
-	};
-	last_frame.replace_video(burst);
-
 	// The parameter sets go out in the SDP only. In-band, Home Assistant's `ffmpeg:` re-publish
 	// packs them into an HEVC AP (type 48), which go2rtc cannot take apart.
 	nals.retain(|n| !is_parameter_set_nal(n, codec));
@@ -1213,7 +1262,13 @@ fn handle_iframe(
 		return None;
 	}
 
-	let pts_90khz = burst_pts;
+	let pts_90khz = state.keyframe_pts_90khz(iframe.microseconds);
+	last_frame.replace_video(VideoBurst {
+		codec,
+		iframe_nals,
+		captured_pts_90khz: pts_90khz,
+		audio_pts: state.audio_pts_next.max(1),
+	});
 	let frame = Frame::Video {
 		codec,
 		nals,
@@ -1373,6 +1428,10 @@ fn handle_pframe(
 	}
 
 	let pts_90khz = state.video_pts_90khz(pframe.microseconds);
+	// A replayed keyframe has made the decoder forget the pictures that this one refers to.
+	if state.replayed_to_90khz.is_some() {
+		return None;
+	}
 	let frame = Frame::Video {
 		codec,
 		nals,
@@ -1586,9 +1645,7 @@ fn handle_aac(
 	// One ADTS packet can hold up to 4 AAC frames, and the RTP time must cover all of them.
 	let pts_step = samples_per_au.saturating_mul(header.aac_frames as u32);
 
-	// Before the bridging gate, so that dropped packets still count as time.
-	let pts = state.aac_pts_next;
-	state.aac_pts_next = state.aac_pts_next.wrapping_add(pts_step);
+	let pts = state.audio_pts(pts_step, header.sample_rate);
 
 	// No sound over a frozen picture.
 	if *lock_recover(gap_state) == GapState::Bridging {
@@ -1693,8 +1750,7 @@ fn handle_adpcm(
 	}
 
 	let sample_count = ulaw.len() as u32;
-	let pts = state.g711_pts_next;
-	state.g711_pts_next = state.g711_pts_next.wrapping_add(sample_count);
+	let pts = state.audio_pts(sample_count, 8_000);
 
 	if *lock_recover(gap_state) == GapState::Bridging {
 		return;
@@ -1889,16 +1945,18 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn bridging_replay_skips_without_subscribers_or_a_picture() {
 		let (tx, _) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		last_frame.replace_video(fake_burst_with_pts_90khz(90_000));
 		let gap_state = Mutex::new(GapState::Bridging);
+		let state = Mutex::default();
 		let last_pts = Mutex::new(None);
 		let last_at = Mutex::new(None);
-		let tick =
-			|| emit_replay_frame_if_bridging(&tx, &last_frame, &gap_state, &last_pts, &last_at);
+		let tick = || {
+			emit_replay_frame_if_bridging(&tx, &last_frame, &state, &gap_state, &last_pts, &last_at)
+		};
 
 		tick();
 		assert_eq!(*last_pts.lock().unwrap(), None);
@@ -1913,6 +1971,7 @@ mod tests {
 			iframe_nals: Vec::new(),
 			..fake_burst_with_pts_90khz(180_000)
 		});
+		tokio::time::advance(REPLAY_INTERVAL).await;
 		tick();
 		assert!(rx.try_recv().is_err(), "a burst without a picture");
 		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
@@ -1928,29 +1987,136 @@ mod tests {
 		tokio::time::advance(Duration::from_millis(500)).await;
 		tokio::task::yield_now().await;
 		assert_eq!(must_recv_video(&mut rx).await, 7_500_000);
-		tokio::time::advance(Duration::from_millis(300)).await;
+		tokio::time::advance(Duration::from_millis(800)).await;
 		tokio::task::yield_now().await;
-		assert_eq!(must_recv_video(&mut rx).await, 7_500_000 + 27_000);
+		assert!(rx.try_recv().is_err(), "one replay per second");
+		tokio::time::advance(Duration::from_millis(200)).await;
+		tokio::task::yield_now().await;
+		assert_eq!(must_recv_video(&mut rx).await, 7_500_000 + 90_000);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn after_a_replay_the_stream_goes_on_with_a_keyframe_and_later_timestamps() {
+		// After 5 s of silence the camera sends its backlog, or goes on after a hole of 5.46 s, of
+		// which one audio packet covers 2 ms.
+		for (camera_us, backlog, hole) in [(2_000_000, true, 0), (6_500_000, false, 5_458 * 8)] {
+			let (src, camera) = StreamSource::start_fed_for_test(Duration::from_secs(1));
+			let mut rx = src.subscribe();
+			let mut send = async |packet| {
+				camera.send(packet).unwrap();
+				tokio::time::sleep(Duration::from_millis(1)).await;
+				let frames = std::iter::from_fn(|| rx.try_recv().ok());
+				let key_and_pts = |frame| match frame {
+					Frame::Video {
+						keyframe,
+						pts_90khz,
+						..
+					} => (keyframe, pts_90khz),
+					Frame::Audio { pts, .. } => (false, pts),
+				};
+				frames.map(key_and_pts).collect::<Vec<_>>()
+			};
+			let pframe = |microseconds| {
+				BcMedia::Pframe(BcMediaPframe {
+					video_type: VideoType::H264,
+					microseconds,
+					data: vec![0x00, 0x00, 0x01, 0x41, 0xaa],
+				})
+			};
+			assert_eq!(send(h264_iframe(1_000_000)).await, [(true, 90_000)]);
+			assert_eq!(send(adpcm_packet()).await, [(false, 0)]);
+
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			let replays = send(pframe(camera_us - 40_000)).await;
+			assert!(replays.iter().all(|(key, _)| *key), "{replays:?}");
+			let last_replay = replays.last().unwrap().1;
+			assert_eq!(src.gap_state(), GapState::Bridging);
+
+			let [(true, resumed)] = send(h264_iframe(camera_us)).await[..] else {
+				panic!("expected one keyframe");
+			};
+			assert_eq!(src.gap_state(), GapState::Live);
+			assert!(resumed > last_replay, "{last_replay} -> {resumed}");
+			let shift = resumed - camera_us / 100 * 9;
+			assert_eq!(shift > 0, backlog, "{shift}");
+			let next = send(pframe(camera_us + 40_000)).await;
+			assert_eq!(next, [(false, resumed + 3_600)]);
+			let audio = send(adpcm_packet()).await;
+			assert_eq!(audio, [(false, 16 + hole + shift * 8 / 90)]);
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn replays_do_not_overtake_the_backlog_of_the_gap_before() {
+		let (mut args, mut rx) = translator();
+		args.gap_threshold = Duration::from_secs(3);
+		let (_, timing) = PacerTiming::for_stream_latency(Duration::from_millis(1_500)).unwrap();
+		let (queue, waiting) = VideoPaceQueue::new(VIDEO_PACER_QUEUE);
+		args.video_pace_tx = Some(queue);
+		let (tx, cancel) = (args.tx.clone(), args.cancel.clone());
+		tokio::spawn(video_pacer_task(waiting, tx, cancel, timing));
+		let (camera, packets) = mpsc::unbounded_channel();
+		tokio::spawn(async move {
+			drive_translator_loop(args, &mut PacketChannel(packets)).await;
+		});
+
+		camera.send(h264_iframe(0)).unwrap();
+		tokio::time::sleep(Duration::from_millis(4_500)).await;
+		for i in 1..=9 {
+			camera.send(h264_iframe(i * 500_000)).unwrap();
+		}
+		tokio::time::sleep(Duration::from_millis(4_500)).await;
+
+		let sent = std::iter::from_fn(|| rx.try_recv().ok()).map(|frame| match frame {
+			Frame::Video { pts_90khz, .. } => pts_90khz,
+			other => panic!("expected Frame::Video, got {other:?}"),
+		});
+		let sent = sent.collect::<Vec<_>>();
+		assert_eq!(sent.len(), 1 + 2 + 9 + 2);
+		assert!(sent.is_sorted(), "{sent:?}");
+	}
+
+	#[test]
+	fn audio_follows_the_camera_clock_over_lost_media() {
+		for (packet, step, rate) in [(aac_packet(), 1024, 16_000), (adpcm_packet(), 16, 8_000)] {
+			for (video_step_us, packets, expected) in [
+				// Two packets came before the media stopped.
+				(5_000_000, 2, 5 * rate),
+				// Audio went on without video.
+				(1_500_000, 1_000, 1_000 * step),
+				// An Argus sends its audio in bursts up to 2 s apart.
+				(1_000_000, 0, 0),
+			] {
+				let (args, _) = translator();
+				let stored_audio_pts = || args.last_frame.video_snapshot().unwrap().audio_pts;
+				apply(&args, &h264_iframe(500_000));
+				assert_eq!(stored_audio_pts(), 1, "ffmpeg ignores rtptime=0");
+				// The camera's first audio packet tells the rate of the audio clock.
+				apply(&args, &packet);
+				apply(&args, &h264_iframe(500_000));
+				for _ in 0..packets {
+					apply(&args, &packet);
+				}
+				apply(&args, &h264_iframe(500_000 + video_step_us));
+				let mut rx = args.tx.subscribe();
+				apply(&args, &packet);
+				match rx.try_recv() {
+					Ok(Frame::Audio { pts, .. }) => {
+						assert_eq!(pts, step + expected, "{video_step_us} µs, {packet:?}");
+						assert_eq!(stored_audio_pts(), pts, "{video_step_us} µs, {packet:?}");
+					}
+					other => panic!("expected Frame::Audio, got {other:?}"),
+				}
+			}
+		}
 	}
 
 	#[test]
 	fn audio_pts_counts_the_packets_dropped_while_bridging() {
 		use crate::audio_presence::AudioPresence;
 
-		let keyframe = BcMedia::Iframe(BcMediaIframe {
-			video_type: VideoType::H264,
-			microseconds: 0,
-			time: None,
-			data: vec![0x00, 0x00, 0x01, 0x65, 0xaa],
-		});
 		for (packet, step) in [(aac_packet(), 1024), (adpcm_packet(), 16)] {
-			let (args, _) = translator();
-			let audio_pts_at_a_keyframe = || {
-				apply(&args, &keyframe);
-				args.last_frame.video_snapshot().unwrap().audio_pts
-			};
-			assert_eq!(audio_pts_at_a_keyframe(), 1, "ffmpeg ignores rtptime=0");
-			let mut rx = args.tx.subscribe();
+			let (args, mut rx) = translator();
 			let mut send = |state| {
 				*args.gap_state.lock().unwrap() = state;
 				apply(&args, &packet);
@@ -1969,7 +2135,6 @@ mod tests {
 			let sent = [live, live, bridging, bridging, live].map(send);
 			let expected = [Some(step), Some(2 * step), None, None, Some(5 * step)];
 			assert_eq!(sent, expected, "{packet:?}");
-			assert_eq!(audio_pts_at_a_keyframe(), 6 * step, "{packet:?}");
 		}
 	}
 
@@ -2115,11 +2280,17 @@ mod tests {
 				None,
 				iframe(VideoType::H264, type_0),
 			),
+			(
+				"I-frame of parameter sets only",
+				None,
+				iframe(VideoType::H264, vec![0, 0, 1, 0x67, 0, 0, 1, 0x68]),
+			),
 		] {
 			let (args, mut rx) = translator();
 			args.translator_state.lock().unwrap().detected_codec = codec;
 			assert_eq!(apply(&args, &packet), None, "{case}");
 			assert!(rx.try_recv().is_err(), "{case}");
+			assert!(!args.last_frame.has_video(), "{case}");
 		}
 	}
 
@@ -2306,7 +2477,7 @@ mod tests {
 			assert_eq!(apply(&args, &packet), None, "{case}");
 			assert!(rx.try_recv().is_err(), "{case}");
 			let state = args.translator_state.lock().unwrap();
-			assert_eq!((state.aac_pts_next, state.g711_pts_next), (0, 0), "{case}");
+			assert_eq!(state.audio_pts_next, 0, "{case}");
 			let presence = *args.audio_presence.read().unwrap();
 			assert_eq!(presence, AudioPresence::Unknown, "{case}");
 		}

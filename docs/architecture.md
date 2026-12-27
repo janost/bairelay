@@ -318,7 +318,11 @@ Neither is persisted to disk.
 
 ### Placeholder streams during gaps
 
-Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last_live_frame_at` against `gap_threshold_secs` (default 3.0). On exceedance, the source flips to `Bridging` and re-broadcasts cached `VideoBurst::iframe_nals` with synthesised PTS so RTSP clients see continuous RTP. Audio packets are dropped on the wire while bridging but per-codec PTS counters advance via the camera's audio cadence so A/V stays aligned on Live resume.
+Per-`StreamSource` `GapState { Live, Bridging }`. A 200 ms ticker compares `last_live_frame_at` against `gap_threshold_secs` (default 3.0). On exceedance, the source flips to `Bridging` and re-broadcasts the cached `VideoBurst::iframe_nals` once a second with synthesised PTS so RTSP clients see continuous RTP. Audio packets are dropped on the wire while bridging.
+
+A replayed keyframe resets the decoder, so after a replay the source stays in `Bridging` and drops P-frames until the camera's next keyframe. A camera that sends its backlog is behind the replays by then. The video clock then moves past the last replay, and the audio clock moves by the same time.
+
+Audio timestamps count the samples of the received packets, also of the dropped ones. When the camera's clock moves on by more than 1 s from one video frame to the next, media is missing, and the audio clock advances by that step less the audio received in it. There is no limit on the difference between the two clocks: an Argus sends its audio in bursts up to 2 s apart.
 
 With `bridge_gaps` off (mains by default) there are no replay frames, so the same ticker ends a reader that has had no video frame for 30 s (`MEDIA_STALL_TIMEOUT`). The source turns dead, subscribers see the channel close and reconnect, and the next SETUP starts a fresh `start_video`. A per-camera `StallBudget` allows 3 such restarts in any 60 s; a stall past the cap holds the reader until the oldest restart leaves the window.
 

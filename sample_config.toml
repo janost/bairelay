@@ -141,7 +141,8 @@ uid = "ABCDEF1234567890"
 # ended so clients reconnect (at most 3 times a minute per camera).
 # bridge_gaps = true
 # Seconds without a live frame before a gap starts. Raise for
-# sub streams with naturally low fps. Default 3.0.
+# sub streams with naturally low fps. Keep it above
+# stream_latency_ms. Default 3.0.
 # gap_threshold_secs = 3.0
 # Draw a CONNECTING/SLEEPING caption on the MQTT preview JPEG.
 # Default true.

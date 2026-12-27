@@ -1628,13 +1628,13 @@ async fn subscribe_returns_audio_none_when_fixture_has_no_audio() {
 }
 
 /// Owns the read half, so that it can run while the test feeds frames.
-async fn collect_rtp_arrivals_from_read_half(
+async fn collect_rtp_from_read_half(
 	mut read_half: tokio::net::tcp::OwnedReadHalf,
 	mut reader: WireReader,
 	rtp_channel: u8,
 	deadline: tokio::time::Instant,
-) -> Vec<tokio::time::Instant> {
-	let mut out: Vec<tokio::time::Instant> = Vec::new();
+) -> Vec<(tokio::time::Instant, Vec<u8>)> {
+	let mut out = Vec::new();
 	let mut scratch = [0u8; 4096];
 	loop {
 		let now = tokio::time::Instant::now();
@@ -1669,9 +1669,9 @@ async fn collect_rtp_arrivals_from_read_half(
 			}
 		}
 		let ch = reader.buf[1];
-		reader.buf.drain(..need);
+		let packet = reader.buf.drain(..need).skip(4).collect();
 		if ch == rtp_channel {
-			out.push(tokio::time::Instant::now());
+			out.push((tokio::time::Instant::now(), packet));
 		}
 	}
 }
@@ -1754,17 +1754,26 @@ async fn fixture_replay_bridges_injected_gap() {
 
 	let (source, camera) = StreamSource::start_fed_for_test(Duration::from_millis(300));
 	let mut microseconds = 0;
-	let mut send_iframe = || {
-		let iframe = BcMediaIframe {
-			video_type: VideoType::H265,
-			microseconds,
-			time: None,
-			data: synthetic_h265_iframe_bytes(),
+	let mut send = |keyframe| {
+		let video_type = VideoType::H265;
+		let packet = if keyframe {
+			BcMedia::Iframe(BcMediaIframe {
+				video_type,
+				microseconds,
+				time: None,
+				data: synthetic_h265_iframe_bytes(),
+			})
+		} else {
+			BcMedia::Pframe(BcMediaPframe {
+				video_type,
+				microseconds,
+				data: synthetic_h265_pframe_bytes(),
+			})
 		};
-		camera.send(BcMedia::Iframe(iframe)).unwrap();
+		camera.send(packet).unwrap();
 		microseconds += 33_000;
 	};
-	send_iframe();
+	send(true);
 	source
 		.await_sdp_ready(Duration::from_secs(2))
 		.await
@@ -1809,7 +1818,7 @@ async fn fixture_replay_bridges_injected_gap() {
 	// Read in parallel: frames that wait in the TCP buffer would hide a gap on the wire.
 	let (read_half, mut write_half) = stream.into_split();
 	let collector_deadline = play_returned_at + Duration::from_millis(5_200);
-	let collector = tokio::spawn(collect_rtp_arrivals_from_read_half(
+	let collector = tokio::spawn(collect_rtp_from_read_half(
 		read_half,
 		reader,
 		0, // video RTP channel
@@ -1817,44 +1826,39 @@ async fn fixture_replay_bridges_injected_gap() {
 	));
 
 	for _ in 0..30 {
-		send_iframe();
+		send(true);
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}
 
 	// Nothing is fed: what arrives now comes from the gap ticker.
 	tokio::time::sleep(Duration::from_secs(3)).await;
 
-	for _ in 0..15 {
-		send_iframe();
+	// The camera's backlog: the end of the old GOP and a new one, 3 s behind the replays.
+	for i in 0..15 {
+		send(i == 5);
 		tokio::time::sleep(Duration::from_millis(33)).await;
 	}
 
-	let mut arrival_times: Vec<tokio::time::Instant> = early_frames
+	let early = early_frames.into_iter().filter(|f| f.channel == 0);
+	let mut packets: Vec<_> = early.map(|f| (play_returned_at, f.payload)).collect();
+	packets.extend(collector.await.expect("collector task panicked"));
+	assert!(packets.len() >= 40, "{} packets", packets.len());
+
+	let gaps = packets.windows(2).map(|w| w[1].0 - w[0].0);
+	let longest = gaps.max().unwrap();
+	assert!(longest < Duration::from_millis(1_300), "{longest:?}");
+
+	let timestamps: Vec<_> = packets
 		.iter()
-		.filter(|f| f.channel == 0)
-		.map(|_| play_returned_at)
+		.map(|(_, packet)| decode_rtp_header(packet).unwrap().timestamp)
 		.collect();
-	let trailing = collector.await.expect("collector task panicked");
-	arrival_times.extend(trailing);
-
-	assert!(
-		arrival_times.len() >= 20,
-		"expected ≥20 video RTP arrivals across ~4 s window; got {} (production gap-bridging may have stalled)",
-		arrival_times.len()
-	);
-
-	let (max_gap, max_gap_idx) = arrival_times
-		.windows(2)
-		.enumerate()
-		.map(|(i, w)| (w[1].saturating_duration_since(w[0]), i))
-		.max_by_key(|(d, _)| *d)
-		.expect("≥2 arrivals implies ≥1 window");
-
-	assert!(
-		max_gap < Duration::from_millis(750),
-		"max RTP inter-arrival gap {max_gap:?} at window {max_gap_idx} of {} exceeds 750 ms — production's emit_replay_frame_if_bridging should keep the wire warm through the 3 s upstream silence (gap_threshold was 300 ms, ticker runs every 200 ms). 750 ms ceiling is still vastly better than the 3 s unbridged gap and gives headroom for tokio scheduling + TCP jitter on loaded CI runners.",
-		arrival_times.len() - 1,
-	);
+	assert!(timestamps.is_sorted(), "{timestamps:?}");
+	let types = packets.iter().map(|(_, packet)| packet.as_slice());
+	let types = h265_nal_types_from_rtp(&types.collect::<Vec<_>>());
+	let (idr, trail_r) = (H265NalType::IDR_W_RADL, 1);
+	let resumed = types.iter().rposition(|t| *t == idr).unwrap();
+	assert_eq!(types[resumed + 1..], [trail_r; 9]);
+	assert!(types[..resumed].iter().all(|t| *t == idr), "{types:?}");
 
 	let req =
 		format!("TEARDOWN rtsp://{addr}/cam1 RTSP/1.0\r\nCSeq: 5\r\nSession: {session}\r\n\r\n");

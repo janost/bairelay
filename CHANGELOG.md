@@ -117,6 +117,9 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - stream: the per-camera `stream` option takes effect; it was accepted and ignored. A config with `stream = "main"` now refuses `/sub`, and the reverse
 - stream: when the connection to the camera breaks, the log gives its reason with `stream finished unexpectedly`; it used to blame a `decode error`
 - rtsp: a player that stays connected for 30 s without a session is no longer logged as `slow-loris`
+- stream: after a gap that was filled with the last picture, timestamps only move forward and the video starts with a keyframe; they jumped back by seconds and the picture was smeared
+- stream: sound and picture stay together when media is lost on the way from the camera; the sound was ahead by the length of each hole until the player reconnected
+- stream: a gap is filled with one keyframe per second instead of five
 - ADPCM camera audio is decoded high nibble first; the wrong order distorted it
 - a camera whose audio was switched off serves its video without sound; every viewer got a 503 until bairelay was restarted
 - a stream without sound is waited for once, for 3 s after its first keyframe; each DESCRIBE and each SETUP waited 3 s, also of a stream that had run for hours
