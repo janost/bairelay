@@ -11,21 +11,12 @@ const MIN_UID_LEN: usize = 16;
 const UID_SUFFIX_LEN: usize = 4;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct WakeServerConfig {
-	#[serde(default)]
 	pub enable: bool,
-
-	#[serde(default = "default_middleman_port")]
 	pub middleman_port: u16,
-
-	#[serde(default = "default_register_port")]
 	pub register_port: u16,
-
-	#[serde(default = "default_heartbeat_ms")]
 	pub heartbeat_ms: u32,
-
-	#[serde(default = "default_stale_after_ms")]
 	pub stale_after_ms: u64,
 }
 
@@ -33,10 +24,10 @@ impl Default for WakeServerConfig {
 	fn default() -> Self {
 		Self {
 			enable: false,
-			middleman_port: default_middleman_port(),
-			register_port: default_register_port(),
-			heartbeat_ms: default_heartbeat_ms(),
-			stale_after_ms: default_stale_after_ms(),
+			middleman_port: 9999,
+			register_port: 58200,
+			heartbeat_ms: 20000,
+			stale_after_ms: 80000,
 		}
 	}
 }
@@ -69,19 +60,6 @@ impl WakeServerConfig {
 		}
 		Ok(())
 	}
-}
-
-fn default_middleman_port() -> u16 {
-	9999
-}
-fn default_register_port() -> u16 {
-	58200
-}
-fn default_heartbeat_ms() -> u32 {
-	20000
-}
-fn default_stale_after_ms() -> u64 {
-	80000
 }
 
 #[derive(Debug, Clone)]

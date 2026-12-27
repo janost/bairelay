@@ -367,16 +367,15 @@ async fn async_main() -> Result<()> {
 			.filter(|p| p.enable)
 		{
 			let bind_addr = pl_block.push_listener_addr.unwrap_or(rtsp_bind_addr);
-			// 80 s is the wake server's own default.
-			let stale_after = orchestrator
+			let wake_server = orchestrator
 				.wake_server_config()
-				.map(|w| std::time::Duration::from_millis(w.stale_after_ms))
-				.unwrap_or_else(|| std::time::Duration::from_millis(80_000));
+				.cloned()
+				.unwrap_or_default();
 			let cfg = bairelay::push_listener::RuntimeConfig {
 				motion_wake_hold: std::time::Duration::from_secs_f64(
 					pl_block.motion_wake_hold_secs,
 				),
-				stale_after,
+				stale_after: Duration::from_millis(wake_server.stale_after_ms),
 			};
 			let listener =
 				bind_service_listener("push listener", bind_addr, pl_block.push_listener_port)

@@ -220,24 +220,20 @@ pub const DEFAULT_WEBHOOK_PORT: u16 = 8780;
 
 /// Prefixed keys for the same reason as in [`PushListenerConfig`].
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct WebhookConfig {
-	#[serde(default)]
 	pub enable: bool,
 
 	/// Unset uses the top-level `bind`.
-	#[serde(default, deserialize_with = "deserialize_ip")]
+	#[serde(deserialize_with = "deserialize_ip")]
 	pub webhook_addr: Option<IpAddr>,
 
-	#[serde(default = "default_webhook_port")]
 	pub webhook_port: u16,
 
 	/// `host:port` for the cameras when they can't reach the bind address (NAT, proxy, wildcard).
-	#[serde(default)]
 	pub webhook_advertise: Option<String>,
 
 	/// Long enough for the connect loop to reach the camera while it is awake.
-	#[serde(default = "default_motion_wake_hold_secs")]
 	pub motion_wake_hold_secs: f64,
 }
 
@@ -251,10 +247,6 @@ impl Default for WebhookConfig {
 			motion_wake_hold_secs: default_motion_wake_hold_secs(),
 		}
 	}
-}
-
-fn default_webhook_port() -> u16 {
-	DEFAULT_WEBHOOK_PORT
 }
 
 /// `Display` gives `host:port`, with brackets around IPv6.
@@ -490,58 +482,29 @@ pub struct CameraConfig {
 
 /// Every field defaults to the standard Reolink ADPCM value.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct TalkConfigOverride {
-	#[serde(default = "default_talk_duplex")]
 	pub duplex: String,
-	#[serde(default = "default_talk_audio_stream_mode")]
 	pub audio_stream_mode: String,
-	#[serde(default = "default_talk_audio_type")]
 	pub audio_type: String,
-	#[serde(default = "default_talk_sample_rate")]
 	pub sample_rate: u16,
-	#[serde(default = "default_talk_sample_precision")]
 	pub sample_precision: u16,
-	#[serde(default = "default_talk_length_per_encoder")]
 	pub length_per_encoder: u16,
-	#[serde(default = "default_talk_sound_track")]
 	pub sound_track: String,
 }
 
 impl Default for TalkConfigOverride {
 	fn default() -> Self {
 		Self {
-			duplex: default_talk_duplex(),
-			audio_stream_mode: default_talk_audio_stream_mode(),
-			audio_type: default_talk_audio_type(),
-			sample_rate: default_talk_sample_rate(),
-			sample_precision: default_talk_sample_precision(),
-			length_per_encoder: default_talk_length_per_encoder(),
-			sound_track: default_talk_sound_track(),
+			duplex: "FDX".to_string(),
+			audio_stream_mode: "followVideoStream".to_string(),
+			audio_type: "adpcm".to_string(),
+			sample_rate: 16000,
+			sample_precision: 16,
+			length_per_encoder: 1024,
+			sound_track: "mono".to_string(),
 		}
 	}
-}
-
-fn default_talk_duplex() -> String {
-	"FDX".to_string()
-}
-fn default_talk_audio_stream_mode() -> String {
-	"followVideoStream".to_string()
-}
-fn default_talk_audio_type() -> String {
-	"adpcm".to_string()
-}
-fn default_talk_sample_rate() -> u16 {
-	16000
-}
-fn default_talk_sample_precision() -> u16 {
-	16
-}
-fn default_talk_length_per_encoder() -> u16 {
-	1024
-}
-fn default_talk_sound_track() -> String {
-	"mono".to_string()
 }
 
 impl Default for CameraConfig {
@@ -669,38 +632,21 @@ impl CameraConfig {
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct MqttConfig {
-	#[serde(default = "default_true")]
 	pub enable_motion: bool,
-
-	#[serde(default = "default_true")]
 	pub enable_light: bool,
-
-	#[serde(default = "default_true")]
 	pub enable_battery: bool,
-
-	#[serde(default = "default_2000")]
 	pub battery_update: u64,
-
-	#[serde(default = "default_true")]
 	pub enable_preview: bool,
 
 	/// Milliseconds. Unset, the power source decides, see [`CameraConfig::effective_preview_update`].
-	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub preview_update: Option<u64>,
-
-	#[serde(default)]
 	pub enable_floodlight: bool,
-
-	#[serde(default = "default_2000")]
 	pub floodlight_update: u64,
-
-	#[serde(default)]
 	pub enable_pir: bool,
 
 	/// Neolink key, ignored with a warning: only the global `[mqtt.discovery]` counts.
-	#[serde(default)]
 	pub discovery: Option<MqttDiscoveryConfig>,
 }
 
@@ -736,36 +682,21 @@ impl From<&MqttConfig> for bairelay_mqtt::discovery::CameraEnableFlags {
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct PauseConfig {
 	/// Fills silences of the camera with the last frame. Unset follows the power source.
-	#[serde(default)]
 	pub bridge_gaps: Option<bool>,
-
-	#[serde(default = "default_gap_threshold")]
 	pub gap_threshold_secs: f64,
-
-	#[serde(default = "default_true")]
 	pub preview_overlay: bool,
 
 	// Neolink keys, ignored with a warning.
-	#[serde(default)]
 	pub on_motion: Option<bool>,
-
-	#[serde(default)]
 	pub on_client: Option<bool>,
-
-	#[serde(default)]
 	pub on_disconnect: Option<bool>,
-
-	#[serde(default)]
 	pub motion_timeout: Option<f64>,
-
-	#[serde(default)]
 	pub mode: Option<String>,
 
 	/// Neolink's key, used when `idle_disconnect_timeout_secs` is unset.
-	#[serde(default)]
 	pub timeout: Option<f64>,
 }
 
@@ -817,10 +748,6 @@ fn default_topic_prefix() -> String {
 
 const fn default_true() -> bool {
 	true
-}
-
-const fn default_2000() -> u64 {
-	2000
 }
 
 fn default_gap_threshold() -> f64 {
