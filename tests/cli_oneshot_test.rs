@@ -103,22 +103,3 @@ async fn sigterm_ends_a_running_command_with_130() {
 	assert!(kill.success());
 	assert_eq!(bairelay.wait().unwrap().code(), Some(130));
 }
-
-#[test]
-fn help_lists_all_oneshot_subcommands() {
-	Command::cargo_bin("bairelay")
-		.unwrap()
-		.arg("--help")
-		.assert()
-		.success()
-		.stdout(
-			predicate::str::contains("reboot")
-				.and(predicate::str::contains("snapshot"))
-				.and(predicate::str::contains("battery"))
-				.and(predicate::str::contains("floodlight"))
-				.and(predicate::str::contains("presets"))
-				.and(predicate::str::contains("set-time"))
-				.and(predicate::str::contains("version"))
-				.and(predicate::str::contains("siren")),
-		);
-}

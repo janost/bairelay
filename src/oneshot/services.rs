@@ -47,6 +47,12 @@ pub async fn run(cam: &dyn CameraDriver, service: Service, action: Action) -> Re
 		}
 	}
 
+	if let (Service::Baichuan, Action::Port(port) | Action::Set { port, .. }) = (service, &action) {
+		tracing::warn!(
+			"bairelay reaches the camera on this port: if its config has an `address`, change the port there to {port}"
+		);
+	}
+
 	let (port, enabled) = read(cam, service).await?;
 	Ok(Outcome::Service {
 		service: service.label().into(),

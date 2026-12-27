@@ -64,7 +64,11 @@ pub fn find_camera_config(
 		.find(|c| c.name == camera_name)
 		.cloned()
 		.ok_or_else(|| {
-			UsageError::new(format!("camera '{}' not found in config", camera_name)).into()
+			let names = crate::run_support::camera_names(config).join(", ");
+			UsageError::new(format!(
+				"no camera named '{camera_name}' in the config; it has: {names}"
+			))
+			.into()
 		})
 }
 

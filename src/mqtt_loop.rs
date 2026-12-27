@@ -162,11 +162,15 @@ pub async fn handle_connack(
 
 pub trait EventSource {
 	type Error: std::fmt::Display;
+	fn broker(&self) -> String;
 	fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send;
 }
 
 impl EventSource for MqttEventLoop {
 	type Error = Box<ConnectionError>;
+	fn broker(&self) -> String {
+		MqttEventLoop::broker(self)
+	}
 	fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send {
 		MqttEventLoop::poll(self)
 	}
@@ -313,7 +317,8 @@ pub async fn run_event_loop<S: EventSource>(
 				}
 				if error_logged_at.is_none_or(|at| now - at >= ERROR_LOG_PERIOD) {
 					error_logged_at = Some(now);
-					tracing::warn!(error = %e, "MQTT event loop error; retrying with backoff");
+					let broker = event_loop.broker();
+					tracing::warn!(error = %e, "No connection to the MQTT broker {broker}; retrying");
 				}
 				if !backoff.sleep_with_cancel(&cancel).await {
 					break;
@@ -521,6 +526,9 @@ mod tests {
 
 	impl EventSource for ScriptedEvents {
 		type Error = &'static str;
+		fn broker(&self) -> String {
+			"192.0.2.1:1883".into()
+		}
 		fn poll(&mut self) -> impl std::future::Future<Output = Result<Event, Self::Error>> + Send {
 			self.polls.lock().unwrap().push(Instant::now());
 			async move {
@@ -801,7 +809,7 @@ mod tests {
 
 		assert_eq!(rig.gaps(), [1, 2, 4, 8, 16, 30, 30, 30]);
 		// The errors came after 0, 1, 3, 7, 15, 31, 61 and 91 s.
-		assert_eq!(logs.text().matches("MQTT event loop error").count(), 2);
+		assert_eq!(logs.text().matches("MQTT broker 192.0.2.1:1883").count(), 2);
 		rig.stop().await;
 	}
 
@@ -818,7 +826,7 @@ mod tests {
 			tokio::time::sleep(Duration::from_secs(5)).await;
 
 			assert_eq!(rig.gaps(), [1, 0, uptime + delay], "up for {uptime} s");
-			let logged = logs.text().matches("MQTT event loop error").count();
+			let logged = logs.text().matches("MQTT broker 192.0.2.1:1883").count();
 			assert_eq!(logged, warnings, "up for {uptime} s");
 			rig.stop().await;
 		}

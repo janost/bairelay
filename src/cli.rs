@@ -8,32 +8,32 @@ const HELP_TEMPLATE: &str = "\
 {usage-heading} {usage}
 
 Service modes:
-  mqtt           Run the MQTT bridge only
-  rtsp           Run the RTSP server only
-  mqtt-rtsp      Run both the MQTT bridge and RTSP server
+  mqtt             Run the MQTT bridge only
+  rtsp             Run the RTSP server only
+  mqtt-rtsp        Run both the MQTT bridge and RTSP server
 
 Camera commands:
-  reboot         Reboot one camera
-  snapshot       Capture a JPEG (or H.264/265 with --use-stream-raw) (alias: image)
-  battery        Print battery status
-  floodlight     Query or toggle the floodlight (held 30 s on set)
-  pir            Query or set the PIR sensor
-  status-light   Query or toggle the blue status LED
-  ptz            Pan / tilt / zoom / preset control
-  presets        List PTZ presets (shorthand for `ptz preset`)
-  services       Query or configure camera network services (bare form: list all)
-  users          List or manage camera user accounts
-  set-time       Set the camera clock to the host's current local time
-  version        Print firmware + model info
-  siren          Trigger the siren once
-  talk           Play a WAV file through the camera speaker
-  abilities      Dump the camera's abilityInfo XML + parsed permissions
-  webhook        Read the camera's HTTP webhook configuration
+  reboot           Reboot one camera
+  snapshot         Capture a JPEG (or H.264/265 with --use-stream-raw) (alias: image)
+  battery          Print battery status
+  floodlight       Query or toggle the floodlight (held 30 s on set)
+  pir              Query or set the PIR sensor
+  status-light     Query or toggle the blue status LED
+  ptz              Pan / tilt / zoom / preset control
+  presets          List PTZ presets (shorthand for `ptz preset`)
+  services         Query or configure camera network services (bare form: list all)
+  users            List or manage camera user accounts
+  set-time         Set the camera clock to the host's current local time
+  version          Print firmware + model info
+  siren            Trigger the siren once
+  talk             Play a WAV file through the camera speaker
+  abilities        Dump the camera's abilityInfo XML + parsed permissions
+  webhook          Read the camera's HTTP webhook configuration
 
 Other:
-  check-config   Validate the config file and exit (no camera connection)
-  cloud-authorise Clear cloud login verification (MFA) for this host (~90 days)
-  help           Print help for the given subcommand
+  check-config     Validate the config file and exit (no camera connection)
+  cloud-authorise  Clear cloud login verification (MFA) for this host (~90 days)
+  help             Print help for the given subcommand
 
 Options:
 {options}\
@@ -48,9 +48,7 @@ Options:
 	arg_required_else_help = true,
 )]
 pub struct Cli {
-	/// Path to the configuration file. Accepted anywhere on the command
-	/// line for neolink compatibility (`bairelay -c cfg.toml <cmd>`
-	/// works; so does `bairelay <cmd> -c cfg.toml`).
+	/// Path to the config file.
 	#[arg(
 		short = 'c',
 		long = "config",
@@ -107,17 +105,30 @@ pub enum UserTypeArg {
 #[derive(Debug, Clone, Subcommand)]
 pub enum PtzCommand {
 	#[command(about = "Move to a stored preset. Omit <id> to list presets instead")]
-	Preset { preset_id: Option<u8> },
+	Preset {
+		/// Preset number, as listed by `ptz preset`.
+		preset_id: Option<u8>,
+	},
 	/// Save the camera's current position as a new preset.
-	Assign { preset_id: u8, name: String },
-	/// Perform a directional move.
+	Assign {
+		/// Preset number.
+		preset_id: u8,
+		/// Name shown in the Reolink app.
+		name: String,
+	},
+	/// Move in one direction for AMOUNT / SPEED seconds (at most 10), then stop.
 	Control {
+		/// Distance; with the default speed, 32 is one second of movement.
 		amount: u32,
 		direction: PtzDirection,
+		/// Speed, default 32.
 		speed: Option<u32>,
 	},
 	/// Set the zoom level (0.0–1.0 range on most cameras).
-	Zoom { amount: f32 },
+	Zoom {
+		/// Zoom level, for example 0.5.
+		amount: f32,
+	},
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -130,11 +141,13 @@ pub enum ServiceAction {
 	Off,
 	/// Change the port; leave enable flag untouched.
 	Port {
+		/// TCP port, 1-65535.
 		#[arg(value_parser = clap::value_parser!(u16).range(1..))]
 		port: u16,
 	},
 	/// Set port and enable flag together.
 	Set {
+		/// TCP port, 1-65535.
 		#[arg(value_parser = clap::value_parser!(u16).range(1..))]
 		port: u16,
 		enabled: OnOff,
@@ -156,19 +169,26 @@ pub enum UserAction {
 		about = "Create a new user. Omit <password> to be prompted (TTY) or to read from stdin (when piped)"
 	)]
 	Add {
+		/// Name of the camera account.
 		name: String,
 		user_type: UserTypeArg,
+		/// Leave out to be asked for it; on the command line other users of this host can see it.
 		password: Option<String>,
 	},
 	#[command(
 		about = "Change the password of an existing user. Omit <password> to be prompted (TTY) or to read from stdin (when piped)"
 	)]
 	Password {
+		/// Name of the camera account.
 		name: String,
+		/// Leave out to be asked for it; on the command line other users of this host can see it.
 		password: Option<String>,
 	},
 	/// Delete a user.
-	Delete { name: String },
+	Delete {
+		/// Name of the camera account.
+		name: String,
+	},
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -306,7 +326,8 @@ pub enum Command {
 	},
 
 	/// Query or configure camera network services. No service lists
-	/// all six; no action defaults to `get`.
+	/// all six; no action defaults to `get`. `baichuan` is the port that
+	/// bairelay itself uses to reach the camera.
 	Services {
 		#[command(flatten)]
 		common: OneShotArgs,
@@ -793,33 +814,12 @@ mod tests {
 
 		assert!(help.contains("Service modes:"));
 		assert!(help.contains("Camera commands:"));
-		for cmd in [
-			"mqtt",
-			"rtsp",
-			"mqtt-rtsp",
-			"reboot",
-			"snapshot",
-			"battery",
-			"floodlight",
-			"pir",
-			"status-light",
-			"ptz",
-			"presets",
-			"services",
-			"users",
-			"set-time",
-			"version",
-			"siren",
-			"talk",
-			"abilities",
-			"webhook",
-		] {
-			assert!(
-				help.contains(cmd),
-				"help missing subcommand `{}`:\n{}",
-				cmd,
-				help
-			);
+		for command in Cli::command().get_subcommands() {
+			let name = command.get_name();
+			let listed = help
+				.lines()
+				.any(|l| l.split_whitespace().next() == Some(name));
+			assert_eq!(listed, !command.is_hide_set(), "`{name}` in:\n{help}");
 		}
 	}
 }

@@ -233,6 +233,12 @@ pub struct MqttEventLoop {
 }
 
 impl MqttEventLoop {
+	/// `host:port`.
+	pub fn broker(&self) -> String {
+		let (host, port) = self.event_loop.mqtt_options.broker_address();
+		format!("{host}:{port}")
+	}
+
 	/// Poll the event loop for the next MQTT event. The error is boxed: at
 	/// 144 bytes, `ConnectionError` trips clippy's `result_large_err`.
 	///

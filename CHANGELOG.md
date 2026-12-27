@@ -181,6 +181,10 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - snapshot: `bairelay snapshot` without `-f` on a terminal ends with a message and exit code 2; it filled the screen with the bytes of the picture
 - snapshot, services: an output path in a missing directory, a directory or read-only file as output and port 0 are refused before bairelay contacts the camera; before, they woke it for nothing
+- messages: a misspelled camera name lists the names in the config, a missing config file says how to pass one, and a broker without a connection is named with its address; the prefix `usage error:` is gone
+- talk: the error for a camera that does not advertise two-way audio says that a battery doorbell needs an empty `[cameras.talk_config]` table
+- services: after a port change of `baichuan` bairelay says that the port in `address` has to change too
+- `--help` explains the arguments of `ptz`, `services` and `users`
 - set-time: `--json` returns the clock that was set as RFC 3339 in `time`, for example `2026-12-27T07:15:00+01:00`; the field was called `utc` and held local time in a format of its own. The message without `--json` shows the same text
 - users: `--json` returns `added`, `password_changed` or `deleted` in `action`; a changed password was `password changed for`
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)

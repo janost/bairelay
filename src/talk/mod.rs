@@ -283,13 +283,12 @@ pub async fn play(
 		TalkAbility::default()
 	} else {
 		if cam.ability_advertised("two_way_audio").await == Some(false) {
-			// A bare core error keeps its own exit code.
-			return Err(BcError::MissingAbility {
+			return Err(anyhow::Error::new(BcError::MissingAbility {
 				name: "two_way_audio".to_string(),
 				requested: "write",
 				actual: "none",
-			}
-			.into());
+			})
+			.context("the camera does not advertise two-way audio; if it is a battery doorbell, add an empty [cameras.talk_config] table to its config"));
 		}
 		match tokio::time::timeout(ABILITY_TIMEOUT, cam.talk_ability()).await {
 			Ok(Ok(a)) => a,

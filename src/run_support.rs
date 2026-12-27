@@ -21,7 +21,10 @@ pub fn cli_output_mode(cli: &Cli) -> Mode {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-	#[error("config file not found: {}", .0.display())]
+	#[error(
+		"config file not found: {}. Pass one with -c <file>; sample_config.toml is a starting point.",
+		.0.display()
+	)]
 	NotFound(PathBuf),
 	#[error("read {}: {source}", path.display())]
 	Read {

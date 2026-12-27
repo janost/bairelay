@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-#[error("usage error: {0}")]
+#[error("{0}")]
 pub struct UsageError(String);
 
 impl UsageError {
