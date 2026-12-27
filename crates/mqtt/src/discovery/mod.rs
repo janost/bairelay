@@ -257,6 +257,7 @@ impl DiscoveryContext<'_> {
 }
 
 /// Also the entities that the camera does not have: their configs may be left from an earlier run.
+/// HA ignores a state it does not know and an empty one; only `None` resets an entity.
 fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 	let (prefix, cam, caps) = (ctx.topic_prefix, ctx.camera_name, ctx.capabilities);
 	match feature {
@@ -291,6 +292,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 		Feature::Motion => {
 			let kind = json!({
 				"state_topic": topics::status_motion(prefix, cam),
+				"value_template": "{{ 'None' if value == 'unknown' else value }}",
 				"payload_on": "on",
 				"payload_off": "off",
 			});
@@ -351,6 +353,7 @@ fn entities(ctx: &DiscoveryContext, feature: Feature) -> Vec<Entity> {
 				"command_topic": topics::control_ptz_preset(prefix, cam),
 				"options": options,
 				"state_topic": status_topic,
+				"value_template": "{{ value if value else 'None' }}",
 			});
 			let preset = ctx.entity("select", "preset", "Preset", "mdi:target", kind);
 			vec![preset.with_presence(presence, Some(status_topic))]
@@ -544,17 +547,12 @@ mod tests {
 	}
 
 	#[test]
-	fn ptz_presets_state_topic_matches_canonical_status_ptz_preset_builder() {
-		// Must be the topic that `topics::status_ptz_preset` publishes on.
+	fn preset_select_follows_the_state_and_shows_an_empty_one_as_unknown() {
 		let f = Fixture::new("bairelay");
 		let caps = CameraCapabilitiesView::default();
 		let (_, v) = first(&f.ctx(&caps), Feature::PtPreset);
-		assert_eq!(
-			v["state_topic"],
-			crate::topics::status_ptz_preset(&f.prefix, &f.cam),
-			"state_topic must match the canonical status_ptz_preset builder",
-		);
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/ptz/preset");
+		assert_eq!(v["value_template"], "{{ value if value else 'None' }}");
 		assert_eq!(v["command_topic"], "bairelay/frontdoor/control/ptz/preset");
 	}
 
@@ -570,6 +568,8 @@ mod tests {
 		);
 		assert_eq!(v["unique_id"], "bairelay_frontdoor_md");
 		assert_eq!(v["state_topic"], "bairelay/frontdoor/status/motion");
+		let template = "{{ 'None' if value == 'unknown' else value }}";
+		assert_eq!(v["value_template"], template);
 	}
 
 	/// No state topic for unknown hardware: the camera's value may be a placeholder.

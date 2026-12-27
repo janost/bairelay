@@ -263,7 +263,8 @@ impl CameraHandle {
 		*self.preset_cache.write_recover() = Some(presets);
 	}
 
-	/// A changed list sends the discovery again: the `select` of Home Assistant shows it.
+	/// A changed list sends the discovery again: the `select` of Home Assistant shows it. The
+	/// published preset is cleared first, unless the new list has it in the same place.
 	pub async fn store_presets(&self, answer: bairelay_neolink_core::bc::xml::PtzPreset) {
 		let presets: Vec<(u8, String)> = answer
 			.preset_list
@@ -271,11 +272,28 @@ impl CameraHandle {
 			.into_iter()
 			.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
 			.collect();
-		let presets = Some(presets);
-		if presets != self.preset_cache() {
-			*self.preset_cache.write_recover() = presets;
-			self.announce().await;
+		let known = self.preset_cache();
+		if known.as_ref() == Some(&presets) {
+			return;
 		}
+		// The command that woke the camera may have moved it a moment ago.
+		let shown = self.status_cache.ptz_preset();
+		let mut known = known.iter().flatten();
+		let still_there =
+			known.any(|preset| Some(&preset.1) == shown.as_ref() && presets.contains(preset));
+		*self.preset_cache.write_recover() = Some(presets);
+		if !still_there {
+			self.status_cache.set_ptz_preset("");
+			if let Some(mqtt) = &self.mqtt_client {
+				let publisher = bairelay_mqtt::StatusPublisher::new(
+					mqtt,
+					&self.topic_prefix,
+					&self.config.name,
+				);
+				let _ = publisher.publish_ptz_preset("").await;
+			}
+		}
+		self.announce().await;
 	}
 
 	/// Ignores case: some firmwares change it between reboots.
@@ -448,6 +466,9 @@ impl CameraHandle {
 		}
 		if let Some(sent) = self.status_cache.lock_preview().await.as_ref() {
 			publisher.publish_preview(&sent.payload).await?;
+		}
+		if let Some(name) = self.status_cache.ptz_preset() {
+			publisher.publish_ptz_preset(&name).await?;
 		}
 		let _ai_serial = self.status_cache.lock_ai_publish().await;
 		let caps = self.capabilities().unwrap_or_default().into();
@@ -1831,6 +1852,64 @@ mod tests {
 
 		handle.request_disconnect();
 		assert!(session.is_cancelled());
+	}
+
+	/// The clear comes before the select: a command that waits for the list can move in between.
+	#[tokio::test]
+	async fn a_new_list_clears_the_published_preset_unless_it_is_still_there() {
+		use bairelay_neolink_core::bc::xml::{Preset, PresetList, PtzPreset};
+		let answer = |names: &[&str]| {
+			let preset = |(id, name): (u8, &&str)| Preset {
+				id,
+				name: Some(name.to_string()),
+				..Default::default()
+			};
+			PtzPreset {
+				preset_list: PresetList {
+					preset: (1..).zip(names).map(preset).collect(),
+				},
+				..Default::default()
+			}
+		};
+		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+		let publisher = bairelay_mqtt::DiscoveryPublisher::new(
+			mqtt.clone(),
+			"bairelay".to_string(),
+			"homeassistant".to_string(),
+			[bairelay_mqtt::discovery::Feature::PtPreset].into(),
+			"test".to_string(),
+		);
+		let config = crate::config::test_helpers::minimal_camera_config("cam");
+		let handle = CameraHandle::new(config, CancellationToken::new(), Some(mqtt))
+			.with_discovery_publisher(publisher);
+		handle.set_capabilities_for_test(CameraCapabilities {
+			ptz: crate::capabilities::Presence::Present,
+			..Default::default()
+		});
+		// `None` is the config of the select.
+		let mut seen = 0;
+		for (list, sent) in [
+			(&["Home"][..], &[Some(""), None][..]),
+			(&["Home"], &[]),
+			(&["Home", "Gate"], &[None]),
+			(&["Gate", "Home"], &[Some(""), None]),
+		] {
+			handle.store_presets(answer(list)).await;
+			let published = mock.published();
+			let new = published[seen..].iter().filter_map(|(topic, payload, _)| {
+				if topic == "homeassistant/select/bairelay_cam_preset/config" {
+					return Some(None);
+				}
+				let state = topic == "bairelay/cam/status/ptz/preset";
+				state.then(|| Some(str::from_utf8(payload).unwrap()))
+			});
+			assert_eq!(new.collect::<Vec<_>>(), sent, "{list:?}");
+			seen = published.len();
+			let shown = handle.status_cache().ptz_preset();
+			let cleared = sent.contains(&Some(""));
+			assert_eq!(shown.as_deref(), Some(if cleared { "" } else { "Home" }));
+			handle.status_cache().set_ptz_preset("Home");
+		}
 	}
 
 	#[tokio::test]

@@ -21,6 +21,7 @@ async fn republish_cached_status_emits_each_set_field_as_retained() {
 	cache.set_pir(false);
 	cache.set_ir(IrMode::Auto);
 	cache.set_led(true);
+	cache.set_ptz_preset("Home");
 	cache.set_ai_objects([AiObject::Vehicle].into_iter().collect());
 	*cache.lock_preview().await = Some(SentPreview {
 		jpeg: "camera".into(),
@@ -47,6 +48,7 @@ async fn republish_cached_status_emits_each_set_field_as_retained() {
 		("status/motion", "on"),
 		("status/pir", "off"),
 		("status/preview", "Y2FwdGlvbmVk"),
+		("status/ptz/preset", "Home"),
 	]
 	.map(|(topic, payload)| {
 		let topic = format!("bairelay/cam1/{topic}");

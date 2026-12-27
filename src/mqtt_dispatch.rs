@@ -302,8 +302,9 @@ async fn run_command(
 			};
 			timeout_to_result(timeout(CMD_TIMEOUT, bc.moveto_ptz_preset(id)).await)?;
 			if let Some(name) = cam.preset_name_for_id(id) {
-				let topic = topics::status_ptz_preset(topic_prefix, camera);
-				let _ = mqtt.publish_retained(&topic, name.as_bytes()).await;
+				cam.status_cache().set_ptz_preset(&name);
+				let publisher = StatusPublisher::new(mqtt, topic_prefix, camera);
+				let _ = publisher.publish_ptz_preset(&name).await;
 			}
 			Ok(())
 		}
@@ -1015,6 +1016,9 @@ mod tests {
 			let got = mock.on("bairelay/cam-p/status/ptz/preset");
 			let want = Vec::from_iter(status.map(|name| (name.to_vec(), true)));
 			assert_eq!(got, want, "{row}");
+			let cached = cameras["cam-p"].status_cache().ptz_preset();
+			let cached = cached.filter(|name| !name.is_empty());
+			assert_eq!(cached.as_deref().map(str::as_bytes), status, "{row}");
 		}
 	}
 

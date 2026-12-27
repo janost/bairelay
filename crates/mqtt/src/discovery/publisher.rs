@@ -61,7 +61,6 @@ impl DiscoveryPublisher {
 		}
 	}
 
-	/// Clears `status/ptz/preset`: the camera never tells its preset, an old one may lie.
 	pub async fn publish(
 		&self,
 		camera_name: &str,
@@ -100,8 +99,6 @@ impl DiscoveryPublisher {
 				}
 			}
 		}
-		let preset_state = crate::topics::status_ptz_preset(&self.topic_prefix, camera_name);
-		self.client.publish_retained(&preset_state, b"").await?;
 		Ok(())
 	}
 }
@@ -151,10 +148,8 @@ mod tests {
 		);
 		let sent = publisher.publish("cam1", None, None, caps, &flags, presets);
 		sent.await.unwrap();
-		let mut sent = mock.published();
-		let preset_state = sent.pop().expect("the preset state comes last");
-		assert_eq!(preset_state.0, "bairelay/cam1/status/ptz/preset");
-		sent.into_iter()
+		mock.published()
+			.into_iter()
 			.map(|(topic, payload, retained)| {
 				assert!(retained, "{topic}");
 				let config = topic.strip_prefix("homeassistant/");

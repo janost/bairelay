@@ -40,6 +40,8 @@ pub struct StatusCache {
 	pir: RwLock<Option<bool>>,
 	ir: RwLock<Option<IrMode>>,
 	led: RwLock<Option<bool>>,
+	/// Of the last move: the camera never tells it. Empty when a new list does not have it there.
+	ptz_preset: RwLock<Option<String>>,
 	ai_objects: RwLock<Option<AiObjects>>,
 	ai_publish: tokio::sync::Mutex<()>,
 	preview: tokio::sync::Mutex<Option<SentPreview>>,
@@ -104,6 +106,13 @@ impl StatusCache {
 	}
 	pub fn clear_led(&self) {
 		*self.led.write_recover() = None;
+	}
+
+	pub fn set_ptz_preset(&self, name: &str) {
+		*self.ptz_preset.write_recover() = Some(name.to_string());
+	}
+	pub fn ptz_preset(&self) -> Option<String> {
+		self.ptz_preset.read_recover().clone()
 	}
 
 	pub fn set_ai_objects(&self, objects: AiObjects) {

@@ -119,6 +119,12 @@ impl<'a> StatusPublisher<'a> {
 			.await
 	}
 
+	/// Empty while the preset is not known.
+	pub async fn publish_ptz_preset(&self, name: &str) -> Result<(), MqttError> {
+		let topic = topics::status_ptz_preset(&self.topic_prefix, &self.camera_name);
+		self.client.publish_retained(&topic, name.as_bytes()).await
+	}
+
 	pub async fn publish_led(&self, on: bool) -> Result<(), MqttError> {
 		let payload = if on { "on" } else { "off" };
 		let topic = topics::status_led(&self.topic_prefix, &self.camera_name);
@@ -165,6 +171,7 @@ mod tests {
 		status.publish_ir(IrMode::Auto).await.unwrap();
 		status.publish_led(true).await.unwrap();
 		status.publish_led(false).await.unwrap();
+		status.publish_ptz_preset("Home").await.unwrap();
 
 		let want = [
 			("", "connected", true),
@@ -194,6 +201,7 @@ mod tests {
 			("/ir", "auto", true),
 			("/led", "on", true),
 			("/led", "off", true),
+			("/ptz/preset", "Home", true),
 		]
 		.map(|(leaf, payload, retained)| {
 			let topic = format!("neolink/cam1/status{leaf}");

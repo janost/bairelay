@@ -203,6 +203,10 @@ The configs are retained, so an entity stays in HA until somebody clears its top
 - **Left as it is:** an entity that needs an answer the camera has not given, such as the pan buttons without a `ptzMode` or the preset select without a list or with an empty one. A camera that sleeps, a failed request and a restarted broker delete nothing.
 - **Not covered:** a camera that is gone from the config or has a new name. Nobody publishes for the old name, so its device is deleted by hand in HA.
 
+### States that HA ignores
+
+HA drops a payload that it does not know, and an empty one on a `select`, and keeps the old state. Only `None` resets an entity. The payloads on the topics stay plain for other clients (`unknown` on `status/motion`, empty on `status/ptz/preset`), and a `value_template` in the discovery config turns them into `None`.
+
 ### Topic prefix
 
 `mqtt.topic_prefix` config knob (default `"bairelay"`, drop-in compat `"neolink"`) drives every owned topic path and every HA discovery `identifier` / `unique_id`. Validation rejects empty / non-alnum-underscore- hyphen values at startup.
@@ -274,7 +278,7 @@ Match neolink's wire behaviour exactly:
 
 - **PTZ.** Send the move command with speed = 32.0 (the CLI's `ptz control <amount> <dir> [speed]` may override it), sleep `amount / speed` seconds (clamped to 0–10 s), then **always** send `Direction::Stop`. Without the stop, the camera keeps moving forever. CLI and MQTT share `crate::ptz::ptz_move`.
 - **Zoom.** MQTT payload and CLI argument are a float (e.g. `1.5`). Both call `zoom_to(crate::ptz::zoom_position(level))`: `level * 1000`, rounded, negative to 0.
-- **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0. So a command that comes before the first preset list asks the camera for it, and gets `FAIL` when the camera does not answer.
+- **Preset.** `control/ptz/preset` takes a name, which the HA `select` sends, or an id. The name wins, because a preset can be named `2` and have the id 0. So a command that comes before the first preset list asks the camera for it, and gets `FAIL` when the camera does not answer. The camera never tells which preset it is at, so `status/ptz/preset` holds the one of the last move. It is emptied when the list is read for the first time, and when a new list no longer has that preset with its id. An emptying at every connect, or at every new list, would blank the preset of the command that woke the camera.
 - **Siren.** `bc.siren()` takes no arguments. Only fire on `"on"` payload; `"off"` gets `"OK"` and does not wake the camera.
 - **Wakeup.** Acquires a wake lock immediately (triggers the camera connection), then waits for the camera to actually connect before starting the countdown. 2-minute connection timeout, respects the cancellation token. The reply comes at the connect or at the timeout, not at the end of the hold.
 - **Reply convention.** Every control and query command is answered with `"OK"` or `"FAIL"` (non-retained) on its own topic. Enables HA automations to confirm command success. `control/led`, `control/ir` and `control/pir` read the value back, up to 10 s, and get `FAIL` when the camera reports another one. `parse_control_message` skips both words, so a reply never comes back as a command. A payload that the command does not take gets `FAIL` and a warning with the topic and its first 64 characters.
