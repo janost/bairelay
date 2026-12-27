@@ -299,10 +299,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn dispatch_floodlight_on_runs_set_branch() {
-		use bairelay_neolink_core::bc::xml::FloodlightStatusList;
-		let (tx, rx) = tokio::sync::mpsc::channel(1);
-		tx.send(FloodlightStatusList::default()).await.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
+		let fake = FakeCameraBuilder::new().build();
 		let cmd = Command::Floodlight {
 			common: args(),
 			state: Some(FloodlightState::On),

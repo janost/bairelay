@@ -17,6 +17,7 @@ pub async fn run(cam: &dyn CameraDriver, set: Option<bool>) -> Result<Outcome> {
 		cam.set_floodlight_manual(on, FLOODLIGHT_HOLD_SECS)
 			.await
 			.context("floodlight command failed")?;
+		return Ok(Outcome::Floodlight { state: on });
 	}
 	let state = read_current_state(cam).await?;
 	Ok(Outcome::Floodlight { state })
@@ -35,8 +36,8 @@ async fn read_current_state(cam: &dyn CameraDriver) -> Result<bool> {
 			.unwrap_or(false)),
 		Ok(None) => anyhow::bail!("camera closed the floodlight status channel before sending"),
 		Err(_) => anyhow::bail!(
-			"camera did not report a floodlight status within {:?} (subscribe-only stream; state may be idle)",
-			READ_TIMEOUT
+			"the camera did not report its floodlight state within {} s",
+			READ_TIMEOUT.as_secs()
 		),
 	}
 }
@@ -77,17 +78,18 @@ mod tests {
 		assert_eq!(outcome, Outcome::Floodlight { state: false });
 	}
 
-	#[tokio::test]
-	async fn floodlight_set_true_then_reads() {
-		let (tx, rx) = mpsc::channel(1);
-		tx.send(single_status(true)).await.unwrap();
-		let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
-		let outcome = run(&*fake, Some(true)).await.unwrap();
-		assert_eq!(outcome, Outcome::Floodlight { state: true });
-		assert_eq!(
-			*fake.calls().set_floodlight_manual.lock().unwrap(),
-			vec![(true, FLOODLIGHT_HOLD_SECS)]
-		);
+	#[tokio::test(start_paused = true)]
+	async fn floodlight_set_needs_no_status_push() {
+		for on in [true, false] {
+			let (_tx, rx) = mpsc::channel::<FloodlightStatusList>(1);
+			let fake = FakeCameraBuilder::new().with_floodlight_stream(rx).build();
+			let outcome = run(&*fake, Some(on)).await.unwrap();
+			assert_eq!(outcome, Outcome::Floodlight { state: on });
+			assert_eq!(
+				*fake.calls().set_floodlight_manual.lock().unwrap(),
+				vec![(on, FLOODLIGHT_HOLD_SECS)]
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -115,6 +117,6 @@ mod tests {
 		let start = Instant::now();
 		let err = run(&*fake, None).await.unwrap_err();
 		assert!(start.elapsed() >= READ_TIMEOUT);
-		assert!(format!("{:#}", err).contains("did not report a floodlight status"));
+		assert!(format!("{:#}", err).contains("did not report its floodlight state"));
 	}
 }

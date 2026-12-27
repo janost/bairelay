@@ -125,6 +125,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - push listener: a push from an address that several cameras share, for example behind one NAT, counts for none of them; it used to wake a random one and report motion for it
 - webhook, wake server: after the host gets a new IP address, cameras are sent to the new one; the old one, or 127.0.0.1 after one failed lookup, was kept until a restart
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
+- floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
 - docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
