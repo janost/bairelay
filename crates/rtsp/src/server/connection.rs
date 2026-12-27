@@ -1239,49 +1239,47 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn handle_connection_with_active_session_survives_idleness() {
-		use std::net::Ipv4Addr;
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-		let provider = MockProv::with_cameras(&["cam1"]);
-		let (mut client, server) = tokio::io::duplex(64 * 1024);
-		let cancel = CancellationToken::new();
-		let cancel_for_task = cancel.clone();
-		let task = tokio::spawn(async move {
-			handle_connection(
-				server,
-				provider,
-				vec![],
-				"test".into(),
-				Arc::new(crate::server::udp_pool::UdpPortPool::new()),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
-				false,
-				cancel_for_task,
-			)
-			.await;
-		});
-
-		client
-			.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 5\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
-			.await
-			.unwrap();
-		let mut sink = vec![0u8; 4096];
-		let _ = tokio::time::timeout(
-			std::time::Duration::from_millis(100),
-			client.read(&mut sink),
-		)
-		.await;
-
-		tokio::time::advance(INITIAL_REQUEST_TIMEOUT + std::time::Duration::from_secs(5)).await;
-		assert!(
-			!task.is_finished(),
-			"handler must survive idleness once a session exists"
-		);
-
-		cancel.cancel();
-		let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
-		drop(client);
+	async fn silence_ends_a_session_and_keepalives_hold_it() {
+		use tokio::io::AsyncWriteExt;
+		let get_parameter =
+			"GET_PARAMETER rtsp://x/cam1 RTSP/1.0\r\nCSeq: 2\r\nSession: {sid}\r\n\r\n";
+		for (times, secs, message, alive) in [
+			(1, 29, "", true),
+			(1, 36, "", false),
+			(3, 20, get_parameter, true),
+			(3, 20, "$\x01\x00\x04RTCP", true),
+		] {
+			let (mut client, _cancel, task) = spawn_connection(MockProv::with_cameras(&["cam1"]));
+			let mut rr = ResponseReader::default();
+			client
+				.write_all(b"SETUP rtsp://x/cam1/main/trackID=0 RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n")
+				.await
+				.unwrap();
+			let sid = session_of(&rr.next(&mut client).await);
+			let message = message.replace("{sid}", &sid);
+			for _ in 0..times {
+				tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+				client.write_all(message.as_bytes()).await.unwrap();
+			}
+			// The sweep leaves the connection past its request deadline, so it closes too.
+			assert_eq!(task.is_finished(), !alive, "{secs} s, {message:?}");
+			if alive {
+				client
+					.write_all(
+						format!(
+							"TEARDOWN rtsp://x/cam1 RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n\r\n"
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+				let mut head = rr.next(&mut client).await;
+				while !head.contains("CSeq: 3") {
+					head = rr.next(&mut client).await;
+				}
+				assert_eq!(status_of(&head), 200, "{secs} s, {message:?}");
+			}
+		}
 	}
 
 	fn spawn_connection(
@@ -1938,6 +1936,7 @@ mod tests {
 		dispatch_request(&state, req.as_bytes()).await.unwrap();
 		let (head, _) = read_response(&mut client).await;
 		assert_eq!(status_of(&head), 200);
+		assert!(state.sessions.is_empty());
 	}
 
 	#[tokio::test]

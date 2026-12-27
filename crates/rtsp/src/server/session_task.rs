@@ -222,6 +222,8 @@ mod tests {
 
 	use crate::codec::VideoCodec;
 	use crate::provider::{AudioPayload, Frame};
+	use crate::server::registry::SessionEntry;
+	use crate::server::registry::tests::{stub_path, stub_subscription};
 	use crate::server::transport::noop_transport_for_tests;
 	use bytes::Bytes;
 
@@ -260,17 +262,25 @@ mod tests {
 		tracks: Arc<Mutex<Vec<TrackEntry>>>,
 		cancel: CancellationToken,
 		play: Arc<PlayGate>,
+		/// Holds one session, "sess".
+		sessions: Arc<SessionRegistry>,
 	}
 
 	impl Fixture {
 		fn new(tracks: Vec<TrackEntry>, capacity: usize) -> Self {
 			let (tx, rx) = broadcast::channel::<Frame>(capacity);
+			let cancel = CancellationToken::new();
+			let entry = SessionEntry::new(cancel.clone(), stub_subscription(), stub_path(), tracks);
+			let (tracks, play) = (Arc::clone(&entry.tracks), Arc::clone(&entry.play));
+			let sessions = Arc::new(SessionRegistry::new());
+			sessions.insert("sess".to_string(), entry);
 			Self {
 				tx,
 				rx,
-				tracks: Arc::new(Mutex::new(tracks)),
-				cancel: CancellationToken::new(),
-				play: Arc::new(PlayGate::new()),
+				tracks,
+				cancel,
+				play,
+				sessions,
 			}
 		}
 
@@ -279,7 +289,7 @@ mod tests {
 			let handle = tokio::spawn(run(
 				self.rx,
 				self.tracks,
-				Arc::new(SessionRegistry::new()),
+				self.sessions,
 				"sess".to_string(),
 				self.play,
 				self.cancel,
@@ -390,9 +400,11 @@ mod tests {
 	async fn run_exits_on_broadcast_closed() {
 		let fx = Fixture::new(vec![track(TrackKind::Video, 1)], 32);
 		fx.play.open(None);
+		let sessions = Arc::clone(&fx.sessions);
 		let (tx, handle) = fx.spawn();
 		drop(tx);
 		join(handle, "broadcast closed").await;
+		assert!(sessions.is_empty());
 	}
 
 	#[tokio::test]
@@ -402,8 +414,10 @@ mod tests {
 		for i in 0..10 {
 			let _ = fx.tx.send(video_frame(false, i));
 		}
+		let sessions = Arc::clone(&fx.sessions);
 		let (_tx, handle) = fx.spawn();
 		join(handle, "lagged").await;
+		assert!(sessions.is_empty());
 	}
 
 	#[tokio::test]

@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::buffer::VideoBurst;
@@ -254,19 +255,19 @@ impl Default for SessionRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use std::sync::Arc;
 	use tokio_util::sync::CancellationToken;
 
-	fn stub_path() -> crate::url::ResolvedPath {
+	pub(crate) fn stub_path() -> crate::url::ResolvedPath {
 		crate::url::ResolvedPath {
 			camera: "cam".into(),
 			stream: crate::url::StreamKind::Main,
 		}
 	}
 
-	fn stub_subscription() -> crate::provider::SubscriptionHandle {
+	pub(crate) fn stub_subscription() -> crate::provider::SubscriptionHandle {
 		use crate::buffer::LastFrameBuffer;
 		use crate::provider::{Frame, SubscriptionHandle};
 		use crate::sdp::SdpParams;
@@ -361,8 +362,8 @@ mod tests {
 		assert!(cancel.is_cancelled(), "expired entry's cancel token fires");
 	}
 
-	#[test]
-	fn touch_all_refreshes_every_session() {
+	#[tokio::test(start_paused = true)]
+	async fn touch_all_refreshes_every_session() {
 		let registry = SessionRegistry::new();
 		for id in ["a", "b"] {
 			let entry = SessionEntry::new(
@@ -373,10 +374,10 @@ mod tests {
 			);
 			registry.insert(id.to_string(), entry);
 		}
-		std::thread::sleep(Duration::from_millis(30));
+		tokio::time::advance(Duration::from_millis(30)).await;
 		registry.touch_all();
 		assert!(registry.sweep_expired(Duration::from_millis(20)).is_empty());
-		std::thread::sleep(Duration::from_millis(30));
+		tokio::time::advance(Duration::from_millis(30)).await;
 		assert_eq!(registry.sweep_expired(Duration::from_millis(20)).len(), 2);
 	}
 
