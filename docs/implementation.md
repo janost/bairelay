@@ -114,7 +114,7 @@ Behaviour per state:
 | `status/led` / `status/ir` published | yes | no (value may be a placeholder) | no |
 | Retained config + status cleared on discovery publish | no | no | yes (`absent_hardware_retractions`) |
 
-`Unknown` never hides or retracts anything, so a failed or missing probe can't delete an entity. `get_ledstate`, `led_light_set` and `irled_light_set` carry no ability gate (the old `ledState` gate blocked the status LED on Argus). `camera_tasks::publish_led_state` reads once on connect, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
+`Unknown` never hides or retracts anything, so a failed or missing probe can't delete an entity. `get_ledstate`, `led_light_set` and `irled_light_set` carry no ability gate (the old `ledState` gate blocked the status LED on Argus). `camera_tasks::publish_led_state` reads after each connect until the camera has answered once, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
 
 ### Alarm push classification (cmd 33)
 
@@ -246,6 +246,8 @@ The battery and the floodlight-schedule poller ask after 5 s, or after their int
 `[mqtt.discovery].features` gates only the HA entity, never the poller — `[cameras.mqtt] enable_battery` is the sole knob for that, and the only one that also removes the battery entity left at "Unknown" after a give-up.
 
 PIR state (`get_pirstate()`) is a configuration query, **not** a live sensor — it changes only when explicitly set via `control/pir`. Publish once on connect, re-publish after control commands. Do NOT poll periodically.
+
+The PIR state, the LED state and the PTZ presets are asked at connect and, after a refusal or a timeout, again after 5, 10, 20 s and so on, at most every 10 min, until the camera has answered once (`camera_tasks::ask_until_answered`). A `MissingAbility` ends it. Discovery goes out before the presets are known; a changed list publishes it again.
 
 Floodlight has two aspects on separate topics:
 

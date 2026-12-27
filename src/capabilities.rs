@@ -3,7 +3,7 @@ pub use bairelay_mqtt::discovery::Presence;
 use bairelay_neolink_core::bc::xml::{Support, SupportItem};
 
 /// `Default` (a failed `get_support`) gives no PTZ entities, but retracts nothing.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CameraCapabilities {
 	pub has_ptz: bool,
 	/// `ledCtrl` bit 0 of the channel's `<Support>` item.

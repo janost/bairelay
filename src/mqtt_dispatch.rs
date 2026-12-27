@@ -312,19 +312,9 @@ async fn run_command(
 	}
 }
 
-/// Sends the discovery again, because the select of Home Assistant lists the presets.
 async fn query_presets(cam: &CameraHandle, bc: &dyn CameraDriver) -> Result<(), CoreError> {
 	let answer = timeout_to_result(timeout(CMD_TIMEOUT, bc.get_ptz_preset()).await)?;
-	let presets: Vec<(u8, String)> = answer
-		.preset_list
-		.preset
-		.into_iter()
-		.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
-		.collect();
-	cam.replace_preset_cache(presets);
-	if let Err(e) = cam.publish_discovery().await {
-		tracing::warn!(camera = %cam.name(), error = %e, "Failed to publish HA discovery with the new presets");
-	}
+	cam.store_presets(answer).await;
 	Ok(())
 }
 

@@ -749,23 +749,42 @@ pub async fn publish_pir_state(
 	cancel: CancellationToken,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	let Some(result) =
-		cancellable(&cancel, Duration::from_secs(10), bc_camera.get_pirstate()).await
+	let request = || bc_camera.get_pirstate();
+	let Some(pir_state) = ask_until_answered(&camera_name, "PIR state", &cancel, request).await
 	else {
 		return;
 	};
-	match result {
-		Ok(Ok(pir_state)) => {
-			let enabled = pir_state.enable == 1;
-			tracing::debug!(camera = %camera_name, enabled, "PIR state");
-			let _ = publisher.publish_pir(enabled).await;
-			status_cache.set_pir(enabled);
+	let enabled = pir_state.enable == 1;
+	tracing::debug!(camera = %camera_name, enabled, "PIR state");
+	let _ = publisher.publish_pir(enabled).await;
+	status_cache.set_pir(enabled);
+}
+
+/// Asks at once, then after 5, 10, 20 s ... and at last every 10 min. `None` when `cancel` fires or
+/// the ability report of the login rules the request out.
+pub(crate) async fn ask_until_answered<T, Fut>(
+	camera: &str,
+	what: &str,
+	cancel: &CancellationToken,
+	mut request: impl FnMut() -> Fut,
+) -> Option<T>
+where
+	Fut: std::future::Future<Output = Result<T, CoreError>>,
+{
+	let mut backoff = ReconnectBackoff::new(Duration::from_secs(5), Duration::from_secs(600));
+	loop {
+		let reply = cancellable(cancel, Duration::from_secs(10), request()).await?;
+		match reply.unwrap_or_else(|e| Err(e.into())) {
+			Ok(answer) => return Some(answer),
+			Err(e) => {
+				tracing::debug!(camera = %camera, error = %e, "{what} query failed");
+				if matches!(e, CoreError::MissingAbility { .. }) {
+					return None;
+				}
+			}
 		}
-		Ok(Err(e)) => {
-			tracing::debug!(camera = %camera_name, error = %e, "PIR state query failed");
-		}
-		Err(_) => {
-			tracing::debug!(camera = %camera_name, "PIR state query timed out");
+		if !backoff.sleep_with_cancel(cancel).await {
+			return None;
 		}
 	}
 }
@@ -1174,35 +1193,21 @@ pub async fn publish_led_state(
 	cancel: CancellationToken,
 ) {
 	let publisher = StatusPublisher::new(&mqtt, &topic_prefix, &camera_name);
-	let Some(result) =
-		cancellable(&cancel, Duration::from_secs(10), bc_camera.get_ledstate()).await
-	else {
+	let request = || bc_camera.get_ledstate();
+	let Some(led) = ask_until_answered(&camera_name, "LED state", &cancel, request).await else {
 		return;
 	};
-	match result {
-		Ok(Ok(led)) => {
-			tracing::debug!(
-				camera = %camera_name, ir = %led.state, status_led = %led.light_state,
-				ir_leds = ?caps.ir_leds, status_led_hw = ?caps.status_led,
-				"LED state"
-			);
-			if let Some(mode) =
-				ir_mode_from_camera(&led.state).filter(|_| caps.ir_leds.is_present())
-			{
-				publish_ir(&publisher, &status_cache, mode).await;
-			}
-			if let Some(on) =
-				led_on_from_camera(&led.light_state).filter(|_| caps.status_led.is_present())
-			{
-				publish_status_led(&publisher, &status_cache, on).await;
-			}
-		}
-		Ok(Err(e)) => {
-			tracing::debug!(camera = %camera_name, error = %e, "LED state query failed");
-		}
-		Err(_) => {
-			tracing::debug!(camera = %camera_name, "LED state query timed out");
-		}
+	tracing::debug!(
+		camera = %camera_name, ir = %led.state, status_led = %led.light_state,
+		ir_leds = ?caps.ir_leds, status_led_hw = ?caps.status_led,
+		"LED state"
+	);
+	if let Some(mode) = ir_mode_from_camera(&led.state).filter(|_| caps.ir_leds.is_present()) {
+		publish_ir(&publisher, &status_cache, mode).await;
+	}
+	if let Some(on) = led_on_from_camera(&led.light_state).filter(|_| caps.status_led.is_present())
+	{
+		publish_status_led(&publisher, &status_cache, on).await;
 	}
 }
 
@@ -1527,13 +1532,19 @@ mod tests {
 			.unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn publish_pir_state_publishes_enabled() {
 		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
 
-		for (enable, payload) in [(1, "on"), (0, "off")] {
+		// `None`: the ability report of the login has no PIR.
+		for (enable, payload) in [(Some(1), Some("on")), (Some(0), Some("off")), (None, None)] {
 			let fake = FakeCameraBuilder::new()
 				.with_pirstate(move || {
+					let enable = enable.ok_or_else(|| CoreError::MissingAbility {
+						name: "rfAlarm".into(),
+						requested: "read",
+						actual: "none",
+					})?;
 					Ok(RfAlarmCfg {
 						enable,
 						..Default::default()
@@ -1542,20 +1553,20 @@ mod tests {
 				.build();
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
 			let cache = empty_cache();
-			publish_pir_state(
+			let task = publish_pir_state(
 				"cam1".to_string(),
 				fake,
 				mqtt,
 				"bairelay".to_string(),
 				Arc::clone(&cache),
 				CancellationToken::new(),
-			)
-			.await;
-			assert_eq!(
-				mock.on("bairelay/cam1/status/pir"),
-				[(payload.as_bytes().to_vec(), true)]
 			);
-			assert_eq!(cache.pir(), Some(enable == 1));
+			tokio::time::timeout(Duration::from_secs(3600), task)
+				.await
+				.expect("asked once");
+			let want: Vec<_> = payload.map(|p| (p.into(), true)).into_iter().collect();
+			assert_eq!(mock.on("bairelay/cam1/status/pir"), want);
+			assert_eq!(cache.pir(), enable.map(|enable| enable == 1));
 		}
 	}
 

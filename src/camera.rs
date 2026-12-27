@@ -281,8 +281,19 @@ impl CameraHandle {
 		*self.preset_cache.write_recover() = Some(presets);
 	}
 
-	pub fn replace_preset_cache(&self, presets: Vec<(u8, String)>) {
-		*self.preset_cache.write_recover() = Some(presets);
+	/// A changed list sends the discovery again: the `select` of Home Assistant shows it.
+	pub async fn store_presets(&self, answer: bairelay_neolink_core::bc::xml::PtzPreset) {
+		let presets: Vec<(u8, String)> = answer
+			.preset_list
+			.preset
+			.into_iter()
+			.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
+			.collect();
+		let presets = Some(presets);
+		if presets != self.preset_cache() {
+			*self.preset_cache.write_recover() = presets;
+			self.announce().await;
+		}
 	}
 
 	/// Ignores case: some firmwares change it between reboots.
@@ -821,7 +832,7 @@ impl CameraHandle {
 		}
 
 		if let Some(Ok(support)) = &support {
-			self.probe_capabilities(&*driver, support, device_type, &session)
+			self.probe_capabilities(&*driver, support, device_type)
 				.await;
 		}
 
@@ -919,14 +930,25 @@ impl CameraHandle {
 		self.record_power(
 			crate::power::detect(&*driver, Some(&support), self.config.channel_id).await,
 		);
-		self.probe_capabilities(&*driver, &support, device_type.as_deref(), &session)
+		let known = self.capabilities();
+		self.probe_capabilities(&*driver, &support, device_type.as_deref())
 			.await;
-		Arc::clone(&self)
-			.publish_led_state(driver, session.clone())
-			.await;
-		if !watched && self.idle_disconnect() {
-			self.watch_grace_period(session).await;
-		}
+		// Together: a camera that never answers must not keep itself awake.
+		tokio::join!(
+			async {
+				// Else `spawn_session_tasks` has asked already.
+				if self.capabilities() != known {
+					Arc::clone(&self)
+						.ask_known_hardware(driver, session.clone())
+						.await;
+				}
+			},
+			async {
+				if !watched && self.idle_disconnect() {
+					Arc::clone(&self).watch_grace_period(session.clone()).await;
+				}
+			}
+		);
 	}
 
 	async fn probe_capabilities(
@@ -934,7 +956,6 @@ impl CameraHandle {
 		driver: &dyn CameraDriver,
 		support: &bairelay_neolink_core::bc::xml::Support,
 		device_type: Option<&str>,
-		session: &CancellationToken,
 	) {
 		let caps = crate::capabilities::camera_capabilities(
 			driver,
@@ -943,7 +964,6 @@ impl CameraHandle {
 			device_type,
 		)
 		.await;
-		let has_ptz = caps.has_ptz;
 		// Drop the cached values, so that a broker reconnect cannot publish them after discovery has
 		// dropped the entities.
 		if caps.status_led.is_absent() {
@@ -961,43 +981,15 @@ impl CameraHandle {
 			*self.capabilities.write_recover() = Some(caps);
 		}
 
-		// Cameras without PTZ answer this with invalid XML.
-		if has_ptz {
-			match camera_tasks::cancellable(
-				session,
-				Self::SETUP_REQUEST_TIMEOUT,
-				driver.get_ptz_preset(),
-			)
-			.await
-			{
-				None => return,
-				Some(Err(_)) => {
-					tracing::debug!(camera = %self.config.name, "get_ptz_preset timed out; leaving preset cache empty");
-				}
-				Some(Ok(Ok(p))) => {
-					let presets: Vec<(u8, String)> = p
-						.preset_list
-						.preset
-						.into_iter()
-						.filter_map(|preset| preset.name.map(|n| (preset.id, n)))
-						.collect();
-					self.replace_preset_cache(presets);
-				}
-				Some(Ok(Err(e))) => {
-					tracing::debug!(
-						camera = %self.config.name,
-						error = %e,
-						"get_ptz_preset failed; leaving preset cache empty"
-					);
-				}
-			}
-		}
+		self.announce().await;
+	}
 
+	async fn announce(&self) {
 		if let Err(e) = self.publish_discovery().await {
 			tracing::warn!(
 				camera = %self.config.name,
 				error = %e,
-				"Failed to publish HA discovery payloads post-connect; will retry on next ConnAck"
+				"Failed to publish HA discovery payloads; will retry on next ConnAck"
 			);
 		}
 	}
@@ -1086,7 +1078,7 @@ impl CameraHandle {
 			}
 			// Spawned, so that a silent camera does not hold up the grace-period task.
 			tasks.spawn(
-				Arc::clone(self).publish_led_state(Arc::clone(driver), session_cancel.clone()),
+				Arc::clone(self).ask_known_hardware(Arc::clone(driver), session_cancel.clone()),
 			);
 		}
 
@@ -1097,11 +1089,32 @@ impl CameraHandle {
 		tasks
 	}
 
-	async fn publish_led_state(
+	/// Asks for what only a camera with the hardware answers: LED states and presets.
+	async fn ask_known_hardware(
 		self: Arc<Self>,
 		driver: Arc<dyn CameraDriver>,
 		session: CancellationToken,
 	) {
+		tokio::join!(
+			self.publish_led_state(Arc::clone(&driver), session.clone()),
+			self.read_presets(&*driver, &session),
+		);
+	}
+
+	async fn read_presets(&self, driver: &dyn CameraDriver, session: &CancellationToken) {
+		// Cameras without PTZ answer this with invalid XML.
+		if self.mqtt_client.is_none() || !self.capabilities().is_some_and(|caps| caps.has_ptz) {
+			return;
+		}
+		let request = || driver.get_ptz_preset();
+		let name = &self.config.name;
+		let answer = camera_tasks::ask_until_answered(name, "PTZ preset", session, request).await;
+		if let Some(answer) = answer {
+			self.store_presets(answer).await;
+		}
+	}
+
+	async fn publish_led_state(&self, driver: Arc<dyn CameraDriver>, session: CancellationToken) {
 		let Some(ref mqtt) = self.mqtt_client else {
 			return;
 		};
@@ -2213,9 +2226,12 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_session_polls_early_until_the_camera_answers() {
+	async fn a_session_asks_again_until_the_camera_answers() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::{BatteryInfo, LinkType, Support, SupportItem};
+		use bairelay_neolink_core::bc::xml::{
+			BatteryInfo, LedState, LinkType, Preset, PresetList, PtzPreset, RfAlarmCfg, Support,
+			SupportItem,
+		};
 		use bairelay_neolink_core::bc_protocol::{Error, FakeCameraBuilder};
 		use std::sync::atomic::AtomicU32;
 
@@ -2226,9 +2242,9 @@ mod tests {
 			/// Until then every request is refused with 400.
 			ready_after: Duration,
 			link_drops: bool,
-			/// Requests in one hour and ten seconds, with an interval of one hour.
-			battery_polls: u32,
-			floodlight_polls: u32,
+			/// Requests in one hour and ten seconds: battery and floodlight, polled once an hour, then
+			/// PIR, LED and presets.
+			asked: [u32; 5],
 			session: Option<Duration>,
 		}
 		let base = Row {
@@ -2236,23 +2252,20 @@ mod tests {
 			battery: Some(3),
 			ready_after: Duration::ZERO,
 			link_drops: false,
-			battery_polls: 1,
-			floodlight_polls: 1,
+			asked: [1, 1, 1, 1, 1],
 			session: Some(Duration::from_secs(45)),
 		};
 		let rows = [
 			Row {
 				name: "waking battery camera",
 				ready_after: Duration::from_secs(8),
-				battery_polls: 2,
-				floodlight_polls: 2,
+				asked: [2, 2, 3, 3, 3],
 				..base
 			},
 			Row {
 				name: "mains camera",
 				battery: Some(0),
-				battery_polls: 0,
-				floodlight_polls: 2,
+				asked: [0, 2, 1, 1, 1],
 				session: None,
 				..base
 			},
@@ -2260,7 +2273,7 @@ mod tests {
 				name: "mains camera with a dropped link",
 				battery: Some(0),
 				link_drops: true,
-				battery_polls: 0,
+				asked: [0, 1, 1, 1, 1],
 				session: Some(Duration::from_secs(20)),
 				..base
 			},
@@ -2268,8 +2281,7 @@ mod tests {
 				name: "power unknown, never an answer",
 				battery: None,
 				ready_after: Duration::MAX,
-				battery_polls: camera_tasks::BATTERY_MAX_UNSUPPORTED,
-				floodlight_polls: 4,
+				asked: [camera_tasks::BATTERY_MAX_UNSUPPORTED, 4, 12, 12, 12],
 				session: None,
 				..base
 			},
@@ -2282,19 +2294,26 @@ mod tests {
 			config.mqtt.battery_update = 3_600_000;
 			config.mqtt.enable_floodlight = true;
 			config.mqtt.floodlight_update = 3_600_000;
+			config.mqtt.enable_pir = true;
 			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-			let handle = Arc::new(CameraHandle::new(
-				config,
-				CancellationToken::new(),
-				Some(mqtt),
-			));
+			let discovery = bairelay_mqtt::DiscoveryPublisher::new(
+				mqtt.clone(),
+				"bairelay".to_string(),
+				"homeassistant".to_string(),
+				[bairelay_mqtt::discovery::Feature::PtPreset].into(),
+				"test".to_string(),
+			);
+			let handle = Arc::new(
+				CameraHandle::new(config, CancellationToken::new(), Some(mqtt))
+					.with_discovery_publisher(discovery),
+			);
 
 			let started = tokio::time::Instant::now();
-			let polls = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
-			let answer = |poll: usize| {
-				let polls = Arc::clone(&polls);
+			let asked = Arc::new([const { AtomicU32::new(0) }; 5]);
+			let answer = |request: usize| {
+				let asked = Arc::clone(&asked);
 				move || {
-					polls[poll].fetch_add(1, Ordering::Relaxed);
+					asked[request].fetch_add(1, Ordering::Relaxed);
 					if started.elapsed() < row.ready_after {
 						return Err(camera_tasks::battery_refused());
 					}
@@ -2302,18 +2321,40 @@ mod tests {
 				}
 			};
 			let (battery, floodlight) = (answer(0), answer(1));
+			let (pir, led, presets) = (answer(2), answer(3), answer(4));
 			let driver: Arc<dyn CameraDriver> = FakeCameraBuilder::new()
 				.with_support(move || {
 					Ok(Support {
 						items: vec![SupportItem {
 							battery: row.battery,
+							led_ctrl: Some(1),
 							..Default::default()
 						}],
+						ptz_mode: Some("pt".into()),
 						..Default::default()
 					})
 				})
 				.with_battery_info(move || battery().map(|()| BatteryInfo::default()))
 				.with_is_floodlight_tasks_enabled(move || floodlight().map(|()| true))
+				.with_pirstate(move || pir().map(|()| RfAlarmCfg::default()))
+				.with_ledstate(move || {
+					led().map(|()| LedState {
+						light_state: "open".into(),
+						..Default::default()
+					})
+				})
+				.with_ptz_preset(move || {
+					presets().map(|()| PtzPreset {
+						preset_list: PresetList {
+							preset: vec![Preset {
+								id: 1,
+								name: Some("Gate".into()),
+								..Default::default()
+							}],
+						},
+						..Default::default()
+					})
+				})
 				.with_floodlight_stream_error(|| Error::Other("not scripted"))
 				.with_linktype(move || {
 					if row.link_drops {
@@ -2331,19 +2372,28 @@ mod tests {
 			});
 			tokio::time::sleep(HOUR + Duration::from_secs(10)).await;
 
-			let polls = [0, 1].map(|poll| polls[poll].load(Ordering::Relaxed));
-			assert_eq!(polls, [row.battery_polls, row.floodlight_polls], "{name}");
+			let asked = asked.each_ref().map(|n| n.load(Ordering::Relaxed));
+			assert_eq!(asked, row.asked, "{name}");
 			assert_eq!(session.is_finished(), row.session.is_some(), "{name}");
 			if let Some(lasted) = row.session {
 				assert_eq!(session.await.unwrap(), lasted, "{name}");
 			}
-			let levels = mock.published_topics();
-			let levels = levels.iter().filter(|t| t.ends_with("battery_level"));
-			assert_eq!(
-				levels.count(),
-				usize::from(handle.power() == Power::Battery),
-				"{name}: battery level"
-			);
+			let answers = row.ready_after < HOUR;
+			// An empty payload deletes a retained topic.
+			let mut published = mock.published();
+			published.retain(|(_, payload, _)| !payload.is_empty());
+			for (topic, want) in [
+				(
+					"bairelay/cam/status/battery_level",
+					handle.power() == Power::Battery,
+				),
+				("bairelay/cam/status/pir", answers),
+				("bairelay/cam/status/led", answers),
+				("homeassistant/select/bairelay_cam_preset/config", answers),
+			] {
+				let count = published.iter().filter(|(t, _, _)| t == topic).count();
+				assert_eq!(count, usize::from(want), "{name}: {topic}");
+			}
 			handle.cancel_token().cancel();
 		}
 	}
@@ -2361,6 +2411,7 @@ mod tests {
 			failures: usize,
 			battery: u32,
 			link_drops: bool,
+			led_refused: bool,
 			/// After ten minutes. `asked` counts the Support requests.
 			ended: bool,
 			power: Power,
@@ -2372,6 +2423,7 @@ mod tests {
 			failures: 1,
 			battery: 3,
 			link_drops: false,
+			led_refused: false,
 			ended: true,
 			power: Power::Battery,
 			asked: 2,
@@ -2380,6 +2432,11 @@ mod tests {
 			Row {
 				name: "battery camera that slept before",
 				known: Power::Battery,
+				..base
+			},
+			Row {
+				name: "battery camera that never tells its LED state",
+				led_refused: true,
 				..base
 			},
 			Row {
@@ -2438,7 +2495,10 @@ mod tests {
 						..Default::default()
 					})
 				})
-				.with_ledstate(|| {
+				.with_ledstate(move || {
+					if row.led_refused {
+						return Err(Error::CameraServiceUnavailable { id: 208, code: 400 });
+					}
 					Ok(LedState {
 						light_state: "open".into(),
 						..Default::default()
@@ -2466,7 +2526,7 @@ mod tests {
 				mock.published_topics()
 					.iter()
 					.any(|t| t == "bairelay/cam/status/led"),
-				answered,
+				answered && !row.led_refused,
 				"{name}: status/led"
 			);
 			session.abort();
@@ -2726,18 +2786,9 @@ mod tests {
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
 	async fn disconnect_preempts_a_stalled_session_setup() {
 		use crate::config::test_helpers::minimal_camera_config;
-		use bairelay_neolink_core::bc::xml::Support;
 		use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
 
-		let fake = FakeCameraBuilder::new()
-			.with_support(|| {
-				Ok(Support {
-					ptz_mode: Some("pt".to_string()),
-					..Default::default()
-				})
-			})
-			.with_ptz_preset_pending()
-			.build();
+		let fake = FakeCameraBuilder::new().with_support_pending().build();
 		let driver: Arc<dyn CameraDriver> = fake;
 		let handle = Arc::new(CameraHandle::new(
 			minimal_camera_config("cam-stall"),

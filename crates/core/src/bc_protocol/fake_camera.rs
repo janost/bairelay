@@ -106,6 +106,7 @@ struct FakeState {
 	get_onvif: Option<BoxFn<OnvifPort>>,
 	get_linktype: Option<BoxFn<LinkType>>,
 	get_support: Option<BoxFn<Support>>,
+	get_support_pending: bool,
 	get_abilityinfo: Option<BoxFn<AbilityInfo>>,
 	talk_ability: Option<BoxFn<TalkAbility>>,
 	talk_result: Option<BoxFn<()>>,
@@ -354,6 +355,12 @@ impl FakeCameraBuilder {
 		F: Fn() -> Result<Support> + Send + Sync + 'static,
 	{
 		self.state.get_support = Some(Box::new(f));
+		self
+	}
+
+	/// `get_support` never returns.
+	pub fn with_support_pending(mut self) -> Self {
+		self.state.get_support_pending = true;
 		self
 	}
 
@@ -838,6 +845,10 @@ impl CameraDriver for FakeCamera {
 	}
 
 	async fn get_support(&self) -> Result<Support> {
+		if self.inner.get_support_pending {
+			std::future::pending::<()>().await;
+			unreachable!()
+		}
 		match self.inner.get_support.as_ref() {
 			Some(f) => f(),
 			None => unset("get_support"),

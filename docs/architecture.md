@@ -164,7 +164,7 @@ global CancellationToken
             ├── battery poller (configurable interval)
             ├── floodlight tasks poller (configurable interval)
             ├── floodlight event listener (real-time)
-            ├── PIR state poller (one-shot on connect, re-publish on set)
+            ├── PIR, LED and preset readers (until the first answer, re-publish on set)
             ├── preview poller (camera-lifetime — see Last-frame buffer)
             ├── webhook arming (one-shot on connect, `webhook = true` only)
             └── grace period (countdown after last wake-lock release)
