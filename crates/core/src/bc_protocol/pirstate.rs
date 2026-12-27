@@ -4,7 +4,7 @@ use tokio::time::{Duration, interval};
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	MockConnection, reply_200_block, reply_err_code, settings_camera,
+	MockConnection, reply_200_block, reply_200_empty, reply_err_code, sent_block,
 };
 
 impl BcCamera {
@@ -133,12 +133,32 @@ mod tests {
 		<maxAlarmTime>6320216</maxAlarmTime><intervalUseRange>1</intervalUseRange>\
 		<intervalSecMin>5</intervalSecMin><intervalSecMax>120</intervalSecMax></rfAlarmCfg>";
 
+	fn rf_id(req: &Bc) -> Option<u8> {
+		let BcBody::ModernMsg(ModernMsg { extension, .. }) = &req.body else {
+			panic!("legacy message");
+		};
+		extension.as_ref()?.rf_id
+	}
+
 	#[tokio::test]
 	async fn pir_set_changes_only_enable() {
 		for (on, enable) in [(true, "<enable>1<"), (false, "<enable>0<")] {
 			let want = PIR_ON.replace("<enable>1<", enable);
-			let read = (MSG_ID_GET_PIR_ALARM, PIR_ON);
-			let cam = settings_camera(read, (MSG_ID_START_PIR_ALARM, want)).await;
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_GET_PIR_ALARM)
+				.reply_with(|req| {
+					assert_eq!(rf_id(req), Some(0));
+					reply_200_block(req, PIR_ON)
+				})
+				.expect_msg(MSG_ID_START_PIR_ALARM)
+				.reply_with(move |req| {
+					assert_eq!(rf_id(req), Some(0));
+					assert_eq!(sent_block(req), want);
+					reply_200_empty(req)
+				})
+				.build()
+				.await;
+			let cam = BcCamera::from_mock_connection(mock).await;
 			let done = cam.pir_set(on).await;
 			done.unwrap_or_else(|e| panic!("{on}: {e}"));
 		}

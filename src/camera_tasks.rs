@@ -1179,14 +1179,14 @@ pub(crate) enum LedWrite {
 	Led(bool),
 }
 
-/// Reads the value back, as a camera may ignore a write and still answer OK. The caller holds the
-/// camera's LED write lock.
+/// Reads the value back, as a camera may ignore a write and still answer OK. `false` when the camera
+/// reports another value.
 pub(crate) async fn publish_after_led_write(
 	bc_camera: &dyn CameraDriver,
 	publisher: &StatusPublisher<'_>,
 	status_cache: &StatusCache,
 	written: LedWrite,
-) {
+) -> bool {
 	let reread = tokio::time::timeout(Duration::from_secs(10), bc_camera.get_ledstate())
 		.await
 		.ok()
@@ -1198,6 +1198,7 @@ pub(crate) async fn publish_after_led_write(
 				.and_then(|led| ir_mode_from_camera(&led.state))
 				.unwrap_or(requested);
 			publish_ir(publisher, status_cache, mode).await;
+			mode == requested
 		}
 		LedWrite::Led(requested) => {
 			let on = reread
@@ -1205,6 +1206,7 @@ pub(crate) async fn publish_after_led_write(
 				.and_then(|led| led_on_from_camera(&led.light_state))
 				.unwrap_or(requested);
 			publish_status_led(publisher, status_cache, on).await;
+			on == requested
 		}
 	}
 }

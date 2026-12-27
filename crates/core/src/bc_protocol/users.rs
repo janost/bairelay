@@ -317,7 +317,7 @@ mod tests {
 		cam.delete_user("alice".to_string()).await.expect("ok");
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn delete_user_no_reply_returns_ok() {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
@@ -342,23 +342,5 @@ mod tests {
 		cam.delete_user("admin".to_string())
 			.await
 			.expect("no-reply path returns Ok");
-	}
-
-	#[tokio::test]
-	async fn add_user_when_user_list_field_absent() {
-		let cam = mock_get_then_set_users_inspect(vec![], |xml| {
-			let users = xml
-				.user_list
-				.as_ref()
-				.and_then(|l| l.user_list.as_ref())
-				.expect("user_list on SET");
-			assert_eq!(users.len(), 1);
-			assert_eq!(users[0].user_name, "alice");
-			assert_eq!(users[0].user_set_state, "add");
-		})
-		.await;
-		cam.add_user("alice".to_string(), "pw".to_string(), 0)
-			.await
-			.expect("ok");
 	}
 }

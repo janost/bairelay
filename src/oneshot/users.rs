@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bairelay_neolink_core::bc_protocol::CameraDriver;
 
 use super::output::{Outcome, UserInfo};
@@ -35,6 +35,16 @@ pub enum Action {
 	},
 }
 
+/// Some cameras do not answer a change of the list, so only the list shows whether they made it.
+async fn is_listed(cam: &dyn CameraDriver, name: &str) -> Result<bool> {
+	let list = cam.get_users().await;
+	let list = list.context("the change was sent, but get_users failed")?;
+	let users = list
+		.user_list
+		.context("the change was sent, but the camera listed no users")?;
+	Ok(users.iter().any(|user| user.user_name == name))
+}
+
 pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 	match action {
 		Action::List => {
@@ -58,6 +68,10 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 			cam.add_user(name.clone(), password, user_type.level())
 				.await
 				.context("add_user failed")?;
+			ensure!(
+				is_listed(cam, &name).await?,
+				"the camera does not list user '{name}' after the change"
+			);
 			Ok(Outcome::UserChanged {
 				name,
 				action: "added".into(),
@@ -76,6 +90,10 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 			cam.delete_user(name.clone())
 				.await
 				.context("delete_user failed")?;
+			ensure!(
+				!is_listed(cam, &name).await?,
+				"the camera still lists user '{name}' after the change"
+			);
 			Ok(Outcome::UserChanged {
 				name,
 				action: "deleted".into(),
@@ -88,7 +106,8 @@ pub async fn run(cam: &dyn CameraDriver, action: Action) -> Result<Outcome> {
 mod tests {
 	use super::*;
 	use bairelay_neolink_core::bc::xml::{User, UserList};
-	use bairelay_neolink_core::bc_protocol::FakeCameraBuilder;
+	use bairelay_neolink_core::bc_protocol::{FakeCamera, FakeCameraBuilder};
+	use std::sync::Arc;
 
 	fn user(name: &str, level: u8) -> User {
 		User {
@@ -98,6 +117,36 @@ mod tests {
 			password: None,
 			user_id: None,
 			login_state: None,
+		}
+	}
+
+	/// A camera that lists `names`, whatever it was asked to change
+	fn camera_with(names: Option<&'static [&'static str]>) -> Arc<FakeCamera> {
+		let users = move || {
+			Ok(UserList {
+				user_list: names.map(|names| names.iter().map(|name| user(name, 1)).collect()),
+				..Default::default()
+			})
+		};
+		FakeCameraBuilder::new().with_users(users).build()
+	}
+
+	#[tokio::test]
+	async fn a_change_that_the_camera_does_not_list_is_an_error() {
+		let add = || Action::Add {
+			name: "new".into(),
+			password: "pw".into(),
+			user_type: UserType::User,
+		};
+		let delete = || Action::Delete { name: "new".into() };
+		for (action, names) in [
+			(add(), Some(&["admin"][..])),
+			(delete(), Some(&["admin", "new"])),
+			(delete(), None),
+		] {
+			let row = format!("{action:?}, {names:?}");
+			let outcome = run(&*camera_with(names), action).await;
+			assert!(outcome.is_err(), "{row}: {outcome:?}");
 		}
 	}
 
@@ -125,7 +174,7 @@ mod tests {
 	#[tokio::test]
 	async fn users_add_records_call_and_returns_added_action() {
 		for (user_type, level) in [(UserType::User, 0), (UserType::Administrator, 1)] {
-			let fake = FakeCameraBuilder::new().build();
+			let fake = camera_with(Some(&["admin", "new"]));
 			let add = Action::Add {
 				name: "new".into(),
 				password: "pw".into(),
@@ -172,7 +221,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn users_delete_records_call() {
-		let fake = FakeCameraBuilder::new().build();
+		let fake = camera_with(Some(&["admin"]));
 		let outcome = run(
 			&*fake,
 			Action::Delete {

@@ -27,6 +27,7 @@ const MIN_CONNECT_WAIT: Duration = Duration::from_secs(15);
 const WAKEUP_CONNECT_WAIT: Duration = Duration::from_secs(120);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 const NOT_CONNECTED: CoreError = CoreError::Other("camera did not connect");
+const NOT_CHANGED: CoreError = CoreError::Other("the camera did not make the change");
 
 /// Runs the commands of each camera in the order of their arrival. Dropping it ends the workers.
 pub(crate) struct CommandQueues {
@@ -219,7 +220,9 @@ async fn run_command(
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
 				let cache = cam.status_cache();
 				let written = LedWrite::Led(state);
-				publish_after_led_write(bc, &publisher, &cache, written).await;
+				if !publish_after_led_write(bc, &publisher, &cache, written).await {
+					return Err(NOT_CHANGED);
+				}
 			}
 			result
 		}
@@ -238,7 +241,9 @@ async fn run_command(
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
 				let cache = cam.status_cache();
 				let written = LedWrite::Ir(mode);
-				publish_after_led_write(bc, &publisher, &cache, written).await;
+				if !publish_after_led_write(bc, &publisher, &cache, written).await {
+					return Err(NOT_CHANGED);
+				}
 			}
 			result
 		}
@@ -248,9 +253,16 @@ async fn run_command(
 		} => {
 			let result = timeout_to_result(timeout(CMD_TIMEOUT, bc.pir_set(state)).await);
 			if result.is_ok() {
+				// Read back, as a camera may ignore a write and still answer OK, or not answer at all.
+				let reread = timeout(Duration::from_secs(10), bc.get_pirstate()).await;
+				let reread = reread.ok().and_then(Result::ok);
+				let reported = reread.map_or(state, |pir| pir.enable == 1);
 				let publisher = StatusPublisher::new(mqtt, topic_prefix, cam_name);
-				let _ = publisher.publish_pir(state).await;
-				cam.status_cache().set_pir(state);
+				let _ = publisher.publish_pir(reported).await;
+				cam.status_cache().set_pir(reported);
+				if reported != state {
+					return Err(NOT_CHANGED);
+				}
 			}
 			result
 		}
@@ -889,32 +901,48 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn dispatch_pir_set_invokes_driver_and_republishes_state() {
-		let fake = FakeCameraBuilder::new().build();
-		let (cameras, fake) = test_cameras_with_fake("cam-pir", fake);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+	#[tokio::test(start_paused = true)]
+	async fn dispatch_pir_publishes_what_the_camera_reports() {
+		use bairelay_neolink_core::bc::xml::RfAlarmCfg;
+		let fake = FakeCameraBuilder::new;
+		let reports = |enable| {
+			fake().with_pirstate(move || {
+				Ok(RfAlarmCfg {
+					enable,
+					..Default::default()
+				})
+			})
+		};
+		let refuses = fake().with_pirstate(|| Err(CoreError::Other("refused")));
+		for (row, state, fake, published, reply) in [
+			("switched on", true, reports(1), "on", "OK"),
+			("switched off", false, reports(0), "off", "OK"),
+			("ignored", true, reports(0), "off", "FAIL"),
+			("read refused", true, refuses, "on", "OK"),
+			(
+				"read hangs",
+				false,
+				fake().with_pirstate_pending(),
+				"off",
+				"OK",
+			),
+		] {
+			let (cameras, fake) = test_cameras_with_fake("cam", fake.build());
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			let cmd = ControlCommand::Pir {
+				camera: "cam".to_string(),
+				state,
+			};
+			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
 
-		dispatch_control(
-			ControlCommand::Pir {
-				camera: "cam-pir".to_string(),
-				state: true,
-			},
-			&cameras,
-			&mqtt,
-			"bairelay",
-		)
-		.await;
-
-		assert_eq!(*fake.calls().pir_set.lock().unwrap(), vec![true]);
-		assert_eq!(
-			mock.on("bairelay/cam-pir/status/pir"),
-			[(b"on".to_vec(), true)]
-		);
-		assert_eq!(
-			mock.on("bairelay/cam-pir/control/pir"),
-			[(b"OK".to_vec(), false)]
-		);
+			assert_eq!(*fake.calls().pir_set.lock().unwrap(), [state], "{row}");
+			let got = mock.on("bairelay/cam/status/pir");
+			assert_eq!(got, [(published.as_bytes().to_vec(), true)], "{row}");
+			let got = cameras["cam"].status_cache().pir();
+			assert_eq!(got, Some(published == "on"), "{row}");
+			let got = mock.on("bairelay/cam/control/pir");
+			assert_eq!(got, [(reply.as_bytes().to_vec(), false)], "{row}");
+		}
 	}
 
 	#[tokio::test]
@@ -1142,23 +1170,34 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn dispatch_ir_publishes_camera_state_not_requested_mode() {
-		let fake = FakeCameraBuilder::new()
-			.with_ledstate(|| Ok(led_state("auto", "close")))
-			.build();
-		let (cameras, _fake) = test_cameras_with_fake("cam-ir", fake);
-		with_led_hardware(&cameras["cam-ir"]);
-		let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
-		let cmd = ControlCommand::Ir {
-			camera: "cam-ir".to_string(),
+	async fn a_led_or_ir_write_that_the_camera_ignores_fails() {
+		let camera = || "cam".to_string();
+		let led = ControlCommand::Led {
+			camera: camera(),
+			state: true,
+		};
+		let ir = ControlCommand::Ir {
+			camera: camera(),
 			mode: IrMode::On,
 		};
-		dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
-		assert_eq!(
-			mock.on("bairelay/cam-ir/status/ir"),
-			[(b"auto".to_vec(), true)]
-		);
-		assert_eq!(cameras["cam-ir"].status_cache().ir(), Some(IrMode::Auto));
+		for (cmd, light, reported, cached) in [
+			(led, "led", "off", (Some(false), None)),
+			(ir, "ir", "auto", (None, Some(IrMode::Auto))),
+		] {
+			let fake = FakeCameraBuilder::new()
+				.with_ledstate(|| Ok(led_state("auto", "close")))
+				.build();
+			let (cameras, _fake) = test_cameras_with_fake("cam", fake);
+			with_led_hardware(&cameras["cam"]);
+			let (mqtt, mock) = bairelay_mqtt::test_support::mock_client();
+			dispatch_control(cmd, &cameras, &mqtt, "bairelay").await;
+			let got = mock.on(&format!("bairelay/cam/status/{light}"));
+			assert_eq!(got, [(reported.as_bytes().to_vec(), true)]);
+			let cache = cameras["cam"].status_cache();
+			assert_eq!((cache.led(), cache.ir()), cached);
+			let got = mock.on(&format!("bairelay/cam/control/{light}"));
+			assert_eq!(got, [(b"FAIL".to_vec(), false)]);
+		}
 	}
 
 	#[tokio::test]

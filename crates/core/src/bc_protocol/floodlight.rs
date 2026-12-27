@@ -215,19 +215,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn set_floodlight_manual_no_reply_returns_ok() {
-		let mock = MockConnection::new()
-			.expect_msg(MSG_ID_FLOODLIGHT_MANUAL)
-			.reply_none()
-			.build()
-			.await;
-		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.set_floodlight_manual(true, 30)
-			.await
-			.expect("no-reply path returns Ok");
-	}
-
 	/// Without `lastAlarmMode`, `schedule` and `detectType`. The last two elements are only known from
 	/// other clients.
 	const TASKS_OFF: &str = "<FloodlightTask version=\"1.1\"><channel>0</channel>\

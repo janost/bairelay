@@ -313,9 +313,9 @@ mod tests {
 				"[(Some(true), None)]",
 			),
 			(
-				"users cam1 delete alice",
+				"users cam1 delete bob",
 				|c| sent(&c.delete_user),
-				r#"["alice"]"#,
+				r#"["bob"]"#,
 			),
 		];
 		for (line, calls, want) in rows {

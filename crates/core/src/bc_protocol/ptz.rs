@@ -476,6 +476,7 @@ mod tests {
 	async fn zoom_to_clamps_and_sends() {
 		for (range, min_pos, max_pos, asked, sent) in [
 			("above", 1000, 2000, 5000, 2000),
+			("below", 1000, 2000, 500, 1000),
 			("inverted", 2000, 1000, 1500, 1000),
 		] {
 			let mock = MockConnection::new()

@@ -49,6 +49,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - mqtt: a shutdown during a `control/ptz` move stops the camera, which could keep turning
 - mqtt: `control/ptz/preset` looks for a preset of that name before it reads the payload as an id, so a preset named `2` is the one that the camera moves to; right after a start it asks the camera for its presets first, where a name got `FAIL` before
 - mqtt: `control/siren` with `off` no longer wakes a sleeping battery camera
+- mqtt: after `control/pir` the state that the camera reports is published, not the one that was asked for; `control/pir`, `control/led` and `control/ir` get `FAIL` when the camera reports another value
 - mqtt: `control/floodlight` publishes the new state at once; Home Assistant could show the light as off while it burned
 - mqtt: two floodlight states that the camera sends together are published in their order; the second one was mostly handled first, so Home Assistant kept the old state
 - hassio: `idle_disconnect` in the options form defaults to unset (was `true`), so the power source decides; a TOML `idle_disconnect = false` now overrides a form `true` (the merge treated `false` as "not set")
@@ -175,6 +176,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - config: a warning when `tls_client_auth = "require"` is set while the plain RTSP port serves the same cameras without a login
 - config: a private key that is pasted into `certificate`, which takes a path, is no longer written to the log
 - config: an error in the config file or the add-on overlay names line, column and problem, no longer the whole line, which can hold a password; `cloud_account` and `cloud_password` in the wrong table are named as misplaced, and the hint for `bind_addr` names the key `bind`
+- users: `users <camera> add` and `delete` read the list again and fail when the camera did not make the change; a camera that ignored it without an answer was reported as done
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - battery: `bairelay battery` reports temperature and adapter status (from upstream PR 20)
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
