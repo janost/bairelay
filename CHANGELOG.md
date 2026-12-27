@@ -252,6 +252,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - users: `users <camera> add` and `delete` read the list again and fail when the camera did not make the change; a camera that ignored it without an answer was reported as done
 - floodlight: `bairelay floodlight <camera> on` and `off` succeed as soon as the camera accepts the command; they used to wait for a status message that may not come, and failed with exit code 1 while the light was on
 - snapshot: `bairelay snapshot` without `-f` on a terminal ends with a message and exit code 2; it filled the screen with the bytes of the picture
+- snapshot: a picture that cannot be written, for example on a full disk, leaves the old file of that name as it was; it used to be emptied. A link, and a file that cannot be replaced with the same rights, are still written in place
 - snapshot, services: an output path in a missing directory, a directory or read-only file as output and port 0 are refused before bairelay contacts the camera; before, they woke it for nothing
 - messages: a misspelled camera name lists the names in the config, a missing config file says how to pass one, and a broker without a connection is named with its address; the prefix `usage error:` is gone
 - talk: the error for a camera that does not advertise two-way audio says that a battery doorbell needs an empty `[cameras.talk_config]` table

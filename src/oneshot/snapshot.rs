@@ -91,7 +91,7 @@ pub(crate) fn write_payload_to<W: Write>(
 	let bytes = data.len();
 	let path = match output_path {
 		Some(p) => {
-			std::fs::write(p, data).with_context(|| format!("failed to write {}", p.display()))?;
+			write_file(p, data).with_context(|| format!("failed to write {}", p.display()))?;
 			Some(p.display().to_string())
 		}
 		None => {
@@ -101,6 +101,51 @@ pub(crate) fn write_payload_to<W: Write>(
 		}
 	};
 	Ok((bytes, path))
+}
+
+fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+	use std::io::ErrorKind::{
+		InvalidInput, PermissionDenied, ReadOnlyFilesystem, ResourceBusy, Unsupported,
+	};
+	// A new file in its place would break a link, a pipe or a device.
+	let old = path.symlink_metadata().ok().filter(|old| old.is_file());
+	#[cfg(unix)]
+	let old = old.filter(|old| std::os::unix::fs::MetadataExt::nlink(old) == 1);
+	if let Some(old) = old {
+		let done = replace_file(path, &old, data);
+		match done.as_ref().map_err(std::io::Error::kind) {
+			// The directory or a mount of this one file forbids a new file, or it cannot get the
+			// rights of the old one: `InvalidInput` is an owner that this user namespace lacks.
+			Err(
+				PermissionDenied | ReadOnlyFilesystem | ResourceBusy | Unsupported | InvalidInput,
+			) => {}
+			_ => return done,
+		}
+	}
+	std::fs::write(path, data)
+}
+
+/// The old file stays until the new one is complete, so that a full disk does not cost it.
+fn replace_file(path: &Path, old: &std::fs::Metadata, data: &[u8]) -> std::io::Result<()> {
+	let mut new = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+	// The mode does not show the rights of an ACL, and a new file takes that of its directory.
+	#[cfg(target_os = "linux")]
+	for file in [path, new.path()] {
+		if rustix::fs::getxattr(file, "system.posix_acl_access", &mut [0u8; 0]).is_ok() {
+			return Err(std::io::ErrorKind::Unsupported.into());
+		}
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::{MetadataExt, fchown};
+		fchown(new.as_file(), Some(old.uid()), Some(old.gid()))?;
+	}
+	new.as_file().set_permissions(old.permissions())?;
+	new.write_all(data)?;
+	// NFS reports a full disk only here.
+	new.as_file().sync_data()?;
+	new.persist(path)?;
+	Ok(())
 }
 
 #[cfg(test)]
@@ -164,6 +209,101 @@ mod tests {
 		assert_eq!(bytes, 5);
 		assert!(path.is_none());
 		assert_eq!(sink, b"HELLO");
+	}
+
+	/// Runs itself with a file size limit of 0, which stands in for a full disk.
+	#[cfg(unix)]
+	#[test]
+	fn a_picture_that_does_not_fit_leaves_the_old_one() {
+		const OLD_PICTURE: &str = "BAIRELAY_TEST_OLD_PICTURE";
+		if let Some(path) = std::env::var_os(OLD_PICTURE) {
+			write_payload(b"new", Some(Path::new(&path)), "JPEG").unwrap_err();
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("old.jpg");
+		std::fs::write(&path, "old").unwrap();
+		let child = std::process::Command::new("sh")
+			.args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+			.arg(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"oneshot::snapshot::tests::a_picture_that_does_not_fit_leaves_the_old_one",
+			])
+			.env(OLD_PICTURE, &path)
+			.output()
+			.unwrap();
+		let out = String::from_utf8_lossy(&child.stdout);
+		assert!(out.contains("1 passed"), "{out}");
+		assert_eq!(std::fs::read(&path).unwrap(), b"old");
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_picture_over_an_old_one_keeps_rights_and_links() {
+		use std::fs::Permissions;
+		use std::os::unix::fs::{PermissionsExt, symlink};
+		// Without the right to add a file to the directory the old one is written in place.
+		for dir_mode in [0o755, 0o555] {
+			let dir = tempfile::tempdir().unwrap();
+			let in_dir = |name| dir.path().join(name);
+			for name in ["old.jpg", "target.jpg", "twin.jpg"] {
+				std::fs::write(in_dir(name), "old").unwrap();
+				std::fs::set_permissions(in_dir(name), Permissions::from_mode(0o640)).unwrap();
+			}
+			symlink("target.jpg", in_dir("symlink.jpg")).unwrap();
+			std::fs::hard_link(in_dir("twin.jpg"), in_dir("hard_link.jpg")).unwrap();
+
+			std::fs::set_permissions(dir.path(), Permissions::from_mode(dir_mode)).unwrap();
+			for name in ["old.jpg", "symlink.jpg", "hard_link.jpg"] {
+				write_payload(b"new", Some(&in_dir(name)), "JPEG").unwrap();
+			}
+			std::fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+
+			for name in ["old.jpg", "target.jpg", "twin.jpg"] {
+				let row = format!("{name} in a directory with {dir_mode:o}");
+				assert_eq!(std::fs::read(in_dir(name)).unwrap(), b"new", "{row}");
+				let mode = in_dir(name).metadata().unwrap().permissions().mode();
+				assert_eq!(mode & 0o777, 0o640, "{row}");
+			}
+			assert!(in_dir("symlink.jpg").is_symlink());
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_picture_over_an_old_one_neither_loses_nor_gets_an_acl() {
+		use rustix::fs::{XattrFlags, getxattr, setxattr};
+		// user::rw- user:65534:r-- group::--- mask::r-- other::---
+		let mut acl = 2u32.to_le_bytes().to_vec();
+		for (tag, perm, id) in [
+			(1u16, 6u16, u32::MAX),
+			(2, 4, 65534),
+			(4, 0, u32::MAX),
+			(16, 4, u32::MAX),
+			(32, 0, u32::MAX),
+		] {
+			acl.extend([tag.to_le_bytes(), perm.to_le_bytes()].concat());
+			acl.extend(id.to_le_bytes());
+		}
+		for of_directory in [false, true] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("old.jpg");
+			std::fs::write(&path, "old").unwrap();
+			let (owner, name) = if of_directory {
+				(dir.path(), "system.posix_acl_default")
+			} else {
+				(path.as_path(), "system.posix_acl_access")
+			};
+			setxattr(owner, name, &acl, XattrFlags::empty()).unwrap();
+
+			write_payload(b"new", Some(&path), "JPEG").unwrap();
+			assert_eq!(std::fs::read(&path).unwrap(), b"new");
+			let has_acl = getxattr(&path, "system.posix_acl_access", &mut [0u8; 0]).is_ok();
+			assert_eq!(has_acl, !of_directory, "{name}");
+		}
 	}
 
 	#[test]
