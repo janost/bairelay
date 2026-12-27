@@ -9,10 +9,9 @@ use crate::codec::VideoCodec;
 pub struct VideoBurst {
 	pub codec: VideoCodec,
 	pub iframe_nals: Vec<Bytes>,
-	/// The camera's own timestamp, so that the replay and the live stream share one clock.
+	/// On the clock of the live stream. Each repeat in a gap moves it and `audio_pts` on.
 	pub captured_pts_90khz: u32,
-	/// The RTP time of the sound at the moment of this keyframe. Never 0: ffmpeg ignores
-	/// `rtptime=0`.
+	/// The RTP time of the sound at that moment. Never 0: ffmpeg ignores `rtptime=0`.
 	pub audio_pts: u32,
 }
 

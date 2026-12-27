@@ -317,8 +317,11 @@ impl StreamTranslatorState {
 	}
 
 	fn skip_audio(&mut self, time: Duration) {
-		let samples = time.as_micros() * u128::from(self.audio_rate) / 1_000_000;
-		self.audio_pts_next = self.audio_pts_next.wrapping_add(samples as u32);
+		self.audio_pts_next = self.audio_pts_next.wrapping_add(self.audio_samples(time));
+	}
+
+	fn audio_samples(&self, time: Duration) -> u32 {
+		(time.as_micros() * u128::from(self.audio_rate) / 1_000_000) as u32
 	}
 }
 
@@ -811,10 +814,7 @@ fn emit_replay_frame_if_bridging(
 	if *lock_recover(gap_state) != GapState::Bridging {
 		return;
 	}
-	if tx.receiver_count() == 0 {
-		return;
-	}
-	let Some(burst) = last_frame.video_snapshot() else {
+	let Some(mut burst) = last_frame.video_snapshot() else {
 		return;
 	};
 
@@ -846,14 +846,23 @@ fn emit_replay_frame_if_bridging(
 		synth
 	};
 	*lock_recover(last_emit_wallclock_at) = Some(now);
-	lock_recover(translator_state).replayed_to_90khz = Some(synth_pts);
+	let mut state = lock_recover(translator_state);
+	state.replayed_to_90khz = Some(synth_pts);
 
 	let frame = Frame::Video {
 		codec: burst.codec,
-		nals: burst.iframe_nals,
+		nals: burst.iframe_nals.clone(),
 		pts_90khz: synth_pts,
 		keyframe: true,
 	};
+	// A client that plays now starts here: from the keyframe's own time it would jump.
+	let moved = media_time(synth_pts.wrapping_sub(burst.captured_pts_90khz), 90_000);
+	burst.audio_pts = burst
+		.audio_pts
+		.wrapping_add(state.audio_samples(moved))
+		.max(1);
+	burst.captured_pts_90khz = synth_pts;
+	last_frame.replace_video(burst);
 	let _ = tx.send(frame);
 }
 
@@ -1892,7 +1901,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn bridging_replay_skips_without_subscribers_or_a_picture() {
+	async fn replays_move_the_stored_picture_on_also_without_a_viewer() {
 		let (tx, _) = broadcast::channel::<Frame>(4);
 		let last_frame = Arc::new(LastFrameBuffer::new());
 		last_frame.replace_video(fake_burst_with_pts_90khz(90_000));
@@ -1900,27 +1909,31 @@ mod tests {
 		let state = Mutex::default();
 		let last_pts = Mutex::new(None);
 		let last_at = Mutex::new(None);
-		let tick = || {
-			emit_replay_frame_if_bridging(&tx, &last_frame, &state, &gap_state, &last_pts, &last_at)
+		let stored_pts = || last_frame.video_snapshot().unwrap().captured_pts_90khz;
+		let tick = async || {
+			emit_replay_frame_if_bridging(
+				&tx,
+				&last_frame,
+				&state,
+				&gap_state,
+				&last_pts,
+				&last_at,
+			);
+			tokio::time::advance(REPLAY_INTERVAL).await;
 		};
 
-		tick();
-		assert_eq!(*last_pts.lock().unwrap(), None);
-		assert!(last_at.lock().unwrap().is_none());
+		tick().await;
+		assert_eq!(stored_pts(), 90_000);
+		tick().await;
+		assert_eq!(stored_pts(), 180_000);
 
 		let mut rx = tx.subscribe();
-		tick();
-		assert!(matches!(rx.try_recv(), Ok(Frame::Video { .. })));
-		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
-
 		last_frame.replace_video(VideoBurst {
 			iframe_nals: Vec::new(),
-			..fake_burst_with_pts_90khz(180_000)
+			..fake_burst_with_pts_90khz(270_000)
 		});
-		tokio::time::advance(REPLAY_INTERVAL).await;
-		tick();
+		tick().await;
 		assert!(rx.try_recv().is_err(), "a burst without a picture");
-		assert_eq!(*last_pts.lock().unwrap(), Some(90_000));
 	}
 
 	#[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1969,6 +1982,13 @@ mod tests {
 			let replays = send(h264_pframe(camera_us - 40_000)).await;
 			assert!(replays.iter().all(|(key, _)| *key), "{replays:?}");
 			let last_replay = replays.last().unwrap().1;
+			// What a client gets that plays now: picture and sound have moved by the same time.
+			let start = src.last_frame().video_snapshot().unwrap();
+			let sound = 1 + (last_replay - 90_000) * 8 / 90;
+			assert_eq!(
+				(start.captured_pts_90khz, start.audio_pts),
+				(last_replay, sound)
+			);
 			assert_eq!(
 				send(adpcm_packet()).await,
 				[],
