@@ -1,8 +1,6 @@
 # Bairelay — Implementation Notes
 
-Day-to-day implementation knowledge: API gotchas, design decisions, and load-bearing details that any contributor needs in working memory.
-
-Static structure and dependency tables live in `docs/architecture.md`.
+Day-to-day implementation knowledge: API gotchas, design decisions and their reasons. The structure is in `docs/architecture.md`.
 
 ---
 
@@ -17,8 +15,8 @@ Static structure and dependency tables live in `docs/architecture.md`.
 | `BcCamera::new(&BcCameraOpt)`         | Connects via discovery. Local/direct: 2–15 s. Remote/relay registration retries 5 times w/ backoff, up to ~80 s for an asleep cam. |
 | `login_with_maxenc(MaxEncryption)`    | MD5 challenge-response auth.                              |
 | `logout()`                            | Concrete-only (not on `CameraDriver`). Waits up to 1 s for the answer, because closing the connection drops what is still queued. |
-| `get_linktype()`                      | Used for keepalive (see "Keepalive").                     |
-| `get_support()`                       | Capability probe (PTZ, talk, etc.) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated during the session, first after 5 s. Cache result. |
+| `get_linktype()`                      | Behind `keepalive_probe()` (see "Keepalive").              |
+| `get_support()`                       | Capability probe (PTZ, status LED, AI, doorbell) and power-source detection (`battery`). Runs before the session turns `Connected`; a failed request is repeated during the session, first after 5 s. Cache result. |
 | `battery_info()`                      | Returns `BatteryInfo`. **`voltage` is i32 millivolts**, not volts. `bairelay battery` and `query/battery` retry the `400` of a waking Argus through `camera_tasks::battery_info_with_retry`, which works as `snapshot_with_retry` below. A mains camera answers `400` too, so they take 12 s to fail there. |
 | `listen_on_motion()`                  | Returns `MotionData`. `next_alarm_update()` yields every `AlarmUpdate` (motion, AI objects, doorbell press) in order. cmd 33 classification is `classify_alarm` in `bc_protocol/alarm.rs`. |
 | `listen_on_floodlight()`             | Returns `mpsc::Receiver<FloodlightStatusList>`.           |
@@ -43,7 +41,7 @@ Every async `BcCamera` method can hang indefinitely if the camera drops the TCP 
 | Operation         | Deadline |
 |-------------------|----------|
 | Connect           | 100 s (backstop; the discovery retry loop self-terminates in ~80 s) |
-| Keepalive         | 5 s      |
+| Keepalive         | 3 s (`KEEPALIVE_PROBE_TIMEOUT`), asked every 5 s |
 | Pollers           | 10 s     |
 | Session setup     | 10 s per request (`get_support`, `get_ptz_preset`, `listen_on_motion`, PIR read, LED read), abandoned on session cancel |
 | `start_video`     | 30 s; 10 s for mains (`Power::timeouts`) |
@@ -111,11 +109,11 @@ Behaviour per state:
 
 | | Present | Unknown | Absent |
 |---|---|---|---|
-| HA entity (LED switch / IR select) | with `state_topic` | without `state_topic` (pre-detection behaviour) | not emitted |
+| HA entity (LED switch / IR select) | with `state_topic` | without `state_topic` | not emitted |
 | `status/led` / `status/ir` published | yes | no (value may be a placeholder) | no |
 | Retained config + status cleared on discovery publish | no | no | yes |
 
-`Unknown` never retracts anything, so a failed or missing probe can't delete an entity ([which configs a publish deletes](#which-discovery-configs-a-publish-deletes)). `get_ledstate`, `led_light_set` and `irled_light_set` carry no ability gate (the old `ledState` gate blocked the status LED on Argus). `camera_tasks::publish_led_state` reads after each connect until the camera has answered once, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
+`Unknown` never retracts anything, so a failed or missing probe can't delete an entity ([which configs a publish deletes](#which-discovery-configs-a-publish-deletes)). `get_ledstate`, `led_light_set` and `irled_light_set` carry no ability gate, because an Argus has a status LED and does not list `ledState`. `camera_tasks::publish_led_state` reads after each connect until the camera has answered once, only when a feature is `Present`, and publishes only `Present` fields (retained, cached for broker-reconnect replay; the cache field is dropped when the feature turns out `Absent`). `control/led` / `control/ir` always reach the camera; on success the binary re-reads and publishes only the written field, only when `Present`. A per-camera lock serialises these read-modify-write commands. Like PIR, both are configuration values, not live sensors — no polling. `status/ir` is the configured mode; the live day/night switch arrives separately on the cmd 33 alarm push. Don't confuse IR with PIR (passive IR motion sensor), which has its own `get_pirstate` reader.
 
 ### Alarm push classification (cmd 33)
 
@@ -184,7 +182,7 @@ ConnAck handling (subscribe, discovery republish, cached-status replay) runs on 
 
 ### `rumqttc` 10 KiB packet-size default
 
-`rumqttc 0.24`'s `MqttOptions` defaults `max_incoming_packet_size` and `max_outgoing_packet_size` to **10 KiB** — surprising given MQTT itself has no such default. Any new `MqttOptions` instance must call `set_max_packet_size` (we use 16 MiB) **before** the first JPEG flows.
+rumqttc's `MqttOptions` limits packets to **10 KiB** in both directions unless told otherwise; MQTT itself has no such limit. Any new `MqttOptions` instance must call `set_max_packet_size` (we use 16 MiB) **before** the first JPEG flows.
 
 The error rumqttc emits when the cap is hit reads `broker's maximum packet size of '10240'` — misleading; the cap is client-side. Audit this on every rumqttc bump.
 
@@ -224,7 +222,7 @@ Without the separate token, per-camera teardown races the event-loop exit and hi
 
 ## Keepalive
 
-Use `BcCamera::get_linktype()`, as neolink does. Some cameras return `UnintelligibleReply` for link-type queries: treat that as success (camera is alive but doesn't support the query), not failure.
+`CameraDriver::keepalive_probe` asks `get_linktype()`, as neolink does. Some cameras answer with an `UnintelligibleReply`: that counts as success, because the camera is alive and only does not support the query.
 
 Allow 5 consecutive failures before disconnecting. A single dropped packet shouldn't kill the connection. An error that means the connection itself is gone (`DroppedConnection`, `ConnectionShutdown`, `TokioBcSendError`, `CameraTerminate`, `RelayTerminate`) disconnects on the first probe.
 
@@ -237,18 +235,7 @@ Cadence shared between production and tests via `KEEPALIVE_INTERVAL = 5 s` and `
 
 ## Pollers
 
-Floodlight and PIR default to **disabled**:
-
-```toml
-[[cameras]]
-name = "driveway"
-
-[cameras.mqtt]
-enable_floodlight = false
-enable_pir = false
-```
-
-Battery and motion default to enabled. Floodlight and PIR default to disabled so cameras without those features don't generate unsupported-feature errors at connect.
+`enable_floodlight` and `enable_pir` are off by default, so that cameras without these features do not refuse a request at each connect.
 
 The battery is polled only when the camera is known to run on one: its Support reply says so or `power = "battery"` is set. A mains camera refuses every poll, and three refusals prove nothing, since a waking Argus answers 400 too. A camera that is found to have a battery later in its session gets the poller then. One that answers the Support request without naming a power source gets one warning per process that asks for the `power` setting.
 
@@ -266,8 +253,6 @@ Floodlight has two aspects on separate topics:
 - `status/floodlight_tasks` — schedule enabled/disabled, published via periodic `is_floodlight_tasks_enabled()` polling.
 
 These are distinct topics. Don't conflate them.
-
-Update intervals (`battery_update`, `preview_update`, `floodlight_update`) must be ≥ 500 ms. Validation rejects shorter.
 
 ---
 
@@ -290,7 +275,7 @@ Update intervals (`battery_update`, `preview_update`, `floodlight_update`) must 
 
 ### ADPCM frame padding
 
-`BcMedia::Adpcm` frames are padded to 8 bytes on the wire `payload_size`, which counts the 4-byte sub-header: `(data.len() + 4) % 8`, as in the camera capture `crates/core/src/bcmedia/samples/adpcm_0.raw`. The serialiser and deserialiser both use it, so ADPCM round-trips byte-exact. Talk depends on it: every 516-byte talk block is sent through `serialize`. `.bcmedia` dumps written before this fix carry 4 extra pad bytes per ADPCM frame and desync the reader at the first one.
+`BcMedia::Adpcm` frames are padded to 8 bytes on the wire `payload_size`, which counts the 4-byte sub-header: `(data.len() + 4) % 8`, as in the camera capture `crates/core/src/bcmedia/samples/adpcm_0.raw`. The serialiser and deserialiser both use it, so ADPCM round-trips byte-exact. Talk depends on it: every 516-byte talk block is sent through `serialize`. Old `.bcmedia` dumps carry 4 more pad bytes per ADPCM frame and desync the reader at the first one: record them again.
 
 ### Talk ADPCM block layout (DVI4)
 
@@ -298,7 +283,7 @@ The talk encoder (`encode_dvi4` in `crates/rtsp/src/transcode/adpcm.rs`, next to
 
 ### HEVC NAL whitelist (`is_decodable_nal`)
 
-`crates/rtsp/src/codec/nal.rs::is_decodable_nal` is the single point of truth for "what NAL units a standard receiver expects". Outbound `Frame::Video` is filtered through it in `handle_iframe`, `handle_pframe`, and the bridging-replay path.
+`crates/rtsp/src/codec/nal.rs::is_decodable_nal` is the single point of truth for "what NAL units a standard receiver expects". `handle_iframe` and `handle_pframe` filter each `Frame::Video` through it, and so the stored keyframe too.
 
 - **H.264**: `nal_unit_type` in `1..=13` (VCL slices 1..=5, SEI 6, SPS 7, PPS 8, AUD 9, EOS 10, EOB 11, FD 12, SPS-ext 13). Drops type 0 and 14..=31.
 - **H.265**: type in `{0..=9, 16..=21, 32..=40}` AND `nuh_layer_id == 0`. Keeps standard VCL (0..=9), IRAP keyframes (16..=21), VPS/SPS/PPS/AUD/EOS/EOB/FD/SEI (32..=40). Drops reserved 10..=15 and 22..=31, reserved non-VCL 41..=47, and unspecified 48..=63 — Reolink Argus emits `UNSPEC62` as proprietary metadata; ffmpeg's RTP-HEVC depacketizer rejects it. Drops anything with `nuh_layer_id != 0` (ffmpeg logs `Multi-layer HEVC coding is not implemented`).
@@ -324,7 +309,7 @@ Pacer contract, the same for audio and video:
 
 A backlog must never leave at once: the broadcast channel behind the pacer holds 64 frames, and a viewer that falls further behind is disconnected.
 
-Audio: the PTS of AAC-LC advances by 1024 samples per AU (64 ms at 16 kHz), the PTS of G.711 µ-law by one sample per byte at 8 kHz. The `aac_frames` field of the ADTS header (parsed from `number_of_raw_data_blocks_in_frame + 1` per ISO 13818-7 §6.2) multiplies the per-AU sample count when a stream ever packs multiple frames per ADTS packet. The 500 ms cushion absorbs the jitter that arises because the same TCP stream carries 4K HEVC keyframes ahead of audio packets in the camera-side serialisation. Overdue audio that went out back-to-back made mpv report `audio end or underrun` every ~10-20 s with audible 0.1 s glitches. An earlier pacer, which restarted late audio without a cushion, was measured on a real Argus: per-RTP-packet inter-arrival p50=64.0 ms / p99=65.1 ms / max=207 ms over 60 s, 0 mpv underruns over 3 min playback.
+Audio: the PTS of AAC-LC advances by 1024 samples per AU (64 ms at 16 kHz), the PTS of G.711 µ-law by one sample per byte at 8 kHz. The `aac_frames` field of the ADTS header (parsed from `number_of_raw_data_blocks_in_frame + 1` per ISO 13818-7 §6.2) multiplies the per-AU sample count when a stream ever packs multiple frames per ADTS packet. The 500 ms cushion absorbs the jitter that arises because the same TCP stream carries 4K HEVC keyframes ahead of audio packets in the camera-side serialisation. Overdue audio that goes out back-to-back makes mpv report `audio end or underrun` every ~10-20 s, with audible 0.1 s glitches.
 
 Video: Argus 4K-HEVC bursts each GOP in ~900 ms then idles ~1.1 s. The 1.5 s cushion keeps frames in the queue across each silence, so the wire cadence stays at PTS rate.
 
@@ -342,7 +327,7 @@ The 3 s threshold sits above the pacer's 1.5 s buffer — a normal inter-burst g
 
 `crates/rtsp/src/server/session_task.rs::run` is a small coordinator. PLAY starts it with a oneshot that carries the keyframe to replay; the oneshot closes when the session ends before that. It then spawns two child tasks — `video_dispatch_loop` and `audio_dispatch_loop` — each holding its own `broadcast::Receiver` (via `resubscribe()`). Each child loops on `frames.recv()`, skips frames of the wrong kind, lazily resolves its `RuntimeTrack` from `SessionShared::tracks` on track-miss, and writes RTP packets via the track's transport. The coordinator then awaits cancel + the JoinSet's first completion; either path cascades cancel to the surviving child, awaits both joins, and removes the session. When a child ended by itself (stream closed, subscriber lagged, TCP write failed), the coordinator also closes the RTSP connection, because a player notices a closed connection at once and a silent one only after its own timeout. TEARDOWN ends only the session. The keepalive sweep closes the connection too when no session is left on it.
 
-Why split: the unified loop the per-kind dispatchers replaced consumed `Frame::Video` and `Frame::Audio` from a single `tokio::select!` arm. A 4 K HEVC IDR (~150–370 RTP packets after FU fragmentation) monopolised the dispatch task's TCP-write loop while audio frames piled up in the broadcast queue; receivers saw audio drain in a burst once the video write completed. Splitting into two parallel consumers means the audio loop's `frames.recv()` is always free to fire, and the TCP-interleaved write mutex is held for one batch of `PACKETS_PER_WRITE` packets, so an audio packet waits for about 16 KB of video at most (1.4 ms at 100 Mbit/s). One write per packet took about ten times the CPU for a keyframe (`cargo bench -p bairelay-rtsp --bench rtp_packetizer`), and larger batches gain little more.
+Why two loops: in a single one, the TCP writes of a 4K HEVC IDR (~150–370 RTP packets) hold up the audio frames behind it, and the receiver then gets them in a burst. The audio loop's `frames.recv()` is always free to fire, and the TCP-interleaved write mutex is held for one batch of `PACKETS_PER_WRITE` packets, so an audio packet waits for about 16 KB of video at most (1.4 ms at 100 Mbit/s). One write per packet took about ten times the CPU for a keyframe (`cargo bench -p bairelay-rtsp --bench rtp_packetizer`), and larger batches gain little more.
 
 Audio bursting on the wire also needs the cushion of the audio pacer (above): the dispatch split alone is not sufficient.
 
@@ -354,13 +339,13 @@ There is no track-append notification. Late-SETUP append picks up the new track 
 
 The session task does not emit Sender Reports: mpv and ffmpeg re-anchor on each one. The PLAY response aligns the tracks instead. `RTP-Info` gives both tracks the `rtptime` of the same moment, the replayed keyframe: its own timestamp and the audio counter when it came from the camera (`VideoBurst::audio_pts`). ffmpeg takes both as zero; without them it takes the first packet of each track, a stored keyframe and live sound, which are up to a keyframe interval apart. The PLAY that ends a PAUSE gives the same two times without a replay, because ffmpeg starts its clocks again. A camera that sends its sound in bursts (Argus) can leave a fixed offset. After that the pacers hold the wire cadence at `clock_rate`, and the receiver derives the slope from successive RTP packets.
 
-The SR builder was deleted along with the rest of the unused RTCP plumbing; git history has it if a future sink needs precise NTP↔RTP. The server also never sends RTCP over UDP, but it keeps the advertised RTCP port bound, so client receiver reports do not draw ICMP port-unreachable. It empties that socket at each 5 s keepalive tick: a datagram from the client's address holds the session, counted from the tick before, so that a client that vanishes is gone 35 s after its last sign at the latest, whether that was a request or RTCP.
+Over UDP the server sends no RTCP either, but it keeps the advertised RTCP port bound, so client receiver reports do not draw ICMP port-unreachable. It empties that socket at each 5 s keepalive tick: a datagram from the client's address holds the session, counted from the tick before, so that a client that vanishes is gone 35 s after its last sign at the latest, whether that was a request or RTCP.
 
 ---
 
 ## Authentication
 
-If `BcCamera::new()` or `login_with_maxenc()` returns an authentication error (`AuthFailed`, `CameraLoginFail`, `CloudRefused`, `CloudRateLimited`), retry on the long login ladder of `ReconnectPolicy` (`src/camera.rs`): 5, 10, 20, then every 30 min, each logged at `error` with `retry_in_secs`. Don't hammer the camera with bad credentials every 2 – 60 seconds, but don't stop either: a permanent stop ended the only camera loop and the daemon exited 0, which `Restart=on-failure` doesn't restart. A camera with an explicit battery setting that refuses the login before its first session is parked after that pause, until somebody takes the wake lock (`docs/architecture.md`, Power source). A successful session resets the ladder. The one exception is `CameraLoginFail` with code 400, the answer of a camera that is still waking up: the pauses after it are 2, 4, 8 and 16 s. These four tries are for the whole time until the next session, or until somebody needs a parked camera again, and after them a 400 takes the login ladder too, because each try can wake a battery camera. They do not use the connect ladder below: after a long search it stands at 60 s, and a battery camera sleeps again in that time.
+If `BcCamera::new()` or `login_with_maxenc()` returns an authentication error (`AuthFailed`, `CameraLoginFail`, `CloudRefused`, `CloudRateLimited`), retry on the long login ladder of `ReconnectPolicy` (`src/camera.rs`): 5, 10, 20, then every 30 min, each logged at `error` with `retry_in_secs`. More tries can lock the account, so the pauses are long. The loop does not stop, because the login can work again without a restart, for example after a change on the camera. A camera with an explicit battery setting that refuses the login before its first session is parked after that pause, until somebody takes the wake lock (`docs/architecture.md`, Power source). A successful session resets the ladder. The one exception is `CameraLoginFail` with code 400, the answer of a camera that is still waking up: the pauses after it are 2, 4, 8 and 16 s. These four tries are for the whole time until the next session, or until somebody needs a parked camera again, and after them a 400 takes the login ladder too, because each try can wake a battery camera. They do not use the connect ladder below: after a long search it stands at 60 s, and a battery camera sleeps again in that time.
 
 `CloudRefused` is Reolink's refusal of the account login, before the camera is contacted, and carries its answer. `CloudRateLimited` is its HTTP 429; unlike a refused refresh token it is not followed by a login with the password. The camera has two distinct rejection shapes: `CameraLoginFail` (a login answered with a non-200 `response_code`, which the error carries, or a cloud camera that does not offer sigV3, without a code) and `AuthFailed` (200 with an empty body, no `DeviceInfo`). `CameraLoginFail` also carries a hint for the operator: the cloud login only when the camera offers sigV3. All logins check the answer in `BcCamera::accept_login`. A refused `AbilityInfo` query after it does not end the session, a lost connection does. The binary's `Login refused` error line includes the full error chain, so service logs distinguish them too. The one-shot CLI prints the chain via `error: {:#}` — `bairelay battery <cam>` is the cheapest way for an operator to surface the variant.
 
@@ -372,25 +357,22 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 
 ### Validation rules
 
+`config::validate_config` and `run_support::prepare` hold the rules, and the message of each says what is wrong. These need a reason or are easy to miss:
+
 - Camera names: `[A-Za-z0-9_-]` only (MQTT topic safety).
-- Password: required (`None` rejected).
-- `bind_port = 0` rejected without a `certificate`.
+- `password`: required, except with `discovery = "cloud"`. An empty one needs `max_encryption = "none"`.
+- `bind_port = 0` needs a `certificate`.
 - `bind`, `push_listener_addr`, `webhook_addr`: an IP address, IPv6 with or without brackets. Two TCP listeners that the mode runs need different ports, unless each has an address of its own.
 - `address`, `mqtt.broker_addr`, `webhook_advertise`: a host whose last label is a number must be an IP address. `broker_addr` has no port and no scheme.
-- `uid`: ASCII letters and digits only.
-- Update intervals (`battery_update`, `preview_update`, `floodlight_update`): ≥ 500 ms.
-- `idle_disconnect`, `stream_latency_ms`, `[cameras.pause] bridge_gaps`, `[cameras.mqtt] preview_update`: unset follows the effective power source (architecture.md, "Power source"). `stream_latency_ms` at most 5000.
-- `power`: `auto` (default), `battery` or `mains`.
-- `gap_threshold_secs`: must be finite + positive.
-- `idle_disconnect_timeout_secs`: must be finite + positive.
-- `talk_dir`: absolute path to an existing directory.
+- `battery_update`, `preview_update`, `floodlight_update`: ≥ 500 ms.
+- Each `*_secs` of a camera or listener: at most one day. Zero is allowed only for `motion_wake_hold_secs`.
 - `[cameras.talk_config]`: `audio_type = "adpcm"`, `sample_rate > 0`, `length_per_encoder >= 120` and `(length_per_encoder / 2) % 4 == 0`.
 
 ### Neolink-compat fields
 
-`PauseConfig` accepts `on_motion` / `on_client` / `on_disconnect` / `motion_timeout` / `mode` as `Option<_>` for drop-in compat. They warn at startup and have no effect.
+Keys of neolink without an effect stay in the structs as `Option<_>`, so that an old config parses; `config::warn_neolink_keys` names them at startup.
 
-`pause.timeout` is a soft alias for `idle_disconnect_timeout_secs` (camera-level). Precedence: explicit `idle_disconnect_timeout_secs` wins; otherwise `pause.timeout` (with warn); otherwise default 45 s. `CameraHandle` resolves it once via `config::resolve_idle_disconnect_timeout`.
+`pause.timeout` is an alias for `idle_disconnect_timeout_secs`, which wins; without both it is 45 s. `config::resolve_idle_disconnect_timeout` decides that, and takes either value as written.
 
 `#[serde(deny_unknown_fields)]` on all config structs makes typos and truly-unknown keys fail at startup.
 
@@ -398,15 +380,13 @@ Transient connect failures and lost sessions use the connect ladder (initial 2 s
 
 ## Logging
 
-Default filter: `info` for bairelay, `warn` for `rumqttc`. Override with `RUST_LOG=bairelay=debug`. `rumqttc`'s debug output is extremely noisy (multiline ping messages every 30 s) — suppress it unless specifically debugging MQTT protocol issues.
+`cli_convert::verbosity_env_filter` holds the filter of each `-v` level; the [README](../README.md#logs) says what they show. The default is `info` for bairelay and `warn` for the rest. rumqttc writes several debug lines for each ping, every 30 s.
 
 Camera UIDs in info / warn lines go through `bairelay_neolink_core::redact::UidTail` — `*` padding plus the last 6 characters, length preserved so short-form and firmware-suffixed long-form UIDs stay distinguishable. The full UID is logged at debug alongside. Info logs get pasted into bug reports; debug is the diagnostic level. Any new info / warn UID log uses the same wrapper.
 
 A camera's tasks run in the span `camera{name=...}`, which names the camera on the lines of the core crate; core itself logs no name. `tokio::spawn` does not pass a span on, so a new task on that path takes `.in_current_span()`.
 
 Each MQTT publish is one debug line: topic, retain flag, length, the first 64 bytes, and `deferred=true` when it waits for the broker to come back. All control commands log dispatch and OK / FAIL result.
-
-`-v` / `-vv` / `-vvv` on the CLI maps to `info` / `debug` / `trace` via `cli_convert::verbosity_env_filter`.
 
 Per-camera `debug = true` (`verbose` is the neolink alias) sets `BcCameraOpt::debug`, which unlocks the Baichuan codec's trace-level dumps of decrypted control payloads (`Payload Txt:` / `Extension Txt:` in `crates/core/src/bc/de.rs`) — combine with `RUST_LOG=info,bairelay_neolink_core::bc::de=trace`. The leading `info,` is load-bearing: a bare `RUST_LOG=bairelay_neolink_core::bc::de=trace` is a single-target allowlist that disables the default `info` baseline, so every normal line (Connecting, discovery, `Login refused`) vanishes and the console looks empty — and if `debug = true` is unset on top of that, even the `bc::de` target emits nothing, so the console is genuinely silent. Keep a baseline level before the comma; `-vvv`'s global `trace` also works (it enables everything). The dumps include credential hashes and camera UIDs; `warn_wire_debug_enabled` reminds the operator at startup. Use for wire-level diagnosis (login rejections on new firmware, unmodelled XML), then turn it back off.
 
@@ -501,8 +481,6 @@ The mock doesn't connect to a broker; `EventLoop::poll` is leaked at test constr
 
 Every mock-based "camera doesn't answer" error-path test wraps the operation in `tokio::time::timeout(Duration::from_millis(200), op)`. A test that awaits a channel/socket with no guaranteed sender hangs `cargo test` indefinitely.
 
-Every test in the core crate completes in under 1 second of wall time.
-
 ---
 
 ## TLS / `rtsps://`
@@ -542,15 +520,11 @@ Under TLS 1.3 with rustls 0.23, the server's "client cert required" alert can ar
 
 When `tls_client_auth = "request"` or `"require"`, bairelay verifies the client cert against `tls_client_ca` via `WebPkiClientVerifier` — chain validity, SAN/EKU, and signature. **CRL and OCSP are not consulted.** Revoking a leaked client cert is a rotate-the-server-CA operation, not a "publish a CRL entry" one. Acceptable in a single-operator home-LAN deployment; explicitly out of scope for any future fleet / multi-tenant use of the binary. Bumping to a verifier with CRL support (e.g., `rustls::server::WebPkiClientVerifier::builder(roots).with_crls(...)`) is a one-call swap if the threat model ever grows.
 
-### PEM file size: not capped on read
-
-`src/tls_load.rs::load_server_tls` reads the cert / CA PEM via `std::fs::read` with no upfront size cap. A pathological 10 GiB PEM would balloon RAM before parsing fails. Realistically: PEMs are operator-supplied, typically a few KiB; the file system itself caps the read by available memory. Worth a `metadata().len() > 1 MiB` guard if the binary ever ingests untrusted PEMs (CDN cert-bundle download, etc.). Not added today — would clutter the loader for a non-issue at current scope.
-
 ---
 
 ## Coverage policy
 
-Workspace coverage is measured via `cargo tarpaulin` from project root with `tarpaulin.toml` defaults set to `workspace = true`, `all-targets = true`, `skip-clean = true`, and `fail-under = 87`. Current baseline is **~88.6 %** measured against the full workspace (no source-file exclusions). The 87 % gate is intentionally a hair below the actual baseline so natural coverage drift doesn't trip CI on every PR; raising it requires a coordinated push past the structural under-counters in `src/main.rs` (the `#[tokio::main]` body), `src/cli.rs` (clap-derive macro output), and `src/oneshot/runner.rs` (real-camera socket bind). The per-crate gate stays tighter — each non-binary crate stays ≥ 90 %; `bairelay_wake_server` sits at 94.9 % on its own.
+`cargo tarpaulin` measures the whole workspace, with the settings and the limit (`fail-under`) of `tarpaulin.toml`. The limit is a little below the real value, so that normal drift does not fail CI.
 
 Per-file targets:
 
@@ -563,43 +537,33 @@ Files at < 85 % with a documented reason:
 - `src/main.rs` — `#[tokio::main]` body, signal handlers, real socket binds. Fundamentally untestable at unit level.
 - `src/oneshot/runner.rs` — `BcCamera::new` and `login_with_maxenc` require a real socket. The session after them, with the stop and the logout, is tested.
 - `src/cli.rs` — `clap` derive macro output.
-- `crates/core/src/bc_protocol/connection/{discovery,udpsource}.rs` — UDP socket internals; the trait-level `CameraDiscoverer` fallback chain is fully covered, the per-method UDP frame parsing covered partially.
+- `crates/core/src/bc_protocol/connection/{discovery,udpsource}.rs` — UDP socket internals; the search through `CameraDiscoverer` is covered, the UDP exchange of each way partly.
 
-Run coverage:
-
-```
-cargo tarpaulin 2>&1 | tail -5
-```
-
-(The flags above come from `tarpaulin.toml`; no extra arguments needed.)
+---
 
 ## Wake server
 
-The full wire-level reverse-engineering — every variant, every field, the camera boot sequence, the wake handshake, the cloud topology — lives in `docs/cloud-interception.md` § Part I. The `pushx.reolink.com` motion-push listener (the second cloud surface bairelay intercepts) is documented in § Part II of the same file. This section captures the bairelay-specific implementation notes that aren't in those references.
-
-### Use the UDP source addr, not `<dev>` from D2R_HB
-
-Cameras put their own LAN IP / port in the `<dev>` block of `D2R_HB`. That value is useless for sending replies back to a NAT'd camera — the public-mapped address is what the OS sees on `recv_from`. The handler in `crates/wake-server/src/register.rs::handle_heartbeat` always upserts with `src` (the address from `recv_from`), never `hb.dev`. Reference implementation calls this out explicitly; we matched it.
+`docs/cloud-interception.md` has the protocol (Part I) and the push listener (Part II).
 
 ### Wake burst: fire-and-forget + first-error-then-break
 
 The 10 × `R2D_C` packets are sent from a `tokio::spawn`'d task so the register loop stays responsive to other clients. The burst breaks early on the first send error rather than retrying — a vanished camera or a transient ENETUNREACH means the next heartbeat would fix the address anyway, and a tight retry loop on a stale path floods logs without changing outcomes.
 
-### Stale-on-lookup, not background sweep
+A `C2R_C` that arrives while a burst to that camera runs joins it, because the request needs no login and each one would otherwise start its own burst.
 
-`CameraRegistry::lookup_fresh` returns `None` when `now - last_seen > stale_after`. Stale entries are read-as-missing and replied to with `R2C_C_R{rsp = -1}`; the next heartbeat resurrects the entry. Zero background scheduler overhead, identical correctness to a periodic sweep.
+### Stale entries
 
-### Why no `core::discovery` change
+There is no periodic sweep, because each lookup checks the age: `CameraRegistry::lookup_fresh` reads a stale entry as missing, and the client gets `rsp = -1`. Each heartbeat removes the stale entries of all cameras.
 
-Bairelay's outgoing discovery (`crates/core/src/bc_protocol/connection/discovery.rs`) targets `p2p*.reolink.com:9999` for relay/map modes via DNS. Operator-side DNS redirect makes both cameras and bairelay-itself's discovery resolve to the local box, hitting our wake server. The wake server crate is unaware of `discovery.rs`; `discovery.rs` is unaware of the wake server. Same code path for cloud and self-host — only the DNS answer differs.
+### No link to bairelay's own discovery
 
-### `u32` wraparound in `bcudp::xml_crypto`
+The wake server and `discovery.rs` in the core crate do not know each other. The search asks `p2p*.reolink.com` either way, and only the DNS answer decides whether Reolink or our server replies, so both take the same code path.
 
-`crates/core/src/bcudp/xml_crypto.rs::{encrypt, decrypt}` use `i.wrapping_add(offset)` rather than plain `i + offset` because the `offset` argument is the packet's `tid: u32` and real cameras emit transaction IDs ≥ ~`0x60000000`. A naive add overflows `u32` in debug builds (panic) for any payload long enough to push `i + offset` past `u32::MAX`. The XOR cipher is symmetric over the full `u32` domain, so wrap-around is correct semantics — encrypt-then-decrypt with the same wrapping recovers the plaintext byte-for-byte. Regression tests in `xml_crypto.rs` cover the high-tid path (`tid = 0xFFFF_FFF0` with a multi-byte payload).
+---
 
 ## Camera webhook (HaCfg)
 
-A sleeping battery doorbell with an armed HaCfg webhook POSTs its wake reason to bairelay over plain HTTP. Requirement: `docs/specification.md` § 12. Code:
+A sleeping battery doorbell with an armed HaCfg webhook POSTs its wake reason to bairelay over plain HTTP. Code:
 
 | Concern | Where |
 |---------|-------|
@@ -612,7 +576,7 @@ A sleeping battery doorbell with an armed HaCfg webhook POSTs its wake reason to
 
 ### Security model
 
-- **Token:** 128 bits as 32 lowercase hex digits: 16 bytes from the operating system's random source (`rand::rngs::OsRng`), made by core's `ha_webhook::random_hex_token`. One per opted-in camera, new on every start. Only the payload dumps of a camera with `debug = true` can log it.
+- **Token:** 128 bits as 32 lowercase hex digits: 16 bytes from the operating system's random source (`rand::rngs::SysRng`), made by core's `ha_webhook::random_hex_token`. One per opted-in camera, new on every start. Only the payload dumps of a camera with `debug = true` can log it.
 - **Source IP:** the accept loop closes a connection, unread and outside the connection caps, unless its canonical peer IP is an opted-in camera's recorded IP or literal configured `address` (`Shared::is_known_peer`). A request must then come from its token's camera (403 otherwise), so a camera with a hostname `address` is served once a direct session has recorded its IP.
 - **Changed camera IP:** a camera whose IP changed (e.g. a DHCP renewal) has its POSTs closed at accept until a direct session records the new IP, which the next direct session does; a literal `address` must be kept current.
 - **Limits:** 16 connections, 4 per peer, 8 KiB of headers, 64 KiB of body, 10 s per request, 2 s per response, 5 s per dispatch. Responses are fixed and carry no request data.
