@@ -1,25 +1,8 @@
-//! Wire-format round-trip tests for BC headers + payloads.
-//!
-//! //!
-//! Covers:
-//! - Every supported MsgKind round-trips through encode + decode.
-//! - XOR-encrypted payload round-trip (BCEncrypt).
-//! - AES-CFB encrypted payload round-trip (Aes / FullAes).
-//! - Rejection of buffers that are shorter than the 20-byte header.
-//! - Rejection of headers that claim a body larger than the buffer
-//!   actually contains (short body).
-//! - Rejection of headers with a bad magic number.
-
 use bytes::BytesMut;
 
 use super::crypto::EncryptionProtocol;
 use super::model::*;
 use super::xml::*;
-
-// ---------------------------------------------------------------------------
-// MsgKind round-trip — encode every known MSG_ID through serialize +
-// deserialize, assert meta is preserved.
-// ---------------------------------------------------------------------------
 
 fn roundtrip_modern_meta(meta: BcMeta) {
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
@@ -233,7 +216,6 @@ fn bc_header_msg_kind_play_audio_roundtrip() {
 
 #[test]
 fn bc_header_msg_kind_set_general_roundtrip() {
-	// set-clock
 	roundtrip_modern_meta(BcMeta {
 		msg_id: MSG_ID_SET_GENERAL,
 		channel_id: 0,
@@ -306,7 +288,6 @@ fn bc_header_msg_kind_start_pir_alarm_roundtrip() {
 
 #[test]
 fn bc_header_max_values_roundtrip() {
-	// Defensive test: boundary values across every header field.
 	roundtrip_modern_meta(BcMeta {
 		msg_id: u32::MAX,
 		channel_id: u8::MAX,
@@ -316,10 +297,6 @@ fn bc_header_max_values_roundtrip() {
 		class: 0x0000, // must be a valid class (has payload offset)
 	});
 }
-
-// ---------------------------------------------------------------------------
-// Payload encryption round-trips.
-// ---------------------------------------------------------------------------
 
 fn ptz_control_xml_payload() -> BcXml {
 	BcXml {
@@ -396,9 +373,6 @@ fn bc_payload_xor_encrypted_roundtrip_preserves_xml() {
 
 #[test]
 fn bc_payload_aes_encrypted_roundtrip_preserves_xml() {
-	// Known key (test-only) — the real key derives from the camera nonce +
-	// password hash via Credentials::make_aeskey(). We don't need that
-	// flow here; we only need a symmetric key / IV match between sides.
 	let key: [u8; 16] = *b"bairelay_testkey";
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::aes(key));
 	let meta = BcMeta {
@@ -452,15 +426,8 @@ fn bc_payload_full_aes_encrypted_roundtrip_preserves_xml() {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Malformed / short-buffer rejections.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bc_header_short_buffer_rejected() {
-	// 20 bytes is the minimum header for a "legacy" class (no payload
-	// offset). Feed 15 bytes and assert the decoder reports incomplete
-	// rather than silently parsing.
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
 	let mut buf =
 		BytesMut::from(&b"\xF0\xDE\xBC\x0A\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"[..]);
@@ -484,9 +451,6 @@ fn bc_header_empty_buffer_rejected() {
 
 #[test]
 fn bc_header_short_body_rejected() {
-	// Construct a valid header that claims body_len = 100, but provide
-	// zero body bytes. Decoder must return NomIncomplete (streaming parser
-	// wants more bytes), not Ok.
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
 	let mut buf = BytesMut::new();
 	// magic (LE 0x0abcdef0)
@@ -517,10 +481,8 @@ fn bc_header_short_body_rejected() {
 fn bc_header_bad_magic_rejected() {
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
 	let mut buf = BytesMut::new();
-	// bad magic (not 0x0abcdef0 nor 0x0fedcba0)
 	buf.extend_from_slice(&0xdeadbeefu32.to_le_bytes());
-	// padding so the decoder gets past the header length check before
-	// rejecting on magic
+	// Long enough that the magic is what fails, not the length.
 	buf.extend_from_slice(&[0u8; 24]);
 	let result = Bc::deserialize(&ctx, &mut buf);
 	match result {
@@ -531,8 +493,6 @@ fn bc_header_bad_magic_rejected() {
 
 #[test]
 fn bc_header_reversed_magic_accepted() {
-	// 0x0fedcba0 is the "big-endian-looking" magic used on some replies
-	// (documented in model.rs). It MUST be accepted.
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
 	let mut buf = BytesMut::new();
 	buf.extend_from_slice(&0x0fedcba0u32.to_le_bytes()); // MAGIC_HEADER_REV
@@ -547,14 +507,8 @@ fn bc_header_reversed_magic_accepted() {
 	assert_eq!(bc.meta.msg_id, 1);
 }
 
-// ---------------------------------------------------------------------------
-// BcHeader::is_modern / has_payload_offset tests.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bc_meta_to_meta_preserves_all_fields() {
-	// Ensures the BcHeader -> BcMeta conversion (via round-trip) doesn't
-	// drop a field, using a non-trivial meta and asserting equality.
 	let meta = BcMeta {
 		msg_id: MSG_ID_BATTERY_INFO,
 		channel_id: 3,
@@ -579,10 +533,7 @@ fn bc_meta_to_meta_preserves_all_fields() {
 
 #[test]
 fn bc_legacy_class_no_payload_offset_roundtrip() {
-	// Class 0x6514 is the legacy class with no payload_offset byte.
 	let ctx = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-	// Can't use new_from_meta because legacy class body requires a legacy
-	// msg. Instead encode manually with an empty body.
 	let meta = BcMeta {
 		msg_id: 9999, // unknown msg_id so we fall through to UnknownMsg
 		channel_id: 0,
@@ -613,7 +564,6 @@ fn bc_constructors_set_extension_and_payload_correctly() {
 		msg_num: 0,
 		class: 0x6414,
 	};
-	// new_from_xml: meta + xml only.
 	let bc = Bc::new_from_xml(make_meta(), BcXml::default());
 	match bc.body {
 		BcBody::ModernMsg(ModernMsg {
@@ -623,7 +573,6 @@ fn bc_constructors_set_extension_and_payload_correctly() {
 		_ => panic!("new_from_xml: wrong body shape"),
 	}
 
-	// new_from_ext: meta + extension only.
 	let bc = Bc::new_from_ext(make_meta(), Extension::default());
 	match bc.body {
 		BcBody::ModernMsg(ModernMsg {
@@ -633,7 +582,6 @@ fn bc_constructors_set_extension_and_payload_correctly() {
 		_ => panic!("new_from_ext: wrong body shape"),
 	}
 
-	// new_from_ext_xml: meta + extension + xml.
 	let bc = Bc::new_from_ext_xml(make_meta(), Extension::default(), BcXml::default());
 	match bc.body {
 		BcBody::ModernMsg(ModernMsg {
@@ -651,9 +599,6 @@ fn bc_context_binary_mode_toggles() {
 	ctx.binary_on(3, 42);
 	ctx.binary_on(3, 43);
 	ctx.binary_off(3, 42);
-	// Public API on BcContext is `pub(crate)` only; we just exercise
-	// that the calls don't panic and the encryption getter mirrors what
-	// we set.
 	assert!(matches!(
 		ctx.get_encrypted(),
 		EncryptionProtocol::Unencrypted

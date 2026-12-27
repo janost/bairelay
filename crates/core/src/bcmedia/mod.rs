@@ -93,22 +93,17 @@ mod roundtrip_tests {
 
 	#[test]
 	fn deserialize_adpcm_from_real_wire_shape() {
-		// Wire bytes built by hand in the camera layout, independent of
-		// our serializer. Padding follows the wire `payload_size`,
-		// which counts the 4-byte sub-header.
+		// Built by hand in the camera's layout, not with our serializer.
 
 		// 4 bytes of predictor state + 1024 bytes of block samples.
 		const DATA_LEN: usize = 1028;
-		// payload_size on the wire includes the 4-byte sub-header
-		// (magic + half_block_size).
+		// Counts the 4 byte sub-header.
 		let payload_size: u16 = (DATA_LEN as u16) + 4;
-		// Padding is computed off the wire payload_size.
 		let pad = match (payload_size as u32) % 8 {
 			0 => 0,
 			n => 8 - n,
 		} as usize;
-		// Half of the raw data block (sans sub-header), per the
-		// camera convention.
+		// Half the block without its predictor state, as some cameras send it.
 		let half_block: u16 = ((DATA_LEN as u16) - 4) / 2;
 
 		let mut wire = Vec::with_capacity(4 + 8 + DATA_LEN + pad);
@@ -121,9 +116,7 @@ mod roundtrip_tests {
 		wire.extend_from_slice(&0x0100u16.to_le_bytes());
 		// half-block size (le_u16).
 		wire.extend_from_slice(&half_block.to_le_bytes());
-		// The block itself — payload_size - 4 bytes of zeros.
 		wire.extend_from_slice(&vec![0u8; DATA_LEN]);
-		// Zero padding up to the 8-byte boundary.
 		wire.extend_from_slice(&vec![0u8; pad]);
 
 		let mut buf = BytesMut::from(wire.as_slice());
@@ -143,8 +136,6 @@ mod roundtrip_tests {
 
 	#[test]
 	fn roundtrip_pframe_h264_exercises_h264_ser_arm() {
-		// ser.rs's bcmedia_pframe matches VideoType::H264 on one arm
-		// and H265 on another; previous roundtrips only hit H265.
 		let data = (0..40u8).collect::<Vec<u8>>();
 		let input = BcMedia::Pframe(BcMediaPframe {
 			video_type: VideoType::H264,
@@ -161,9 +152,7 @@ mod roundtrip_tests {
 		}
 	}
 
-	/// Our serializer reproduces a camera capture byte for byte (the
-	/// talk path sends serialized ADPCM to the camera), and its frames
-	/// parse back for every padding remainder.
+	/// The talk path sends our ADPCM frames to the camera, so the bytes must match a capture.
 	#[test]
 	fn adpcm_serialize_matches_camera_capture_and_roundtrips() {
 		let sample = include_bytes!("samples/adpcm_0.raw");
@@ -172,9 +161,7 @@ mod roundtrip_tests {
 		let consumed = sample.len() - buf.len();
 		let bytes = first.serialize(Vec::<u8>::new()).expect("serialize");
 		assert_eq!(bytes.len(), consumed, "padding must match the camera");
-		// Bytes 10..12 (half_block_size) differ: this capture carries
-		// data.len() / 2, we send neolink's (data.len() - 4) / 2. The
-		// parser ignores the field.
+		// Bytes 10..12 are `half_block_size`: cameras differ here, and the parser ignores it.
 		assert_eq!(&bytes[..10], &sample[..10]);
 		assert_eq!(&bytes[12..], &sample[12..consumed]);
 
@@ -190,11 +177,7 @@ mod roundtrip_tests {
 
 	#[test]
 	fn deserialize_adpcm_non_zero_pad_branch() {
-		// de.rs also pads based on `payload_size % 8`, where
-		// `payload_size = data.len() + 4`. Choosing data.len() so
-		// that (len+4) % 8 != 0 exercises the `n => PAD_SIZE - n`
-		// branch. 4 bytes of state + 4 bytes of block = 8; plus the
-		// 4-byte sub-header → payload_size=12 → pad = 4.
+		// payload_size = 8 + 4 = 12, so 4 bytes of padding.
 		const DATA_LEN: usize = 8;
 		let payload_size: u16 = (DATA_LEN as u16) + 4;
 		let pad = match (payload_size as u32) % 8 {

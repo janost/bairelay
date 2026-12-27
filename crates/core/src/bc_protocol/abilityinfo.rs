@@ -6,7 +6,7 @@ use log::*;
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 
 impl BcCamera {
-	/// Get the ability info xml for the current user
+	/// The abilities of the logged-in user.
 	pub async fn get_abilityinfo(&self) -> Result<AbilityInfo> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -57,7 +57,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Populate ability list of the camera
+	/// Fetch the abilities and store them for the `has_ability` checks.
 	pub async fn populate_abilities(&self) -> Result<()> {
 		let info = self.get_abilityinfo().await?;
 		if let Ok(info_str) = quick_xml::se::to_string(&info) {
@@ -93,11 +93,7 @@ impl BcCamera {
 
 		let mut locked_abilities = self.abilities.write().await;
 		for ability in abilities.iter() {
-			// `rsplit_once` so the suffix is the kind and the prefix
-			// (with any embedded underscores intact) is the ability
-			// name. A naive `split('_').next().next()` silently drops
-			// any future ability whose name contains an underscore
-			// (e.g. `two_way_audio_rw`).
+			// Split at the last `_`: names such as `two_way_audio_rw` hold more of them.
 			let Some((ability_name, ability_kind)) = ability.rsplit_once('_') else {
 				continue;
 			};
@@ -181,8 +177,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn populate_abilities_parses_ro_rw_and_skips_garbage() {
-		// One system module with three abilities: reboot is rw, general
-		// is ro, and a third without an _rw/_ro suffix is skipped.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
 			.reply_with(|req| {
@@ -213,20 +207,13 @@ mod tests {
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.populate_abilities().await.expect("ok");
-		// Sanity: an rw ability satisfies the ro and rw has_ability checks.
 		cam.has_ability_ro("reboot").await.expect("ro ok");
 		cam.has_ability_rw("reboot").await.expect("rw ok");
 		cam.has_ability_ro("general").await.expect("ro ok");
-		// Garbage/unparseable arm didn't crash.
 	}
 
 	#[tokio::test]
 	async fn populate_abilities_preserves_underscores_in_ability_name() {
-		// Forward-compat: an ability whose name contains underscores
-		// (e.g. `two_way_audio_rw`) used to be silently dropped because
-		// `split('_').next().next()` truncated to `("two", "way")`.
-		// `rsplit_once('_')` now correctly yields name=`two_way_audio`,
-		// kind=`rw`.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_ABILITY_INFO)
 			.reply_with(|req| {

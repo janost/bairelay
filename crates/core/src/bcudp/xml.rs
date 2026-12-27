@@ -8,10 +8,10 @@ pub enum UdpXml {
 	/// C2D_S xml Discovery of any client
 	#[serde(rename = "C2D_S")]
 	C2dS(C2dS),
-	/// C2D_S xml Discovery of client with a UID
+	/// C2D_C xml Discovery of the client's camera by UID
 	#[serde(rename = "C2D_C")]
 	C2dC(C2dC),
-	/// D2C_C_C xml Reply from discovery
+	/// D2C_C_R xml Reply from discovery
 	#[serde(rename = "D2C_C_R")]
 	D2cCr(D2cCr),
 	/// D2C_T xml
@@ -44,7 +44,7 @@ pub enum UdpXml {
 	/// R2C_T xml register to clinet with device ID etc
 	#[serde(rename = "R2C_T")]
 	R2cT(R2cT),
-	/// R2C_T xml register to clinet with device ID etc handled over dmap ONLY
+	/// R2C_C_R xml register to client with device ID etc handled over dmap ONLY
 	#[serde(rename = "R2C_C_R")]
 	R2cCr(R2cCr),
 	/// C2R_CFM xml client to register CFM
@@ -56,10 +56,10 @@ pub enum UdpXml {
 	/// C2D_HB xml client to device heartbeat. This is the keep alive
 	#[serde(rename = "C2D_HB")]
 	C2dHb(C2dHb),
-	/// C2D_HB xml client to device heartbeat. This is the keep alive
+	/// C2R_HB xml client to register heartbeat. This is the keep alive
 	#[serde(rename = "C2R_HB")]
 	C2rHb(C2rHb),
-	/// D2D_HB xml client to device heartbeat. This is the keep alive
+	/// D2C_HB xml device to client heartbeat. This is the keep alive
 	#[serde(rename = "D2C_HB")]
 	D2cHb(D2cHb),
 	/// D2R_HB xml device-to-register heartbeat (battery camera lifecycle)
@@ -80,24 +80,16 @@ pub enum UdpXml {
 	/// R2D_DC_R xml register-to-device disconnect ack
 	#[serde(rename = "R2D_DC_R")]
 	R2dDcr(R2dDcr),
-	/// D2M_Q xml device-to-middleman query:
-	/// battery cameras send this on boot before the heartbeat handshake.
-	/// Argus emits the long-form UID with a 4-char firmware suffix.
+	/// D2M_Q xml, sent by a battery camera on boot
 	#[serde(rename = "D2M_Q")]
 	D2mQ(D2mQ),
-	/// M2D_Q_R xml middleman-to-device query reply: tells the camera the
-	/// register / relay / log / t addresses (mirrors `M2C_Q_R` for clients).
+	/// M2D_Q_R xml, the reply to `D2M_Q`
 	#[serde(rename = "M2D_Q_R")]
 	M2dQr(M2dQr),
-	/// D2R_R xml device-to-register registration request: camera
-	/// echoes the M2D_Q_R `<token>` back to the register port to
-	/// anchor the session.
+	/// D2R_R xml, the camera's registration request
 	#[serde(rename = "D2R_R")]
 	D2rR(D2rR),
-	/// R2D_R_R xml register-to-device registration ack: cloud observed
-	/// to send `<rsp>-4</rsp>` (apparently informational, not fatal) +
-	/// the same `<ac>` issued during `M2D_Q_R`. After this exchange the
-	/// camera transitions to `D2R_HB` heartbeats.
+	/// R2D_R_R xml, the reply to `D2R_R`
 	#[serde(rename = "R2D_R_R")]
 	R2dRr(R2dRr),
 }
@@ -115,22 +107,14 @@ impl UdpXml {
 	}
 	pub(crate) fn serialize<W: Write>(&self, mut w: W) -> Result<W, quick_xml::SeError> {
 		let mut writer = quick_xml::writer::Writer::new(&mut w);
-		// No header on a UdpXml
-		// writer.write_event(quick_xml::events::Event::Decl(
-		//     quick_xml::events::BytesDecl::new("1.0", Some("UTF-8"), None),
-		// ))?;
+		// A UdpXml has no XML declaration.
 		writer.write_serializable("P2P", &P2P { xml: self.clone() })?;
 
 		Ok(w)
 	}
 }
 
-/// C2D_S xml
-///
-/// The camera will send binary data to port 3000
-/// to whoever it gets this message from
-///
-/// It should be broadcasted to port 2015
+/// Broadcast to port 2015. The camera then sends binary data to port 3000 of the sender.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dS {
 	/// The destination to reply to
@@ -144,10 +128,7 @@ pub struct PortList {
 	pub port: u32,
 }
 
-/// C2D_C xml
-///
-/// This will start a connection with any camera that has this UID
-/// It should be broadcasted to port 2018
+/// Broadcast to port 2018; starts a connection with the camera that has this UID
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dC {
 	/// UID of the camera the client wants to connect with
@@ -163,14 +144,12 @@ pub struct C2dC {
 	/// Os of the machine known values are `"MAC"`, `"WIN"`
 	#[serde(rename = "p")]
 	pub os: String,
-	/// Login/protocol version. `3` signals the sigV3 handshake — the camera
-	/// then issues the login `nc` (nonce) in its `D2C_C_R` reply. Omitted
-	/// (serialized as nothing via `skip`) for legacy connects.
+	/// Protocol version. `3` asks for the sigV3 handshake: the reply then carries the nonce in `nc`.
+	/// 0 (a legacy connect) is not sent.
 	#[serde(default, skip_serializing_if = "is_zero_u32_xml")]
 	pub lver: u32,
 }
 
-/// serde predicate: skip `lver` when 0 (legacy connect emits no `<lver>`).
 fn is_zero_u32_xml(v: &u32) -> bool {
 	*v == 0
 }
@@ -182,14 +161,10 @@ pub struct ClientList {
 	pub port: u32,
 }
 
-/// D2C_C_R xml
-///
-/// This will start a connection with any camera that has this UID
-/// It should be broadcasted to port 2018
+/// The camera's reply to `C2D_C`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cCr {
-	/// Called timer but not sure what it is a timer of. Some firmware
-	/// omits it; nothing reads it, so it defaults to zeros.
+	/// Purpose unknown; some firmware omits it
 	#[serde(default)]
 	pub timer: Timer,
 	/// Unknown seems to be 0 on success and -3 on fail
@@ -198,15 +173,11 @@ pub struct D2cCr {
 	pub cid: i32,
 	/// Camera ID
 	pub did: i32,
-	/// sigV3 payload line — the camera's ECDHE offer delivered in the P2P
-	/// handshake (cloud-bound cameras): `V=1;C=...,P2=v3,P3=X25519,
-	/// P4=<camera pubkey b64>,P5=<sign b64>,P6=<iterations>;`. Absent on
-	/// non-sigV3 cameras.
+	/// Only from sigV3 cameras: the ECDHE offer
+	/// `V=1;C=...,P2=v3,P3=X25519,P4=<public key b64>,P5=<sign b64>,P6=<iterations>;`
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub pl: Option<String>,
-	/// sigV3 login nonce delivered in the P2P handshake (cloud-bound
-	/// cameras). The sigV3 login is keyed by THIS nonce, not by a Bc
-	/// `Encryption`-reply nonce. Absent on non-sigV3 cameras.
+	/// Only from sigV3 cameras: the login nonce, used instead of the one in the Bc `Encryption` reply
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub nc: Option<i64>,
 }
@@ -273,11 +244,7 @@ pub struct C2dT {
 	pub mtu: u32,
 }
 
-/// C2M_Q xml
-///
-/// This is from client to a reolink middle man server
-///
-/// It should be sent to a reolink p2p sever on port 9999
+/// Client to Reolink's middleman server, on port 9999
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2mQ {
 	/// UID to look up
@@ -287,15 +254,7 @@ pub struct C2mQ {
 	pub os: String,
 }
 
-/// D2M_Q xml
-///
-/// Battery camera asks the middleman where to register. Sent on boot
-/// (before D2R_HB heartbeats). Argus firmware emits the long-form UID
-/// (config UID + a 4-character firmware suffix). The `<r>` field is a
-/// firmware revision (observed value: `2`).
-///
-/// surfaced this from a real Argus during live-verify; the
-/// reference wake-server only handled `C2M_Q` (clients) and missed it.
+/// A battery camera asks the middleman where to register. Sent on boot.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2mQ {
 	/// Long-form camera UID (config UID + 4-char firmware suffix).
@@ -305,35 +264,13 @@ pub struct D2mQ {
 	pub revision: Option<i32>,
 }
 
-/// M2D_Q_R xml
-///
-/// Middleman reply to `D2M_Q`. Verified shape from a real Reolink cloud
-/// capture:
-///
-/// ```xml
-/// <P2P><M2D_Q_R>
-///   <reg><ip>...</ip><port>58200</port></reg>
-///   <log><ip>...</ip><port>57850</port></log>
-///   <timer/>
-///   <retry/>
-///   <rsp>0</rsp>
-///   <token>1773137273</token>
-///   <ac>1130209852</ac>
-/// </M2D_Q_R></P2P>
-/// ```
-///
-/// Note: this is **not** the same shape as `M2C_Q_R` (the client reply).
-/// Cameras get `reg` + `log` plus a session token / ac code; clients get
-/// `reg`/`relay`/`log`/`t`. Operationally we put our register address in
-/// both `reg` and `log` (we have no separate log server) and emit empty
-/// `<timer/>` + `<retry/>` markers for byte-shape parity with the cloud.
+/// The reply to `D2M_Q`; its shape differs from `M2C_Q_R`. Without the empty `<timer/>` and
+/// `<retry/>`, the camera asks again every 20 s and never sends `D2R_HB`.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct M2dQr {
-	/// Register server address; `0` on success.
+	/// Register server address
 	pub reg: IpPort,
-	/// Log / telemetry server address. Cameras send diagnostic blobs here
-	/// (port 57850 in the real cloud). We point this at our register
-	/// address so any reach-out lands somewhere known.
+	/// Log server in the real cloud; we send our register address
 	pub log: IpPort,
 	/// Empty `<timer/>` element; cloud emits self-closing.
 	#[serde(default)]
@@ -343,24 +280,17 @@ pub struct M2dQr {
 	pub retry: EmptyTag,
 	/// Response code; `0` on success.
 	pub rsp: i32,
-	/// Session token assigned by the cloud (and echoed in subsequent
-	/// `D2R_HB` heartbeats from the camera).
+	/// Session token, which the camera sends back in `D2R_R`
 	pub token: u64,
 	/// Access code; purpose unknown but the cloud always emits one.
 	pub ac: u32,
 }
 
-/// Marker struct for `<timer/>` / `<retry/>`-style empty self-closing
-/// elements that Reolink uses as protocol stubs.
+/// An empty element such as `<timer/>`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct EmptyTag {}
 
-/// D2R_R xml — camera-to-register registration request.
-///
-/// Sent immediately after the camera receives `M2D_Q_R`. The `<token>`
-/// is the value our `M2D_Q_R` issued; the camera echoes it back so the
-/// register-port loop can correlate and reply. Verified against a real
-/// Reolink cloud capture.
+/// The camera's registration request, sent after it receives `M2D_Q_R`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2rR {
 	/// Long-form camera UID (matches the `<uid>` from `D2M_Q`).
@@ -372,26 +302,16 @@ pub struct D2rR {
 	pub revision: Option<i32>,
 }
 
-/// R2D_R_R xml — register-to-device registration ack.
-///
-/// Verified shape from a real Reolink cloud capture: the cloud emits
-/// `<rsp>-4</rsp>` and echoes the `<ac>` value it issued during the
-/// preceding `M2D_Q_R`. Argus firmware accepts `rsp = -4` here as a
-/// "registered, proceed to heartbeats" signal — it is not a fatal
-/// error code.
+/// The reply to `D2R_R`. The real cloud sends `rsp` -4 here, and the camera goes on to heartbeats.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct R2dRr {
 	/// Response code; cloud sends `-4` (informational).
 	pub rsp: i32,
-	/// Echoed `<ac>` from the `M2D_Q_R` reply that bootstrapped this
-	/// session. The camera anchors to this value.
+	/// The `ac` of the `M2D_Q_R` before it
 	pub ac: u32,
 }
 
-/// M2C_Q_R xml
-///
-/// This is from middle man reolink server to client
-///
+/// Middleman to client
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct M2cQr {
 	/// The register server location
@@ -408,9 +328,7 @@ pub struct M2cQr {
 	pub t: Option<IpPort>,
 }
 
-/// Used as part of M2C_Q_R to provide the host and port
-///
-/// of the register, relay and log servers
+/// Address of the register, relay or log server
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct IpPort {
 	/// Ip of the service
@@ -430,10 +348,7 @@ impl std::convert::TryFrom<IpPort> for std::net::SocketAddr {
 	}
 }
 
-/// C2R_C xml
-///
-/// This is from client to the register reolink server
-///
+/// Client to register server
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2rC {
 	/// The UID to register connecition request with
@@ -456,10 +371,7 @@ pub struct C2rC {
 	pub revision: Option<i32>,
 }
 
-/// R2C_T xml
-///
-/// This is from register reolink server to clinet with device ip and did etc
-///
+/// Register server to client, with the address of the camera
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct R2cT {
 	/// The location of the camera
@@ -474,11 +386,7 @@ pub struct R2cT {
 	pub sid: u32,
 }
 
-/// R2C_C_R xml
-///
-/// This is from register reolink server to clinet with device ip and did etc
-/// during a relay
-///
+/// Register server to client during a relay, with the address of the camera
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct R2cCr {
 	/// Dev camera location (actual local ip)
@@ -504,9 +412,7 @@ pub struct R2cCr {
 	pub ac: u32,
 }
 
-/// D2C_CFM xml
-///
-/// Device to client, with connection started from middle man server
+/// Camera to client, for a connection that the middleman started
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cCfm {
 	/// The camera SID
@@ -523,9 +429,7 @@ pub struct D2cCfm {
 	pub time_r: Option<u32>,
 }
 
-/// C2R_CFM xml
-///
-/// Client to register
+/// Client to register server
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2rCfm {
 	/// The camera SID
@@ -540,10 +444,7 @@ pub struct C2rCfm {
 	pub did: i32,
 }
 
-/// C2D_A xml
-///
-/// Client to device accept.
-/// Sent it reply to a D2C_T
+/// Client to camera, in reply to a `D2C_T`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dA {
 	/// The camera SID
@@ -558,10 +459,7 @@ pub struct C2dA {
 	pub mtu: u32,
 }
 
-/// C2D_HB xml
-///
-/// Client to device heart beat.
-/// Seems to act as a keep alive
+/// Client to camera, the keep-alive
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2dHb {
 	/// The client connection ID
@@ -570,10 +468,7 @@ pub struct C2dHb {
 	pub did: i32,
 }
 
-/// C2R_HB xml
-///
-/// Client to device heart beat.
-/// Seems to act as a keep alive
+/// Client to register server, the keep-alive
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct C2rHb {
 	/// The connection ID
@@ -584,10 +479,7 @@ pub struct C2rHb {
 	pub did: i32,
 }
 
-/// D2C_HB xml
-///
-/// Device to client heart beat.
-/// Seems to act as a keep alive
+/// Camera to client, the keep-alive
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2cHb {
 	/// The client connection ID
@@ -630,10 +522,7 @@ fn ip_port_try_into_socket_addr_err_on_bad_ip() {
 	assert!(result.is_err(), "invalid IP should fail to parse");
 }
 
-/// D2R_HB xml — Camera-to-Register heartbeat
-///
-/// Battery cameras emit this every ~20 seconds (cadence echoed by the
-/// register server in `R2D_HB_R`). The short form omits `<dev>`.
+/// Sent by battery cameras about every 10 s; the short form has no `<dev>`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2rHb {
 	/// Camera's unique identifier.
@@ -644,8 +533,7 @@ pub struct D2rHb {
 	/// `Some(1)` when the camera wants an `R2D_HB_R` response; absent otherwise.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub needrsp: Option<u8>,
-	/// Opaque session token; persists across heartbeats. Stored as `u64`
-	/// to match the reference and accommodate any future widening.
+	/// Session token; stays the same across heartbeats
 	pub token: u64,
 }
 
@@ -663,7 +551,7 @@ pub struct R2dHbr {
 	pub rsp: i32,
 	/// Server's unix-epoch timestamp.
 	pub time_t: u64,
-	/// Cadence the camera should follow.
+	/// The interval we propose; cameras keep their own
 	pub timer: HbTimer,
 }
 
@@ -694,11 +582,7 @@ pub struct D2rCr {
 	pub rsp: i32,
 }
 
-/// D2R_DISC xml — camera-side connection statistics after a session ends.
-///
-/// Cameras pack `<time>`, `<send>`, `<recv>` and similar diagnostics here.
-/// We only need `sid` to acknowledge; everything else is discarded by
-/// quick-xml because the struct does not name those fields.
+/// The camera's statistics about an ended session; we only read the `sid`
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct D2rDisc {
 	/// Session ID being torn down.
@@ -714,7 +598,7 @@ pub struct R2dDcr {
 	pub rsp: i32,
 }
 
-/// This test was added because of issues with Argus3 during discovery
+/// From an Argus 3.
 #[test]
 fn test_d2c_c_r_deser() {
 	let sample = indoc::indoc!(
@@ -895,15 +779,9 @@ fn test_r2d_dc_r_roundtrip() {
 	assert_eq!(parsed, msg);
 }
 
-/// Pin our `M2D_Q_R` serialiser against the literal element shape a real
-/// Reolink cloud emits (verified against a captured live pcap during
-/// live-verify). Field order, element shape, and self-closing
-/// `<timer/>` / `<retry/>` markers must all match or cameras silently
-/// re-query in a 20 s loop without ever proceeding to `D2R_HB`.
+/// Cameras ignore a reply with another element order or shape, and ask again every 20 s.
 #[test]
 fn m2dqr_serialises_byte_for_byte_with_real_cloud() {
-	// Use TEST-NET-3 (RFC 5737) addresses + obviously-fictional values so
-	// no real camera or cloud-host details land in source.
 	let r = UdpXml::M2dQr(M2dQr {
 		reg: IpPort {
 			ip: "203.0.113.140".into(),
@@ -926,9 +804,6 @@ fn m2dqr_serialises_byte_for_byte_with_real_cloud() {
 
 #[test]
 fn d2mq_parses_real_cloud_request() {
-	// Argus battery cameras send this on boot; UID is the long form
-	// (config UID + 4-char firmware suffix). Test value here is
-	// fictional.
 	let xml = "<P2P><D2M_Q><uid>9527000TESTCAM00ABCD</uid><r>2</r></D2M_Q></P2P>";
 	let parsed = UdpXml::try_parse(xml.as_bytes()).expect("parse");
 	assert_matches::assert_matches!(parsed,

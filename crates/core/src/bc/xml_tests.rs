@@ -1,29 +1,7 @@
-//! Wire-format round-trip tests for every `bc::xml` struct.
-//!
-//!
-//!
-//! Strategy: wrap each inner struct in its real `BcXml` carrier
-//! (that's how the protocol uses them on the wire) and round-trip
-//! the whole `BcXml` via the real `try_parse` + `serialize` methods.
-//! This exercises the exact serde attributes — renames, `@attr`
-//! handling, `skip_serializing_if`, `#[serde(default)]` — the way
-//! the runtime does.
-//!
-//! Each struct gets:
-//! 1. A round-trip test (parse XML → serialize → re-parse → equality).
-//! 2. For structs with `#[serde(default)]` fields: a drop-field test
-//!    that removes each optional element and asserts the struct still
-//!    parses (default value fills the gap).
-//!
-//! Fixtures are hand-constructed minimal XML payloads modelled after
-//! real Argus responses and the Neolink project's captures.
-
 use super::xml::*;
 use indoc::indoc;
 
-/// Round-trip a `BcXml` XML blob: parse → serialize → re-parse,
-/// asserting both parses agree. Returns the parsed value so callers
-/// can make per-field assertions.
+/// Parses, serializes and parses again; both results must be equal.
 fn assert_xml_roundtrip_via_bcxml(xml: &str) -> BcXml {
 	let parsed = BcXml::try_parse(xml.as_bytes())
 		.unwrap_or_else(|e| panic!("parse failed: {e}\nXML:\n{xml}"));
@@ -40,10 +18,6 @@ fn assert_xml_roundtrip_via_bcxml(xml: &str) -> BcXml {
 	assert_eq!(parsed2, reparsed, "round-trip mismatch");
 	parsed
 }
-
-// ---------------------------------------------------------------------------
-// Task 22 — pilot round-trips
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xml_preset_roundtrip_preserves_all_fields() {
@@ -79,8 +53,6 @@ fn xml_preset_roundtrip_preserves_all_fields() {
 
 #[test]
 fn xml_preset_tolerates_missing_command_field() {
-	// Newer Argus firmware (v3.0.0.5649_25111355) omits <command>; the
-	// 3A fix added #[serde(default)] on Preset.command so this parses.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -133,7 +105,6 @@ fn xml_battery_info_roundtrip_preserves_all_fields() {
 
 #[test]
 fn xml_battery_info_tolerates_missing_optional_fields() {
-	// Any default'd field can be absent; simulate a very sparse reply.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -179,7 +150,6 @@ fn xml_version_info_roundtrip_preserves_all_fields() {
 
 #[test]
 fn xml_version_info_tolerates_missing_fields() {
-	// Every field is #[serde(default)] except `model` which is skip-if-None.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -242,7 +212,6 @@ fn xml_floodlight_status_list_empty_is_valid() {
 
 #[test]
 fn xml_rf_alarm_cfg_roundtrip_legacy_firmware() {
-	// Legacy firmware: has rfID, sensitivity, timeBlockList, alarmHandle.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -280,8 +249,6 @@ fn xml_rf_alarm_cfg_roundtrip_legacy_firmware() {
 
 #[test]
 fn xml_rf_alarm_cfg_roundtrip_new_firmware() {
-	// v1.1+ firmware: rfID / sensitivity / timeBlockList / alarmHandle absent,
-	// replaced by interval / maxAlarmTime / sensiValue fields.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.1" encoding="UTF-8" ?>
@@ -308,8 +275,6 @@ fn xml_rf_alarm_cfg_roundtrip_new_firmware() {
 	assert_eq!(cfg.max_alarm_time(), Some(120));
 }
 
-// Local-only helpers so the expression above reads cleanly regardless
-// of how the field is spelled — `sensiValue` vs `maxAlarmTime` etc.
 trait RfAlarmCfgAccessors {
 	fn sensi_value(&self) -> Option<u8>;
 	fn max_alarm_time(&self) -> Option<u32>;
@@ -322,10 +287,6 @@ impl RfAlarmCfgAccessors for RfAlarmCfg {
 		self.maxAlarmTime
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Task 23 batch A — login + device metadata structs
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xml_encryption_roundtrip_preserves_all_fields() {
@@ -363,9 +324,7 @@ fn xml_encryption_tolerates_missing_type_and_nonce() {
 
 #[test]
 fn xml_encryption_roundtrip_preserves_sigv3_ecdhe_fields() {
-	// New-firmware Encryption reply: the legacy <type>/<nonce> plus the
-	// sigV3/ECDHE auth negotiation. Sanitised key material (not real
-	// camera values).
+	// The key material is made up.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -407,8 +366,6 @@ fn xml_encryption_roundtrip_preserves_sigv3_ecdhe_fields() {
 
 #[test]
 fn xml_encryption_legacy_block_defaults_new_fields() {
-	// Old-firmware reply: no sigV3/ECDHE. New fields default to
-	// absent so the legacy login path stays selected.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -659,10 +616,6 @@ fn xml_led_state_tolerates_missing_led_version() {
 	assert_eq!(led.state, "close");
 }
 
-// ---------------------------------------------------------------------------
-// Task 23 batch B — talk / motion / PTZ / floodlight / battery list
-// ---------------------------------------------------------------------------
-
 #[test]
 fn xml_talk_config_roundtrip_preserves_all_fields() {
 	let xml = indoc!(
@@ -869,10 +822,6 @@ fn xml_battery_list_empty() {
 	);
 }
 
-// ---------------------------------------------------------------------------
-// Task 23 batch C — ability info / push / link / snap / uid / stream info
-// ---------------------------------------------------------------------------
-
 #[test]
 fn xml_ability_info_roundtrip_preserves_all_fields() {
 	let xml = indoc!(
@@ -1047,10 +996,6 @@ fn xml_stream_info_list_roundtrip_preserves_all_fields() {
 	assert_eq!(et.default_bitrate, 4096);
 }
 
-// ---------------------------------------------------------------------------
-// Task 23 batch D — port configs + email + user list
-// ---------------------------------------------------------------------------
-
 #[test]
 fn xml_server_port_roundtrip_preserves_all_fields() {
 	let xml = indoc!(
@@ -1150,7 +1095,6 @@ fn xml_rtmp_port_roundtrip_preserves_all_fields() {
 
 #[test]
 fn xml_rtmp_port_tolerates_missing_enable() {
-	// Some cameras report rtmp port without an enable flag.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -1299,10 +1243,6 @@ fn xml_user_list_empty_parses_cleanly() {
 	let parsed = BcXml::try_parse(xml.as_bytes()).unwrap();
 	assert!(parsed.user_list.is_some());
 }
-
-// ---------------------------------------------------------------------------
-// Task 23 batch E — floodlight task, PTZ zoom/focus, audio, support
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xml_floodlight_task_roundtrip_preserves_all_fields() {
@@ -1536,7 +1476,6 @@ fn xml_support_with_smart_home_roundtrip() {
 
 #[test]
 fn xml_rf_alarm_cfg_tolerates_missing_enable_field() {
-	// enable uses #[serde(default)]; a truly empty rfAlarmCfg must still parse.
 	let xml = indoc!(
 		r#"
 		<?xml version="1.0" encoding="UTF-8" ?>
@@ -1550,12 +1489,7 @@ fn xml_rf_alarm_cfg_tolerates_missing_enable_field() {
 	assert_eq!(cfg.rf_id, None);
 }
 
-// ---------------------------------------------------------------------------
-// Task 23 batch F — Extension (standalone serialize surface)
-// ---------------------------------------------------------------------------
-
 fn extension_roundtrip_assert(ext: &Extension) {
-	// Extension has its own serialize / try_parse (separate from BcXml).
 	let bytes = Extension::default();
 	let _ = bytes; // keep compiler happy when field missing
 	let bytes = ext.clone_for_test().serialize(vec![]).expect("ser");
@@ -1619,10 +1553,6 @@ fn xml_extension_roundtrip_binary_marker_only() {
 	};
 	extension_roundtrip_assert(&ext);
 }
-
-// ---------------------------------------------------------------------------
-// Task 23 batch G — SupportItem (per-channel support flags)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xml_support_item_roundtrip_preserves_common_flags() {
@@ -1744,12 +1674,6 @@ fn xml_support_item_multi_channel_roundtrip() {
 	assert_eq!(s.items[1].battery, Some(0));
 }
 
-// Property test: `BcXml::try_parse` and `Extension::try_parse` must
-// absorb any byte sequence the post-decryption payload buffer can
-// contain without panicking. ~2270 LOC of `serde` deserializers — the
-// largest untrusted-input parse surface in the crate. Compromised
-// firmware, on-path attackers, or relay-spoofing peers can substitute
-// any bytes for the XML payload after AES-CFB decrypt.
 mod proptest_arbitrary_xml {
 	use super::*;
 	use proptest::prelude::*;
@@ -1764,7 +1688,6 @@ mod proptest_arbitrary_xml {
 		fn bcxml_try_parse_never_panics_on_arbitrary_bytes(
 			bytes in proptest::collection::vec(any::<u8>(), 0..4096),
 		) {
-			// `try_parse` must never panic; quick_xml errors return Err.
 			let _ = BcXml::try_parse(bytes.as_slice());
 		}
 
@@ -1779,9 +1702,6 @@ mod proptest_arbitrary_xml {
 		fn bcxml_try_parse_with_xml_decl_prefix_never_panics(
 			tail in proptest::collection::vec(any::<u8>(), 0..4096),
 		) {
-			// Bias toward "looks like XML": the parser walks deeper into
-			// the per-element branches before erroring. Catches the
-			// hot-path serde-deserializer code paths.
 			let mut bytes = b"<?xml version=\"1.0\"?>".to_vec();
 			bytes.extend_from_slice(&tail);
 			let _ = BcXml::try_parse(bytes.as_slice());

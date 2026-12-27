@@ -18,23 +18,15 @@ type MsgHandler = dyn 'static + Send + Sync + for<'a> Fn(&'a Bc) -> BoxFuture<'a
 
 #[derive(Default)]
 struct Subscriber {
-	/// Subscribers based on their ID and their num
-	/// First filtered by ID then number
-	/// If num is None it will be upgraded to a Some based on the number the
-	/// camera assigns
+	/// By message id, then number. `None` becomes the number of the first message that arrives.
 	num: BTreeMap<u32, BTreeMap<Option<u16>, Sender<Result<Bc>>>>,
-	/// Subscribers based on their ID
 	id: BTreeMap<u32, Arc<MsgHandler>>,
 }
 
 pub(crate) type BcConnSink = Box<dyn Sink<Bc, Error = Error> + Send + Sync + Unpin>;
 pub(crate) type BcConnSource = Box<dyn Stream<Item = Result<Bc>> + Send + Sync + Unpin>;
 
-/// A shareable connection to a camera.  Handles serialization of messages.  To send/receive, call
-/// .[subscribe()] with a message number.  You can use the BcSubscription to send or receive only
-/// messages with that number; each incoming message is routed to its appropriate subscriber.
-///
-/// There can be only one subscriber per kind of message at a time.
+/// Routes incoming messages to one subscriber per (message id, message number).
 pub struct BcConnection {
 	sink: Sender<Result<Bc>>,
 	poll_commander: Sender<PollCommand>,
@@ -67,9 +59,7 @@ impl BcConnection {
 					while let Some(bc) = source.next().await {
 						sender.send(PollCommand::Bc(Box::new(bc))).await?;
 					}
-					// A clean EOF still has to reach the poller: it fans the
-					// error out so subscribers fail fast instead of waiting
-					// on a socket that will never deliver again.
+					// Subscribers must fail on a clean EOF too, instead of waiting on a dead socket.
 					sender
 						.send(PollCommand::Bc(Box::new(Err(Error::DroppedConnection))))
 						.await?;
@@ -124,12 +114,8 @@ impl BcConnection {
 		Ok(BcSubscription::new(rx, Some(msg_num as u32), self))
 	}
 
-	/// Some messages are initiated by the camera. This creates a handler for them
-	/// It requires a closure that will be used to handle the message
-	/// and return either None or Some(Bc) reply
-	///
-	/// Fails with [`Error::SimultaneousSubscriptionId`] if `msg_id` already
-	/// has a handler; the existing handler and the connection are kept.
+	/// Install a handler for camera-initiated messages; it may return a reply to send.
+	/// A `msg_id` that has a handler keeps it and gives [`Error::SimultaneousSubscriptionId`].
 	pub async fn handle_msg<T>(&self, msg_id: u32, handler: T) -> Result<()>
 	where
 		T: 'static + Send + Sync + for<'a> Fn(&'a Bc) -> BoxFuture<'a, Option<Bc>>,
@@ -141,13 +127,8 @@ impl BcConnection {
 		added.await.map_err(|_| Error::DroppedConnection)?
 	}
 
-	/// Some times we want to wait for a reply on a new message ID
-	/// to do this we wait for the next packet with a certain ID
-	/// grab it's message ID and then subscribe to that ID
-	///
-	/// The command Snap that grabs a jpeg payload is an example of this
-	///
-	/// This function creates a temporary handle to grab this single message
+	/// For a reply whose message number the camera picks, such as the jpeg of a snapshot:
+	/// the first message with `msg_id` sets the number of the subscription.
 	pub async fn subscribe_to_id(&self, msg_id: u32) -> Result<BcSubscription<'_>> {
 		let (tx, rx) = channel(100);
 		self.poll_commander
@@ -166,11 +147,6 @@ impl BcConnection {
 		Ok(())
 	}
 
-	/// Test-only: number of tasks still alive in the rx JoinSet. Drives
-	/// the regression test that proves `shutdown` clears every spawned
-	/// task — without an external counter, a future task added without
-	/// wiring it to the cancel token would silently leak past shutdown
-	/// and the lock-based loop in `shutdown` would hang on it.
 	#[cfg(test)]
 	pub(crate) async fn task_count(&self) -> usize {
 		self.rx_thread.read().await.len()
@@ -183,11 +159,7 @@ impl Drop for BcConnection {
 		self.cancel.cancel();
 
 		let poll_commander = self.poll_commander.clone();
-		// `try_current` instead of `current` so a Drop that fires outside
-		// a Tokio runtime (panic-during-unwind, runtime shutdown, sync
-		// move out of `#[tokio::test]`) doesn't double-panic and abort.
-		// Cancel-token already fired synchronously above; the spawned
-		// drain is best-effort.
+		// `Handle::current` would panic in a Drop outside a runtime, and abort during an unwind.
 		let Ok(handle) = tokio::runtime::Handle::try_current() else {
 			log::trace!("Drop BcConnection: no runtime; skipping cleanup spawn");
 			return;
@@ -232,7 +204,6 @@ impl Poller {
 		let cancel = CancellationToken::new();
 		let _dropguard = cancel.clone().drop_guard();
 		while let Some(command) = self.receiver.next().await {
-			// Clean Up subscribers
 			self.subscribers
 				.num
 				.iter_mut()
@@ -240,7 +211,6 @@ impl Poller {
 			self.subscribers
 				.num
 				.retain(|_, channels| !channels.is_empty());
-			// Handle the command
 			match command {
 				PollCommand::Bc(boxed_response) => {
 					match *boxed_response {
@@ -266,21 +236,13 @@ impl Poller {
 									log::trace!("Calling ID callback");
 									let occ = occ.clone();
 									let sink = self.sink.clone();
-									// Move this on another thread coz I have NO idea
-									// how long the callback will run for
-									// and we must NOT hang
+									// The handler may take any time and must not stall the poller.
 									let cancel = cancel.clone();
 									tokio::task::spawn(async move {
 										tokio::select! {
 											_ = cancel.cancelled() => Result::Ok(()),
 											v = occ(&response) => {
 												if let Some(reply) = v {
-													// `debug_assert!` rather than `assert!`:
-													// `response.meta.msg_num` is wire-derived
-													// and the closure is application-supplied.
-													// A mismatch on this invariant should log
-													// and drop the reply, not abort the entire
-													// connection task on a hard panic.
 													if reply.meta.msg_num != response.meta.msg_num {
 														log::warn!(
 															"reply.msg_num ({}) != response.msg_num ({}); dropping",
@@ -301,10 +263,8 @@ impl Poller {
 									let sender = if let Some(sender) =
 										occ.get(&Some(msg_num)).filter(|a| !a.is_closed()).cloned()
 									{
-										// Connection with id exists and is not closed
 										Some(sender)
 									} else if let Some(sender) = occ.get(&None).cloned() {
-										// Upgrade a None to a known MsgID
 										occ.remove(&None);
 										occ.insert(Some(msg_num), sender.clone());
 										Some(sender)
@@ -313,17 +273,13 @@ impl Poller {
 										.map(|a| a.is_closed())
 										.unwrap_or(false)
 									{
-										// Connection is closed and there is no None to replace it
-										// Remove it for cleanup and report no sender
 										occ.remove(&Some(msg_num));
 										None
 									} else {
 										None
 									};
 									if let Some(sender) = sender {
-										// Never await a subscriber: one stalled
-										// consumer would block routing for every
-										// other one, keepalive replies included.
+										// Never await a subscriber: one stalled consumer would block all the others.
 										match sender.try_send(Ok(response)) {
 											Ok(()) => {}
 											Err(TrySendError::Full(_)) => {
@@ -359,7 +315,7 @@ impl Poller {
 									if let Err(TrySendError::Full(_)) =
 										sender.try_send(Err(e.clone()))
 									{
-										// Dropped below either way; it sees end of stream.
+										// Dropped below; it sees end of stream.
 										error!(
 											"Subscriber for msg_id {msg_id} (num {msg_num:?}) is full; dropping it without the error"
 										);
@@ -402,7 +358,6 @@ impl Poller {
 							if occ_entry.get().is_closed() {
 								occ_entry.insert(tx);
 							} else {
-								// log::error!("Failed to subscribe in bcconn to {:?} for {:?}", msg_num, msg_id);
 								let _ =
 									tx.try_send(Err(Error::SimultaneousSubscription { msg_num }));
 							}
@@ -424,8 +379,6 @@ mod tests {
 	use futures::sink::drain;
 	use std::time::Duration;
 
-	/// A connection whose inbound side is fed by the returned sender and
-	/// whose outbound side discards everything.
 	async fn conn() -> (BcConnection, Sender<Result<Bc>>) {
 		let (tx, rx) = channel::<Result<Bc>>(1000);
 		let sink: BcConnSink = Box::new(drain().sink_map_err(|never| match never {}));
@@ -469,7 +422,6 @@ mod tests {
 			.expect("routing blocked behind a full subscriber");
 		assert_eq!(got.unwrap().meta.msg_id, 6);
 
-		// The stalled one keeps what was queued, then sees its end.
 		for _ in 0..100 {
 			stalled.recv().await.unwrap();
 		}

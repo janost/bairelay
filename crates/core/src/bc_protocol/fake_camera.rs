@@ -1,15 +1,4 @@
-//! `FakeCamera` — a `CameraDriver` backed by closures the test sets
-//! per-method. Unset read/stream methods panic with a clear diagnostic
-//! so tests fail fast rather than silently return bogus data. Side-
-//! effect setters (`pir_set`, `reboot`, etc.) record their args /
-//! invocation counts in [`FakeCalls`] for assertion.
-//!
-//! Gated on `#[cfg(any(test, feature = "test-util"))]` — the module is
-//! not compiled for production builds.
-
-// Individual builder methods and `FakeCalls` fields are driven on-demand
-// per test; let the normal dead-code lint fire once all methods are used
-// so accidentally unused scaffolding surfaces naturally.
+//! A `CameraDriver` for tests, driven by the closures that a test sets.
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -30,9 +19,7 @@ use super::{Direction, Error, LightState, MotionData, Result};
 
 type BoxFn<T> = Box<dyn Fn() -> Result<T> + Send + Sync>;
 
-/// Call log populated by side-effect methods on [`FakeCamera`]. Tests
-/// read these fields after exercising the code under test to confirm
-/// the right camera calls were made with the right arguments.
+/// The calls that change something on the camera, for assertions.
 #[derive(Default)]
 pub struct FakeCalls {
 	/// Count of `reboot` invocations.
@@ -85,14 +72,7 @@ pub struct FakeCalls {
 	pub talk_ability: Mutex<u32>,
 }
 
-/// Internal state backing a [`FakeCamera`]. Read-method closures are
-/// `Option<BoxFn<_>>`; stream-returning methods hold pre-built values
-/// in a `Mutex<Option<_>>` so the first call takes ownership.
-///
-/// `*_pending` flags request the matching async method to never
-/// resolve (returns `pending()`); used by mqtt_dispatch tests to
-/// drive the 30 s `tokio::time::timeout` warn-then-OK branch under
-/// `tokio::time::pause()`.
+/// A `*_pending` flag makes its method never return.
 #[derive(Default)]
 struct FakeState {
 	battery_info: Option<BoxFn<BatteryInfo>>,
@@ -132,29 +112,18 @@ struct FakeState {
 	/// One [`MotionData`] per `listen_on_motion` call, in order.
 	motion_stream: Mutex<VecDeque<MotionData>>,
 	floodlight_stream: Mutex<Option<Receiver<FloodlightStatusList>>>,
-	/// When `Some`, `listen_on_motion` returns `Err(f())` on every call
-	/// rather than consuming a `motion_stream` value.
 	motion_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
-	/// When `Some`, `listen_on_floodlight` returns `Err(f())` on every
-	/// call rather than consuming the `floodlight_stream` value.
 	floodlight_stream_error: Option<Box<dyn Fn() -> Error + Send + Sync>>,
 	calls: FakeCalls,
 }
 
-/// A [`CameraDriver`] implementation driven entirely by closures and
-/// pre-built stream values configured on the [`FakeCameraBuilder`].
-///
-/// Access the call log via [`FakeCamera::calls`] after the code under
-/// test has run. An unconfigured read or stream method panics with a
-/// `"FakeCamera: <method> not configured for this test"` message —
-/// silent defaults are deliberately not supported because they hide
-/// test-setup bugs.
+/// A scripted [`CameraDriver`]. A read or stream method that the test did not set panics.
 pub struct FakeCamera {
 	inner: Arc<FakeState>,
 }
 
 impl FakeCamera {
-	/// Access the call log recorded by side-effect methods.
+	/// The recorded calls.
 	pub fn calls(&self) -> &FakeCalls {
 		&self.inner.calls
 	}
@@ -168,19 +137,14 @@ impl FakeCamera {
 	}
 }
 
-/// Builder for a [`FakeCamera`]. Use `with_<method>(...)` to install a
-/// closure per read method, or `with_<method>_stream(...)` to install
-/// a pre-built value for a stream-returning method. Call [`build`] to
-/// produce an `Arc<FakeCamera>` usable as `Arc<dyn CameraDriver>`.
-///
-/// [`build`]: FakeCameraBuilder::build
+/// Builds a [`FakeCamera`].
 #[derive(Default)]
 pub struct FakeCameraBuilder {
 	state: FakeState,
 }
 
 impl FakeCameraBuilder {
-	/// Start a new builder with every method unconfigured.
+	/// A builder with every method unset.
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -203,8 +167,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Install the closure invoked on
-	/// [`CameraDriver::is_floodlight_tasks_enabled`].
+	/// Result of [`CameraDriver::is_floodlight_tasks_enabled`].
 	pub fn with_is_floodlight_tasks_enabled<F>(mut self, f: F) -> Self
 	where
 		F: Fn() -> Result<bool> + Send + Sync + 'static,
@@ -222,9 +185,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Queue a [`MotionData`] handle for
-	/// [`CameraDriver::listen_on_motion`]. Each call returns the next
-	/// queued handle, in the order queued; a call with none left panics.
+	/// Queue the result of one [`CameraDriver::listen_on_motion`] call.
 	pub fn with_motion_stream(mut self, data: MotionData) -> Self {
 		self.state
 			.motion_stream
@@ -234,17 +195,13 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Pre-seed the floodlight receiver returned by
-	/// [`CameraDriver::listen_on_floodlight`]. Consumed on first call;
-	/// second call panics.
+	/// Result of the first [`CameraDriver::listen_on_floodlight`] call; a second one panics.
 	pub fn with_floodlight_stream(mut self, rx: Receiver<FloodlightStatusList>) -> Self {
 		self.state.floodlight_stream = Mutex::new(Some(rx));
 		self
 	}
 
-	/// Configure [`CameraDriver::listen_on_motion`] to return `Err(f())`
-	/// on every call. Used by retry-loop tests that need the listener to
-	/// observe a subscribe failure without panicking.
+	/// Make every [`CameraDriver::listen_on_motion`] call fail with `f()`.
 	pub fn with_motion_stream_error<F>(mut self, f: F) -> Self
 	where
 		F: Fn() -> Error + Send + Sync + 'static,
@@ -253,9 +210,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Configure [`CameraDriver::listen_on_floodlight`] to return
-	/// `Err(f())` on every call. Used by retry-loop tests that need the
-	/// listener to observe a subscribe failure without panicking.
+	/// Make every [`CameraDriver::listen_on_floodlight`] call fail with `f()`.
 	pub fn with_floodlight_stream_error<F>(mut self, f: F) -> Self
 	where
 		F: Fn() -> Error + Send + Sync + 'static,
@@ -273,8 +228,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Install the closure invoked on [`CameraDriver::get_ha_cfg`] and as
-	/// the read-back of [`CameraDriver::set_ha_cfg`].
+	/// Result of [`CameraDriver::get_ha_cfg`] and of the read-back in `set_ha_cfg`.
 	pub fn with_ha_cfg<F>(mut self, f: F) -> Self
 	where
 		F: Fn() -> Result<Option<HaCfg>> + Send + Sync + 'static,
@@ -412,15 +366,13 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Make `talk_ability` await `pending()` forever, like a battery
-	/// doorbell that never answers message 10.
+	/// `talk_ability` never returns, like a battery doorbell that ignores message 10.
 	pub fn with_talk_ability_pending(mut self) -> Self {
 		self.state.talk_ability_pending = true;
 		self
 	}
 
-	/// Install the result of [`CameraDriver::talk`]. Unset, `talk`
-	/// records the call and returns `Ok(())`.
+	/// Result of [`CameraDriver::talk`]; `Ok(())` if unset.
 	pub fn with_talk_result<F>(mut self, f: F) -> Self
 	where
 		F: Fn() -> Result<()> + Send + Sync + 'static,
@@ -429,10 +381,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Make `battery_info` await `pending()` forever — used by 30 s
-	/// command-timeout tests under `tokio::time::pause()`. Mutually
-	/// exclusive with `with_battery_info(...)`; the pending flag
-	/// short-circuits before the closure runs.
+	/// `battery_info` never returns.
 	pub fn with_battery_info_pending(mut self) -> Self {
 		self.state.battery_info_pending = true;
 		self
@@ -444,23 +393,19 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Abilities [`CameraDriver::ability_advertised`] and
-	/// [`CameraDriver::ability_name_contains`] report. Default:
-	/// no report received (every lookup is `None`).
+	/// The ability report of the login; unset means that none was received.
 	pub fn with_abilities(mut self, names: &[&str]) -> Self {
 		self.state.abilities = Some(names.iter().map(|n| n.to_string()).collect());
 		self
 	}
 
-	/// The address [`CameraDriver::camera_ip`] reports. Default: `None`
-	/// (a session through remote, map or relay discovery).
+	/// Result of [`CameraDriver::camera_ip`]; `None` if unset.
 	pub fn with_camera_ip(mut self, ip: IpAddr) -> Self {
 		self.state.camera_ip = Some(ip);
 		self
 	}
 
-	/// Make `led_light_set` / `irled_light_set` record the call, then
-	/// return an error (both are infallible by default).
+	/// `led_light_set` and `irled_light_set` record the call and fail.
 	pub fn with_led_writes_failing(mut self) -> Self {
 		self.state.led_writes_fail = true;
 		self
@@ -478,9 +423,7 @@ impl FakeCameraBuilder {
 		self
 	}
 
-	/// Make `send_ptz` await `pending()` forever — both directional and
-	/// stop calls hang. The PTZ dispatcher's outer `timeout(30s)` pulls
-	/// us out, so a paused virtual clock + `advance(31s)` is required.
+	/// `send_ptz` never returns.
 	pub fn with_send_ptz_pending(mut self) -> Self {
 		self.state.send_ptz_pending = true;
 		self
@@ -889,8 +832,6 @@ impl CameraDriver for FakeCamera {
 		}
 	}
 
-	/// Mirrors `BcCamera`'s `two_way_audio` gate when the test set an
-	/// ability list with [`FakeCameraBuilder::with_abilities`].
 	async fn talk_ability(&self) -> Result<TalkAbility> {
 		*self.inner.calls.talk_ability.lock().unwrap() += 1;
 		if self.inner.talk_ability_pending {
@@ -929,8 +870,6 @@ mod tests {
 	use super::*;
 	use crate::bc::xml::BatteryInfo;
 
-	/// End-to-end smoke test: a builder-scripted read value and a
-	/// recorded setter call both come back through the trait object.
 	#[tokio::test]
 	async fn fake_camera_scaffolding_compiles_and_drives_through_trait() {
 		let fake = FakeCameraBuilder::new()
@@ -943,7 +882,6 @@ mod tests {
 			.with_snapshot(|| Ok(b"jpeg-bytes".to_vec()))
 			.build();
 
-		// Hold as Arc<dyn CameraDriver> to prove dyn-compatibility.
 		let driver: Arc<dyn CameraDriver> = fake.clone();
 
 		let info = driver.battery_info().await.unwrap();

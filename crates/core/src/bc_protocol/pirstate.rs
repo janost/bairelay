@@ -39,7 +39,6 @@ impl BcCamera {
 			sub_get.send(get).await?;
 			let msg = sub_get.recv().await?;
 			if msg.meta.response_code == 400 {
-				// Retryable
 				if reties < 5 {
 					reties += 1;
 					continue;
@@ -55,7 +54,6 @@ impl BcCamera {
 					code: msg.meta.response_code,
 				});
 			} else {
-				// Valid message with response_code == 200
 				if let BcBody::ModernMsg(ModernMsg {
 					payload:
 						Some(BcPayloads::BcXml(BcXml {
@@ -114,11 +112,9 @@ impl BcCamera {
 		.await
 	}
 
-	/// This is a convience function to control the PIR status
-	/// True is on and false is off
+	/// Turns the PIR sensor on or off.
 	pub async fn pir_set(&self, state: bool) -> Result<()> {
 		let mut pir_state = self.get_pirstate().await?;
-		// println!("{:?}", pir_state);
 		pir_state.enable = match state {
 			true => 1,
 			false => 0,
@@ -159,8 +155,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_pirstate_missing_ability_returns_err() {
-		// No ability installed -> MissingAbility fires before any
-		// request is sent.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
@@ -186,7 +180,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_pirstate_missing_xml_returns_err() {
-		// 200 OK but the rf_alarm_cfg field is absent.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_PIR_ALARM)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
@@ -265,7 +258,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn set_pirstate_no_reply_returns_ok() {
-		// No reply inside 500 ms -> Ok().
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_START_PIR_ALARM)
 			.reply_none()
@@ -284,9 +276,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn pir_set_toggle_on_happy_path() {
-		// pir_set first issues a get, flips enable, then a set. Pin
-		// the wire shape of the SET so a regression that swapped the
-		// true→1/false→0 mapping would fail this test.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_PIR_ALARM)
 			.reply_with(|req| {
@@ -321,10 +310,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_pirstate_retries_on_400_then_succeeds() {
-		// First reply is 400 (retryable), second is 200 happy path.
-		// Paused virtual clock so the 500 ms retry interval doesn't
-		// burn real wall-time — same pattern as
-		// `services.rs::get_services_400_retries_then_fails`.
 		tokio::time::pause();
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_PIR_ALARM)
@@ -348,7 +333,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("rfAlarm", false).await;
 		let task = tokio::spawn(async move { cam.get_pirstate().await });
-		// Advance past two retry intervals plus a margin.
 		for _ in 0..3 {
 			tokio::time::advance(Duration::from_millis(600)).await;
 			tokio::task::yield_now().await;
@@ -358,8 +342,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_pirstate_400_exhausts_retries() {
-		// 6 x 400 responses exhaust the retry budget (max is 5).
-		// Paused virtual clock — see sibling test above.
+		// One reply more than the retry budget of 5.
 		tokio::time::pause();
 		let mut mock = MockConnection::new();
 		for _ in 0..6 {
@@ -371,7 +354,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("rfAlarm", false).await;
 		let task = tokio::spawn(async move { cam.get_pirstate().await });
-		// Advance past 5 retry intervals plus a margin.
 		for _ in 0..6 {
 			tokio::time::advance(Duration::from_millis(600)).await;
 			tokio::task::yield_now().await;

@@ -29,11 +29,6 @@ impl<'a> BcSubscription<'a> {
 
 	pub async fn send(&self, bc: Bc) -> Result<()> {
 		if let Some(msg_num) = self.msg_num {
-			// `debug_assert!` rather than `assert!`: caller-supplied `bc`
-			// is normally constructed within the same crate, but the type
-			// is `pub` and a future caller could pass a mismatched
-			// `meta.msg_num`. Hard-panicking on the connection task is
-			// the wrong response — return the contract error instead.
 			if bc.meta.msg_num as u32 != msg_num {
 				return Err(Error::Other("BcSub::send msg_num mismatch"));
 			}
@@ -48,13 +43,6 @@ impl<'a> BcSubscription<'a> {
 		let bc = self.rx.next().await.ok_or(Error::DroppedSubscriber)?;
 		if let Ok(bc) = &bc {
 			if let Some(msg_num) = self.msg_num {
-				// `bc.meta.msg_num` is wire-derived. The `Poller`
-				// upstream filters by `msg_num` before delivery, so a
-				// mismatch here is a Poller invariant violation rather
-				// than a hostile-peer vector — but `assert!`-aborting
-				// the connection task on a Poller bug is still the wrong
-				// tool. Drop the message with a warn and let `recv`
-				// return the next one.
 				if bc.meta.msg_num as u32 != msg_num {
 					log::warn!(
 						"BcSub::recv msg_num mismatch (got {}, want {}); dropping",
@@ -64,7 +52,6 @@ impl<'a> BcSubscription<'a> {
 					return Err(Error::Other("BcSub::recv msg_num mismatch"));
 				}
 			} else {
-				// Leaning number now
 				self.msg_num = Some(bc.meta.msg_num as u32);
 			}
 		}
@@ -102,30 +89,20 @@ mod tests {
 	use crate::bc_protocol::BcCamera;
 	use crate::bc_protocol::connection::mock::MockConnection;
 
-	/// Drive the `send` debug-path branch: `msg_num = None` means the
-	/// subscription hasn't yet committed to a specific request number,
-	/// so `send` logs the "Sending message before msg_num has been
-	/// aquired" debug line. Exercise it via a `subscribe_to_id` handle
-	/// which hands back a `BcSubscription` with `msg_num: None`.
 	#[tokio::test]
 	async fn bcsub_send_without_msg_num_logs_and_forwards() {
 		let mock = MockConnection::new()
 			.expect_msg(123)
-			.reply_with(|req| {
-				// Echo reply with response_code 200 for the recv() path
-				// below. This also tests the `None -> learn-the-number`
-				// arm inside `recv`.
-				Bc {
-					meta: BcMeta {
-						msg_id: 123,
-						channel_id: 0,
-						msg_num: req.meta.msg_num,
-						stream_type: 0,
-						response_code: 200,
-						class: 0x6414,
-					},
-					body: BcBody::ModernMsg(ModernMsg::default()),
-				}
+			.reply_with(|req| Bc {
+				meta: BcMeta {
+					msg_id: 123,
+					channel_id: 0,
+					msg_num: req.meta.msg_num,
+					stream_type: 0,
+					response_code: 200,
+					class: 0x6414,
+				},
+				body: BcBody::ModernMsg(ModernMsg::default()),
 			})
 			.build()
 			.await;
@@ -149,7 +126,6 @@ mod tests {
 		assert_eq!(reply.meta.msg_num, 77);
 	}
 
-	/// Drive the `payload_stream` filter_map to emit a binary payload.
 	#[tokio::test]
 	async fn bcsub_payload_stream_forwards_binary_bodies() {
 		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
@@ -191,7 +167,6 @@ mod tests {
 		let conn = cam.get_connection();
 		let mut sub = BcSubscription::new(rx, None, &conn);
 
-		// First: a non-binary ModernMsg → dropped by filter_map.
 		tx.send(Ok(Bc {
 			meta: BcMeta {
 				msg_id: 1,
@@ -208,7 +183,6 @@ mod tests {
 		}))
 		.await
 		.unwrap();
-		// Second: an error → passed through as Err.
 		tx.send(Err(Error::DroppedSubscriber)).await.unwrap();
 		drop(tx);
 

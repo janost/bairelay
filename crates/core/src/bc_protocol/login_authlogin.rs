@@ -1,34 +1,6 @@
-//! Camera-local `getAccesskey` + `authLogin` login for newer Reolink
-//! battery firmware (GitHub issue #3).
-//!
-//! New-firmware battery cameras (e.g. Argus PT Ultra fw ~5808) reject the
-//! legacy plain-MD5 modern login (response_code 406). Their `<Encryption>`
-//! reply advertises an `<authTypeList>` of
-//! `password / sigV1 / sigV3 / authLogin / getAccesskey`. `sigV3` needs a
-//! cloud-issued signature bundle (token/tokenKey/certChain from Reolink's
-//! `getAccesskey` cloud API — see `login_sigv3`), which a
-//! camera-and-password-only client cannot synthesise. `authLogin` /
-//! `getAccesskey` are instead a **camera-local** challenge-response that
-//! needs no cloud account.
-//!
-//! Flow (recovered by reverse-engineering the official app's
-//! `BaichuanDevice.cpp` authCodeLogin state machine):
-//!
-//! 1. `LoginUpgrade` → `Encryption{nonce, authTypeList}` (shared with the
-//!    legacy login; the caller already did this).
-//! 2. → `LoginUser{authType=getAccesskey, AuthInfo{authCode}}` where
-//!    `authCode = md5(password + nonce)`.
-//!    ← challenge: two base64 tokens, each `AES-128-CFB` encrypted under
-//!    `key = md5("{nonce}-{password}")[..16]`, `iv = "0123456789abcdef"` —
-//!    i.e. exactly [`Credentials::make_aeskey`] + [`EncryptionProtocol::aes`].
-//! 3. decrypt both tokens → `A`, `B`; →
-//!    `LoginUser{authType=authLogin, userName=md5(A+nonce),
-//!    password=md5(B+nonce), userVer=1}`.
-//!    ← `DeviceInfo`.
-//!
-//! Every primitive already existed in `bairelay_neolink_core`; this module
-//! is the small glue + the (testable) challenge parsing/decrypt. The wire
-//! orchestration lives in `login.rs`.
+//! Camera-local `getAccesskey` + `authLogin`: a challenge-response login with the camera password,
+//! which some new battery firmware offers. Unlike sigV3 it needs no cloud token.
+//! Reverse-engineered from the official app (`BaichuanDevice.cpp`, authCodeLogin).
 
 use super::credentials::Credentials;
 use super::{Error, Truncate, md5_string};
@@ -38,23 +10,14 @@ use base64::Engine as _;
 const B64: base64::engine::general_purpose::GeneralPurpose =
 	base64::engine::general_purpose::STANDARD;
 
-/// Width of each base64 token slot in the camera's binary challenge
-/// payload (two slots → a 128-byte buffer). The app reads slot 0 at
-/// offset 0 and slot 1 at offset `0x40`.
+/// The challenge holds two NUL-terminated base64 tokens, one per slot.
 pub(crate) const CHALLENGE_SLOT: usize = 0x40;
 
-/// `authCode` for the `getAccesskey` step: `md5(password + nonce)`
-/// truncated to 31 hex chars — the same proof the legacy `<password>`
-/// field carries, so a camera that knows the password can derive the same
-/// value and encrypt the challenge for us.
+/// Proves the password in the `getAccesskey` step, like the `<password>` of a normal login.
 pub(crate) fn auth_code(password: &str, nonce: &str) -> String {
 	md5_string(&format!("{}{}", password, nonce), Truncate)
 }
 
-/// Split the camera's binary challenge into its two NUL-terminated base64
-/// token strings (slot 0 at `0`, slot 1 at `CHALLENGE_SLOT`). Returns
-/// `None` if the buffer is too short or either slot is empty — the caller
-/// then logs the raw reply for diagnosis instead of proceeding blind.
 pub(crate) fn parse_challenge(payload: &[u8]) -> Option<(String, String)> {
 	let slot = |off: usize| -> Option<String> {
 		let end = (off + CHALLENGE_SLOT).min(payload.len());
@@ -70,10 +33,6 @@ pub(crate) fn parse_challenge(payload: &[u8]) -> Option<(String, String)> {
 	Some((slot(0)?, slot(CHALLENGE_SLOT)?))
 }
 
-/// Decrypt one base64 challenge token: standard-alphabet base64-decode,
-/// then AES-128-CFB decrypt with the nonce+password session key (the same
-/// `make_aeskey` + `0123456789abcdef` IV the rest of the protocol uses).
-/// Trailing NULs are trimmed off the recovered token.
 pub(crate) fn decrypt_token(b64: &str, creds: &Credentials, nonce: &str) -> Result<String, Error> {
 	let ct = B64
 		.decode(b64.trim())
@@ -84,9 +43,7 @@ pub(crate) fn decrypt_token(b64: &str, creds: &Credentials, nonce: &str) -> Resu
 	Ok(s.trim_end_matches('\0').trim().to_string())
 }
 
-/// Final `authLogin` `userName` / `password` field: `md5(token + nonce)`
-/// truncated to 31 hex chars, computed over each decrypted challenge
-/// token.
+/// `userName` from the first token, `password` from the second.
 pub(crate) fn authlogin_field(decrypted_token: &str, nonce: &str) -> String {
 	md5_string(&format!("{}{}", decrypted_token, nonce), Truncate)
 }
@@ -97,8 +54,6 @@ mod tests {
 
 	#[test]
 	fn auth_code_matches_legacy_password_formula() {
-		// authCode is md5(password+nonce) truncated to 31 — identical to
-		// the value login.rs builds for the modern `<password>` field.
 		let nonce = "abc123nonce";
 		let got = auth_code("hunter2", nonce);
 		let want = md5_string(&format!("{}{}", "hunter2", nonce), Truncate);
@@ -127,8 +82,6 @@ mod tests {
 
 	#[test]
 	fn decrypt_token_roundtrips_against_make_aeskey() {
-		// Encrypt a token with the same key/IV the camera would use, then
-		// confirm decrypt_token recovers it.
 		let creds = Credentials::new("admin", Some("s3cret"));
 		let nonce = "noncenoncenonce";
 		let key = creds.make_aeskey(nonce);

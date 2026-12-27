@@ -5,32 +5,23 @@ type Aes128CfbEnc = Encryptor<Aes128>;
 type Aes128CfbDec = Decryptor<Aes128>;
 
 const XML_KEY: [u8; 8] = [0x1F, 0x2D, 0x3C, 0x4B, 0x5A, 0x69, 0x78, 0xFF];
-// Constant IV. Reolink firmware bakes this string in; we have no say.
-// The per-session key (derived from password + login NONCE in
-// `Credentials::make_aeskey`) supplies the freshness — IV reuse across
-// sessions doesn't leak plaintext because the key changes every login.
+// Baked into the Reolink firmware.
 const IV: [u8; 16] = *b"0123456789abcdef";
 
-/// These are the encyption modes supported by the camera
-///
-/// The mode is negotiated during login
+/// Negotiated during login
 #[derive(Debug, Clone)]
 pub enum EncryptionProtocol {
 	/// Older camera use no encryption
 	Unencrypted,
 	/// Camera/Firmwares before 2021 use BCEncrypt which is a simple XOr
 	BCEncrypt,
-	/// Latest cameras/firmwares use Aes with the key derived from
-	/// the camera's password and the negotiated NONCE
+	/// Newer firmware: AES keyed by the password and the login NONCE, control messages only
 	Aes(AesKey),
-	/// Same as Aes but the media stream is also encrypted and not just
-	/// the control commands
+	/// Like `Aes`, and the media stream is encrypted too
 	FullAes(AesKey),
 }
 
-/// AES-128-CFB key material. Every BC message is encrypted from the
-/// IV afresh, so a cipher instance is built per call (key expansion is
-/// cheap next to the message I/O).
+/// AES-128-CFB key and IV. Every BC message starts from the IV again.
 #[derive(Clone)]
 pub struct AesKey {
 	key: [u8; 16],
@@ -66,10 +57,7 @@ impl EncryptionProtocol {
 	pub fn aes(key: [u8; 16]) -> Self {
 		EncryptionProtocol::Aes(AesKey { key, iv: IV })
 	}
-	/// Full AES (control + media stream) with an explicit IV. Account ("cloud")
-	/// cameras encrypt the leading `encryptLen` bytes of every media payload
-	/// with the same derived key/IV as the control session, so the post-login
-	/// session must be `FullAes`, not `Aes` (which leaves media plaintext).
+	/// Full AES with an explicit IV, for account ("cloud") cameras
 	pub fn full_aes_with_iv(key: [u8; 16], iv: [u8; 16]) -> Self {
 		EncryptionProtocol::FullAes(AesKey { key, iv })
 	}
@@ -100,14 +88,8 @@ impl EncryptionProtocol {
 	/// Encrypt the data, offset comes from the header of the packet
 	pub fn encrypt(&self, offset: u32, buf: &[u8]) -> Vec<u8> {
 		match self {
-			EncryptionProtocol::Unencrypted => {
-				// Encrypt is the same as decrypt
-				self.decrypt(offset, buf)
-			}
-			EncryptionProtocol::BCEncrypt => {
-				// Encrypt is the same as decrypt
-				self.decrypt(offset, buf)
-			}
+			EncryptionProtocol::Unencrypted => self.decrypt(offset, buf),
+			EncryptionProtocol::BCEncrypt => self.decrypt(offset, buf),
 			EncryptionProtocol::Aes(key) | EncryptionProtocol::FullAes(key) => {
 				let mut encrypted = buf.to_vec();
 				key.encrypt(&mut encrypted);

@@ -5,10 +5,7 @@ use crate::bc::model::*;
 use crate::bc_protocol::connection::mock::MockConnection;
 
 impl BcCamera {
-	/// Create a handler to respond to keep alive messages
-	/// These messages are sent by the camera so we listen to
-	/// a message ID rather than setting a message number and
-	/// responding to it
+	/// Answer the keepalive messages that the camera sends
 	pub async fn keepalive(&self) -> Result<()> {
 		let connection = self.get_connection();
 		connection
@@ -40,9 +37,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_registers_handler_and_returns_ok() {
-		// `keepalive` only registers a handler for MSG_ID_UDP_KEEP_ALIVE
-		// messages arriving from the camera — it does not itself send a
-		// request, so the mock has no expectations.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.keepalive().await.expect("keepalive should succeed");
@@ -50,23 +44,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_handler_builds_200_reply_body() {
-		// Inject a camera-initiated MSG_ID_UDP_KEEP_ALIVE message
-		// straight into the mock source and verify the registered
-		// closure builds the expected 200-response shape. This covers
-		// the closure body (the meat of keepalive.rs).
 		let mock = MockConnection::new().build().await;
 		let injector = mock.injector();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.keepalive().await.expect("keepalive registers");
 
-		// Give the poll-command AddHandler a moment to be installed
-		// inside the poller before we inject the test frame.
+		// Let the poller install the handler.
 		tokio::task::yield_now().await;
 
-		// Inject a fake incoming keepalive frame; the registered
-		// handler runs asynchronously, so we just need to wait a bit
-		// for the closure body to execute — its side effect is sending
-		// a reply over the sink, which exercises lines 16-24/26-27.
 		let req = Bc {
 			meta: BcMeta {
 				msg_id: MSG_ID_UDP_KEEP_ALIVE,
@@ -80,9 +65,7 @@ mod tests {
 		};
 		injector.push(req).await;
 
-		// Let the spawned handler task run. A brief sleep under a
-		// paused clock would be ideal, but we use yield_now + a
-		// short real sleep so the worker thread gets scheduled.
+		// Let the handler task run.
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	}
 }

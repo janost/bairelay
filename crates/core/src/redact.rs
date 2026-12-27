@@ -1,23 +1,12 @@
-//! Log-safe renderings of identifiers that info-level logs carry.
-//!
-//! Info / warn logs routinely end up pasted into bug reports, so a camera
-//! UID there shows only its tail — enough to tell cameras apart and match
-//! a heartbeat to a config entry. Debug logs keep the full value.
+//! Log-safe renderings: info and warn logs end up in bug reports, so a UID shows only its tail.
 
 use std::fmt;
 
 /// Characters of a UID shown at info / warn level.
 pub const UID_VISIBLE_TAIL: usize = 6;
 
-/// `Display` wrapper rendering a UID as `*` padding plus its last
-/// [`UID_VISIBLE_TAIL`] characters, preserving the original length so
-/// short-form (16-char) and firmware-suffixed long-form UIDs stay
-/// distinguishable. UIDs no longer than the tail are fully masked.
-///
-/// ```
-/// use bairelay_neolink_core::redact::UidTail;
-/// assert_eq!(UidTail("9527000ABCDEFGHI").to_string(), "**********DEFGHI");
-/// ```
+/// Shows a UID as `*` padding plus its last [`UID_VISIBLE_TAIL`] characters, keeping the
+/// length. A UID no longer than the tail is fully masked.
 pub struct UidTail<'a>(pub &'a str);
 
 impl fmt::Display for UidTail<'_> {

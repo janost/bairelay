@@ -7,17 +7,10 @@ use cookie_factory::{combinator::*, r#gen};
 use log::error;
 use std::io::Write;
 
-/// Cast `len` to the wire's `u32` length field, returning an error if
-/// the payload exceeded `u32::MAX`. Real BcUdp payloads are bounded by
-/// the OS UDP MTU (~65 KiB max datagram), so this never fires in
-/// practice — the check guards against malformed / synthetic inputs
-/// where `len() as u32` would silently truncate the high bits and
-/// produce a wire-format mismatch the receiver can't detect.
+/// Returns an error where `as u32` would cut the length.
 fn len_as_u32(len: usize) -> Result<u32, Error> {
 	u32::try_from(len).map_err(|_| {
 		error!("BcUdp payload length {len} exceeds u32::MAX — refusing to truncate");
-		// Mirrors the encoding-error shape `serialize()` already
-		// emits via `cookie_factory::GenError` for the XML pre-encode.
 		Error::from(cookie_factory::GenError::CustomError(5))
 	})
 }
@@ -27,9 +20,7 @@ impl BcUdp {
 	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
 		let (buf, _) = match &self {
 			BcUdp::Discovery(payload) => {
-				// Pre-serialize XML eagerly so a `quick_xml` error
-				// surfaces as a typed `Error` (via `cookie_factory::GenError`)
-				// instead of panicking inside the cookie-factory closure.
+				// Serialized here because the cookie-factory closures below cannot return a `quick_xml` error.
 				let xml_bytes = payload.payload.serialize(vec![]).map_err(|e| {
 					error!("UdpXml payload serialize failed: {e}");
 					cookie_factory::GenError::CustomError(4)
@@ -118,7 +109,6 @@ mod tests {
 	#[test]
 	#[cfg(target_pointer_width = "64")]
 	fn len_as_u32_rejects_out_of_range() {
-		// Only meaningful on 64-bit targets where `usize > u32`.
 		let too_big = (u32::MAX as usize) + 1;
 		assert!(len_as_u32(too_big).is_err());
 	}
@@ -128,7 +118,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a discovery xml
 	fn test_nego_disconnect() {
 		init();
 
@@ -138,14 +127,10 @@ mod tests {
 		let ser_buf: Vec<u8> = msg.serialize(vec![]).unwrap();
 		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
 		assert_eq!(msg, msg2);
-		// Raw samples don't quite match exactly
-		// because the serde for xml puts spaces and new lines in different places
-		// then the raw data from the camera so we skip this last assert
-		//assert_eq!(&sample[..], ser_buf.as_slice());
+		// The bytes differ from the sample: the camera formats its XML with other whitespace.
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Camera Transmission xml
 	fn test_nego_cam_transmission() {
 		init();
 
@@ -155,14 +140,9 @@ mod tests {
 		let ser_buf = msg.serialize(vec![]).unwrap();
 		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
 		assert_eq!(msg, msg2);
-		// Raw samples don't quite match exactly
-		// because the serde for xml puts spaces and new lines in different places
-		// then the raw data from the camera so we skip this last assert
-		//assert_eq!(&sample[..], ser_buf.as_slice());
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Client Transmission xml
 	fn test_nego_client_transmission() {
 		init();
 
@@ -172,14 +152,9 @@ mod tests {
 		let ser_buf = msg.serialize(vec![]).unwrap();
 		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
 		assert_eq!(msg, msg2);
-		// Raw samples don't quite match exactly
-		// because the serde for xml puts spaces and new lines in different places
-		// then the raw data from the camera so we skip this last assert
-		//assert_eq!(&sample[..], ser_buf.as_slice());
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Camera CFM xml
 	fn test_nego_cfm() {
 		init();
 
@@ -189,14 +164,9 @@ mod tests {
 		let ser_buf = msg.serialize(vec![]).unwrap();
 		let msg2 = BcUdp::deserialize(&mut BytesMut::from(ser_buf.as_slice())).unwrap();
 		assert_eq!(msg, msg2);
-		// Raw samples don't quite match exactly
-		// because the serde for xml puts spaces and new lines in different places
-		// then the raw data from the camera so we skip this last assert
-		//assert_eq!(&sample[..], ser_buf.as_slice());
 	}
 
 	#[test]
-	// Tests the decoding of an acknoledge packet
 	fn test_ack() {
 		init();
 
@@ -210,7 +180,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of an data packet
 	fn test_data() {
 		init();
 

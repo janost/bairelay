@@ -1,8 +1,3 @@
-//! Create a tokio encoder/decoder for turning a AsyncRead/Write stream into
-//! a Bc packet
-//!
-//! BcCodex is used with a `[tokio_util::codec::Framed]` to form complete packets
-//!
 use crate::bc::model::*;
 use crate::bc::xml::*;
 use crate::{Credentials, Error, Result};
@@ -12,13 +7,8 @@ use tokio_util::codec::{Decoder, Encoder};
 
 pub(crate) struct BcCodex {
 	context: BcContext,
-	/// sigV3 only: the signed login's `(msg_num, key, iv)`, captured while
-	/// encoding it. Applied — switching the session from BCEncrypt to FullAes
-	/// (control commands AND the media stream are AES, the latter only its
-	/// leading `encryptLen` bytes) — when THIS login's `200` reply is decoded
-	/// (matched by `msg_num`; that reply itself is still BCEncrypt). Disarmed on
-	/// any reply to that `msg_num`, so a rejected login never leaves it armed.
-	/// `None` on every other path.
+	/// sigV3 only: `(msg_num, key, iv)` of the signed login. A `200` reply to that `msg_num` switches
+	/// the session to FullAes; any other reply to it clears this.
 	pending_session_aes: Option<(u16, [u8; 16], [u8; 16])>,
 }
 
@@ -44,15 +34,10 @@ impl Encoder<Bc> for BcCodex {
 	type Error = Error;
 
 	fn encode(&mut self, item: Bc, dst: &mut BytesMut) -> Result<()> {
-		// let context = self.context.read().unwrap();
 		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
 		let buf: Vec<u8> = Default::default();
-		// The sigV3 direct login (cloud-bound cameras) is sent with no prior
-		// Bc Encryption negotiation: the nonce + ECDHE arrive in the P2P
-		// handshake instead. That login — and the camera's DeviceInfo reply —
-		// travel under BCEncrypt (confirmed on the wire). Detect the signed
-		// login (a LoginUser carrying `publicKey`) and pin the context to
-		// BCEncrypt so both this encode AND the reply decode use it.
+		// A sigV3 login has no prior encryption negotiation: it and its reply travel as BCEncrypt.
+		// Only a signed login carries `publicKey`.
 		let signed_login_aes = match &item.body {
 			BcBody::ModernMsg(ModernMsg {
 				payload: Some(BcPayloads::BcXml(BcXml {
@@ -65,25 +50,15 @@ impl Encoder<Bc> for BcCodex {
 		};
 		if let Some(session_aes) = signed_login_aes {
 			self.context.set_encrypted(EncryptionProtocol::BCEncrypt);
-			// Arm the post-login switch, tagged with this login's msg_num so it
-			// applies only to THIS login's reply. Applied once that 200 decodes.
 			self.pending_session_aes = session_aes.map(|(k, iv)| (item.meta.msg_num, k, iv));
 		}
-		// A new request reusing this (msg_id, msg_num) after the u16 wrap
-		// starts afresh: the camera re-announces binary mode if its reply
-		// is binary, so a stale entry must not turn an XML reply into bytes.
+		// `msg_num` wraps: a stale binary entry must not turn the XML reply to a new request into bytes.
 		self.context.binary_off(item.meta.msg_id, item.meta.msg_num);
-		// The modern login (msg_id 1) is always sent under BCEncrypt even when
-		// AES is negotiated — including the sigV3 / authLogin signed logins.
-		// The official app's `setXmlEncryptVersion(2)` only re-keys the
-		// *post-login* session; the login message itself stays BCEncrypt
-		// (confirmed on the wire against a cloud-bound camera).
+		// The login message is never sent above BCEncrypt, even once AES is negotiated (seen on the wire).
 		let enc_protocol: &EncryptionProtocol = match self.context.get_encrypted() {
 			EncryptionProtocol::Aes(_) | EncryptionProtocol::FullAes(_)
 				if item.meta.msg_id == 1 =>
 			{
-				// During login the encyption protocol cannot go higher than BCEncrypt
-				// even if we support AES. (BUt it can go lower i.e. None)
 				&BC_ENCRYPTED
 			}
 			n => n,
@@ -116,18 +91,12 @@ impl Decoder for BcCodex {
 	}
 
 	fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
-		// trace!("Decoding: {:X?}", src);
 		let bc = Bc::deserialize(&self.context, src);
-		// trace!("As: {:?}", bc);
 		let bc = match bc {
 			Ok(bc) => bc,
 			Err(Error::NomIncomplete(_)) => return Ok(None),
 			Err(e) => return Err(e),
 		};
-		// sigV3: the camera accepted the signed login (msg 1, code 200). That
-		// reply itself arrived under BCEncrypt; every message after it on the
-		// control AND media are AES keyed by the ECDHE-derived (key, iv).
-		// Apply the FullAes switch armed while encoding the login.
 		if let Some((msg_num, key, iv)) = self.pending_session_aes
 			&& bc.meta.msg_id == 1
 			&& bc.meta.msg_num == msg_num
@@ -136,10 +105,8 @@ impl Decoder for BcCodex {
 				self.context
 					.set_encrypted(EncryptionProtocol::full_aes_with_iv(key, iv));
 			}
-			// Resolved (accepted or rejected) — disarm either way.
 			self.pending_session_aes = None;
 		}
-		// Update context
 		if let Bc {
 			meta: BcMeta {
 				msg_id: 1,
@@ -158,8 +125,6 @@ impl Decoder for BcCodex {
 		} = &bc
 			&& response_code >> 8 == 0xdd
 		{
-			// Login reply has the encryption info
-			// Set that the encryption type now
 			let encryption_protocol_byte = (response_code & 0xff) as usize;
 			match encryption_protocol_byte {
 				0x00 => self.context.set_encrypted(EncryptionProtocol::Unencrypted),
@@ -201,10 +166,6 @@ mod tests {
 	use bytes::BytesMut;
 
 	fn empty_creds() -> Credentials {
-		// Anonymous-login shape: empty username, no password. Replaces
-		// the earlier `Credentials::default()` which baked in the
-		// Reolink factory password — that impl is gone, see
-		// `crates/core/src/bc_protocol/credentials.rs`.
 		Credentials::new("", None::<String>)
 	}
 
@@ -231,8 +192,6 @@ mod tests {
 
 	#[test]
 	fn encode_then_decode_modern_login_round_trip() {
-		// Encode + decode in one frame, drive the encode side's BCEncrypt
-		// substitution + the decode side's normal path.
 		let mut codex = BcCodex::new(empty_creds());
 		let bc = Bc::new_from_xml(
 			meta_login(0x6611),
@@ -268,8 +227,7 @@ mod tests {
 				..Default::default()
 			},
 		);
-		// 0xdd00 → decoder treats payload as Unencrypted, so encode the
-		// same way to match.
+		// 0xdd00: the decoder reads this payload as Unencrypted.
 		let bytes = reply
 			.serialize(vec![], &EncryptionProtocol::Unencrypted)
 			.unwrap();
@@ -348,14 +306,10 @@ mod tests {
 
 	#[test]
 	fn encode_login_with_aes_context_substitutes_bcencrypt() {
-		// Set the codex's context to Aes via the decode 0xdd02 reply.
 		let mut codex = BcCodex::new(empty_creds());
-		// Force AES context directly via internal API.
 		codex
 			.context
 			.set_encrypted(EncryptionProtocol::aes([0u8; 16]));
-		// Encoding a login (msg_id 1) under Aes should fall to BCEncrypt
-		// per the constraint, not panic.
 		let bc = Bc::new_from_xml(
 			meta_login(0x6611),
 			BcXml {
@@ -450,7 +404,6 @@ mod tests {
 
 	#[test]
 	fn decode_eof_with_complete_buffer_returns_some() {
-		// Drive the `Some(frame)` arm of decode_eof.
 		let mut codex = BcCodex::new(empty_creds());
 		let bc = Bc::new_from_meta(BcMeta {
 			msg_id: 23,
@@ -518,8 +471,6 @@ mod tests {
 		let _ = codex.decode(&mut buf).expect("decode ok");
 	}
 
-	// ---- sigV3 post-login FullAes switch ----
-
 	fn signed_login(msg_num: u16, key: [u8; 16], iv: [u8; 16]) -> Bc {
 		Bc::new_from_xml(
 			BcMeta {
@@ -544,8 +495,7 @@ mod tests {
 	}
 
 	fn login_reply(msg_num: u16, response_code: u16) -> BytesMut {
-		// Camera reply to the sigV3 login (decoded under BCEncrypt — the codec
-		// forces BCEncrypt for msg_id==1 regardless of session state).
+		// A login reply is BCEncrypt whatever the session state.
 		let bytes = Bc::new_from_xml(
 			BcMeta {
 				msg_id: 1,
@@ -593,7 +543,6 @@ mod tests {
 			.encode(signed_login(7, [1u8; 16], [2u8; 16]), &mut dst)
 			.unwrap();
 		let _ = codex.decode(&mut login_reply(7, 417)).expect("decode");
-		// Rejected login must NOT flip the session, and must disarm.
 		assert!(matches!(
 			codex.context.get_encrypted(),
 			EncryptionProtocol::BCEncrypt
@@ -607,7 +556,6 @@ mod tests {
 		let (key, iv) = ([1u8; 16], [2u8; 16]);
 		let mut dst = BytesMut::new();
 		codex.encode(signed_login(7, key, iv), &mut dst).unwrap();
-		// A 200 to a DIFFERENT msg_num must not apply, and must stay armed.
 		let _ = codex.decode(&mut login_reply(9, 200)).expect("decode");
 		assert!(matches!(
 			codex.context.get_encrypted(),

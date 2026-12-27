@@ -65,11 +65,8 @@ pub use stream::{StreamData, StreamKind, VideoStream};
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
-/// Per-round budget for one P2P registration attempt. A reachable relay
-/// answers the lookup + register round-trip in well under a second, so a
-/// round that drags on is a dead/firewalled relay holding the whole
-/// attempt at its 15 s socket timeout. Cut it short and let the retry
-/// loop's exponential backoff (1,2,4,8,16 s) do the waiting instead.
+/// A live relay answers in well under a second. Without this limit a dead one holds the round for
+/// its 15 s socket timeout.
 const REGISTRATION_ROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[derive(Clone, Copy)]
@@ -79,41 +76,28 @@ enum ReadKind {
 	None,
 }
 
-///
-/// This is the primary struct of this library when interacting with the camera
-///
+/// A session with one camera
 pub struct BcCamera {
 	channel_id: u8,
 	connection: Arc<BcConnection>,
 	logged_in: AtomicBool,
 	message_num: AtomicU16,
-	// Reolink protocol requires plaintext credentials in the logout
-	// payload (see `logout.rs`). The Baichuan session encrypts the
-	// wire so the plaintext does not leave the host outside that case.
+	// The logout message carries the password in plain text.
 	credentials: Credentials,
 	abilities: RwLock<HashMap<String, ReadKind>>,
-	/// This camera is configured `discovery = "cloud"` — it authenticates with a
-	/// minted cloud token (sigV3), never a local password. The account/UID below
-	/// are propagated to *every* camera from the document root, so this flag —
-	/// NOT `cloud_account.is_some()` — is what gates the cloud login path.
+	/// `discovery = "cloud"`: log in with a cloud token, not the local password. `cloud_account` does
+	/// not tell, because every camera gets it from the document root.
 	is_cloud: bool,
-	/// Account ("cloud") cameras only: the sigV3 `(nonce, pl)` captured from the
-	/// discovery handshake, and the Reolink account + UID used to mint a fresh
-	/// token bundle at login. All `None` for ordinary cameras.
+	/// Cloud cameras only: the sigV3 `(nonce, pl)` from the discovery handshake
 	sigv3_handshake: Option<(i64, String)>,
 	cloud_account: Option<String>,
 	cloud_password: Option<String>,
 	cloud_uid: Option<String>,
-	/// Host's stored MFA trust token (from a `cloud-authorise` bootstrap), sent
-	/// with the cloud mint's password grant to clear login verification on an
-	/// IP Reolink would otherwise challenge. `None` when not bootstrapped.
+	/// Trust token from `cloud-authorise`: lets the password grant pass without MFA
 	cloud_mfa_trust_token: Option<String>,
-	/// Host's stored refresh token (same bootstrap). Used for a refresh grant
-	/// that skips the password grant — and thus MFA — entirely; the fallback
-	/// when Reolink issued no `mfa_trust_token`. `None` when absent.
+	/// Refresh token from `cloud-authorise`: replaces the password grant, and so MFA
 	cloud_refresh_token: Option<String>,
-	/// The camera's own IP when the session reaches it directly (TCP or
-	/// local discovery); `None` through remote, map or relay discovery.
+	/// `None` when the session runs through remote, map or relay discovery
 	camera_ip: Option<IpAddr>,
 	/// How the session reaches the camera; `None` for the test mock.
 	path: Option<SessionPath>,
@@ -130,8 +114,7 @@ pub struct BcCameraOpt {
 	pub addrs: Vec<IpAddr>,
 	/// The UID of the camera
 	pub uid: Option<String>,
-	/// Port to try optional. When not given all known BC ports will be tried
-	/// When given all known bc port AND the given port will be tried
+	/// Extra port to try; the known BC ports are always tried
 	pub port: Option<u16>,
 	/// Protocol decides if UDP/TCP are used for the camera
 	pub protocol: ConnectionProtocol,
@@ -141,18 +124,13 @@ pub struct BcCameraOpt {
 	pub max_discovery_retries: usize,
 	/// Credentials for login
 	pub credentials: Credentials,
-	/// Reolink account e-mail for account ("cloud") cameras. Used with
-	/// `cloud_password` to mint the sigV3 token bundle. Only consulted when
-	/// `discovery` is [`DiscoveryMethods::Cloud`].
+	/// Reolink account e-mail, only used with [`DiscoveryMethods::Cloud`]
 	pub cloud_account: Option<String>,
 	/// Reolink account password for account ("cloud") cameras.
 	pub cloud_password: Option<String>,
-	/// Host's stored MFA trust token (from a `cloud-authorise` bootstrap), sent
-	/// with the cloud mint to clear login verification on an IP Reolink would
-	/// otherwise challenge. `None` when not bootstrapped / not needed.
+	/// Trust token from `cloud-authorise`: lets the password grant pass without MFA
 	pub cloud_mfa_trust_token: Option<String>,
-	/// Host's stored refresh token (same bootstrap) — refresh-grant fallback
-	/// when no `mfa_trust_token` was issued. `None` when absent.
+	/// Refresh token from `cloud-authorise`: replaces the password grant, and so MFA
 	pub cloud_refresh_token: Option<String>,
 	/// Toggle debug print of underlying data
 	pub debug: bool,
@@ -170,8 +148,7 @@ pub enum ConnectionProtocol {
 	Udp,
 }
 
-/// How a session reaches the camera: direct TCP, or the UDP discovery
-/// method that set it up.
+/// How a session reaches the camera
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionPath {
 	/// Direct TCP to the camera's address.
@@ -199,12 +176,9 @@ impl SessionPath {
 	}
 }
 
-/// Where discovery found the camera and how the session reaches it.
 pub(crate) enum CameraLocation {
-	/// A direct TCP connection to the camera at this address.
 	Tcp(SocketAddr),
-	/// A UDP session set up by discovery. Only `Local` talks to the
-	/// camera itself; remote, map and relay go through a server.
+	/// Only `Local` talks to the camera itself; remote, map and relay go through a server.
 	Udp {
 		result: DiscoveryResult,
 		path: SessionPath,
@@ -212,8 +186,7 @@ pub(crate) enum CameraLocation {
 }
 
 impl CameraLocation {
-	/// The camera's own IP when the session reaches it directly (TCP or
-	/// local discovery), in canonical form; `None` otherwise.
+	/// `None` unless the session reaches the camera directly (TCP or local discovery).
 	pub(crate) fn camera_ip(&self) -> Option<IpAddr> {
 		let addr = match self {
 			CameraLocation::Tcp(addr) => addr,
@@ -246,10 +219,7 @@ impl std::fmt::Debug for CameraLocation {
 	}
 }
 
-/// Factory the registration-retry loop calls on each iteration to
-/// mint a fresh `CameraDiscoverer` — production reopens a new UDP
-/// socket + client-id; tests typically return a cloned scripted
-/// handle so the same call log is reused across retries.
+/// Makes a `CameraDiscoverer` with a new socket and client id for each registration retry.
 pub(crate) type RegFactory = std::sync::Arc<
 	dyn Fn() -> std::pin::Pin<
 			Box<
@@ -261,15 +231,7 @@ pub(crate) type RegFactory = std::sync::Arc<
 		+ Sync,
 >;
 
-/// Build the TCP socket-candidate list for a camera's `find_camera`
-/// TCP probe.
-///
-/// - `port = None` or `port = Some(9000)` → one socket per addr at 9000.
-/// - `port = Some(n)` for any other n → each addr tried at both `n` and
-///   9000 (operator override + standard fallback).
-///
-/// Extracted from `BcCamera::find_camera` so the port-fallback policy
-/// is unit-testable without standing up `Discovery`.
+/// Each address at `port` and at the standard 9000.
 pub(crate) fn pick_tcp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<SocketAddr> {
 	let mut sockets = Vec::new();
 	match port {
@@ -288,13 +250,7 @@ pub(crate) fn pick_tcp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<Socke
 	sockets
 }
 
-/// Build the UDP socket-candidate list for a camera's `find_camera`
-/// local-UDP probe.
-///
-/// - `port = None` / `Some(2015)` / `Some(2018)` → each addr tried at
-///   2018 and 2015 (standard Baichuan UDP ports).
-/// - `port = Some(n)` for any other n → each addr tried at `n`, 2015,
-///   and 2018 (override first, then both standard fallbacks).
+/// Each address at `port` and at the standard 2018 and 2015.
 pub(crate) fn pick_udp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<SocketAddr> {
 	let mut sockets = Vec::new();
 	match port {
@@ -316,12 +272,6 @@ pub(crate) fn pick_udp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<Socke
 }
 
 impl BcCamera {
-	/// Try to connect to the camera via appropaite methods and return
-	/// the location that should be used. Production wrapper: builds the
-	/// real UDP-socket-backed `Discovery` and a fresh `reg_factory` that
-	/// mints a new `Discovery` on each re-registration retry (the inner
-	/// registration loop deliberately resets client IDs between tries,
-	/// which was the only subtlety driving the old open-coded form).
 	async fn find_camera(options: &BcCameraOpt) -> Result<CameraLocation> {
 		// Account ("cloud") cameras advertise sigV3 (`lver=3`) on the connect.
 		let sigv3 = matches!(options.discovery, DiscoveryMethods::Cloud);
@@ -338,11 +288,7 @@ impl BcCamera {
 		Self::find_camera_with_discoverer(options, discovery, reg_factory).await
 	}
 
-	/// Core discovery state machine, parameterised on the `Discoverer`
-	/// so tests can script every branch without opening a real UDP
-	/// socket. The `reg_factory` recreates the "registration" handle on
-	/// each retry (production uses a fresh `Discovery` with a new client
-	/// id each pass; tests reuse a single scripted handle by cloning).
+	/// `reg_factory` makes a new registration handle for each retry.
 	pub(crate) async fn find_camera_with_discoverer(
 		options: &BcCameraOpt,
 		discovery: std::sync::Arc<dyn CameraDiscoverer>,
@@ -371,8 +317,7 @@ impl BcCamera {
 			let flags = resolution::discovery_flags_for(options.discovery);
 			let (allow_local, allow_remote, allow_map, allow_relay) =
 				(flags.local, flags.remote, flags.map, flags.relay);
-			// Full UID at debug; the info-level success lines below show
-			// only its tail (info logs end up in bug reports).
+			// Info logs end up in bug reports, so they show only the tail of the UID.
 			debug!("{}: UDP discovery for UID {}", options.name, uid);
 
 			let res = tokio::select! {
@@ -396,21 +341,11 @@ impl BcCamera {
 				Ok(v) = async {
 					let mut reg_disc = reg_factory().await?;
 					let reg_result;
-					// Registration is looped as it seems that reolink
-					// only updates the registration lazily when someone attempts
-					// to connect. The first few connects fails until the server data
-					// is updated
-					//
-					// We loop infinitly and allow the caller to timeout at the
-					// interval they desire
+					// Reolink updates a registration only when someone tries to connect, so the first rounds can fail.
 					let mut retry = 0;
 					let max_retry: usize = options.max_discovery_retries;
 					loop {
 						tokio::task::yield_now().await;
-						// Bound each round so a single hung relay can't stall
-						// the whole budget at the 15 s socket timeout — a live
-						// relay answers in well under a second, so cutting a
-						// dead round short and backing off is strictly better.
 						let round = tokio::time::timeout(
 							REGISTRATION_ROUND_TIMEOUT,
 							reg_disc.get_registration(uid),
@@ -421,22 +356,13 @@ impl BcCamera {
 								reg_result = result;
 								break;
 							}
-							// Relay-level failure carries a per-relay summary.
 							Ok(Err(e)) => e,
-							// Round exceeded its budget (all relays slow/hung).
 							Err(_) => Error::DiscoveryTimeout,
 						};
 						if retry >= max_retry && max_retry > 0 {
-							// Surface the real reason (which relays failed),
-							// not a bare timeout.
 							return Err(round_err);
 						}
-						// Exponential backoff between attempts: 1,2,4,8,16 s
-						// (capped at 30). Reolink only updates a camera's
-						// registration lazily — and a battery camera may be asleep
-						// — so hammering with a flat 1 s gap just burns the retry
-						// budget before either has a chance to come good. Waiting
-						// progressively gives both time to catch up.
+						// A flat 1 s gap would use up the retries before Reolink or a sleeping camera is ready.
 						let backoff = (1u64 << (retry.min(5) as u32)).min(30);
 						log::info!(
 							"{}: discovery attempt {}/{} failed ({round_err}); retrying in {backoff}s",
@@ -519,27 +445,14 @@ impl BcCamera {
 		}
 
 		info!("{}: Discovery failed", options.name);
-		// Nothing works
 		Err(Error::CannotInitCamera)
 	}
 
-	///
-	/// Create a new camera interface
-	///
-	/// # Parameters
-	///
-	/// * `options` - Camera information see [`BcCameraOpt]
-	///
-	/// # Returns
-	///
-	/// returns either an error or the camera
-	///
+	/// Finds the camera and connects to it. The login is a separate step, [`BcCamera::login`].
 	pub async fn new(options: &BcCameraOpt) -> Result<Self> {
 		let username: String = options.credentials.username.clone();
 		let passwd: Option<String> = options.credentials.password.clone();
 
-		// Account-camera sigV3 handshake `(nonce, pl)`, captured from the
-		// discovery reply before the DiscoveryResult is consumed below.
 		let mut sigv3_handshake: Option<(i64, String)> = None;
 		let location = BcCamera::find_camera(options).await?;
 		let camera_ip = location.camera_ip();
@@ -575,11 +488,7 @@ impl BcCamera {
 		trace!("Success");
 		let me = Self {
 			connection: Arc::new(conn),
-			// Random starting point so wraparound timing decorrelates
-			// across sessions. With sequential 0-start, an always-on
-			// camera could in theory hit `(msg_id, msg_num)` collisions
-			// every 65 536 keepalives if a previous-session subscription
-			// somehow lingered; randomising removes the alignment.
+			// Random, so that the numbers of two sessions do not line up.
 			message_num: AtomicU16::new(rand::random::<u16>()),
 			channel_id: options.channel_id,
 			logged_in: AtomicBool::new(false),
@@ -595,9 +504,7 @@ impl BcCamera {
 			camera_ip,
 			path,
 		};
-		// `keepalive` registers the inbound handler. If it fails, tear
-		// the just-started BcConnection down explicitly so we don't
-		// leak the spawned poller task on the error path.
+		// The connection's tasks already run: without this shutdown they would leak.
 		if let Err(e) = me.keepalive().await {
 			let _ = me.connection.shutdown().await;
 			return Err(e);
@@ -610,15 +517,12 @@ impl BcCamera {
 		self.message_num.fetch_add(1, Ordering::Relaxed)
 	}
 
-	/// The IP of the camera this session is connected to, when the
-	/// session reaches the camera itself (direct TCP or local discovery).
-	/// `None` when it runs through remote, map or relay discovery.
+	/// The camera's IP; `None` when the session runs through remote, map or relay discovery
 	pub fn camera_ip(&self) -> Option<IpAddr> {
 		self.camera_ip
 	}
 
-	/// How this session reaches the camera (TCP, or the UDP discovery
-	/// method); `None` only for the test mock.
+	/// How this session reaches the camera; `None` only for the test mock
 	pub fn session_path(&self) -> Option<SessionPath> {
 		self.path
 	}
@@ -627,9 +531,6 @@ impl BcCamera {
 		self.connection.clone()
 	}
 
-	// Certains commands like logout need the username and password
-	// this command will return
-	// This will only work after login
 	fn get_credentials(&self) -> &Credentials {
 		&self.credentials
 	}
@@ -642,11 +543,8 @@ impl BcCamera {
 			ReadKind::None
 		}
 	}
-	/// Whether the login-time `abilityInfo` lists `name` (any
-	/// permission): `Some(true/false)` once the report was received,
-	/// `None` when it wasn't — account (cloud) cameras answer msg 151
-	/// with 421, leaving the map empty, which says nothing about the
-	/// camera. Reads the cached map — no camera round trip.
+	/// Whether the login-time `abilityInfo` lists `name`; `None` when none arrived (account cameras
+	/// answer msg 151 with 421). Reads a cache, no camera round trip.
 	pub async fn ability_advertised(&self, name: &str) -> Option<bool> {
 		if self.abilities.read().await.is_empty() {
 			return None;
@@ -654,9 +552,8 @@ impl BcCamera {
 		Some(!matches!(self.has_ability(name).await, ReadKind::None))
 	}
 
-	/// Whether any login-time ability name contains `needle`, ignoring
-	/// case; `None` when no `abilityInfo` report was received (see
-	/// [`Self::ability_advertised`]). Cached; no camera round trip.
+	/// Whether any login-time ability contains `needle`, ignoring case; `None` as in
+	/// [`Self::ability_advertised`]
 	pub async fn ability_name_contains(&self, needle: &str) -> Option<bool> {
 		let abilities = self.abilities.read().await;
 		if abilities.is_empty() {
@@ -673,8 +570,7 @@ impl BcCamera {
 	async fn has_ability_ro<T: Into<String>>(&self, name: T) -> Result<()> {
 		let s: String = name.into();
 		if self.abilities.read().await.is_empty() {
-			// No AbilityInfo report (see `ability_advertised`): unknown, so
-			// let the camera answer the request itself.
+			// Unknown (see `ability_advertised`): let the camera answer.
 			return Ok(());
 		}
 		match self.has_ability(&s).await {
@@ -689,8 +585,7 @@ impl BcCamera {
 	async fn has_ability_rw<T: Into<String>>(&self, name: T) -> Result<()> {
 		let s: String = name.into();
 		if self.abilities.read().await.is_empty() {
-			// No AbilityInfo report (see `ability_advertised`): unknown, so
-			// let the camera answer the request itself.
+			// Unknown (see `ability_advertised`): let the camera answer.
 			return Ok(());
 		}
 		match self.has_ability(&s).await {
@@ -708,8 +603,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Disconnect from the camera. This is done by sending cancel to
-	/// all threads then waiting for the join
+	/// Stops the connection's tasks and waits for them
 	pub async fn shutdown(&self) -> Result<()> {
 		self.connection.shutdown().await?;
 		Ok(())
@@ -732,10 +626,7 @@ impl BcCamera {
 		.await
 	}
 
-	/// Variant of [`Self::from_mock_connection`] that accepts an explicit
-	/// [`Credentials`] payload. Used by login-flow tests that need to
-	/// drive code paths gated on the password's presence / shape (e.g.
-	/// the empty-password fail-fast under `MaxEncryption::Aes`).
+	/// [`Self::from_mock_connection`] with credentials
 	#[cfg(any(test, feature = "test-util"))]
 	pub async fn from_mock_connection_with_credentials(
 		mock: connection::mock::MockConnection,
@@ -761,8 +652,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Test-only: install an ability so `has_ability_ro` /
-	/// `has_ability_rw` checks succeed. Gated on `test-util`.
+	/// Adds an ability, so that the `has_ability_*` checks pass
 	#[cfg(any(test, feature = "test-util"))]
 	pub async fn test_set_ability(&self, name: impl Into<String>, read_write: bool) {
 		let kind = if read_write {
@@ -773,9 +663,7 @@ impl BcCamera {
 		self.abilities.write().await.insert(name.into(), kind);
 	}
 
-	/// Test-only: record an AbilityInfo report that lists nothing usable,
-	/// so gated calls fail with `MissingAbility` (an empty map, meaning no
-	/// report, lets them through).
+	/// An AbilityInfo report that lists nothing, so gated calls fail. Without a report they pass.
 	#[cfg(test)]
 	pub(crate) async fn test_abilities_reported(&self) {
 		self.abilities
@@ -785,14 +673,8 @@ impl BcCamera {
 	}
 }
 
-/// The Baichuan library has a very peculiar behavior where it always zeros the last byte.  I
-/// believe this is because the MD5'ing of the user/password is a recent retrofit to the code and
-/// the original code wanted to prevent a buffer overflow with strcpy.  The modern and legacy login
-/// messages have a slightly different behavior; the legacy message has a 32-byte buffer and the
-/// modern message uses XML.  The legacy code copies all 32 bytes with memcpy, and the XML value is
-/// copied from a C-style string, so the appended null byte is dropped by the XML library - see the
-/// test below.
-/// Emulate this behavior by providing a configurable mangling of the last character.
+/// Cameras drop the last character of the MD5: the XML login has 31 characters, the 32 byte field
+/// of the legacy login ends with a zero byte.
 #[derive(PartialEq, Eq)]
 enum Md5Trunc {
 	ZeroLast,
@@ -820,10 +702,6 @@ fn test_md5_string() {
 
 #[cfg(test)]
 mod bccamera_helpers_tests {
-	//! Coverage for the non-IO BcCamera helpers that are callable from a
-	//! mock-wired camera: constructor defaults, `new_message_num`
-	//! monotonic counter, ability gating, credential access, and clean
-	//! `shutdown` / `join` lifecycle with no expectations pending.
 	use super::*;
 	use crate::bc_protocol::connection::mock::MockConnection;
 
@@ -831,7 +709,6 @@ mod bccamera_helpers_tests {
 	async fn new_message_num_increments_monotonically() {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		// Counter is AtomicU16 seeded at 0 in `from_mock_connection`.
 		assert_eq!(cam.new_message_num(), 0);
 		assert_eq!(cam.new_message_num(), 1);
 		assert_eq!(cam.new_message_num(), 2);
@@ -854,8 +731,7 @@ mod bccamera_helpers_tests {
 		));
 	}
 
-	/// No AbilityInfo report (account cameras get 421) means unknown:
-	/// gated calls go through to the camera.
+	/// Account cameras never send a report (they answer 421).
 	#[tokio::test]
 	async fn empty_ability_map_lets_gated_calls_through() {
 		let mock = MockConnection::new().build().await;
@@ -867,7 +743,6 @@ mod bccamera_helpers_tests {
 
 	#[tokio::test]
 	async fn test_set_ability_ro_flows_through_rw_check() {
-		// RO ability → has_ability_ro OK, has_ability_rw Err(write).
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("feature", false).await;
@@ -942,15 +817,11 @@ mod bccamera_helpers_tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let a = cam.get_connection();
 		let b = cam.get_connection();
-		// Same underlying connection.
 		assert!(Arc::ptr_eq(&a, &b));
 	}
 
 	#[tokio::test]
 	async fn shutdown_on_mock_connection_returns_ok() {
-		// Covers BcCamera::shutdown() → BcConnection::shutdown().
-		// `from_mock_connection` wires a connection with no active
-		// subscriptions so the shutdown path is the clean one.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.shutdown().await.expect("clean shutdown");
@@ -958,21 +829,12 @@ mod bccamera_helpers_tests {
 
 	#[tokio::test]
 	async fn shutdown_clears_every_spawned_task() {
-		// `BcConnection::new` spawns three internal tasks (rx pump,
-		// sink pump, poller). The shutdown path must cancel ALL of
-		// them via the shared CancellationToken — a regression that
-		// added a fourth task without wiring it to the token would
-		// hang the `join_next` drain forever, but only on real
-		// hardware where the task does work. Pin the post-shutdown
-		// task count at zero here so the discipline catches a leak
-		// at unit-test time.
+		// A task that is not wired to the shared token would hang `join_next` on real hardware.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let pre = cam.get_connection().task_count().await;
 		assert!(pre > 0, "expected spawned tasks pre-shutdown, got {pre}");
 		cam.shutdown().await.expect("clean shutdown");
-		// After shutdown, every drained handle is removed from the
-		// JoinSet — `join_next` returns None and `len() == 0`.
 		let post = cam.get_connection().task_count().await;
 		assert_eq!(
 			post, 0,
@@ -992,10 +854,6 @@ mod bccamera_helpers_tests {
 
 #[cfg(test)]
 mod find_camera_guardrail_tests {
-	//! End-to-end coverage for the non-discovery fallthrough paths
-	//! of `BcCamera::find_camera` — the ones that never enter the
-	//! `tokio::select!` UDP chain and so don't need mocked Reolink
-	//! registration servers.
 	use super::*;
 	use crate::bc_protocol::resolution::DiscoveryMethods;
 
@@ -1020,9 +878,6 @@ mod find_camera_guardrail_tests {
 
 	#[tokio::test]
 	async fn find_camera_udp_without_uid_yields_cannot_init() {
-		// UDP-only protocol, no UID → the `if let (Some(uid), ...)`
-		// guard fails, control falls through to
-		// `Err(Error::CannotInitCamera)` (line 315 in the original).
 		let opts = base_opts();
 		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
 		assert!(
@@ -1033,9 +888,6 @@ mod find_camera_guardrail_tests {
 
 	#[tokio::test]
 	async fn find_camera_tcp_empty_addrs_falls_through() {
-		// TCP protocol but no addrs → TCP candidate list is empty,
-		// skips the inner loop, and since there's no UID the UDP
-		// block is skipped too → CannotInitCamera.
 		let mut opts = base_opts();
 		opts.protocol = ConnectionProtocol::Tcp;
 		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
@@ -1044,10 +896,6 @@ mod find_camera_guardrail_tests {
 
 	#[tokio::test]
 	async fn find_camera_tcp_udp_no_uid_no_addr_falls_through() {
-		// TcpUdp (default) but neither TCP candidates nor UID — same
-		// outcome as the other two, confirming the guard-and-fall-
-		// through chain is correct for every combination that can't
-		// possibly reach a live camera.
 		let mut opts = base_opts();
 		opts.protocol = ConnectionProtocol::TcpUdp;
 		let err = BcCamera::find_camera(&opts).await.expect_err("must err");
@@ -1056,11 +904,7 @@ mod find_camera_guardrail_tests {
 
 	#[tokio::test]
 	async fn find_camera_tcp_with_closed_port_falls_through_to_cannot_init() {
-		// Closed port → each `check_tcp` fails fast (ECONNREFUSED),
-		// exercises the `for socket in sockets.drain` loop body, then
-		// with no UID we fall to CannotInitCamera. Keeps us out of
-		// the 4 s TCP_WAIT by using a loopback address that rejects
-		// immediately.
+		// A closed loopback port refuses at once, which avoids the 4 s TCP_WAIT.
 		let mut opts = base_opts();
 		opts.protocol = ConnectionProtocol::Tcp;
 		opts.addrs = vec!["127.0.0.1".parse().unwrap()];
@@ -1077,9 +921,6 @@ mod find_camera_guardrail_tests {
 
 	#[tokio::test]
 	async fn find_camera_udp_all_methods_disabled_returns_discovery_timeout() {
-		// UDP + UID but every discovery method disabled — the tokio
-		// select falls straight into the inner `else => Err(
-		// DiscoveryTimeout)`. Pins the "nothing is enabled" guard.
 		let mut opts = base_opts();
 		opts.uid = Some("UID123".into());
 		opts.discovery = DiscoveryMethods::None;
@@ -1095,11 +936,6 @@ mod find_camera_guardrail_tests {
 
 #[cfg(test)]
 mod discoverer_fallback_tests {
-	//! Covers every branch of the `find_camera_with_discoverer` UDP
-	//! fallback chain by scripting `CameraDiscoverer` outcomes. Each
-	//! test runs under a 5 s safety timeout — the 250 ms / 500 ms
-	//! sleep staggers inside the select make this the busiest test
-	//! module in the crate, but no single arm depends on wall time.
 	use super::*;
 	use crate::bc_protocol::connection::discovery::test_support::{
 		CallLog, Outcome, ScriptedDiscoverer, ok_discovery,
@@ -1168,17 +1004,12 @@ mod discoverer_fallback_tests {
 		let loc = res.expect("ok");
 		assert!(matches!(loc, CameraLocation::Udp { .. }));
 		assert_eq!(loc.camera_ip(), Some("127.0.0.1".parse().unwrap()));
-		// The registration branch is spawned concurrently — it may call
-		// `get_registration` before the local arm wins. What we assert
-		// is that at least `local` ran and we got an Ok.
+		// The registration arm runs at the same time, so it may have been called too.
 		assert!(log.methods().contains(&"local"));
 	}
 
 	#[tokio::test]
 	async fn local_err_remote_err_map_err_relay_ok_wins() {
-		// Local disabled (to keep the inner select predictable),
-		// remote/map/relay all disabled except relay — so relay arm
-		// wins without racing.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_get_registration = Outcome::Ok;
 		sc.on_relay = Outcome::OkDiscovery {
@@ -1228,8 +1059,6 @@ mod discoverer_fallback_tests {
 		// Disable local so registration retries are observable.
 		opts.discovery = DiscoveryMethods::Relay;
 		opts.max_discovery_retries = 1;
-		// Wrap in a tight hard timeout since inner loop sleeps 1s per retry.
-		// (1 retry → ~1s sleep → should return DiscoveryTimeout.)
 		let t0 = std::time::Instant::now();
 		let (res, _log) = run_with_timeout(opts, sc).await;
 		let err = res.expect_err("should err");
@@ -1239,8 +1068,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn map_wins_when_local_and_remote_fail() {
-		// DiscoveryMethods::Map enables local + remote + map arms.
-		// With local + remote errored and map Ok, the map arm must win.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Err;
 		sc.on_get_registration = Outcome::Ok;
@@ -1259,9 +1086,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn remote_wins_when_local_fails() {
-		// DiscoveryMethods::Remote enables local + remote arms. With
-		// local errored and remote Ok, remote arm must win — exercises
-		// the remote Ok log + CameraLocation::Udp wrap.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Err;
 		sc.on_get_registration = Outcome::Ok;
@@ -1279,8 +1103,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn relay_err_is_recorded_and_falls_through_to_timeout() {
-		// All inner arms error → select falls through the relay Err(e)
-		// arm (line 378) into the inner else → DiscoveryTimeout.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Err;
 		sc.on_get_registration = Outcome::Ok;
@@ -1292,15 +1114,11 @@ mod discoverer_fallback_tests {
 		let (res, log) = run_with_timeout(opts, sc).await;
 		let err = res.expect_err("should err");
 		assert!(matches!(err, Error::DiscoveryTimeout));
-		// Relay arm was entered (even though it failed).
 		assert!(log.methods().contains(&"relay"));
 	}
 
 	#[tokio::test]
 	async fn map_err_is_recorded() {
-		// With only map enabled and map returning Err, it falls through
-		// to DiscoveryTimeout — exercises the map Err match arm (line
-		// 360) for branch coverage alongside the relay / remote siblings.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Err;
 		sc.on_get_registration = Outcome::Ok;
@@ -1314,8 +1132,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn remote_err_is_recorded() {
-		// Remote-only method with remote errored → DiscoveryTimeout via
-		// the inner else. Exercises the remote Err(e) arm (line 342).
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Err;
 		sc.on_get_registration = Outcome::Ok;
@@ -1328,7 +1144,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn tcp_with_discoverer_path_succeeds_via_check_tcp() {
-		// TCP path uses only `check_tcp`. Provide a sc that returns Ok.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_check_tcp = Outcome::Ok;
 		let opts = BcCameraOpt {
@@ -1381,8 +1196,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn tcp_udp_hybrid_tcp_success_wins_without_uid_check() {
-		// When TCP probe succeeds, UDP block is not entered even with
-		// UID set.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_check_tcp = Outcome::Ok;
 		let opts = BcCameraOpt {
@@ -1408,25 +1221,11 @@ mod discoverer_fallback_tests {
 		assert!(!methods.contains(&"local"), "local must not be called");
 	}
 
-	// ---------- race-ordering tests ----------
-	//
-	// The plain "method X errors and Y succeeds" tests above all use
-	// `Outcome::Err` to silence the losing arms. That proves the Ok
-	// branch propagates but does NOT prove the select! cancels its
-	// concurrent siblings — `Outcome::Err` returns immediately too.
-	//
-	// These three tests substitute `Outcome::Hang` (a future that
-	// never resolves) on the losing arms. If the select!'s drop
-	// semantics ever regressed (e.g., a refactor moved an arm out of
-	// the select), the function would hang past the harness's 5 s
-	// hard timeout and fail. With the current biased-select! shape
-	// each test completes in well under a second.
+	// `Outcome::Hang` on the losing arms proves that the select! cancels them: `Outcome::Err` returns
+	// at once and would prove nothing.
 
 	#[tokio::test]
 	async fn local_ok_cancels_remote_map_relay_hangers() {
-		// Local resolves immediately; remote, map, and relay would
-		// otherwise run forever. The select! must drop the inner
-		// futures the moment local's Ok arm fires.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::OkDiscovery {
 			addr: "127.0.0.1:9000".parse().unwrap(),
@@ -1446,10 +1245,7 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn remote_ok_wins_when_local_and_map_relay_hang() {
-		// Local + map + relay hang, remote returns Ok. Inside the
-		// inner select! remote has no startup sleep, map has a
-		// 250 ms sleep, relay has 500 ms — remote must resolve
-		// first regardless of timing.
+		// Map and relay start with a sleep of 250 ms and 500 ms, remote does not.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Hang;
 		sc.on_get_registration = Outcome::Ok;
@@ -1469,10 +1265,6 @@ mod discoverer_fallback_tests {
 
 	#[tokio::test]
 	async fn map_ok_wins_when_local_remote_and_relay_hang() {
-		// Local + remote + relay hang, map Ok after its 250 ms
-		// sleep arms. Relay's 500 ms sleep means map's arm becomes
-		// resolvable first; the select must pick map and cancel
-		// relay's still-sleeping future.
 		let mut sc = ScriptedDiscoverer::new();
 		sc.on_local = Outcome::Hang;
 		sc.on_get_registration = Outcome::Ok;
@@ -1493,9 +1285,6 @@ mod discoverer_fallback_tests {
 
 #[cfg(test)]
 mod pick_sockets_tests {
-	//! Pure-logic coverage for the TCP / UDP socket-candidate
-	//! builders extracted from `find_camera`. These pin the
-	//! port-fallback policy without requiring a live `Discovery`.
 	use super::*;
 
 	fn v4(s: &str) -> IpAddr {
@@ -1595,13 +1384,10 @@ mod pick_sockets_tests {
 
 #[cfg(test)]
 mod bccamera_opt_tests {
-	//! Pure struct-shape tests for the options + enums. These catch
-	//! serde-rename regressions and the Default derive.
 	use super::*;
 
 	#[test]
 	fn connection_protocol_default_is_tcp_udp() {
-		// Camera-side default keeps the widest discovery reach on.
 		let p: ConnectionProtocol = Default::default();
 		assert!(matches!(p, ConnectionProtocol::TcpUdp));
 	}
@@ -1628,12 +1414,6 @@ mod bccamera_opt_tests {
 		assert!(dbg.contains("cam0"));
 	}
 
-	/// Pins the redaction contract: `BcCameraOpt`'s auto-derived
-	/// `Debug` walks `credentials: Credentials`, which has a custom
-	/// redacting impl. Any future refactor that swaps `Credentials`
-	/// for an inline struct, derives `Debug` on a wrapper, or
-	/// otherwise short-circuits the field-level Debug must update
-	/// this test or fail the password-leak guarantee.
 	#[test]
 	fn bccamera_opt_debug_does_not_leak_password() {
 		let opt = BcCameraOpt {

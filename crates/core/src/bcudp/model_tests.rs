@@ -1,19 +1,3 @@
-//! Wire-format round-trip tests for BcUdp headers + payload variants.
-//!
-//! Prep for wake-server work.
-//!
-//! Covers:
-//! - 20-byte header (magic + XOR-key tid + CRC-32) round-trip through
-//!   `serialize` + `deserialize`.
-//! - CRC-32 mismatch is detected by the decoder (asserts via the
-//!   existing internal assert — test pins that behaviour).
-//! - XOR-key (tid) round-trip on several payloads.
-//! - Every `UdpXml` variant the protocol uses (discovery query,
-//!   register connect, connection transmit, confirm, heartbeats,
-//!   disconnect) encode/decode to equality.
-//! - Bad magic rejection.
-//! - Short packet rejection.
-
 use bytes::BytesMut;
 
 use super::crc::calc_crc;
@@ -35,12 +19,6 @@ fn roundtrip(msg: &BcUdp) {
 fn disc(tid: u32, payload: UdpXml) -> BcUdp {
 	BcUdp::Discovery(UdpDiscovery { tid, payload })
 }
-
-// ---------------------------------------------------------------------------
-// UdpXml variants — encode/decode round-trip for every one the protocol
-// uses. Each wrapped in Discovery so the full 20-byte header path is
-// exercised too.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn bcudp_discovery_c2d_s_roundtrip() {
@@ -396,8 +374,7 @@ fn discovery_roundtrip_r2d_dc_r() {
 	roundtrip(&msg);
 }
 
-/// Captured R2D_C wake packet bytes from a real Reolink P2P server PCAP.
-/// TID 0x02613feb; sid=95196080; cid=330001.
+/// From a capture of a real P2P server: tid 0x02613feb, sid 95196080, cid 330001.
 #[test]
 fn discovery_decodes_real_pcap_r2d_c() {
 	#[rustfmt::skip]
@@ -405,7 +382,6 @@ fn discovery_decodes_real_pcap_r2d_c() {
 		0x3a, 0xcf, 0x87, 0x2a, 0x14, 0x01, 0x00, 0x00,
 		0x01, 0x00, 0x00, 0x00, 0xeb, 0x3f, 0x61, 0x02,
 		0xcc, 0xf2, 0x9f, 0x74,
-		// 276-byte encrypted body lifted verbatim from the reference PCAP.
 		0x0a, 0x2c, 0xbc, 0x71, 0x46, 0x83, 0x9f, 0x6e,
 		0x72, 0x31, 0x3b, 0x04, 0x79, 0xc0, 0xbe, 0xed,
 		0x28, 0x66, 0xc9, 0xf8, 0xfd, 0x06, 0x11, 0x9a,
@@ -461,10 +437,6 @@ fn discovery_decodes_real_pcap_r2d_c() {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Ack + Data headers — not Discovery so no XML / no CRC, just raw header.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bcudp_ack_empty_roundtrip() {
 	roundtrip(&BcUdp::Ack(UdpAck::empty(82000)));
@@ -518,13 +490,8 @@ fn bcudp_connection_id_accessor_covers_all_variants() {
 	);
 }
 
-// ---------------------------------------------------------------------------
-// Malformed / short-buffer / bad-magic rejections.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn bcudp_bad_magic_rejected() {
-	// 4 bytes of 0xdeadbeef — not any known BcUdp magic.
 	let bytes = 0xdeadbeefu32.to_le_bytes().to_vec();
 	let mut buf = BytesMut::from(bytes.as_slice());
 	let result = BcUdp::deserialize(&mut buf);
@@ -546,8 +513,6 @@ fn bcudp_empty_buffer_rejected() {
 
 #[test]
 fn bcudp_short_header_rejected() {
-	// Only 3 bytes of magic — decoder must report incomplete before
-	// attempting anything else.
 	let mut buf = BytesMut::from(&[0x3a, 0xcf, 0x87][..]);
 	let result = BcUdp::deserialize(&mut buf);
 	match result {
@@ -558,8 +523,6 @@ fn bcudp_short_header_rejected() {
 
 #[test]
 fn bcudp_short_ack_body_rejected() {
-	// Valid ack magic but truncated body — expects 24 bytes of header
-	// body after magic; we provide 8.
 	let mut buf = BytesMut::new();
 	buf.extend_from_slice(&MAGIC_HEADER_UDP_ACK.to_le_bytes());
 	buf.extend_from_slice(&[0u8; 8]);
@@ -574,7 +537,6 @@ fn bcudp_short_ack_body_rejected() {
 fn bcudp_short_data_body_rejected() {
 	let mut buf = BytesMut::new();
 	buf.extend_from_slice(&MAGIC_HEADER_UDP_DATA.to_le_bytes());
-	// 4 bytes of partial body — decoder needs 16 + payload_size.
 	buf.extend_from_slice(&[0u8; 4]);
 	let result = BcUdp::deserialize(&mut buf);
 	match result {
@@ -582,10 +544,6 @@ fn bcudp_short_data_body_rejected() {
 		other => panic!("expected NomIncomplete for short data body, got {other:?}"),
 	}
 }
-
-// ---------------------------------------------------------------------------
-// CRC — exercise the helper directly.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn bcudp_crc_is_stable_for_same_input() {
@@ -602,7 +560,5 @@ fn bcudp_crc_differs_for_different_input() {
 
 #[test]
 fn bcudp_crc_empty_input_is_zero() {
-	// Per the comment in crc.rs — initial value 0, xorout 0, empty
-	// input => CRC of 0.
 	assert_eq!(calc_crc(b""), 0);
 }

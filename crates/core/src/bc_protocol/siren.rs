@@ -1,5 +1,3 @@
-//! Trigger for the siren
-
 use super::{BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
@@ -9,11 +7,6 @@ use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, repl
 impl BcCamera {
 	/// Trigger the siren
 	pub async fn siren(&self) -> Result<()> {
-		// Gate on the `siren` ability — battery-only Argus cameras and
-		// many fixed-mount models lack a siren entirely. Without this
-		// gate the camera replies with a non-200 that the dispatcher
-		// classifies as a generic protocol error (exit 5); with it the
-		// CLI surfaces the more accurate "feature unsupported" exit 6.
 		self.has_ability_rw("siren").await?;
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -71,10 +64,7 @@ mod tests {
 					.audio_play_info
 					.as_ref()
 					.expect("audio_play_info on siren request");
-				// play_times=1 is the load-bearing field — Reolink
-				// fires the siren once per request; a regression to 0
-				// silently turns the operator's `bairelay siren` into
-				// a no-op.
+				// `play_times` 0 would make the command a silent no-op.
 				assert_eq!(info.play_times, 1);
 				assert_eq!(info.play_mode, 0);
 				assert_eq!(info.play_duration, 0);
@@ -107,9 +97,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn siren_missing_ability_returns_err() {
-		// Fresh camera with no abilities populated → siren must
-		// surface as MissingAbility (exit code 6, "unsupported"),
-		// not a generic protocol error.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;

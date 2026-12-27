@@ -6,24 +6,10 @@ use cookie_factory::sequence::tuple;
 use cookie_factory::{combinator::*, r#gen};
 use std::io::Write;
 
-// PAD_SIZE: Media packets use 8 byte padding
 const PAD_SIZE: u32 = 8;
 
 impl BcMedia {
-	/// Serialize a single [`BcMedia`] variant to a writer.
-	///
-	/// Emits the on-wire Baichuan media frame layout: a little-endian
-	/// 32-bit magic header, the per-variant fixed header, the payload
-	/// bytes, then zero-byte padding up to an 8-byte boundary of the
-	/// payload length where applicable. Each variant of [`BcMedia`]
-	/// has its own magic header; consult the variant's description
-	/// for the wire-format details. Exactly one `BcMedia` variant is
-	/// written per call.
-	///
-	/// Following the `cookie-factory` convention, the same writer `W`
-	/// that was passed in is returned on success so callers can chain
-	/// writes.
-	///
+	/// Writes one frame, with its padding, and returns the writer
 	pub fn serialize<W: Write>(&self, buf: W) -> Result<W, Error> {
 		let (buf, _) = match &self {
 			BcMedia::InfoV1(payload) => r#gen(bcmedia_info_v1(payload), buf)?,
@@ -71,10 +57,7 @@ impl BcMedia {
 				)?
 			}
 			BcMedia::Adpcm(payload) => {
-				// The wire payload_size counts the 4-byte sub-header, and
-				// the camera pads on that (see `samples/adpcm_0.raw`: a
-				// 244-byte block is followed by the next frame with no
-				// padding).
+				// The padding also counts the 4 byte sub-header (see `samples/adpcm_0.raw`).
 				let pad_size = match (payload.data.len() as u32 + 4) % PAD_SIZE {
 					0 => 0,
 					n => PAD_SIZE - n,
@@ -145,17 +128,11 @@ fn bcmedia_info_v2<W: Write>(payload: &BcMediaInfoV2) -> impl SerializeFn<W> {
 }
 
 fn bcmedia_iframe<W: Write>(payload: &BcMediaIframe) -> impl SerializeFn<W> {
-	// Cookie String needs a static lifetime
 	let vid_string = match payload.video_type {
 		VideoType::H264 => "H264",
 		VideoType::H265 => "H265",
 	};
 	let (extra_header, extra_header_size) = if let Some(payload_time) = payload.time {
-		// `gen` writes two u32 LE values into a `Vec<u8>`; `Vec<u8>`'s
-		// `Write` impl is infallible, so the only way this can fail is
-		// a cookie-factory internal-state error that does not occur for
-		// fixed-size primitive serializers. `expect` documents the
-		// reasoning rather than `unwrap`'s silent-trust.
 		let extra_header = slice(
 			r#gen(tuple((le_u32(payload_time), le_u32(0))), vec![])
 				.expect("infallible: gen of fixed le_u32 tuple into Vec<u8> cannot fail")
@@ -180,7 +157,6 @@ fn bcmedia_iframe<W: Write>(payload: &BcMediaIframe) -> impl SerializeFn<W> {
 }
 
 fn bcmedia_pframe<W: Write>(payload: &BcMediaPframe) -> impl SerializeFn<W> {
-	// Cookie String needs a static lifetime
 	let vid_string = match payload.video_type {
 		VideoType::H264 => "H264",
 		VideoType::H265 => "H265",

@@ -34,11 +34,7 @@ fn test_udp_xml_crypto_roundtrip() {
 
 #[test]
 fn test_udp_xml_crypto_high_tid_does_not_overflow() {
-	// Regression for the `i + offset` overflow that panicked in debug
-	// builds whenever the tid (used as the XOR offset by the wake server)
-	// pushed at least one of the eight `XML_KEY` words past `u32::MAX`.
-	// Wrapping is the correct semantics: the wire format is symmetric XOR
-	// and the reference implementation already wraps.
+	// With a large tid, `XML_KEY[i] + offset` passes `u32::MAX`: it must wrap, not panic.
 	let zeros = [0u8; 256];
 	let enc = encrypt(0xdeadbeef, &zeros);
 	let dec = decrypt(0xdeadbeef, &enc);

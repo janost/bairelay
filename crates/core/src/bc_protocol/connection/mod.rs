@@ -1,9 +1,4 @@
-//! This module handles connections and subscribers
-//!
-//! This includes a tcp and udp connections. As well
-//! as subscribers to binary streams that are encoded
-//! in the bc packets.
-//!
+//! Connections to a camera over TCP and UDP, and the routing of its messages.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -16,9 +11,7 @@ pub mod mock;
 mod tcpsource;
 #[cfg(not(feature = "fuzz-api"))]
 mod udpsource;
-/// UDP send/recv flow primitives. Public only under the `fuzz-api`
-/// feature so the out-of-tree fuzz harness can reach `UdpFlowState`
-/// and `REORDER_CAP`; the production build keeps the module private.
+/// Public only so that the fuzz harness can reach `UdpFlowState` and `REORDER_CAP`.
 #[cfg(feature = "fuzz-api")]
 pub mod udpsource;
 
@@ -33,8 +26,7 @@ pub(crate) struct DiscoveryResult {
 	addr: SocketAddr,
 	client_id: i32,
 	camera_id: i32,
-	/// Discovery transaction id; post-connect heartbeats reuse it, as
-	/// the official client does.
+	/// The heartbeats reuse this discovery tid, as the official client does.
 	tid: u32,
 	/// sigV3 login nonce from the `D2C_C_R` handshake (account cameras only).
 	nc: Option<i64>,
@@ -43,13 +35,11 @@ pub(crate) struct DiscoveryResult {
 }
 
 impl DiscoveryResult {
-	/// Get the address discovered
 	pub(crate) fn get_addr(&self) -> &SocketAddr {
 		&self.addr
 	}
 
-	/// Take the sigV3 handshake `(nonce, pl)` if this was an account-camera
-	/// connect. Consumed once by `BcCamera::new` and handed to the login layer.
+	/// The sigV3 `(nonce, pl)` of an account camera; a second call gives `None`.
 	pub(crate) fn take_sigv3_handshake(&mut self) -> Option<(i64, String)> {
 		match (self.nc.take(), self.pl.take()) {
 			(Some(nc), Some(pl)) => Some((nc, pl)),

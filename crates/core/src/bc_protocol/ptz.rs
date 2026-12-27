@@ -22,15 +22,8 @@ pub enum Direction {
 }
 
 impl BcCamera {
-	/// Send a PTZ message to the camera.
-	///
-	/// `amount` reaches the wire as `<speed>` inside the
-	/// `PtzControl` XML. Reolink firmware accepts the field as a
-	/// non-negative finite number; an MQTT control payload of
-	/// `NaN`, `Infinity`, or a negative value would either render
-	/// as the textual literal in the XML serialiser or quietly
-	/// swing the motor in the opposite direction. Validate at the
-	/// boundary so the bad value never reaches the camera.
+	/// Moves the camera; `amount` is `<speed>` on the wire. A negative value would turn the motor
+	/// the other way, and `NaN` or `inf` would be sent as text, so both are refused.
 	pub async fn send_ptz(&self, direction: Direction, amount: f32) -> Result<()> {
 		if !amount.is_finite() || amount < 0.0 {
 			return Err(Error::Other(
@@ -94,9 +87,6 @@ impl BcCamera {
 
 	/// Get the [PtzPreset] XML which contains the list of the preset positions known to the camera
 	pub async fn get_ptz_preset(&self) -> Result<PtzPreset> {
-		// Read-only operation — `get_zoom` uses the same `control`
-		// ability with `_ro`. Earlier `_rw` rejected RO-only camera
-		// users from listing presets.
 		self.has_ability_ro("control").await?;
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -140,9 +130,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Set a PTZ preset.
-	///
-	/// The current position will be saved as a preset with the given `preset_id` and `name`
+	/// Saves the current position as preset `preset_id`.
 	pub async fn set_ptz_preset(&self, preset_id: u8, name: String) -> Result<()> {
 		self.has_ability_rw("control").await?;
 		let connection = self.get_connection();
@@ -199,7 +187,7 @@ impl BcCamera {
 		}
 	}
 
-	/// The camera will attempt to move to the preset with the given ID.
+	/// Moves to the preset with the given ID.
 	pub async fn moveto_ptz_preset(&self, preset_id: u8) -> Result<()> {
 		self.has_ability_rw("control").await?;
 		let connection = self.get_connection();
@@ -256,8 +244,7 @@ impl BcCamera {
 		}
 	}
 
-	/// The camera will zoom to a given zoom amount.
-	/// Not sure what the units for this are, seems to be 1000 is 1x and 2000 is 2x
+	/// Zooms to `zoom_pos`. 1000 seems to be 1x and 2000 to be 2x.
 	pub async fn zoom_to(&self, zoom_pos: u32) -> Result<()> {
 		let current = self.get_zoom().await?;
 		// The range is camera-supplied: `clamp` panics on min > max, so
@@ -312,7 +299,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Get the zoom xml, that has current min and max zoom values
+	/// The current zoom and focus positions and their limits.
 	pub async fn get_zoom(&self) -> Result<PtzZoomFocus> {
 		self.has_ability_ro("control").await?;
 		let connection = self.get_connection();
@@ -404,9 +391,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn send_ptz_every_direction_sends_request() {
-		// Pin the wire-string for every Direction. Without this, a
-		// regression that mapped every direction to "up" would still
-		// pass — exactly the failure mode the audit catches.
 		for (d, expected_command) in [
 			(Direction::Up, "up"),
 			(Direction::Down, "down"),
@@ -436,10 +420,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn send_ptz_rejects_nan_inf_and_negative() {
-		// Validation must reject these BEFORE any IO. Build a
-		// camera with a closed mock so the `subscribe` call would
-		// never succeed — if validation accidentally lets the
-		// value through we'd see a different error shape.
 		for amount in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5_f32] {
 			let mock = MockConnection::new().build().await;
 			let cam = BcCamera::from_mock_connection(mock).await;
@@ -527,9 +507,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn set_ptz_preset_happy_path() {
-		// set_ptz_preset must wire-encode a single Preset with the
-		// requested id, the requested name, and command="setPos" —
-		// the field that distinguishes save from move in this RPC.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
 			.reply_with_xml(|req, xml| {
@@ -578,10 +555,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn moveto_ptz_preset_happy_path() {
-		// moveto_ptz_preset shares the msg_id with set_ptz_preset; the
-		// distinction is command="toPos" vs "setPos" and name=None vs
-		// Some(_). Pin both so the dispatch can't accidentally save
-		// over the preset when the operator asked to move to it.
+		// Same msg_id as `set_ptz_preset`: the wrong `command` would overwrite the preset.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PTZ_CONTROL_PRESET)
 			.reply_with_xml(|req, xml| {
@@ -696,8 +670,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn zoom_to_clamps_and_sends() {
-		// zoom_to first calls get_zoom to learn the min/max, then issues
-		// MSG_ID_SET_ZOOM_FOCUS. Requested value 5000 clamps to max 2000.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ZOOM_FOCUS)
 			.reply_with(|req| {
@@ -728,7 +700,6 @@ mod tests {
 					.start_zoom_focus
 					.as_ref()
 					.expect("start_zoom_focus on SET");
-				// Requested 5000 must clamp to max_pos=2000.
 				assert_eq!(zf.move_pos, 2000);
 				assert_eq!(zf.command, "zoomPos");
 				assert_eq!(zf.channel_id, 0);

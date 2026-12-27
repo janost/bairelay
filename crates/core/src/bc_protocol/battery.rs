@@ -1,9 +1,4 @@
-//! Handles battery related messages
-//!
-//! There are primarily two messages:
-//! - BatteryInfoList which the camera sends as part of its login info
-//! - BatteryInfo which the client can request on demand
-//!
+//! The camera sends a BatteryInfoList by itself after the login, a BatteryInfo on request.
 
 use super::{BcCamera, Result};
 use crate::{
@@ -107,8 +102,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn battery_info_non_200_returns_err() {
-		// Empty reply (no battery_info xml) triggers the
-		// `UnintelligibleReply` branch even with response_code 200.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_BATTERY_INFO)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))

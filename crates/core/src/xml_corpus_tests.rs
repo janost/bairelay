@@ -1,24 +1,10 @@
-//! Snapshot harness over a directory of real camera XML payloads.
-//!
-//! Dormant unless `BAIRELAY_XML_CORPUS=<dir>` is set. Each `<dir>/*.xml`
-//! is parsed with the production parser picked by its root element
-//! (`<body>` → `BcXml`, `<Extension>` → `Extension`, `<P2P>` → `UdpXml`)
-//! and re-serialized. The parsed structure plus the outbound bytes form
-//! the file's snapshot, stored next to it as `<name>.xml.snap`.
-//!
-//! `BAIRELAY_XML_CORPUS_BLESS=1` (re)writes the snapshots; otherwise the
-//! test fails listing every file whose snapshot changed. Run it before
-//! and after an XML-stack upgrade to see exactly what changed.
-//!
-//! The corpus holds decrypted camera payloads (UIDs, credential hashes),
-//! so it lives in a gitignored directory such as `tests/logs/xml-corpus/`.
-//! `docs/testing.md` § XML corpus snapshots covers how to capture one.
+//! Snapshots of real camera XML payloads, dormant unless `BAIRELAY_XML_CORPUS=<dir>` is set.
+//! See `docs/testing.md` § XML corpus snapshots.
 
 use crate::bc::xml::{BcXml, Extension};
 use crate::bcudp::xml::UdpXml;
 use std::path::Path;
 
-/// The document's root element: past any `<?xml …?>` declaration.
 fn root_of(text: &str) -> &str {
 	let t = text.trim_start();
 	let t = match t.strip_prefix("<?xml") {

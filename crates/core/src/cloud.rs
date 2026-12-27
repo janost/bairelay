@@ -1,22 +1,5 @@
-//! Cloud bundle minting for account ("cloud") cameras.
-//!
-//! When a Reolink battery camera is bound to a Reolink account it stops
-//! accepting the legacy local login: the only way in is the **sigV3** login,
-//! which carries a short-lived, cloud-signed device-access token. This module
-//! mints that token bundle from `apis.reolink.com` using the operator's account
-//! credentials, exactly as the official app does:
-//!
-//! 1. OAuth2 password grant → access + refresh token.
-//! 2. Refresh grant with `grant_session_code=true` → the session-scoped access
-//!    token the app uses for device-access calls.
-//! 3. `POST /v2/devices/access-authorization` → the `{token{p,s,k}, certChain}`
-//!    bundle, solving a hashcash proof-of-work challenge if the cloud demands
-//!    one (`error.code == 8214`).
-//!
-//! The bundle is short-lived, so [`mint_bundle`] caches it per-UID only until
-//! shortly before its `exp` and re-mints after that — battery cameras wake
-//! often, and replaying the full OAuth flow per wake would risk Reolink-side
-//! rate-limiting. See `login::run_sigv3_direct`.
+//! Mints the sigV3 login bundle for cameras bound to a Reolink account, as the official app does:
+//! password or refresh grant, session grant, then `access-authorization`.
 
 use crate::{Error, Result};
 use serde_json::Value;
@@ -26,28 +9,19 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const BASE: &str = "https://apis.reolink.com";
-/// The official Reolink iOS app's OAuth client id + User-Agent. The cloud only
-/// issues tokens to a recognised client; bairelay replaces the app, so it must
-/// present the app's identity.
+/// The official iOS app's identity: the cloud issues tokens only to a client it knows.
 const CLIENT_ID: &str = "REO-BHAPEi1tILWrc37S|Zit";
 const USER_AGENT: &str = "Reolink iOS App/4.60.3.0 (REO-BHAPEi1tILWrc37S|Zit; iPadOS/26.4)";
-/// Cap on a single cloud response body. The cloud is treated as hostile; a
-/// compromised / hijacked endpoint must not be able to OOM the process by
-/// streaming an unbounded body. Real bundles are ~4 KiB.
+/// Limits a response from a hostile endpoint. Real bundles are about 4 KiB.
 const MAX_RESP_BYTES: usize = 1 << 20; // 1 MiB
-/// Re-mint margin: drop a cached bundle this many seconds before its `exp` so a
-/// login never races the token's expiry.
+/// A cached bundle is dropped this long before its `exp`, so that no login races the expiry.
 const CACHE_MARGIN_SECS: i64 = 120;
-/// Diagnostic-message truncation cap (chars). Generous so a full Reolink error
-/// envelope — e.g. the MFA `allowMethods` block on an `8208` — is shown intact,
-/// while still bounding a pathological body.
+/// Long enough to show a whole MFA error envelope.
 const SHORT_MAX_CHARS: usize = 2000;
 
-/// Test-only override for the API base URL (set by the mock-server test).
 #[cfg(test)]
 static TEST_BASE: OnceLock<String> = OnceLock::new();
 
-/// The API base URL — the real cloud, or a test mock when overridden.
 fn base() -> &'static str {
 	#[cfg(test)]
 	if let Some(b) = TEST_BASE.get() {
@@ -65,8 +39,7 @@ pub struct Sigv3Bundle {
 	pub token_s: String,
 	/// `token.k` — the `tokenKey` echoed verbatim in the login (base64).
 	pub token_k: String,
-	/// The reolink.com PEM certificate chain the camera validates `token_s`
-	/// against. Newlines are normalised to `\n`.
+	/// PEM chain against which the camera validates `token_s`; newlines are `\n`
 	pub cert_chain: String,
 }
 
@@ -74,9 +47,7 @@ fn cloud<S: Into<String>>(msg: S) -> Error {
 	Error::Cloud(msg.into())
 }
 
-/// Shared reqwest client: built once with timeouts (a slow / hijacked
-/// `apis.reolink.com` must not be able to wedge a camera connect forever) and
-/// reused across mints so the per-wake calls keep connections warm.
+/// One client for all mints. Its timeouts stop a slow endpoint from blocking a camera connect.
 fn http() -> Result<&'static reqwest::Client> {
 	static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 	if let Some(c) = CLIENT.get() {
@@ -91,10 +62,8 @@ fn http() -> Result<&'static reqwest::Client> {
 	Ok(CLIENT.get_or_init(|| c))
 }
 
-/// Cache of minted bundles keyed by UID, with the token's `exp` (unix secs).
-/// Battery cameras wake often; without this, every wake would replay the full
-/// OAuth password-grant + refresh + access-authorization, risking Reolink-side
-/// rate-limiting of the operator's account.
+/// Bundles by UID, with their `exp` in unix seconds. Battery cameras wake often, and a full OAuth
+/// flow per wake could get the account rate limited.
 fn cache() -> &'static Mutex<HashMap<String, (Sigv3Bundle, i64)>> {
 	static CACHE: OnceLock<Mutex<HashMap<String, (Sigv3Bundle, i64)>>> = OnceLock::new();
 	CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -108,11 +77,8 @@ fn token_exp(token_p: &str) -> Option<i64> {
 		.as_i64()
 }
 
-/// Mint (or reuse a still-valid cached) sigV3 bundle for `uid` using the
-/// operator's Reolink account. `mfa_trust_token` is the host's stored MFA
-/// trust token (from a prior `cloud-authorise` bootstrap); when present it is
-/// sent with the password grant so a host whose IP Reolink would otherwise
-/// challenge (`8208 mfa_required`) clears MFA headlessly.
+/// Mints the sigV3 bundle for `uid`, or returns the cached one. A stored trust or refresh token
+/// gets past MFA on a host that Reolink would challenge.
 pub async fn mint_bundle(
 	account: &str,
 	password: &str,
@@ -137,9 +103,8 @@ pub async fn mint_bundle(
 	Ok(bundle)
 }
 
-/// Test-only: seed the per-UID bundle cache so [`mint_bundle`] returns it
-/// without any network call. Lets login-flow tests drive the full cloud login
-/// (mint → signed login) offline. Pair with [`drop_cache_for_test`].
+/// Makes [`mint_bundle`] return `bundle` without a network call. Undo it with
+/// [`drop_cache_for_test`].
 #[cfg(test)]
 pub(crate) fn seed_cache_for_test(uid: &str, bundle: Sigv3Bundle, exp: i64) {
 	cache()
@@ -148,8 +113,6 @@ pub(crate) fn seed_cache_for_test(uid: &str, bundle: Sigv3Bundle, exp: i64) {
 		.insert(uid.to_owned(), (bundle, exp));
 }
 
-/// Test-only: remove a [`seed_cache_for_test`] entry (the cache is a
-/// process-global static, so tests clean up after themselves).
 #[cfg(test)]
 pub(crate) fn drop_cache_for_test(uid: &str) {
 	cache().lock().unwrap().remove(uid);
@@ -164,11 +127,8 @@ async fn mint_uncached(
 ) -> Result<Sigv3Bundle> {
 	let client = http()?;
 
-	// 1. Obtain a refresh token for the session-scoped grant. A stored refresh
-	//    token (from `cloud-authorise`) is reused directly — that skips the
-	//    password grant, and therefore MFA, entirely. Otherwise do the password
-	//    grant, sending a stored trust token (session_mode + mfa_trusted) when
-	//    present so an otherwise-challenged host clears MFA without the email.
+	// 1. A refresh token. A stored one skips the password grant, and so MFA; a stored trust token lets
+	//    the password grant pass without MFA.
 	let refresh: String = if let Some(rt) = refresh_token {
 		rt.to_owned()
 	} else {
@@ -221,9 +181,7 @@ async fn mint_uncached(
 	parse_bundle(&resp)
 }
 
-/// Extract the bundle from a successful `access-authorization` response. The
-/// real API returns `token` / `certChain` at the top level; a `data` object is
-/// accepted as a wrapper, but an error envelope (no token) is rejected.
+/// The token is at the top level or inside `data`; an error envelope is rejected.
 fn parse_bundle(resp: &Value) -> Result<Sigv3Bundle> {
 	if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
 		return Err(cloud(format!("access-authorization error: {}", short(err))));
@@ -268,8 +226,7 @@ async fn oauth(client: &reqwest::Client, form: &[(&str, &str)]) -> Result<Value>
 		.await
 		.map_err(|e| cloud(format!("oauth request: {e}")))?;
 	let v = json(resp).await?;
-	// Require the token grant to actually carry a token; a Reolink error
-	// envelope (which can still contain a `data` key) is a failure, not success.
+	// An error envelope can have a `data` key too, so look for the token itself.
 	let has_token = |o: &Value| {
 		o.get("access_token").and_then(Value::as_str).is_some()
 			|| o.get("refresh_token").and_then(Value::as_str).is_some()
@@ -281,15 +238,8 @@ async fn oauth(client: &reqwest::Client, form: &[(&str, &str)]) -> Result<Value>
 	}
 }
 
-/// Map a token-less OAuth response to an error. Reolink returns
-/// `error.code 8208` ("the extra identification is required") when the account
-/// demands login verification (MFA): either the explicit two-step verification
-/// toggle, OR a risk-based check on an unfamiliar device / IP — which fires from
-/// a new or datacenter IP even with two-step verification turned off. Point the
-/// operator at `cloud-authorise` (which clears it once and stores a reusable
-/// token) and prefix the raw envelope (its `allowMethods` block shows the
-/// account's methods). Any other failure (e.g. `8200` wrong password) keeps just
-/// the raw envelope, which is already self-explanatory.
+/// 8208 means login verification: two-step is on, or Reolink does not know the IP. The operator
+/// then needs `cloud-authorise`. The raw envelope lists the methods of the account.
 fn oauth_error(v: &Value) -> Error {
 	let code = v
 		.pointer("/error/code")
@@ -331,8 +281,7 @@ async fn access_authorization(
 
 async fn json(resp: reqwest::Response) -> Result<Value> {
 	let status = resp.status();
-	// Reject an over-large declared body up front; then read with a hard cap so
-	// a hostile endpoint cannot stream past the ceiling and OOM us.
+	// The declared length is only a claim, so the read below is limited too.
 	if resp
 		.content_length()
 		.is_some_and(|n| n as usize > MAX_RESP_BYTES)
@@ -359,9 +308,7 @@ async fn json(resp: reqwest::Response) -> Result<Value> {
 	})
 }
 
-/// A JSON value rendered for a diagnostic message, truncated to
-/// [`SHORT_MAX_CHARS`] — char-safe (`Value::to_string` emits raw UTF-8, so a
-/// byte slice could split a codepoint and panic on a hostile body).
+/// Cuts on a character boundary: the body comes from outside and can hold multi-byte text.
 fn short(v: &Value) -> String {
 	let s = v.to_string();
 	let truncated: String = s.chars().take(SHORT_MAX_CHARS).collect();
@@ -372,41 +319,22 @@ fn short(v: &Value) -> String {
 	}
 }
 
-// ===========================================================================
-// MFA bootstrap — clearing Reolink's login verification on an untrusted host.
-//
-// A host whose outbound IP Reolink doesn't recognise gets `8208 mfa_required`
-// on the password grant. The app's flow (recovered from the RN bundle) is:
-//   1. POST /v2/auth/mfa/codes  {clientId, scenario, method, data}  -> verify id
-//      (email method mails a code; totp / backup_code expect an operator-held one)
-//   2. POST /v2/auth/mfa/sessions {id, code}                        -> {id, code}
-//   3. POST /v1.0/oauth2/token/  (session_mode) with x-verify-* headers
-//      -> tokens + an `mfa_trust_token` good for ~30 days.
-// The token is persisted ([`CloudAuth`]) and replayed by [`mint_bundle`] so the
-// mint clears MFA headlessly until it expires, then `cloud-authorise` re-runs.
-// ===========================================================================
+// MFA bootstrap, for a host whose IP Reolink answers with `8208 mfa_required`. The trust token that
+// it returns lasts about 30 days.
 
 /// Login-verification scenario for the account password login.
 pub const MFA_LOGIN_SCENARIO: &str = "users.login_with_password";
 
-/// Persisted credential for this host, written by the `cloud-authorise`
-/// bootstrap and read at connect time. Lets a host Reolink would otherwise
-/// challenge clear login verification without the interactive step until
-/// `expiry_unix_s`. A verified login always returns a `refresh_token`; it
-/// *sometimes* also returns an `mfa_trust_token` (Reolink won't issue a second
-/// while one is already active for the account). Either clears MFA on the mint,
-/// so both are stored and the mint prefers whichever is present.
+/// Written by `cloud-authorise`, read with the config. Reolink always returns a refresh token, but
+/// no second trust token while one is active. Either one gets a mint past MFA.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CloudAuth {
-	/// Reolink account the credential belongs to (so a stale file for a
-	/// different account isn't used by mistake).
+	/// The account it belongs to; it is not used for another account
 	pub account: String,
-	/// The `mfa_trust_token` from a verified login, if Reolink issued one.
-	/// Sent with the password grant (`session_mode`/`mfa_trusted`) to clear MFA.
+	/// Sent with the password grant to pass MFA; Reolink does not always issue one
 	#[serde(default)]
 	pub mfa_trust_token: Option<String>,
-	/// The `refresh_token` from the verified login (90 days). Used for a refresh
-	/// grant that skips the password grant — and thus MFA — entirely.
+	/// Lasts 90 days. A refresh grant skips the password grant, and so MFA.
 	#[serde(default)]
 	pub refresh_token: Option<String>,
 	/// Absolute expiry, unix seconds (of whichever credential is the backstop).
@@ -414,8 +342,7 @@ pub struct CloudAuth {
 }
 
 impl CloudAuth {
-	/// Whether the credential is still valid (with a small margin) at
-	/// `now_unix_s` and actually carries a usable token.
+	/// Whether it has a token and is still valid at `now_unix_s`, with a small margin
 	pub fn is_valid(&self, now_unix_s: i64) -> bool {
 		(self.mfa_trust_token.is_some() || self.refresh_token.is_some())
 			&& self.expiry_unix_s - CACHE_MARGIN_SECS > now_unix_s
@@ -434,9 +361,8 @@ fn data_str(v: &Value, key: &str) -> Option<String> {
 		.map(str::to_owned)
 }
 
-/// Step 1: request an MFA verify `id` for `method` (`email` / `totp` /
-/// `backup_code`). The `email` method mails a code; the others expect a code the
-/// operator already holds (authenticator app / saved backup list).
+/// Step 1: request a verify `id`. `email` mails a code; for `totp` and `backup_code` the operator
+/// has one.
 pub async fn mfa_create_code(method: &str, account: &str) -> Result<String> {
 	let client = http()?;
 	let data = if method == "email" {
@@ -459,8 +385,7 @@ pub async fn mfa_create_code(method: &str, account: &str) -> Result<String> {
 	data_str(&v, "id").ok_or_else(|| cloud(format!("mfa/codes returned no id: {}", short(&v))))
 }
 
-/// Step 2: exchange the verify `id` + the operator's `code` for a verified MFA
-/// session `(id, code)` used as the `x-verify-*` headers on the login.
+/// Step 2: exchange `id` and `code` for the `(id, code)` of the `x-verify-*` login headers
 pub async fn mfa_create_session(id: &str, code: &str) -> Result<(String, String)> {
 	let client = http()?;
 	let body = serde_json::json!({ "id": id, "code": code });
@@ -477,8 +402,7 @@ pub async fn mfa_create_session(id: &str, code: &str) -> Result<(String, String)
 	Ok((sid, scode))
 }
 
-/// Step 3: the verified password login (`session_mode`, `mfa_trusted`, the
-/// `x-verify-*` headers). Returns the [`CloudAuth`] trust token to persist.
+/// Step 3: the verified password login; returns the credential to store
 pub async fn mfa_verified_login(
 	account: &str,
 	password: &str,
@@ -517,10 +441,8 @@ pub async fn mfa_verified_login(
 		)));
 	}
 	let now = time::OffsetDateTime::now_utc().unix_timestamp();
-	// Expiry of the backstop credential. `mfa_trust_token_expires_in` is an
-	// absolute unix-MILLIseconds timestamp (e.g. 1784395562403); when only a
-	// refresh token came back, `refresh_token_expires_in` is a DURATION in
-	// seconds (e.g. 7776000 = 90 days). Fall back to ~29 days out.
+	// `mfa_trust_token_expires_in` is an absolute time in ms, `refresh_token_expires_in` a duration in
+	// seconds.
 	let expiry = match v.get("mfa_trust_token_expires_in").and_then(Value::as_i64) {
 		Some(ms) if ms > 1_000_000_000_000 => ms / 1000,
 		_ => match v.get("refresh_token_expires_in").and_then(Value::as_i64) {
@@ -536,11 +458,7 @@ pub async fn mfa_verified_login(
 	})
 }
 
-/// Full interactive MFA bootstrap: request a code, obtain it from `get_code`
-/// (the caller prints the prompt + reads it — `get_code` is handed the
-/// `method` so it can word the prompt), then complete the verified login and
-/// return the [`CloudAuth`] trust token to persist. Network orchestration lives
-/// here (mockable); the binary's `cloud-authorise` wraps it with a stdin reader.
+/// All three steps. `get_code` receives `method`, asks the operator and returns the code.
 pub async fn mfa_bootstrap<F>(
 	account: &str,
 	password: &str,
@@ -560,7 +478,7 @@ where
 	mfa_verified_login(account, password, &sid, &scode).await
 }
 
-// ---- proof of work (hashcash; only when error.code == 8214) ----
+// Hashcash proof of work, which the cloud asks for with `error.code == 8214`.
 
 struct PowChallenge {
 	id: String,
@@ -610,8 +528,7 @@ fn solve_pow(ch: &PowChallenge) -> Result<String> {
 	let target = *ch.difficulties.first().unwrap_or(&0);
 	let mut i: u64 = 0;
 	loop {
-		// Deterministic counter -> 32-char nonce over the charset. `checked_shr`
-		// yields 0 past the 64-bit width (a plain `>>` would panic).
+		// `checked_shr`, because `>>` panics from 64 bits on.
 		let nonce: String = (0..32u32)
 			.map(|k| cs[(i.checked_shr(5 * k).unwrap_or(0) as usize) % cs.len()])
 			.collect();
@@ -649,7 +566,6 @@ mod tests {
 			difficulties: vec![8],
 		};
 		let header = solve_pow(&ch).unwrap();
-		// header shape + the solution actually clears 8 leading zero bits.
 		let token = header.rsplit("token=").next().unwrap();
 		let mut h = Sha256::new();
 		h.update(ch.prefix.as_bytes());
@@ -692,14 +608,11 @@ mod tests {
 			}
 		});
 		let msg = oauth_error(&v).to_string();
-		// Actionable hint: names login verification / MFA, not a wrong password.
 		assert!(
 			msg.contains("login verification") || msg.contains("MFA"),
 			"got: {msg}"
 		);
 		assert!(msg.contains("two-step verification"), "got: {msg}");
-		// AND the full raw envelope is included so the operator can see which
-		// verification methods the account offers.
 		assert!(msg.contains("allowMethods"), "got: {msg}");
 	}
 
@@ -743,8 +656,7 @@ mod tests {
 
 	#[test]
 	fn short_is_char_safe_at_boundary() {
-		// Multibyte chars past the cap: the truncation point splits a codepoint
-		// byte-wise — `short` must cut on a char boundary, not panic.
+		// A cut by bytes would fall inside a character.
 		let v = Value::String("é".repeat(SHORT_MAX_CHARS + 100));
 		let out = short(&v);
 		assert!(out.ends_with('…'));
@@ -753,8 +665,6 @@ mod tests {
 
 	#[test]
 	fn short_shows_full_error_envelope() {
-		// A realistic 8208 MFA envelope must survive intact (no truncation) so
-		// the operator sees which verification methods the account requires.
 		let v = serde_json::json!({"error":{"code":8208,
 			"message":"The extra identification is required.",
 			"metadata":{"allowMethods":{
@@ -790,7 +700,7 @@ mod tests {
 			.lock()
 			.unwrap()
 			.insert(uid.to_owned(), (bundle, now + 3600));
-		// Bogus creds would fail the network; the fresh cache entry short-circuits.
+		// These credentials would fail on the network.
 		let got = mint_bundle("nobody@example.com", "wrong", uid, None, None)
 			.await
 			.unwrap();
@@ -800,8 +710,6 @@ mod tests {
 
 	#[test]
 	fn expired_cache_entry_is_not_served() {
-		// Unit-test the freshness predicate directly (the network path is
-		// covered by the live manual-verify harness, not here).
 		let now = time::OffsetDateTime::now_utc().unix_timestamp();
 		let fresh_exp = now + 3600;
 		let stale_exp = now - 10;
@@ -831,7 +739,6 @@ mod tests {
 				let Ok((mut s, _)) = listener.accept().await else {
 					break;
 				};
-				// Read the full request (headers + Content-Length body).
 				let mut buf = vec![0u8; 8192];
 				let mut total = 0;
 				loop {
@@ -856,8 +763,7 @@ mod tests {
 					}
 				}
 				let req = String::from_utf8_lossy(&buf[..total]).to_string();
-				// Sentinels in the request let the one mock drive the error /
-				// edge arms too (no second listener — TEST_BASE is global).
+				// Marker strings in the request select the reply: `TEST_BASE` is global, so there is one mock.
 				let body = if req.contains("mfa/codes") {
 					if req.contains("noid@") {
 						"{}".to_string() // missing id -> mfa_create_code error arm
@@ -882,8 +788,7 @@ mod tests {
 							// no trust token, only a refresh token (90-day duration).
 							r#"{"access_token":"A","refresh_token":"R","refresh_token_expires_in":7776000}"#.to_string()
 						} else {
-							// Verified login: hand back the 30-day trust token
-							// (expiry as absolute unix-MILLIseconds, like the real API).
+							// The real API gives this expiry in absolute milliseconds.
 							r#"{"access_token":"A","refresh_token":"R","mfa_trust_token":"TT","mfa_trust_token_expires_in":4102444800000}"#.to_string()
 						}
 					} else if req.contains("grant_type=password") {
@@ -907,8 +812,7 @@ mod tests {
 			.await
 			.expect("mint against mock");
 
-		// A mint WITH a stored trust token exercises the session_mode /
-		// mfa_trusted password-grant branch (different UID dodges the cache).
+		// Another UID, so that the cache does not answer.
 		let got_trusted = mint_bundle(
 			"me@example.com",
 			"pw",
@@ -921,10 +825,7 @@ mod tests {
 		assert_eq!(got_trusted.token_s, "SIG");
 		cache().lock().unwrap().remove("9527000MOCKTEST2");
 
-		// Same mock server also drives the full MFA bootstrap (codes ->
-		// sessions -> verified login), since TEST_BASE is a process-global
-		// OnceLock and only one test may own the network. The closure stands
-		// in for the operator pasting the emailed code.
+		// `TEST_BASE` is global, so the MFA bootstrap is tested here too.
 		let auth = mfa_bootstrap("me@example.com", "pw", "email", |m| {
 			assert_eq!(m, "email");
 			"12345678".to_string()
@@ -934,7 +835,6 @@ mod tests {
 		assert_eq!(auth.account, "me@example.com");
 		assert_eq!(auth.mfa_trust_token.as_deref(), Some("TT"));
 		assert_eq!(auth.refresh_token.as_deref(), Some("R"));
-		// 4102444800000 ms / 1000 = 4102444800 (year 2100) -> far-future, valid.
 		assert_eq!(auth.expiry_unix_s, 4_102_444_800);
 		assert!(auth.is_valid(time::OffsetDateTime::now_utc().unix_timestamp()));
 
@@ -951,10 +851,7 @@ mod tests {
 		let empty = mfa_bootstrap("me@example.com", "pw", "email", |_| "  ".to_string()).await;
 		assert!(empty.is_err(), "empty code must error");
 
-		// Refresh-only verified login (no mfa_trust_token issued) — the common
-		// case once a trust token is already active. Expiry comes from the
-		// refresh token's DURATION (90 d), and a mint can reuse it (refresh
-		// grant, no password grant / MFA).
+		// Reolink issues no second trust token while one is active; the refresh token then sets the expiry.
 		let refresh_only = mfa_verified_login("me@example.com", "pw", "vid", "refreshonly")
 			.await
 			.expect("refresh-only login");
@@ -968,7 +865,6 @@ mod tests {
 		assert_eq!(got_refresh.token_s, "SIG");
 		cache().lock().unwrap().remove("9527000MOCKTEST3");
 
-		// Error / edge arms (sentinel-driven from the same mock):
 		assert!(
 			mfa_create_code("email", "noid@example.com").await.is_err(),
 			"missing id -> error"
@@ -983,7 +879,6 @@ mod tests {
 				.is_err(),
 			"missing mfa_trust_token -> error"
 		);
-		// Token present but no absolute-ms expiry -> ~29-day fallback.
 		let now = time::OffsetDateTime::now_utc().unix_timestamp();
 		let fallback = mfa_verified_login("me@example.com", "pw", "vid", "shortexp")
 			.await
@@ -994,7 +889,6 @@ mod tests {
 		assert_eq!(got.token_s, "SIG");
 		assert_eq!(got.token_k, "KEY");
 		assert!(got.token_p.contains("\"role\":\"admin\""));
-		// \r\n in the cert is normalised to \n.
 		assert_eq!(got.cert_chain, "-----BEGIN-----\nAAAA\n-----END-----\n");
 		cache().lock().unwrap().remove("9527000MOCKTEST0");
 	}

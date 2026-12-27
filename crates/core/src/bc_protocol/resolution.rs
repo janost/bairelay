@@ -2,46 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Select permitted discovery methods
-///
-/// This is used for UID lookup, it is unused with
-/// TPC/known ip address cameras
+/// Discovery methods that are allowed for a camera with a UID
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DiscoveryMethods {
-	/// Forbid all discovery methods. Only TCP connections with known addresses will work
+	/// Only connect to known addresses over TCP
 	#[serde(alias = "none")]
 	None,
-	/// Allow local discovery on the local network using broadcasts
-	/// This method does NOT contact reolink servers
+	/// Broadcast on the local network; Reolink's servers are not contacted
 	#[serde(alias = "local")]
 	Local,
-	/// Allow contact with the reolink servers to learn the ip address but DO NOT
-	/// allow the camera/clinet to communicate through the reolink servers.
-	///
-	/// **This also enabled `Local` discovery**
+	/// `Local`, and ask Reolink's servers for the address; the traffic stays direct
 	#[serde(alias = "remote")]
 	Remote,
-	/// Allow contact with the reolink servers to learn the ip address and map the connection
-	/// from dev to client through those servers.
-	///
-	/// **This also enabled `Local` and `Remote` discovery**
+	/// `Remote`, and let the camera connect to us from its public address
 	#[serde(alias = "map")]
 	Map,
-	/// Allow contact with the reolink servers to learn the ip address and relay the connection
-	/// client to dev through those servers.
-	///
-	/// **This also enabled `Local`, `Map` and `Remote` discovery**
+	/// `Map`, and let the traffic run through Reolink's servers
 	#[serde(alias = "relay")]
 	Relay,
-	/// Cellular camera only support relay and map, by choosing this option
-	/// only those are tried
+	/// Only map and relay, the two that work for cellular cameras
 	#[serde(alias = "cellular")]
 	Cellular,
-	/// Account ("cloud") camera. The camera is bound to a Reolink account and
-	/// only accepts the sigV3 login with a cloud-minted token. Enables the same
-	/// discovery reach as [`Relay`](Self::Relay) (local + remote + map + relay)
-	/// and advertises `lver=3` so the camera issues the sigV3 handshake.
-	/// Requires top-level `cloud_account` / `cloud_password`.
+	/// Like `Relay`, for a camera bound to a Reolink account: logs in with a cloud token and
+	/// needs `cloud_account` and `cloud_password`
 	#[serde(alias = "cloud")]
 	Cloud,
 	#[doc(hidden)]
@@ -50,13 +33,6 @@ pub enum DiscoveryMethods {
 	Debug,
 }
 
-/// Flags telling `find_camera` which UID-discovery steps the configured
-/// [`DiscoveryMethods`] value permits. Each field gates one branch of
-/// `find_camera`'s `tokio::select!` fallback chain
-/// (local UDP broadcast → remote P2P → map → relay).
-///
-/// Extracted as a pure function so Stage 6 can cover the table in unit
-/// tests without standing up the real UDP sockets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiscoveryFlags {
 	pub local: bool,
@@ -65,11 +41,8 @@ pub(crate) struct DiscoveryFlags {
 	pub relay: bool,
 }
 
-/// Translate [`DiscoveryMethods`] into the (local, remote, map, relay)
-/// enable flags used by `BcCamera::find_camera`. The mapping follows
-/// neolink's precedent: each level includes every cheaper level, except
-/// `Cellular` which skips local/remote (cellular cameras are never on
-/// the local subnet and P2P-remote rarely works through carrier NAT).
+/// Each method includes the ones before it. `Cellular` leaves out local and remote: they do
+/// not work through the NAT of a carrier.
 pub(crate) fn discovery_flags_for(method: DiscoveryMethods) -> DiscoveryFlags {
 	match method {
 		DiscoveryMethods::None => DiscoveryFlags {
@@ -156,9 +129,6 @@ mod discovery_flags_tests {
 
 	#[test]
 	fn cellular_skips_local_and_remote() {
-		// Cellular cameras aren't reachable via subnet broadcast and
-		// rarely traverse carrier NAT for direct P2P — only map/relay
-		// are useful.
 		let f = discovery_flags_for(DiscoveryMethods::Cellular);
 		assert!(!f.local && !f.remote);
 		assert!(f.map && f.relay);
@@ -166,8 +136,6 @@ mod discovery_flags_tests {
 
 	#[test]
 	fn debug_enables_only_map() {
-		// Debug is a dev-only knob that sidesteps other paths while
-		// exercising the map code path in isolation.
 		let f = discovery_flags_for(DiscoveryMethods::Debug);
 		assert!(!f.local && !f.remote && !f.relay);
 		assert!(f.map);
@@ -175,10 +143,6 @@ mod discovery_flags_tests {
 
 	#[test]
 	fn level_inclusivity_monotonic_through_relay() {
-		// Each level in the None→Local→Remote→Map→Relay ladder must be
-		// a strict superset of the previous. This invariant is what
-		// lets operators pick the least-privileged method that still
-		// reaches their camera.
 		let ladder = [
 			DiscoveryMethods::None,
 			DiscoveryMethods::Local,

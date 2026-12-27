@@ -61,21 +61,13 @@ pub struct BcXml {
 	/// Received as part of the Genral system info request
 	#[serde(default, rename = "Norm", skip_serializing_if = "Option::is_none")]
 	pub norm: Option<Norm>,
-	/// Daylight-saving-time configuration. Carried in the body of
-	/// `MSG_ID_GET_DST` (106) replies. Camera autonomously applies the
-	/// `<offset>` to displayed local time when the current date is
-	/// inside the start/end window — clients writing
-	/// `<SystemGeneral>` must therefore use the BASE UTC offset (DST
-	/// excluded) for `<timeZone>` and UTC for the wallclock fields,
-	/// otherwise the camera double-applies DST and drifts forward by
-	/// `<offset>` hours.
+	/// Daylight-saving configuration, the reply to `MSG_ID_GET_DST`; see [`Dst`]
 	#[serde(default, rename = "Dst", skip_serializing_if = "Option::is_none")]
 	pub dst: Option<Dst>,
 	/// Received as part of the LEDState info request
 	#[serde(default, rename = "LedState", skip_serializing_if = "Option::is_none")]
 	pub led_state: Option<LedState>,
-	/// HTTP webhook configuration carried by `MSG_ID_GET_HA_CFG` /
-	/// `MSG_ID_SET_HA_CFG`
+	/// The camera's HTTP webhook (`MSG_ID_GET_HA_CFG`, `MSG_ID_SET_HA_CFG`)
 	#[serde(default, rename = "HaCfg", skip_serializing_if = "Option::is_none")]
 	pub ha_cfg: Option<HaCfg>,
 	/// Sent as part of the TalkConfig to prepare the camera for audio talk-back
@@ -150,7 +142,7 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub ability_info: Option<AbilityInfo>,
-	/// Received on request for a users persmissions/capabilitoes
+	/// Sent to register a client for push notifications
 	#[serde(default, rename = "PushInfo", skip_serializing_if = "Option::is_none")]
 	pub push_info: Option<PushInfo>,
 	/// Received on request for a link type
@@ -166,7 +158,7 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub stream_info_list: Option<StreamInfoList>,
-	/// Thre list of streams and their configuration
+	/// The camera's UID
 	#[serde(default, rename = "Uid", skip_serializing_if = "Option::is_none")]
 	pub uid: Option<Uid>,
 	/// The floodlight settings for automatically turning on/off on schedule/motion
@@ -219,7 +211,7 @@ pub struct BcXml {
 	/// For changing rtmp server port
 	#[serde(default, rename = "RtmpPort", skip_serializing_if = "Option::is_none")]
 	pub rtmp_port: Option<RtmpPort>,
-	/// For changing rtmp server port
+	/// For changing onvif server port
 	#[serde(default, rename = "OnvifPort", skip_serializing_if = "Option::is_none")]
 	pub onvif_port: Option<OnvifPort>,
 	/// Email for setting the email notifications
@@ -234,7 +226,6 @@ pub struct BcXml {
 }
 
 impl BcXml {
-	/// Parse a BcXml payload. See [`parse_lossy_utf8`] for the decoding rules.
 	pub(crate) fn try_parse(s: &[u8]) -> Result<Self, quick_xml::de::DeError> {
 		parse_lossy_utf8(s)
 	}
@@ -242,31 +233,19 @@ impl BcXml {
 		let mut buf: Vec<u8> = Vec::new();
 		{
 			let mut writer = quick_xml::writer::Writer::new(&mut buf);
-			// Bubble the (in practice unreachable, since the inputs are
-			// fixed string literals) error rather than `expect`ing —
-			// keeps a public serializer in `crates/core/` panic-free.
 			writer.write_event(quick_xml::events::Event::Decl(
 				quick_xml::events::BytesDecl::new("1.0", Some("UTF-8"), None),
 			))?;
 			writer.write_serializable("body", &self)?;
 		}
-		// The camera firmware's TiXml parser condenses raw whitespace inside
-		// text nodes. That collapses the newlines of the multi-line PEM
-		// carried in `<certChain>` on the sigV3 login, corrupting the cert so
-		// the cloud token fails validation. The official app emits those
-		// newlines as `&#x0A;` entities, which survive condensing — replicate
-		// that. quick-xml emits compact XML, so the only raw newlines in `buf`
-		// are inside text values, where this re-encoding is value-preserving.
+		// The camera condenses whitespace in text nodes, which breaks the PEM in `<certChain>` and so the
+		// login. `&#x0A;` entities survive that; the official app sends them too.
 		w.write_all(&encode_certchain_newlines(&buf))?;
 		Ok(w)
 	}
 }
 
-/// Within the `<certChain>…</certChain>` span only, replace raw `\n`/`\r`
-/// with their XML numeric-character-reference entities so a
-/// whitespace-condensing parser preserves the PEM newlines. Returns `buf`
-/// unchanged when there is no `<certChain>` element (every non-sigV3-login
-/// message).
+/// Escapes the newlines inside `<certChain>`; the rest of `buf` stays as it is.
 fn encode_certchain_newlines(buf: &[u8]) -> Vec<u8> {
 	const OPEN: &[u8] = b"<certChain>";
 	const CLOSE: &[u8] = b"</certChain>";
@@ -292,13 +271,8 @@ fn encode_certchain_newlines(buf: &[u8]) -> Vec<u8> {
 	out
 }
 
-/// Deserialize camera XML, replacing invalid UTF-8 with U+FFFD first.
-///
-/// quick-xml rejects a whole document on any invalid UTF-8 byte. Camera
-/// firmware can carry legacy-encoded text (device names, OSD strings) in
-/// fields we never read, and one such byte must not fail the message, so
-/// we decode lossily. Nesting depth is capped by quick-xml's default
-/// recursion limit (128) on top of the `bc::de::MAX_BC_BODY_LEN` byte cap.
+/// Lossy, because quick-xml rejects a whole document for one bad UTF-8 byte, and firmware can carry
+/// legacy-encoded text in fields that we never read.
 pub(crate) fn parse_lossy_utf8<T: serde::de::DeserializeOwned>(
 	bytes: &[u8],
 ) -> Result<T, quick_xml::de::DeError> {
@@ -311,9 +285,6 @@ impl Extension {
 	}
 	pub(crate) fn serialize<W: Write>(&self, mut w: W) -> Result<W, quick_xml::SeError> {
 		let mut writer = quick_xml::writer::Writer::new(&mut w);
-		// Bubble the (in practice unreachable, since the inputs are
-		// fixed string literals) error rather than `expect`ing —
-		// keeps a public serializer in `crates/core/` panic-free.
 		writer.write_event(quick_xml::events::Event::Decl(
 			quick_xml::events::BytesDecl::new("1.0", Some("UTF-8"), None),
 		))?;
@@ -334,27 +305,22 @@ pub struct Encryption {
 	/// The nonce used to negotiate the login and to generate the AES key
 	#[serde(default)]
 	pub nonce: String,
-	/// Auth methods the camera will accept. Newer firmware advertises
-	/// `password` / `sigV1` / `sigV3` / `authLogin` / `getAccesskey`;
-	/// absent on older firmware. Drives the legacy-vs-sigV3 login branch.
+	/// Login methods the camera accepts (`password`, `sigV1`, `sigV3`, ...); absent on older firmware
 	#[serde(
 		default,
 		rename = "authTypeList",
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub auth_type_list: Option<AuthTypeList>,
-	/// Signature scheme version (`v3` on firmware that requires the
-	/// ECDHE-signed login). Absent on older firmware.
+	/// `v3` on firmware that requires the ECDHE-signed login; absent on older firmware
 	#[serde(default, rename = "sigVer", skip_serializing_if = "Option::is_none")]
 	pub sig_ver: Option<String>,
-	/// ECDHE key-agreement parameters the camera offers for sigV3 login.
-	/// Absent on older firmware.
+	/// ECDHE parameters for the sigV3 login; absent on older firmware
 	#[serde(default, rename = "ECDHE", skip_serializing_if = "Option::is_none")]
 	pub ecdhe: Option<Ecdhe>,
 }
 
-/// `<authTypeList>` wrapper carrying the repeated `<authType>` elements
-/// from the camera's encryption-negotiation reply.
+/// The login methods in the camera's encryption reply
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AuthTypeList {
 	/// Each accepted auth method, e.g. `password`, `sigV3`.
@@ -362,9 +328,7 @@ pub struct AuthTypeList {
 	pub auth_type: Vec<String>,
 }
 
-/// `<ECDHE>` block: the camera's ephemeral X25519 public key plus the
-/// KDF iteration count for the sigV3 login handshake. Field semantics
-/// are documented in `docs/baichuan-sigv3-login.md` once recovered.
+/// The camera's ephemeral X25519 key and the KDF iteration count for the sigV3 login
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Ecdhe {
 	/// Key-agreement algorithm. Observed value: `X25519`.
@@ -381,34 +345,25 @@ pub struct Ecdhe {
 	pub iterations: u32,
 }
 
-/// LoginUser xml. Custom `Debug` redacts `password` so an
-/// auto-derived `Debug` on a wrapping struct (e.g. `Bc`,
-/// `BcXml`) cannot leak the plaintext credential to logs —
-/// `logout.rs` sends this struct on every disconnect with the
-/// password in the clear, and `UnintelligibleReply.reply` could
-/// otherwise print it on a parse failure.
+/// LoginUser xml. `Debug` is written by hand: `password` is in plain text in the logout message.
 #[derive(PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct LoginUser {
 	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// Camera-local login method when the legacy + sigV3 logins don't
-	/// apply: `getAccesskey` (request the authLogin challenge) or
-	/// `authLogin` (final challenge-response). Absent on every other
-	/// login — see `login_authlogin`.
+	/// `getAccesskey` (asks for the authLogin challenge) or `authLogin` (answers it); else absent
 	#[serde(default, rename = "authType", skip_serializing_if = "Option::is_none")]
 	pub auth_type: Option<String>,
 	/// Username to login as
 	#[serde(default, rename = "userName", skip_serializing_if = "String::is_empty")]
 	pub user_name: String,
-	/// Password for login in plain text
+	/// Truncated MD5 in a login, plain text in the logout
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub password: String,
 	/// Unknown always `1`
 	#[serde(default, rename = "userVer", skip_serializing_if = "is_zero_u32")]
 	pub user_ver: u32,
-	/// Client kind, e.g. `"app"`. Sent on the sigV3 login; absent on the
-	/// legacy login.
+	/// Client kind, e.g. `"app"`; sigV3 login only
 	#[serde(
 		default,
 		rename = "clientType",
@@ -418,47 +373,35 @@ pub struct LoginUser {
 	/// sigV3 only: base64 of our ephemeral X25519 public key.
 	#[serde(default, rename = "publicKey", skip_serializing_if = "Option::is_none")]
 	pub public_key: Option<String>,
-	/// sigV3 only: cloud-issued token key (base64) from the `getAccesskey`
-	/// bundle. Echoed verbatim — not ECDHE-derived. Field order matters:
-	/// the official app emits `tokenKey` BEFORE `cipherContent`, so keep
-	/// this declared before `cipher_content` (serde serializes in order).
+	/// sigV3 only: token key (base64) from the cloud bundle, sent as it is. Keep it declared before
+	/// `cipher_content`: serde writes in this order, and so does the official app.
 	#[serde(default, rename = "tokenKey", skip_serializing_if = "Option::is_none")]
 	pub token_key: Option<String>,
-	/// sigV3 only: base64 of `AES-128-CFB(cipherContent-JSON)` — the
-	/// password proof keyed by the ECDHE shared secret.
+	/// sigV3 only: base64 of the proof that carries the cloud token, encrypted with AES-128-CFB
 	#[serde(
 		default,
 		rename = "cipherContent",
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub cipher_content: Option<String>,
-	/// sigV3 only: the reolink.com PEM certificate chain the camera validates
-	/// the cloud token against.
+	/// sigV3 only: PEM chain against which the camera validates the cloud token
 	#[serde(default, rename = "certChain", skip_serializing_if = "Option::is_none")]
 	pub cert_chain: Option<String>,
 	/// `getAccesskey` step only: the `<AuthInfo>` carrying `authCode`.
 	#[serde(default, rename = "AuthInfo", skip_serializing_if = "Option::is_none")]
 	pub auth_info: Option<AuthInfo>,
-	/// sigV3 only, never on the wire: the derived post-login session AES
-	/// `(key, iv)`. `run_sigv3_direct` attaches it; the codec reads it while
-	/// encoding the signed login and arms the control session to switch to AES
-	/// once the camera accepts the login. See `bc/codex.rs`.
+	/// sigV3 only, never sent: the AES `(key, iv)` of the session after the login
 	#[serde(skip)]
 	pub session_aes: Option<([u8; 16], [u8; 16])>,
 }
 
-/// `<AuthInfo>` block sent on the `authType=getAccesskey` login step. The
-/// camera answers with the AES-encrypted authLogin challenge. Custom
-/// `Debug` redacts `auth_code`: it is a password proof, and the login
-/// path logs the request body.
+/// Sent with `authType=getAccesskey`. `Debug` is written by hand: `auth_code` is a password proof.
 #[derive(PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct AuthInfo {
-	/// `md5(password + nonce)` truncated to 31 hex chars — the same proof
-	/// carried by the legacy `<password>` field.
+	/// `md5(password + nonce)` cut to 31 hex characters
 	#[serde(default, rename = "authCode")]
 	pub auth_code: String,
-	/// Client model string. The app sends its phone model; bairelay omits
-	/// it (the camera does not require it).
+	/// Client model. The app sends the phone model; the camera does not need it.
 	#[serde(
 		default,
 		rename = "phoneModel",
@@ -467,8 +410,7 @@ pub struct AuthInfo {
 	pub phone_model: Option<String>,
 }
 
-/// serde `skip_serializing_if` predicate for `userVer` so the
-/// `getAccesskey` request (which omits it) doesn't emit `<userVer>0</…>`.
+/// The `getAccesskey` request must not contain a `<userVer>`.
 fn is_zero_u32(v: &u32) -> bool {
 	*v == 0
 }
@@ -504,7 +446,6 @@ impl std::fmt::Debug for LoginUser {
 			.field("token_key", &self.token_key.as_ref().map(|k| k.len()))
 			.field("cert_chain", &self.cert_chain.as_ref().map(|c| c.len()))
 			.field("auth_info", &self.auth_info)
-			// session_aes is the derived AES key/iv — never print it.
 			.field("session_aes", &self.session_aes.map(|_| "<redacted>"))
 			.finish()
 	}
@@ -534,20 +475,16 @@ impl Default for LoginNet {
 	}
 }
 
-/// DeviceInfo xml
-///
-/// There is more to this xml but we don't deserialize it all
+/// DeviceInfo xml, only the elements that we read
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct DeviceInfo {
 	/// Version of device info
 	#[serde(default, rename = "@version")]
 	pub version: Option<String>,
-	/// The resolution xml block
-	/// Does not exist for floodlights
+	/// Resolution; absent on floodlights
 	#[serde(default)]
 	pub resolution: Option<Resolution>,
-	/// Device class, e.g. `"wifi_solo_ipc"` (battery camera) or
-	/// `"smart_bell"` (doorbell)
+	/// Device class, e.g. `"wifi_solo_ipc"` (battery camera) or `"smart_bell"` (doorbell)
 	#[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
 	pub device_type: Option<String>,
 }
@@ -573,8 +510,7 @@ pub struct VersionInfo {
 	/// The config version e.g. `"v2.0.0.0"`
 	#[serde(default)]
 	pub cfgVersion: String,
-	/// Firmware version usually a combination of config and build versions e.g.
-	/// `"v2.0.0.587_19110800"`
+	/// Firmware version, e.g. `"v2.0.0.587_19110800"` (config version and build day)
 	#[serde(default)]
 	pub firmwareVersion: String,
 	/// Unusure possibly a more detailed hardware version e.g. `"IPC_51716M110000000100000"`
@@ -588,17 +524,15 @@ pub struct Resolution {
 	/// Resolution name is in the format "width*height" i.e. "2304*1296"
 	#[serde(default, rename = "resolutionName")]
 	pub name: String,
-	/// Height of the stream in pixels
+	/// Width of the stream in pixels
 	#[serde(default)]
 	pub width: u32,
-	/// Width of the stream in pixels
+	/// Height of the stream in pixels
 	#[serde(default)]
 	pub height: u32,
 }
 
-/// Preview xml
-///
-/// This xml is used to request a stream to start
+/// Requests the start of a stream
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct Preview {
 	/// XML Version
@@ -608,10 +542,10 @@ pub struct Preview {
 	/// Channel id is usually zero unless using a NVR
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
-	/// Handle usually 0 for mainStream and 1 for subStream
+	/// Stream handle: we send 0 for main, 256 for sub and 1024 for extern
 	#[serde(default)]
 	pub handle: u32,
-	/// Either `"mainStream"` or `"subStream"`
+	/// `"mainStream"`, `"subStream"` or `"externStream"`
 	#[serde(
 		default,
 		rename = "streamType",
@@ -620,9 +554,7 @@ pub struct Preview {
 	pub stream_type: Option<String>,
 }
 
-/// Extension xml
-///
-/// This is used to describe the subsequent payload passed the `payload_offset`
+/// Describes the payload that follows it
 #[derive(PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(default, rename = "Extension")]
 pub struct Extension {
@@ -636,14 +568,10 @@ pub struct Extension {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub binary_data: Option<u32>,
-	/// Certain requests such `AbilitySupport` require to know which user this
-	/// ability support request is for (why camera doesn't know this based on who
-	/// is logged in is unknown... Possible security hole)
+	/// The user whose abilities `AbilitySupport` asks for
 	#[serde(default, rename = "userName", skip_serializing_if = "Option::is_none")]
 	pub user_name: Option<String>,
-	/// Certain requests such as `AbilitySupport` require details such as what type of
-	/// abilities are you intested in. This is a comma seperated list such as
-	/// `"system, network, alarm, record, video, image"`
+	/// The areas `AbilitySupport` asks for, comma separated, e.g. `"system, network, alarm, record"`
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub token: Option<String>,
 	/// The channel ID. This is usually `0` unless using an NVR
@@ -769,22 +697,8 @@ pub struct Norm {
 	norm: String,
 }
 
-/// `Dst` xml — camera-side daylight-saving-time configuration.
-///
-/// The camera tracks DST autonomously: it stores `<SystemGeneral>` with
-/// the **base** UTC offset and UTC wallclock, then on display adds
-/// `<Dst><offset></offset></Dst>` hours when the current date is inside
-/// the `[start_*, end_*)` window per the schedule below.
-///
-/// Clients setting the clock via `MSG_ID_SET_GENERAL` (105) must NOT
-/// pre-bake DST into `<SystemGeneral>`'s `<timeZone>` or wallclock fields
-/// when the camera has DST enabled and the current moment falls inside
-/// the window — doing so produces a `+offset` drift because the camera's
-/// own DST application stacks on top.
-///
-/// `<startWeekIndex>` semantics: `1`–`4` = "Nth occurrence of `<startWeekday>`
-/// in `<startMonth>`"; `5` = "last occurrence in the month". Symmetric
-/// for `<endWeekIndex>`.
+/// The camera adds DST itself, on top of the base UTC offset in `<SystemGeneral>`: a `<timeZone>`
+/// that already includes DST makes the clock drift by `offset` hours.
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct Dst {
 	/// XML Version
@@ -803,8 +717,7 @@ pub struct Dst {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub start_month: Option<u8>,
-	/// `1`–`4` = Nth occurrence of `start_weekday` in `start_month`;
-	/// `5` = last occurrence.
+	/// `1`-`4` = Nth `start_weekday` of the month; `5` = the last one
 	#[serde(
 		default,
 		rename = "startWeekIndex",
@@ -838,8 +751,7 @@ pub struct Dst {
 	/// Month the DST window closes, `1`–`12`.
 	#[serde(default, rename = "endMonth", skip_serializing_if = "Option::is_none")]
 	pub end_month: Option<u8>,
-	/// `1`–`4` = Nth occurrence of `end_weekday` in `end_month`;
-	/// `5` = last occurrence.
+	/// `1`-`4` = Nth `end_weekday` of the month; `5` = the last one
 	#[serde(
 		default,
 		rename = "endWeekIndex",
@@ -944,13 +856,8 @@ pub struct FloodlightManual {
 	pub duration: u16,
 }
 
-/// rfAlarmCfg xml
-///
-/// Field presence varies by firmware version. Older firmware includes
-/// rfID, sensitivity, timeBlockList, alarmHandle. Newer firmware (v1.1+)
-/// omits these and adds interval, maxAlarmTime, intervalUseRange, etc.
-/// All optional fields use `skip_serializing_if` to preserve round-trip
-/// correctness — only fields received from the camera are sent back.
+/// The fields depend on the firmware. We write back what we read, so a field that the camera did
+/// not send must stay absent (`skip_serializing_if`).
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct RfAlarmCfg {
 	/// XML Version
@@ -1076,9 +983,7 @@ pub struct AudioConfig {
 	/// Unknown only sent during TalkAbility request from the camera
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub priority: Option<u32>,
-	/// Audio type known values are `"adpcm"`
-	///
-	/// Do not expect camera to support anything else.
+	/// Audio type; the only known value is `"adpcm"`
 	#[serde(default, rename = "audioType")]
 	pub audio_type: String,
 	/// Audio sample rate known values are `16000`
@@ -1090,9 +995,7 @@ pub struct AudioConfig {
 	/// Number of audio samples this should be twice the block size for adpcm
 	#[serde(default, rename = "lengthPerEncoder")]
 	pub length_per_encoder: u16,
-	/// Sound track is the number of tracks known values are `"mono"`
-	///
-	/// Do not expect camera to support anything else
+	/// Number of tracks; the only known value is `"mono"`
 	#[serde(default, rename = "soundTrack")]
 	pub sound_track: String,
 }
@@ -1117,7 +1020,7 @@ pub struct TalkAbility {
 /// duplexList xml
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct DuplexList {
-	/// The supported duplexes, known values are "FBX"
+	/// The supported duplexes, known values are `"FDX"`
 	#[serde(default)]
 	pub duplex: Vec<String>,
 }
@@ -1178,7 +1081,7 @@ pub struct PtzControl {
 	/// XML Version
 	#[serde(default, rename = "@version")]
 	pub version: String,
-	/// The channel the event occured on. Usually zero unless from an NVR
+	/// The channel to move. Usually zero unless from an NVR
 	#[serde(default, rename = "channelId")]
 	pub channel_id: u8,
 	/// The amount of movement to perform
@@ -1221,18 +1124,12 @@ pub struct Preset {
 	/// The preset name
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub name: Option<String>,
-	/// Command: Known values: `"toPos"` and `"setPos"`.
-	///
-	/// Newer Argus firmware (observed v3.0.0.5649_25111355) omits the
-	/// `<command>` element when returning the preset list. Missing value
-	/// deserializes to the empty string; downstream code treats
-	/// `command` as opaque.
+	/// Known values: `"toPos"` and `"setPos"`. Newer Argus firmware omits it in the preset list.
 	#[serde(default)]
 	pub command: String,
 }
 
-/// A list of battery infos. This message is sent from the camera as
-/// an event
+/// Battery infos, sent by the camera as an event
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct BatteryList {
 	/// XML Version
@@ -1275,7 +1172,7 @@ pub struct BatteryInfo {
 	pub battery_version: u32,
 }
 
-/// The ability battery info
+/// The permissions of a user, per area
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AbilityInfo {
 	/// Username with this ability
@@ -1313,7 +1210,7 @@ pub struct AbilityInfo {
 	pub streaming: Option<AbilityInfoToken>,
 }
 
-/// Ability info for system token
+/// The permissions in one area
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AbilityInfoToken {
 	/// Submodule for this ability info token
@@ -1364,8 +1261,7 @@ pub struct Snap {
 	#[serde(default, rename = "channelId")]
 	/// The channel id to get the snapshot from
 	pub channel_id: u8,
-	/// Unknown, observed values: 0
-	/// value is only set on request
+	/// Unknown, observed value 0; only in requests
 	#[serde(
 		default,
 		rename = "logicChannel",
@@ -1375,24 +1271,20 @@ pub struct Snap {
 	/// Time of snapshot, zero when requesting
 	#[serde(default)]
 	pub time: u32,
-	/// Request a full frame, observed values: 0
-	/// value is only set on request
+	/// Request a full frame, observed value 0; only in requests
 	#[serde(default, rename = "fullFrame", skip_serializing_if = "Option::is_none")]
 	pub full_frame: Option<u32>,
-	/// Stream name, observed values: `main`, `sub`
-	/// value is only set on request
+	/// Stream name, observed values `main`, `sub`; only in requests
 	#[serde(
 		default,
 		rename = "streamType",
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub stream_type: Option<String>,
-	/// File name, usually of the form `01_20230518140240.jpg`
-	/// value is only set on receive
+	/// File name, usually of the form `01_20230518140240.jpg`; only in replies
 	#[serde(default, rename = "fileName", skip_serializing_if = "Option::is_none")]
 	pub file_name: Option<String>,
-	/// Size in bytes of the picture
-	/// value is only set on receive
+	/// Size of the picture in bytes; only in replies
 	#[serde(
 		default,
 		rename = "pictureSize",
@@ -1420,7 +1312,7 @@ pub struct StreamInfo {
 	pub encode_tables: Vec<EncodeTable>,
 }
 
-/// The individual reply about the stream info
+/// The settings of one stream
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize, Clone)]
 pub struct EncodeTable {
 	/// The internal name of the stream observed values `"mainStream"`, `"subStream"`
@@ -1966,7 +1858,7 @@ pub struct SupportItem {
 	/// RF config
 	#[serde(default, rename = "rfCfg", skip_serializing_if = "Option::is_none")]
 	pub rf_cfg: Option<u32>,
-	/// Support audio
+	/// Has no audio
 	#[serde(default, rename = "noAudio", skip_serializing_if = "Option::is_none")]
 	pub no_audio: Option<u32>,
 	/// Support auto focus
@@ -2252,8 +2144,7 @@ pub struct Email {
 	/// Observed value `30`
 	#[serde(default)]
 	pub interval: u32,
-	/// Max length of message. Observed value `127`
-	///   Read Only
+	/// Max length of the message, observed value `127`; read only
 	#[serde(
 		default,
 		rename = "senderMaxLen",
@@ -2262,8 +2153,7 @@ pub struct Email {
 	pub sender_max_len: Option<u32>,
 }
 
-/// EmailTask settings that controls the times/enables the email
-/// notifications
+/// Enables the email notifications and sets their times
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct EmailTask {
 	/// XML Version
@@ -2340,15 +2230,8 @@ pub struct User {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub login_state: Option<u8>,
-	/// The user_set_state states what will happen with a user-record. 4 different values have been
-	/// observed: none | add | delete | modify
-	///
-	/// | Value  | Description                                                                                                        |
-	/// | ---    | ---                                                                                                                |
-	/// | none   | This is the state set when reading Users. When writing this seems to indicate that the user should not be modified |
-	/// | add    | Indicates that a new User should be created                                                                        |
-	/// | delete | Indicates that the user should be removed                                                                          |
-	/// | modify | Indicates that the user should be modified. It seems like only the password can be changed.                        |
+	/// `none` (read back; leaves the user alone), `add`, `delete` or `modify` (seems to change only the
+	/// password)
 	#[serde(default, rename = "userSetState")]
 	pub user_set_state: String,
 }
@@ -2706,9 +2589,7 @@ fn test_empty_floodlight_status_list() {
 
 #[test]
 fn test_rf_alarm_cfg_v11_without_rfid() {
-	// Real response from Reolink battery camera firmware v1.1.
-	// Does NOT include rfID, sensitivity, timeBlockList, alarmHandle.
-	// Includes interval fields not present in older firmware.
+	// From a battery camera with v1.1 firmware.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2744,11 +2625,7 @@ fn test_rf_alarm_cfg_v11_without_rfid() {
 
 #[test]
 fn test_ptz_preset_missing_command_field() {
-	// Real response captured from Reolink Altas PT Ultra
-	// firmware v3.0.0.5649_25111355: the camera omits
-	// <command> elements inside <preset> entries. Prior to the
-	// fix this failed with `missing field "command"` and the
-	// whole PtzPreset parse aborted. Assert we now tolerate it.
+	// From an Altas PT Ultra (v3.0.0.5649_25111355), which omits `<command>`.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2792,18 +2669,12 @@ fn test_ptz_preset_missing_command_field() {
 	{
 		assert_eq!(preset.id, *expected_id);
 		assert_eq!(preset.name.as_deref(), Some(*expected_name));
-		// The camera omitted <command>; serde(default) must
-		// give us an empty string rather than erroring out.
 		assert_eq!(preset.command, "");
 	}
 }
 
 #[test]
 fn test_version_info_minimal_deser() {
-	// Verify that VersionInfo tolerates missing primitive
-	// fields. Newer firmware has been observed to omit several
-	// optional-looking string fields; the default for String is
-	// empty, which is safe — callers treat these as opaque.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2816,7 +2687,6 @@ fn test_version_info_minimal_deser() {
 	let vi = b.version_info.as_ref().unwrap();
 
 	assert_eq!(vi.firmwareVersion, "v3.0.0.5649_25111355");
-	// All the other mandatory-looking fields default to empty.
 	assert_eq!(vi.name, "");
 	assert_eq!(vi.serialNumber, "");
 	assert_eq!(vi.buildDay, "");
@@ -2827,9 +2697,6 @@ fn test_version_info_minimal_deser() {
 
 #[test]
 fn test_battery_info_missing_fields() {
-	// Assert BatteryInfo tolerates a subset of the documented
-	// fields — firmware variants sometimes omit low_power,
-	// battery_version, temperature, etc.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2856,9 +2723,6 @@ fn test_battery_info_missing_fields() {
 
 #[test]
 fn test_alarm_event_minimal() {
-	// Some firmware has been observed to emit AlarmEvent
-	// without the timeStamp / recording fields. Assert the
-	// hardened defaults kick in.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2882,8 +2746,7 @@ fn test_alarm_event_minimal() {
 
 #[test]
 fn test_rf_alarm_cfg_v11_round_trip() {
-	// Verify that parsing then serializing preserves the data
-	// (important for pir_set which does get → modify → set)
+	// `pir_set` reads, changes and writes back the whole block.
 	let sample = indoc!(
 		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <body>
@@ -2902,18 +2765,14 @@ fn test_rf_alarm_cfg_v11_round_trip() {
 	let b: BcXml = quick_xml::de::from_str(sample).unwrap();
 	let cfg = b.rf_alarm_cfg.as_ref().unwrap();
 
-	// Modify enable (simulates pir_set)
 	let mut modified = cfg.clone();
 	modified.enable = 0;
 
-	// Serialize back
 	let xml_str = quick_xml::se::to_string(&modified).unwrap();
 
-	// Should contain the modified enable and preserved fields
 	assert!(xml_str.contains("<enable>0</enable>"));
 	assert!(xml_str.contains("<sensiValue>11</sensiValue>"));
 	assert!(xml_str.contains("<maxAlarmTime>6320216</maxAlarmTime>"));
-	// Should NOT contain fields the camera didn't send
 	assert!(!xml_str.contains("rfID"));
 	assert!(!xml_str.contains("timeBlockList"));
 	assert!(!xml_str.contains("alarmHandle"));
@@ -2939,9 +2798,6 @@ fn login_user_debug_redacts_password() {
 		"redaction marker should surface; got {dbg}"
 	);
 
-	// And the wrapping `BcXml` must not leak through its
-	// auto-derived Debug — the field-level redaction is what
-	// closes that hole.
 	let body = BcXml {
 		login_user: Some(user),
 		..Default::default()
@@ -2985,8 +2841,6 @@ fn login_user_debug_marks_empty_password_distinctly() {
 
 #[test]
 fn login_user_sigv3_serializes_extra_fields() {
-	// The sigV3 login adds clientType / publicKey / cipherContent on the
-	// wire; field names must match what the camera expects.
 	let sigv3 = BcXml {
 		login_user: Some(LoginUser {
 			version: "1.1".to_string(),
@@ -3008,8 +2862,6 @@ fn login_user_sigv3_serializes_extra_fields() {
 		"{xml}"
 	);
 
-	// Legacy login (no sigV3 fields set) must omit them entirely so the
-	// old-firmware path is byte-for-byte unchanged.
 	let legacy = BcXml {
 		login_user: Some(LoginUser {
 			version: "1.1".to_string(),
@@ -3054,12 +2906,10 @@ fn certchain_newlines_emitted_as_entities_on_the_wire() {
 
 #[test]
 fn encode_certchain_newlines_is_scoped() {
-	// No <certChain> -> buffer unchanged (no global newline rewrite).
 	assert_eq!(
 		encode_certchain_newlines(b"<foo>a\nb</foo>").as_slice(),
 		b"<foo>a\nb</foo>"
 	);
-	// Only the certChain span is rewritten; surrounding newlines are untouched.
 	assert_eq!(
 		encode_certchain_newlines(b"x\n<certChain>a\nb\r</certChain>\ny").as_slice(),
 		b"x\n<certChain>a&#x0A;b&#x0D;</certChain>\ny".as_slice()
@@ -3068,8 +2918,7 @@ fn encode_certchain_newlines_is_scoped() {
 
 #[test]
 fn certchain_crlf_never_reaches_the_wire_raw() {
-	// quick-xml escapes `\r` in text itself (`&#13;`); our pass handles `\n`.
-	// Either way no raw CR/LF may survive, and the value must round-trip.
+	// quick-xml escapes `\r` itself, as `&#13;`; we escape `\n`.
 	let pem = "-----BEGIN-----\r\nAAAA\r\n-----END-----\r\n";
 	let login = BcXml {
 		login_user: Some(LoginUser {
@@ -3090,7 +2939,6 @@ fn certchain_crlf_never_reaches_the_wire_raw() {
 
 #[test]
 fn invalid_utf8_is_replaced_not_fatal() {
-	// One stray legacy-encoded byte must not fail the whole message.
 	let ext = Extension::try_parse(
 		b"<Extension version=\"1.1\"><userName>ad\xffmin</userName><channelId>3</channelId></Extension>",
 	)
@@ -3098,7 +2946,7 @@ fn invalid_utf8_is_replaced_not_fatal() {
 	assert_eq!(ext.user_name.as_deref(), Some("ad\u{FFFD}min"));
 	assert_eq!(ext.channel_id, Some(3));
 
-	// Same inside an element we don't model.
+	// The same in an element that we do not model.
 	let ext = Extension::try_parse(
 		b"<Extension version=\"1.1\"><osdName>\xfe\xff</osdName><channelId>4</channelId></Extension>",
 	)
@@ -3106,9 +2954,7 @@ fn invalid_utf8_is_replaced_not_fatal() {
 	assert_eq!(ext.channel_id, Some(4));
 }
 
-/// quick-xml skips unknown elements iteratively, so unknown nesting of
-/// any depth parses without recursion. No `BcXml` field type is
-/// recursive, so no modelled path can reach the 128-level cap.
+/// quick-xml skips unknown elements without recursion, and no `BcXml` field type is recursive.
 #[test]
 fn deeply_nested_input_does_not_overflow() {
 	let depth = 10_000;

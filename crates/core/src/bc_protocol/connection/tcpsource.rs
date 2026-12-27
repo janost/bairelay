@@ -10,15 +10,7 @@ use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_util::codec::{Decoder, Encoder, Framed};
 
-/// Bound on how long `TcpStream::connect` may take to a single
-/// destination before we give up. Real-world camera connects on the LAN
-/// resolve in tens of milliseconds; the default OS connect timeout
-/// (~75 s on Linux to a non-routable destination) makes a stale `dev`
-/// or `relay` IP — including ones an attacker can steer us toward via
-/// DNS hijack on `p2p*.reolink.com` — wedge a connection attempt for
-/// over a minute. Discovery's outer `*TCP_WAIT` (4 s) caps that path,
-/// but `BcCamera::new`'s direct-IP path otherwise relies entirely on
-/// the caller's `tokio::time::timeout`. Belt-and-braces.
+/// The OS default is over a minute for an address that does not answer, such as a stale one.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct TcpSource {
@@ -74,9 +66,6 @@ impl Sink<Bc> for TcpSource {
 	}
 }
 
-/// Helper to create a TcpStream with a connect timeout (see
-/// [`TCP_CONNECT_TIMEOUT`]). Returns `Error::Io(TimedOut)` rather than
-/// blocking on the OS connect syscall.
 async fn connect_to(addr: SocketAddr) -> Result<TcpStream> {
 	let socket = match addr {
 		SocketAddr::V4(_) => TcpSocket::new_v4()?,

@@ -9,12 +9,7 @@ use nom::{
 	number::streaming::*,
 };
 
-/// Upper bound on any BcUdp variant's `payload_size` field. UDP itself
-/// is bounded by IPv4's 64 KiB datagram limit, so any wire field above
-/// this is by definition crafted. Without the cap, `take(payload_size)`
-/// returns `Incomplete` and the BcUdp framer keeps growing its read
-/// buffer toward 4 GiB before failing — a single hostile UDP packet on
-/// the wake server's public ports drives memory exhaustion.
+/// The UDP datagram limit: a larger size field is crafted.
 const MAX_BCUDP_PAYLOAD: u32 = 65_535;
 
 type IResult<I, O, E = nom_language::error::VerboseError<I>> = Result<(I, O), nom::Err<E>>;
@@ -91,12 +86,7 @@ fn udp_disc(buf: &[u8]) -> IResult<&[u8], UdpDiscovery> {
 
 	let actual_checksum = calc_crc(enc_data_slice);
 	if checksum != actual_checksum {
-		// Bad checksum — could be a corrupted in-transit packet, an
-		// unrelated UDP packet that happened to share our magic header,
-		// or a hostile probe on the wake-server's public ports. Reject
-		// without panicking; the wake-server tasks would otherwise die
-		// and a single crafted packet would be a service-killing DoS.
-		// Logged at debug only — public UDP ports see junk routinely.
+		// Public UDP ports see junk all the time: reject it at debug level, never panic.
 		log::debug!(
 			"BcUdp Discovery: CRC mismatch (got {:#x}, expected {:#x}); dropping",
 			checksum,
@@ -111,11 +101,7 @@ fn udp_disc(buf: &[u8]) -> IResult<&[u8], UdpDiscovery> {
 
 	let decrypted_payload = decrypt(tid, enc_data_slice);
 	let payload = UdpXml::try_parse(decrypted_payload.as_slice()).map_err(|e| {
-		// Unknown XML variants and parse errors arrive routinely on a
-		// public UDP port (other Reolink products on the LAN, scanners,
-		// firmware variants we have not catalogued). Log at debug only;
-		// `error!` here flooded operator logs with one block per heartbeat
-		// during live-verify.
+		// Other Reolink products and scanners send these all the time: debug level only.
 		log::debug!(
 			"BcUdp Discovery: unable to decode UDPXml; payload={:?} err={:?}",
 			std::str::from_utf8(&decrypted_payload),
@@ -207,7 +193,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a discovery xml
 	fn test_nego_disconnect() {
 		init();
 
@@ -227,7 +212,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Camera Transmission xml
 	fn test_nego_cam_transmission() {
 		init();
 
@@ -249,7 +233,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Client Transmission xml
 	fn test_nego_client_transmission() {
 		init();
 
@@ -271,7 +254,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of a UdpDiscovery with a Camera CFM xml
 	fn test_nego_cfm() {
 		init();
 
@@ -295,7 +277,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of an acknoledge packet
 	fn test_ack() {
 		init();
 
@@ -313,7 +294,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of an data packet
 	fn test_data() {
 		init();
 
@@ -331,11 +311,6 @@ mod tests {
 	}
 
 	#[test]
-	// Craft a BcUdp Discovery packet with a CRC that doesn't match the
-	// payload bytes. Must reject as `NomError` rather than panic.
-	// Pre-fix this hit `assert_eq!(checksum, actual_checksum)` and
-	// crashed the wake-server task — a single hostile UDP packet was
-	// enough to kill both listeners.
 	fn test_disc_bad_crc_returns_err_no_panic() {
 		use crate::bcudp::xml_crypto::encrypt;
 
@@ -361,15 +336,11 @@ mod tests {
 	}
 
 	#[test]
-	// Craft a BcUdp Discovery packet whose decrypted payload is not
-	// valid XML. The parser's map_res-error arm (`make_error` +
-	// "DISC: Unable to decode UDPXml") must fire.
 	fn test_disc_bad_xml_returns_err() {
 		use crate::bcudp::crc::calc_crc;
 		use crate::bcudp::xml_crypto::encrypt;
 
 		let tid: u32 = 123;
-		// Plaintext that is not XML at all — parser should reject.
 		let plaintext = b"<<<not-xml-garbage>>>";
 		let encrypted = encrypt(tid, plaintext);
 		let checksum = calc_crc(&encrypted);
@@ -391,7 +362,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of multiple packets
 	fn test_multi_packets() {
 		init();
 
@@ -410,16 +380,13 @@ mod tests {
 		.concat();
 
 		let mut buf = BytesMut::from(&sample[..]);
-		// Should derealise all of this
 		loop {
 			let e = BcUdp::deserialize(&mut buf);
 			match e {
 				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					// Reach end of files
 					break;
 				}
 				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					// Reach end of files
 					break;
 				}
 				Err(e) => {
@@ -432,10 +399,6 @@ mod tests {
 	}
 
 	#[test]
-	// Hostile peer sends a Discovery packet with `payload_size = u32::MAX`.
-	// Pre-fix the BcUdp framer's `take(payload_size)` returned Incomplete
-	// in a loop and the read buffer grew toward 4 GiB. Now the cap on
-	// payload_size rejects up front.
 	fn disc_payload_size_above_cap_rejected() {
 		let mut wire = Vec::new();
 		wire.extend_from_slice(&MAGIC_HEADER_UDP_NEGO.to_le_bytes());
@@ -451,10 +414,6 @@ mod tests {
 		);
 	}
 
-	// Property test: the BcUdp parser must absorb any UDP datagram the
-	// public ports (9999, 58200) can receive without panicking. The wake
-	// server's listeners are exposed to LAN scans, unrelated Reolink
-	// products, and any hostile peer that knows the magic bytes.
 	use proptest::prelude::*;
 
 	proptest! {

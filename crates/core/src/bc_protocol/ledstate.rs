@@ -7,12 +7,8 @@ use crate::bc_protocol::connection::mock::{
 };
 
 impl BcCamera {
-	/// Get the [LedState] xml. One reply carries two unrelated features:
-	/// `state` (IR night-vision LEDs) and `lightState` (status LED). A
-	/// camera answers with a placeholder for whichever it lacks, so the
-	/// reply says nothing about presence — callers decide that per
-	/// feature. No ability gate: Argus models with a status LED don't
-	/// advertise `ledState` yet answer this message correctly.
+	/// Get the night-vision mode (`state`) and the status LED (`lightState`); a feature that the
+	/// camera lacks holds a placeholder. Checks no ability: some Argus models omit `ledState`.
 	pub async fn get_ledstate(&self) -> Result<LedState> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -61,7 +57,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Set the led lights using the [LedState] xml
+	/// Write the [LedState] xml
 	pub async fn set_ledstate(&self, mut led_state: LedState) -> Result<()> {
 		let connection = self.get_connection();
 
@@ -100,10 +96,7 @@ impl BcCamera {
 		.await
 	}
 
-	/// This is a convience function to control the IR LED lights
-	///
-	/// This is for the RED IR lights that can come on automaitcally
-	/// during low light.
+	/// Set the infrared night-vision mode
 	pub async fn irled_light_set(&self, state: LightState) -> Result<()> {
 		let mut led_state = self.get_ledstate().await?;
 		led_state.state = match state {
@@ -115,10 +108,7 @@ impl BcCamera {
 		Ok(())
 	}
 
-	/// This is a convience function to control the LED light
-	/// True is on and false is off
-	///
-	/// This is for the little blue on light of some camera
+	/// Switch the blue status LED on or off
 	pub async fn led_light_set(&self, state: bool) -> Result<()> {
 		let mut led_state = self.get_ledstate().await?;
 		led_state.light_state = match state {
@@ -130,14 +120,14 @@ impl BcCamera {
 	}
 }
 
-/// This is pased to `irled_light_set` to turn it on, off or set it to light based auto
+/// Mode of the infrared night vision
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LightState {
 	/// Turn the light on
 	On,
 	/// Turn the light off
 	Off,
-	/// Set the light to light based auto
+	/// Follow the ambient light
 	Auto,
 }
 
@@ -173,8 +163,6 @@ mod tests {
 		assert_eq!(ls.light_state, "open");
 	}
 
-	/// No `ledState` ability advertised: the request is still sent and
-	/// the reply parsed (status-LED-only cameras omit the ability).
 	#[tokio::test]
 	async fn get_ledstate_sends_without_ledstate_ability() {
 		let mock = MockConnection::new()
@@ -245,8 +233,6 @@ mod tests {
 					.expect("led_state on the SET request");
 				assert_eq!(ls.state, "auto");
 				assert_eq!(ls.light_state, "close");
-				// led_version must be stripped on outbound; the camera
-				// sends it but bairelay does not echo it back.
 				assert!(
 					ls.led_version.is_none(),
 					"led_version must be stripped on outbound"
@@ -290,7 +276,6 @@ mod tests {
 		));
 	}
 
-	/// No `ledState` ability advertised: the write still reaches the camera.
 	#[tokio::test]
 	async fn set_ledstate_sends_without_ledstate_ability() {
 		let mock = MockConnection::new()
@@ -306,9 +291,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn irled_light_set_covers_all_three_states() {
-		// Pin the wire mapping for each LightState branch — without
-		// this, an `On → "close"` regression in the impl would still
-		// pass the test (the original failure mode the audit catches).
 		for (state, expected_state, expected_light_state) in [
 			(LightState::On, "open", "close"),
 			(LightState::Off, "close", "close"),
@@ -339,8 +321,7 @@ mod tests {
 						"irled_light_set({:?}) must send state={:?}",
 						state, expected_state,
 					);
-					// light_state is preserved from the GET — the IR
-					// helper only mutates `state`, not `light_state`.
+					// Kept from the read.
 					assert_eq!(ls.light_state, expected_light_state);
 					reply_200_empty(req)
 				})
@@ -354,8 +335,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn led_light_set_on_and_off() {
-		// Same audit as irled_light_set: pin true→"open"/false→"close"
-		// for the blue status LED helper.
 		for (state, expected_light_state) in [(true, "open"), (false, "close")] {
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_GET_LED_STATUS)
@@ -382,8 +361,7 @@ mod tests {
 						"led_light_set({}) must send light_state={:?}",
 						state, expected_light_state,
 					);
-					// `state` is preserved from the GET — the helper
-					// only mutates `light_state`.
+					// Kept from the read.
 					assert_eq!(ls.state, "auto");
 					reply_200_empty(req)
 				})
@@ -397,7 +375,6 @@ mod tests {
 
 	#[test]
 	fn light_state_derives_match() {
-		// Touch Clone/Copy/Debug/Eq derivation for completeness.
 		let a = LightState::On;
 		let b = a;
 		assert_eq!(a, b);

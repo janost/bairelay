@@ -12,13 +12,8 @@ impl Bc {
 		buf: W,
 		encryption_protocol: &EncryptionProtocol,
 	) -> Result<W, GenError> {
-		// Pre-serialize XML payloads eagerly so a `quick_xml` error
-		// (NaN floats in PtzControl, Unicode edge cases in user-supplied
-		// strings, etc.) propagates as a typed `GenError` instead of
-		// panicking inside the cookie-factory closure. The previous
-		// shape ran `xml.serialize(...).unwrap()` inside `bc_ext` /
-		// `bc_payload`, which the cookie-factory machinery cannot
-		// recover from cleanly.
+		// The XML is serialized here and not in the closures below, so that a `quick_xml` error
+		// returns a `GenError` instead of a panic.
 		let body_buf;
 		let payload_offset;
 
@@ -41,7 +36,6 @@ impl Bc {
 				};
 				let payload_is_xml = matches!(&modern.payload, Some(BcPayloads::BcXml(_)));
 
-				// First serialize ext (already encrypted below).
 				let (temp_buf, ext_len) = r#gen(
 					opt_ref(&ext_bytes, |b| {
 						bc_ext_bytes(self.meta.channel_id as u32, b, encryption_protocol)
@@ -49,9 +43,7 @@ impl Bc {
 					vec![],
 				)?;
 
-				// Now get the offset of the payload
 				payload_offset = if has_payload_offset(self.meta.class) {
-					// If we're required to put binary length, put 0 if we have no binary
 					Some(if modern.extension.is_some() {
 						ext_len as u32
 					} else {
@@ -61,7 +53,6 @@ impl Bc {
 					None
 				};
 
-				// Now get the payload part of the body and add to ext_buf
 				let (temp_buf, _) = r#gen(
 					opt_ref(&payload_bytes, |b| {
 						bc_payload_bytes(
@@ -86,7 +77,6 @@ impl Bc {
 			}
 		};
 
-		// Now have enough info to create the header
 		let header = BcHeader::from_meta(&self.meta, body_buf.len() as u32, payload_offset);
 
 		let (buf, _n) = r#gen(tuple((bc_header(&header), slice(body_buf))), buf)?;
@@ -138,38 +128,24 @@ fn bc_legacy<W: Write>(legacy: &'_ LegacyMsg) -> impl SerializeFn<W> + '_ {
 		match legacy {
 			LoginMsg { username, password } => {
 				if username.len() != 32 || password.len() != 32 {
-					// Error handling could be improved here...
 					return Err(GenError::CustomError(0));
 				}
 				tuple((
 					slice(username),
 					slice(password),
-					// Login messages are 1836 bytes total, username/password
-					// take up 32 chars each, 1772 zeros follow
+					// The camera expects a body of 1836 bytes.
 					slice(&[0u8; 1772][..]),
 				))(out)
 			}
-			LoginUpgrade => {
-				// Write nothing as it is header only
-				slice(&[])(out)
-			}
+			LoginUpgrade => slice(&[])(out),
 			UnknownMsg => {
-				// Returning a typed serializer error rather than
-				// panicking — `LegacyMsg::UnknownMsg` is the parser
-				// fall-through arm in `bc::de::bc_body` for any
-				// non-`MSG_ID_LOGIN` legacy-class message. Today no
-				// caller round-trips parsed legacy messages, but the
-				// crate is `pub`; a future debug recorder or tee that
-				// re-emits parsed `Bc` would otherwise panic on
-				// hostile or unknown legacy traffic. Mirror the
-				// `LoginMsg { length != 32 }` arm above.
+				// The parser does not keep the bytes of these messages.
 				Err(GenError::CustomError(1))
 			}
 		}
 	}
 }
 
-/// Applies the supplied serializer with the Option's interior data if present
 fn opt<W, T, F>(opt: Option<T>, ser: impl Fn(T) -> F) -> impl SerializeFn<W>
 where
 	F: SerializeFn<W>,
@@ -200,7 +176,6 @@ where
 	}
 }
 
-/// A serializer combinator that does nothing with its input
 fn do_nothing<W>() -> impl SerializeFn<W> {
 	Ok
 }
@@ -209,7 +184,6 @@ fn do_nothing<W>() -> impl SerializeFn<W> {
 fn test_legacy_login_roundtrip() {
 	let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
 
-	// I don't want to make up a sample message; just load it
 	let sample = include_bytes!("samples/model_sample_legacy_login.bin");
 	let msg = Bc::deserialize(&context, &mut bytes::BytesMut::from(&sample[..])).unwrap();
 
@@ -221,9 +195,6 @@ fn test_legacy_login_roundtrip() {
 	assert_eq!(&sample[..], ser_buf.as_slice());
 }
 
-/// Legacy `LoginMsg` rejects username/password not exactly 32 bytes —
-/// the on-wire layout is fixed-width, so the serializer surfaces a
-/// custom GenError rather than truncating or padding silently.
 #[test]
 fn legacy_login_rejects_short_username() {
 	use super::model::LegacyMsg;
@@ -245,8 +216,6 @@ fn legacy_login_rejects_short_username() {
 	assert!(err.is_err());
 }
 
-/// `LegacyMsg::LoginUpgrade` serialises to header only — body_buf is
-/// empty and round-trips cleanly.
 #[test]
 fn legacy_login_upgrade_serialises_header_only() {
 	use super::model::LegacyMsg;
@@ -264,12 +233,9 @@ fn legacy_login_upgrade_serialises_header_only() {
 	let bytes = bc
 		.serialize(vec![], &EncryptionProtocol::Unencrypted)
 		.expect("serialize ok");
-	// Standard header is 20 bytes for legacy class (no payload_offset).
 	assert_eq!(bytes.len(), 20);
 }
 
-/// `Binary` payload path — bc_payload's match arm that just clones the
-/// caller's bytes (no encryption applied, encryption is for XML only).
 #[test]
 fn modern_msg_with_binary_payload_round_trips_unencrypted() {
 	let bc = Bc {
@@ -289,9 +255,7 @@ fn modern_msg_with_binary_payload_round_trips_unencrypted() {
 	let bytes = bc
 		.serialize(vec![], &EncryptionProtocol::Unencrypted)
 		.expect("serialize ok");
-	// Header (24 bytes for 0x6414 with payload_offset) + 4 bytes binary.
 	assert!(bytes.len() >= 24 + 4);
-	// The raw binary should appear as the last 4 bytes.
 	assert_eq!(&bytes[bytes.len() - 4..], &[0xDE, 0xAD, 0xBE, 0xEF]);
 }
 
@@ -299,7 +263,6 @@ fn modern_msg_with_binary_payload_round_trips_unencrypted() {
 fn test_modern_login_roundtrip() {
 	let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
 
-	// I don't want to make up a sample message; just load it
 	let sample = include_bytes!("samples/model_sample_modern_login.bin");
 
 	let msg = Bc::deserialize(&context, &mut bytes::BytesMut::from(&sample[..])).unwrap();

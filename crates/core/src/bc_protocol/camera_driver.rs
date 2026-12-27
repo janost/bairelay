@@ -1,10 +1,5 @@
-//! `CameraDriver` trait — the subset of `BcCamera` methods the binary
-//! calls from non-stream code paths. Lets downstream test code substitute
-//! a `FakeCamera` without a live camera session.
-//!
-//! Dyn-compatible: no generics, no `impl Trait`, no `Self`-returning
-//! methods. Holds only plain `async fn`s (via `async-trait`) so consumers
-//! can hold `Arc<dyn CameraDriver>`.
+//! The `BcCamera` methods that the binary calls outside the stream code, as a dyn-compatible
+//! trait, so that tests can use a `FakeCamera`.
 
 use async_trait::async_trait;
 use std::net::IpAddr;
@@ -19,11 +14,7 @@ use crate::bc::xml::{
 
 use super::{BcCamera, Direction, Error, LightState, MotionData, Result};
 
-/// The subset of `BcCamera` operations the binary relies on from non-
-/// stream code paths (motion / battery / floodlight / PIR pollers, MQTT
-/// control dispatch, snapshot warm-up).
-///
-/// Method names and signatures mirror `BcCamera`'s inherent `impl` so a
+/// Each method has the name and signature of its `BcCamera` method, so that the
 /// forwarding blanket impl reads as one line per method.
 #[async_trait]
 pub trait CameraDriver: Send + Sync {
@@ -67,42 +58,30 @@ pub trait CameraDriver: Send + Sync {
 	/// Trigger the built-in siren.
 	async fn siren(&self) -> Result<()>;
 
-	/// Request the camera's two-way audio `<TalkAbility>`. Gated on the
-	/// `two_way_audio` ability.
+	/// Request the camera's two-way audio `<TalkAbility>`; needs the `two_way_audio` ability.
 	async fn talk_ability(&self) -> Result<TalkAbility>;
-	/// Send `TalkConfig` (msg 201), then play `adpcm` (DVI4 IMA ADPCM
-	/// blocks of `length_per_encoder / 2 + 4` bytes) through the
-	/// camera speaker, paced at real time, then send talk-stop. Not
-	/// gated: battery doorbells talk without advertising
-	/// `two_way_audio`, so the caller checks the ability.
+	/// Play `adpcm`, blocks of `length_per_encoder / 2 + 4` bytes, paced at real time. Checks no
+	/// ability: battery doorbells talk without advertising `two_way_audio`.
 	async fn talk(&self, adpcm: &[u8], talk_config: TalkConfig) -> Result<()>;
 
-	/// Read `<LedState>`: IR night-vision mode (`state`) and status LED
-	/// (`lightState`) — two unrelated features in one reply. Values for
-	/// hardware the camera lacks are placeholders.
+	/// Read the night-vision mode (`state`) and the status LED (`lightState`). Values for hardware
+	/// that the camera lacks are placeholders.
 	async fn get_ledstate(&self) -> Result<LedState>;
 
-	/// Read the HTTP webhook configuration (`<HaCfg>`). `None` for an empty
-	/// or `<HaCfg>`-less 200 reply; an error reply is an `Err` (the
-	/// binary's `ha_cfg_support` maps it to "unsupported").
+	/// Read the HTTP webhook configuration. `None` when the 200 reply carries no `<HaCfg>`.
 	async fn get_ha_cfg(&self) -> Result<Option<HaCfg>>;
 
 	/// Write the HTTP webhook configuration, then read it back. `None`
 	/// when the read-back finds no `<HaCfg>`.
 	async fn set_ha_cfg(&self, cfg: &HaCfg) -> Result<Option<HaCfg>>;
 
-	/// Whether the login-time `abilityInfo` lists `name` (any
-	/// permission); `None` when that report was never received. Cached;
-	/// no camera round trip.
+	/// Whether the ability report from the login lists `name`; `None` when there was no report.
 	async fn ability_advertised(&self, name: &str) -> Option<bool>;
 
-	/// Whether any login-time ability name contains `needle`, ignoring
-	/// case; `None` when that report was never received. Cached.
+	/// Like [`Self::ability_advertised`], for names that contain `needle` in any case.
 	async fn ability_name_contains(&self, needle: &str) -> Option<bool>;
 
-	/// The IP of the camera this session is connected to, when the
-	/// session reaches the camera itself (direct TCP or local discovery);
-	/// `None` through remote, map or relay discovery.
+	/// The camera's IP when the session reaches it directly, over TCP or local discovery.
 	fn camera_ip(&self) -> Option<IpAddr>;
 
 	/// Read the camera's PTZ preset list.
@@ -123,9 +102,9 @@ pub trait CameraDriver: Send + Sync {
 	/// Remove a user account.
 	async fn delete_user(&self, user_name: String) -> Result<()>;
 
-	/// Read the Baichuan / server-port service config.
+	/// Read the config of the Baichuan port.
 	async fn get_serverport(&self) -> Result<ServerPort>;
-	/// Update the Baichuan / server-port service config.
+	/// Update the config of the Baichuan port.
 	async fn set_serverport(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
 	/// Read the HTTP service config.
 	async fn get_http(&self) -> Result<HttpPort>;
@@ -148,23 +127,11 @@ pub trait CameraDriver: Send + Sync {
 	/// Update the ONVIF service config.
 	async fn set_onvif(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()>;
 
-	/// Request the camera's link-type info. Used by the keepalive
-	/// loop as a cheap "are you still there?" probe (matches neolink's
-	/// choice — see `CameraHandle::keepalive_loop`).
+	/// Request how the camera is connected; also a cheap liveness probe.
 	async fn get_linktype(&self) -> Result<LinkType>;
 
-	/// Lenient liveness probe wrapping [`Self::get_linktype`]. The
-	/// keepalive loop calls this instead of `get_linktype` directly so
-	/// the "camera is reachable but doesn't speak link-type" case lives
-	/// at the protocol layer where we can match on `Error` variants
-	/// instead of stringifying them.
-	///
-	/// Some Reolink firmwares answer the link-type query with an XML
-	/// payload that doesn't carry a `link_type` element. `BcCamera`
-	/// surfaces that as [`Error::UnintelligibleReply`]. The TCP ACK
-	/// proves the camera is alive; the missing element is harmless,
-	/// so we map it to `Ok(())`. Every other error path is forwarded
-	/// untouched.
+	/// Whether the camera answers. A reply without `link_type`, as some firmwares send it, counts:
+	/// it is [`Error::UnintelligibleReply`] in [`Self::get_linktype`].
 	async fn keepalive_probe(&self) -> Result<()> {
 		match self.get_linktype().await {
 			Ok(_) => Ok(()),
@@ -173,18 +140,10 @@ pub trait CameraDriver: Send + Sync {
 		}
 	}
 
-	/// Request the camera's capability report. Used post-connect to
-	/// populate `CameraCapabilities` (PTZ support, etc.). Not exposed
-	/// as a sub-command today; lives on the trait purely so the
-	/// session-task lifecycle in `CameraHandle::run` can be driven by
-	/// a `FakeCamera` in unit tests.
+	/// Request the camera's capability report.
 	async fn get_support(&self) -> Result<Support>;
 
-	/// Fetch the camera's `abilityInfo` XML report — the per-user
-	/// permission map keyed by module (system / network / alarm / image
-	/// / video / security / replay / PTZ / IO / streaming). Used by the
-	/// `abilities` one-shot command to capture ground-truth ability
-	/// strings for `MissingAbility` gate decisions.
+	/// Fetch the permissions of the logged-in user, by module.
 	async fn get_abilityinfo(&self) -> Result<AbilityInfo>;
 }
 
@@ -355,34 +314,16 @@ impl CameraDriver for BcCamera {
 
 #[cfg(test)]
 mod tests {
-	//! Cover every forwarding line in the `CameraDriver for BcCamera`
-	//! blanket impl. Each method is invoked through `&dyn CameraDriver`
-	//! against a `MockConnection`-backed `BcCamera`. We don't care about
-	//! the success / failure outcome — only that the forwarding wrapper
-	//! executes once per method. Errors are accepted (most methods fail
-	//! ability gates or get an err_code 500 reply) because the goal is
-	//! to drive the one-line `BcCamera::xxx(self).await` body, not to
-	//! re-test the wrapped command's happy path.
 	use super::*;
 	use crate::bc_protocol::BcCamera;
 	use crate::bc_protocol::connection::mock::{MockConnection, reply_err_code};
 	use std::time::Duration;
 
-	/// Helper: build a BcCamera whose connection accepts every msg_id
-	/// and replies with err_code 500. Only the forwarding line in the
-	/// trait impl matters; the inner `BcCamera::xxx` wrapper exits via
-	/// `Error::CameraServiceUnavailable` after that one call.
 	async fn err_camera() -> BcCamera {
-		// Build with no expects — `MockConnection` ignores unknown
-		// MSG_IDs (sender just drops the request, so the recv pends).
-		// To keep tests bounded use a global timeout per call.
 		let mock = MockConnection::new().build().await;
 		BcCamera::from_mock_connection(mock).await
 	}
 
-	/// Wrap each method-under-test in a hard 200 ms timeout so a missing
-	/// reply on a method that takes ability-check then send doesn't
-	/// hang.
 	async fn run<F, T>(fut: F) -> std::result::Result<T, &'static str>
 	where
 		F: std::future::Future<Output = T>,
@@ -396,17 +337,11 @@ mod tests {
 	async fn forwarding_blanket_impl_drives_every_method() {
 		use crate::bc::model::*;
 
-		// Use ONE camera per method so cross-method state can't bleed.
-		// We accept that some calls return Ok and some Err — only the
-		// fact the wrapper line runs matters for coverage.
-
-		// listen_on_motion: hits ability check → Err.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.listen_on_motion()).await;
 		}
-		// battery_info: Stream-XML reply with err_code 500.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_BATTERY_INFO)
@@ -417,7 +352,6 @@ mod tests {
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.battery_info()).await;
 		}
-		// get_pirstate: needs MSG_ID_GET_PIR_ALARM.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_GET_PIR_ALARM)
@@ -429,62 +363,51 @@ mod tests {
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_pirstate()).await;
 		}
-		// pir_set: ability + start_pir_alarm + set_pir_alarm. Just hit
-		// the ability gate (no ability → Err) but the trait line runs.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.pir_set(true)).await;
 		}
-		// listen_on_floodlight: ability check fails → Err.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.listen_on_floodlight()).await;
 		}
-		// is_floodlight_tasks_enabled: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.is_floodlight_tasks_enabled()).await;
 		}
-		// floodlight_tasks_enable: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.floodlight_tasks_enable(true)).await;
 		}
-		// set_floodlight_manual: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.set_floodlight_manual(true, 30)).await;
 		}
-		// send_ptz: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.send_ptz(Direction::Stop, 1.0)).await;
 		}
-		// set_ptz_preset: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.set_ptz_preset(1, "x".to_string())).await;
 		}
-		// moveto_ptz_preset: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.moveto_ptz_preset(1)).await;
 		}
-		// zoom_to: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.zoom_to(100)).await;
 		}
-		// get_snapshot: err_code 500.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_SNAP)
@@ -495,44 +418,37 @@ mod tests {
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_snapshot()).await;
 		}
-		// led_light_set: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.led_light_set(true)).await;
 		}
-		// irled_light_set: no reply → timeout.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.irled_light_set(LightState::Off)).await;
 		}
-		// reboot: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.reboot()).await;
 		}
-		// siren: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.siren()).await;
 		}
-		// get_ledstate: no reply → timeout.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_ledstate()).await;
 		}
-		// get_ha_cfg / set_ha_cfg: no reply → timeout.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_ha_cfg()).await;
 			let _ = run(dr.set_ha_cfg(&HaCfg::default())).await;
 		}
-		// ability_advertised: empty cache → unknown; populated → yes/no.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
@@ -541,19 +457,16 @@ mod tests {
 			assert_eq!(dr.ability_advertised("ledState").await, Some(true));
 			assert_eq!(dr.ability_advertised("floodlight").await, Some(false));
 		}
-		// camera_ip: a mock connection has no camera address.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			assert_eq!(dr.camera_ip(), None);
 		}
-		// get_ptz_preset: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_ptz_preset()).await;
 		}
-		// version: err_code 500.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_VERSION)
@@ -564,14 +477,12 @@ mod tests {
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.version()).await;
 		}
-		// set_time: ability fail.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let now = time::OffsetDateTime::now_utc();
 			let _ = run(dr.set_time(now)).await;
 		}
-		// get_users: err_code 500.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_UPDATE_USER_LIST)
@@ -582,9 +493,6 @@ mod tests {
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_users()).await;
 		}
-		// add_user / modify_user / delete_user: send-only commands —
-		// even with empty mock the send-then-recv recv blocks, so 200 ms
-		// timeout exits.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
@@ -592,9 +500,6 @@ mod tests {
 			let _ = run(dr.modify_user("u".to_string(), "p".to_string())).await;
 			let _ = run(dr.delete_user("u".to_string())).await;
 		}
-		// services: 12 forwarding methods. Each `get_*` calls
-		// MSG_ID_GET_SERVICE_PORTS; each `set_*` flows get → set. With
-		// no expectation set, recv pends → 200 ms timeout.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
@@ -611,19 +516,16 @@ mod tests {
 			let _ = run(dr.get_onvif()).await;
 			let _ = run(dr.set_onvif(Some(true), None)).await;
 		}
-		// get_linktype: err_code 500.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_linktype()).await;
 		}
-		// get_support: err_code 500.
 		{
 			let cam = err_camera().await;
 			let dr: &dyn CameraDriver = &cam;
 			let _ = run(dr.get_support()).await;
 		}
-		// get_abilityinfo: err_code 500.
 		{
 			let mock = MockConnection::new()
 				.expect_msg(MSG_ID_ABILITY_INFO)

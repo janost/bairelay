@@ -22,7 +22,7 @@ pub enum Error {
 	#[error("Error in try from NonZeroInt")]
 	TryFromInt(#[from] std::num::TryFromIntError),
 
-	/// /// Raised when fails to parse time from the camera
+	/// Raised when a time from the camera cannot be converted
 	#[error("Error in time conversion")]
 	TimeTryFrom(#[from] time::error::TryFromParsed),
 
@@ -49,10 +49,7 @@ pub enum Error {
 	CameraServiceUnavailable {
 		/// The message ID
 		id: u32,
-		/// The return code this is usually
-		/// 200 for OK
-		/// 400 for not yet ready
-		/// 500 for camera cannot comply or understand
+		/// 200 is OK, 400 not ready yet, 500 cannot comply or does not understand
 		code: u16,
 	},
 
@@ -104,7 +101,7 @@ pub enum Error {
 	#[error("BcUDP reconnect timeout")]
 	BcUdpReconnectTimeout,
 
-	/// Raised when a connection is dropped during a TryRecv event
+	/// Raised when a message cannot be sent because its channel is closed
 	#[error("Send Error")]
 	TokioBcSendError,
 
@@ -136,17 +133,14 @@ pub enum Error {
 	#[error("Talk data is not ADPCM")]
 	UnknownTalkEncoding,
 
-	/// `add_user` was asked to create a user that already exists. The
-	/// camera would reject the eventual SET, but catching it client-
-	/// side gives callers a typed handle instead of `Error::Other`.
+	/// `add_user` was asked to create a user that already exists
 	#[error("user '{user_name}' already exists on the camera")]
 	UserAlreadyExists {
 		/// Name of the user the caller tried to add.
 		user_name: String,
 	},
 
-	/// `modify_user` / `delete_user` was asked to operate on a user
-	/// that doesn't exist on the camera.
+	/// `modify_user` or `delete_user` was asked for a user that does not exist
 	#[error("user '{user_name}' not found on the camera")]
 	UserNotFound {
 		/// Name of the user the caller tried to modify or delete.
@@ -157,9 +151,7 @@ pub enum Error {
 	#[error("Timed out while waiting for camera reply")]
 	DiscoveryTimeout,
 
-	/// Raised when every P2P relay refused or failed a registration
-	/// round. Carries a per-relay summary so the caller can name the
-	/// unreachable servers in one log line.
+	/// Raised when every P2P relay refused or failed; carries the reason per relay
 	#[error("no relay accepted registration — {0}")]
 	DiscoveryNoRelay(String),
 
@@ -177,7 +169,7 @@ pub enum Error {
 	/// Raised when a connection is subscribed to more than once for msg_id
 	#[error("Simultaneous subscription, {msg_id}")]
 	SimultaneousSubscriptionId {
-		/// The message number that was subscribed to
+		/// The message id that was subscribed to
 		msg_id: u32,
 	},
 
@@ -267,7 +259,6 @@ pub enum BcUdpDropReceiverKind {
 
 impl From<std::io::Error> for Error {
 	fn from(k: std::io::Error) -> Self {
-		// Check for other error that is already an Error of this type
 		if k.get_ref()
 			.is_some_and(|e| e.downcast_ref::<Error>().is_some())
 		{
@@ -353,9 +344,6 @@ mod tests {
 
 	#[test]
 	fn unintelligible_reply_display_surfaces_why() {
-		// Regression: the #[error] attribute used to be literally
-		// "Communication error", which swallowed the `why` field and
-		// produced a useless message on non-PTZ cameras.
 		let err = Error::UnintelligibleReply {
 			reply: Arc::new(bare_bc()),
 			why: "the camera did not return a valid PtzPreset xml",
@@ -380,11 +368,6 @@ mod tests {
 
 	#[test]
 	fn missing_ability_display_is_operator_friendly() {
-		// Regression: the #[error] attribute used to read like an
-		// internal protocol bug ("Missing ability: ledState with read
-		// permission has only none"); the common case is actually
-		// "this model does not expose that feature", which is why the
-		// CLI routes it to a dedicated EXIT_UNSUPPORTED.
 		let err = Error::MissingAbility {
 			name: "ledState".into(),
 			requested: "read".into(),
@@ -398,8 +381,6 @@ mod tests {
 
 	#[test]
 	fn display_simple_variants() {
-		// Unit-style variants have fixed Display strings — lock them down
-		// so changes are intentional.
 		assert_eq!(format!("{}", Error::TimeParse), "Error in time parsing");
 		assert_eq!(
 			format!("{}", Error::CameraLoginFail),
@@ -567,7 +548,6 @@ mod tests {
 		let bcast_err: Error = tokio::sync::broadcast::error::TryRecvError::Empty.into();
 		assert!(format!("{}", bcast_err).starts_with("Dropped connection"));
 
-		// Addr parse error
 		let parse_err: Result<std::net::IpAddr, _> = "not-an-ip".parse();
 		let addr_err: Error = parse_err.unwrap_err().into();
 		assert_eq!(format!("{}", addr_err), "Could not parse as IP");
@@ -575,7 +555,6 @@ mod tests {
 
 	#[test]
 	fn io_error_unwraps_nested_error() {
-		// The From<io::Error> impl unwraps a nested Error back out.
 		let inner = Error::AuthFailed;
 		let io_err = std::io::Error::other(inner);
 		let out: Error = io_err.into();
@@ -590,7 +569,6 @@ mod tests {
 		let (tx, rx) = tokio::sync::mpsc::channel::<u8>(1);
 		drop(rx);
 		let err = tx.try_send(1).unwrap_err();
-		// Manually convert through SendError-shaped path
 		let send_err: tokio::sync::mpsc::error::SendError<u8> =
 			tokio::sync::mpsc::error::SendError(2);
 		let _ = err;
@@ -601,13 +579,10 @@ mod tests {
 	#[test]
 	fn nom_error_conversion_branches() {
 		use nom::Needed;
-		// Incomplete(Size) → NomIncomplete(n)
 		let e: Error = nom::Err::Incomplete::<NomErrorType>(Needed::new(42)).into();
 		assert!(matches!(e, Error::NomIncomplete(42)));
-		// Incomplete(Unknown) → NomIncomplete(1)
 		let e: Error = nom::Err::Incomplete::<NomErrorType>(Needed::Unknown).into();
 		assert!(matches!(e, Error::NomIncomplete(1)));
-		// Error(_) → NomError
 		let raw: &[u8] = &[];
 		let e: Error = nom::Err::Error::<NomErrorType>(nom_language::error::VerboseError {
 			errors: vec![(
@@ -617,7 +592,6 @@ mod tests {
 		})
 		.into();
 		assert!(matches!(e, Error::NomError(_)));
-		// Failure(_) → NomError
 		let e: Error = nom::Err::Failure::<NomErrorType>(nom_language::error::VerboseError {
 			errors: vec![(
 				raw,
@@ -650,13 +624,11 @@ mod tests {
 
 	#[tokio::test]
 	async fn join_error_and_elapsed_conversions() {
-		// JoinError (from a panicking task)
 		let handle: tokio::task::JoinHandle<()> = tokio::spawn(async { panic!("test panic") });
 		let je = handle.await.unwrap_err();
 		let e: Error = je.into();
 		assert!(matches!(e, Error::JoinError(_)));
 
-		// Elapsed (from tokio::time::timeout on a never-ending future)
 		let el = tokio::time::timeout(
 			std::time::Duration::from_millis(1),
 			std::future::pending::<()>(),
@@ -669,8 +641,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn poll_send_error_flattens() {
-		// PollSendError → TokioBcSendError
-		// Close the receiver, then poll_reserve returns a PollSendError.
+		// poll_reserve fails once the receiver is closed.
 		use futures::future::poll_fn;
 		let (tx, rx) = tokio::sync::mpsc::channel::<u8>(1);
 		drop(rx);

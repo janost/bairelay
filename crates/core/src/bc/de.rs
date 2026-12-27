@@ -10,8 +10,7 @@ use nom::{
 type IResult<I, O, E = nom_language::error::VerboseError<I>> = Result<(I, O), nom::Err<E>>;
 
 impl Bc {
-	/// Returns Ok(deserialized data, the amount of data consumed)
-	/// Can then use this as the amount that should be remove from a buffer
+	/// Advances `buf` past the message; leaves it alone on an error.
 	pub(crate) fn deserialize(context: &BcContext, buf: &mut BytesMut) -> Result<Bc, Error> {
 		let (result, amount) = match consumed(|b| bc_msg(context, b)).parse(buf) {
 			Ok((_, (parsed_buff, result))) => Ok((result, parsed_buff.len())),
@@ -40,9 +39,8 @@ fn bc_body<'a>(context: &BcContext, header: &BcHeader, buf: &'a [u8]) -> IResult
 		let (buf, body) = bc_modern_msg(context, header, buf)?;
 		Ok((buf, BcBody::ModernMsg(body)))
 	} else {
-		// Consume the whole declared body first: the legacy login is 64
-		// bytes of credentials plus 1772 bytes of padding, and any other
-		// legacy message must still be skipped or the stream desyncs.
+		// Consume the declared body whatever the message is (a login pads with 1772 bytes),
+		// or the stream desyncs.
 		let (buf, body_buf) = take(header.body_len).parse(buf)?;
 		let body = match header.msg_id {
 			MSG_ID_LOGIN => complete(bc_legacy_login_msg)
@@ -87,18 +85,9 @@ fn bc_modern_msg<'a>(
 		E::add_context(input, ctx, E::from_error_kind(input, kind))
 	}
 
-	// If missing payload_offset treat all as payload
 	let ext_len = header.payload_offset.unwrap_or_default();
 
-	// Validate the wire fields against each other before subtracting.
-	// `body_len` and `payload_offset` come straight from the on-wire
-	// header — a hostile peer (or a corrupted relay packet) can set
-	// `payload_offset > body_len`, which underflows in debug builds and
-	// wraps to ~4 GiB in release. The streaming `take()` then returns
-	// `Incomplete` and the codec keeps growing its read buffer toward
-	// 4 GiB before failing — practical OOM DoS on a memory-constrained
-	// host. Reject explicitly with a typed parse error so the camera
-	// task drops the packet instead of expanding to fill RAM.
+	// Both come from the wire: `payload_offset > body_len` would underflow the subtraction below.
 	if ext_len > header.body_len {
 		return Err(Err::Failure(make_error(
 			buf,
@@ -121,24 +110,15 @@ fn bc_modern_msg<'a>(
 
 	let mut in_binary = false;
 	let mut encrypted_len = None;
-	// Now we'll take the buffer that Nom gave a ref to and parse it.
 	let extension = if ext_len > 0 {
-		// `BcContext.debug` previously dumped the decrypted Extension
-		// XML straight to stdout via `println!`. Login replies and
-		// every authenticated control message flow through here, so
-		// the spew leaked credentials / tokens to whatever process
-		// stdout routed to (cron mail, journald, supervisor logs).
-		// Routed through `log::trace!` so it stays opt-in via
-		// `RUST_LOG=trace` and never lands on stdout.
+		// Decrypted control messages hold credentials: trace level only.
 		if context.debug {
 			log::trace!(
 				"Extension Txt: {:?}",
 				String::from_utf8(processed_ext_buf.to_vec()).unwrap_or("Not Text".to_string())
 			);
 		}
-		// A frame whose length checks passed is consumed even when its XML
-		// does not parse: failing here would end the Framed stream and take
-		// every subscriber on the connection down with it.
+		// Bad XML still consumes the frame: an error here ends the stream for every subscriber.
 		match Extension::try_parse(processed_ext_buf) {
 			Ok(parsed) => {
 				if let Extension {
@@ -147,15 +127,13 @@ fn bc_modern_msg<'a>(
 					..
 				} = parsed
 				{
-					// In binary so tell the current context that we need to treat the payload as binary
 					in_binary = true;
 					encrypted_len = encrypt_len;
 				}
 				Some(parsed)
 			}
 			Err(e) => {
-				// The buffer, and the parse error that can quote it, are
-				// logged only when debugging: either can hold credentials.
+				// The buffer and the parse error can hold credentials: log them only when debugging.
 				warn!(
 					"Unable to parse extension XML: msg_id {} ({} bytes); ignoring the extension",
 					header.msg_id,
@@ -172,13 +150,8 @@ fn bc_modern_msg<'a>(
 		None
 	};
 
-	// Now to handle the payload block
-	// This block can either be xml or binary depending on what the message expects.
-	// For our purposes we use try_parse and if all xml based parsers fail we treat
-	// As binary
 	let payload;
 	if payload_len > 0 {
-		// Extract remainder of message as binary, if it exists
 		const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
 		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
 		let encryption_protocol = match header {
@@ -187,23 +160,16 @@ fn bc_modern_msg<'a>(
 				response_code,
 				..
 			} if (response_code >> 8) & 0xff == 0xdd => {
-				// 0xdd means we are setting the encryption method
-				// Durig login, the max encryption is BcEncrypt since
-				// the nonce has not been exchanged yet
+				// 0xdd is the encryption offer. The nonce is not exchanged yet, so BCEncrypt is the maximum.
 				match response_code & 0xff {
 					0x00 => &UNENCRYPTED,
 					_ => &BC_ENCRYPTED,
 				}
 			}
-			BcHeader { msg_id: 1, .. } => {
-				match &context.get_encrypted() {
-					EncryptionProtocol::Aes(_) | EncryptionProtocol::FullAes(_) => {
-						// During login max is BcEncrypt
-						&BC_ENCRYPTED
-					}
-					n => *n,
-				}
-			}
+			BcHeader { msg_id: 1, .. } => match &context.get_encrypted() {
+				EncryptionProtocol::Aes(_) | EncryptionProtocol::FullAes(_) => &BC_ENCRYPTED,
+				n => *n,
+			},
 			_ => context.get_encrypted(),
 		};
 
@@ -214,11 +180,7 @@ fn bc_modern_msg<'a>(
 		{
 			payload = match (context.get_encrypted(), encrypted_len) {
 				(EncryptionProtocol::FullAes(_), Some(encrypted_len)) => {
-					// Only the leading `encryptLen` bytes are ciphertext; the
-					// rest of the payload is plaintext and is appended as is.
-					// `encryptLen` comes from the camera's `<Extension>` XML,
-					// so clamp it to the real buffer length rather than
-					// trusting it as a slice bound.
+					// Only the first `encryptLen` bytes are ciphertext. The camera sends that number: clamp it.
 					let n = (encrypted_len as usize).min(payload_buf.len());
 					let mut data =
 						encryption_protocol.decrypt(header.channel_id as u32, &payload_buf[..n]);
@@ -230,9 +192,6 @@ fn bc_modern_msg<'a>(
 		} else {
 			let processed_payload_buf =
 				encryption_protocol.decrypt(header.channel_id as u32, payload_buf);
-			// Same credential-leak concern as the Extension dump
-			// above: login replies + every authenticated control
-			// message flow through here. Demoted to `log::trace!`.
 			if context.debug {
 				log::trace!(
 					"Payload Txt: {:?}",
@@ -243,12 +202,8 @@ fn bc_modern_msg<'a>(
 			payload = match BcXml::try_parse(processed_payload_buf.as_slice()) {
 				Ok(xml) => Some(BcPayloads::BcXml(xml)),
 				Err(e) => {
-					// Hand the decrypted bytes on as binary: a caller that
-					// expects XML reports an unintelligible reply for this one
-					// request instead of the whole connection failing. The
-					// payload, and the parse error that can quote it, are
-					// logged only when debugging: either can hold credentials
-					// or a webhook URL.
+					// Passed on as binary, so that one unreadable reply does not end the connection.
+					// The error can quote credentials or a webhook URL: log it only when debugging.
 					warn!(
 						"Unable to parse payload XML: msg_id {} ({} bytes); passing it on as binary",
 						header.msg_id,
@@ -268,14 +223,8 @@ fn bc_modern_msg<'a>(
 	Ok((buf, ModernMsg { extension, payload }))
 }
 
-/// Upper bound on a single Baichuan TCP message body. Real-world
-/// messages are well under this: snapshots are ~3 MiB at 4K, XML
-/// payloads are kilobytes, multi-MiB I-frames flow through the bcmedia
-/// codec (a separate framing) not bc. The cap exists so a hostile peer
-/// (compromised camera, on-path attacker on plain RTSP, P2P relay
-/// impersonator) cannot send a header declaring `body_len = 4 GiB` and
-/// drive the `tokio_util::Framed` read buffer to OOM before any payload
-/// validation runs.
+/// Stops a hostile header from growing the `Framed` read buffer to 4 GiB.
+/// The largest real messages are 4K snapshots of about 3 MiB.
 const MAX_BC_BODY_LEN: u32 = 8 * 1024 * 1024;
 
 fn bc_header(buf: &[u8]) -> IResult<&[u8], BcHeader> {
@@ -458,8 +407,7 @@ mod tests {
 		assert_eq!(header.response_code, 0xc8); // 200
 		assert_eq!(header.class, 0x0000);
 
-		// Previously, we were not handling payload_offset == 0 (no bin offset) correctly.
-		// Test that we decoded XML and no binary.
+		// `payload_offset == 0` means no extension: all of the body is XML.
 		match body {
 			BcBody::ModernMsg(ModernMsg {
 				extension: None,
@@ -508,10 +456,8 @@ mod tests {
 	}
 
 	#[test]
-	// B800 seems to have a different header to the E1 and swann cameras
-	// the stream_type and message_num do not seem to set in the official clients
-	//
-	// They also have extra streams
+	// From the official client with a B800: `stream_type` and `msg_num` stay 0, and each stream has its
+	// own channel id.
 	fn test_bc_b800_externstream() {
 		init();
 
@@ -552,10 +498,6 @@ mod tests {
 	}
 
 	#[test]
-	// B800 seems to have a different header to the E1 and swann cameras
-	// the stream_type and message_num do not seem to set in the official clients
-	//
-	// They also have extra streams
 	fn test_bc_b800_substream() {
 		init();
 
@@ -596,10 +538,6 @@ mod tests {
 	}
 
 	#[test]
-	// B800 seems to have a different header to the E1 and swann cameras
-	// the stream_type and message_num do not seem to set in the official clients
-	//
-	// They also have extra streams
 	fn test_bc_b800_mainstream() {
 		init();
 
@@ -639,8 +577,6 @@ mod tests {
 		);
 	}
 
-	/// A payload that is not valid XML is consumed and handed on as binary
-	/// so the connection survives.
 	#[test]
 	fn modern_msg_with_unparseable_payload_xml_becomes_binary() {
 		init();
@@ -671,8 +607,6 @@ mod tests {
 		assert_eq!(&bytes[..], b"next");
 	}
 
-	/// An extension that is not valid XML is dropped; the frame is still
-	/// consumed.
 	#[test]
 	fn modern_msg_with_unparseable_extension_xml_drops_extension() {
 		init();
@@ -702,7 +636,6 @@ mod tests {
 		assert!(bytes.is_empty());
 	}
 
-	/// A legacy-class message other than login consumes its body.
 	#[test]
 	fn legacy_unknown_msg_consumes_body() {
 		init();
@@ -725,8 +658,6 @@ mod tests {
 		assert_eq!(&bytes[..], b"next");
 	}
 
-	/// Under FullAes only the leading `encryptLen` bytes of a binary
-	/// payload are ciphertext; the plaintext tail must be kept.
 	#[test]
 	fn full_aes_binary_payload_keeps_plaintext_tail() {
 		init();
@@ -765,14 +696,10 @@ mod tests {
 		);
 	}
 
-	/// Modern message with a binary_data=1 extension and an actual
-	/// binary payload — drives the `in_binary` branch in
-	/// `bc_modern_msg`.
 	#[test]
 	fn modern_msg_binary_extension_carries_binary_payload() {
 		init();
 
-		// Build via serialize (so the extension is well-formed XML).
 		let bc = Bc::new(
 			BcMeta {
 				msg_id: 109,
@@ -807,10 +734,6 @@ mod tests {
 		}
 	}
 
-	/// Buffer containing a valid header with `body_len = 0` but a
-	/// payload-bearing class (no extension, no payload) — should yield
-	/// `payload: None` cleanly via the `payload_len == 0` else arm
-	/// (line 217-219).
 	#[test]
 	fn modern_msg_zero_body_returns_no_payload() {
 		init();
@@ -838,9 +761,6 @@ mod tests {
 	}
 
 	#[test]
-	// Hostile peer crafts a header with `body_len > MAX_BC_BODY_LEN`.
-	// Pre-fix this would size a multi-GiB read buffer; now `verify`
-	// rejects at the header parse step with a typed error.
 	fn body_len_above_cap_rejected() {
 		let mut buf = Vec::new();
 		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
@@ -860,13 +780,7 @@ mod tests {
 	}
 
 	#[test]
-	// Hostile peer crafts a modern header where `payload_offset > body_len`.
-	// Pre-fix this drove a u32 underflow (debug panic / release wrap to
-	// ~4 GiB) inside `bc_modern_msg`; now the validation gates the
-	// subtraction.
 	fn payload_offset_greater_than_body_len_rejected() {
-		// class = 0x6414 carries an extension (has_payload_offset → true).
-		// body_len = 10, payload_offset = 100 → 100 > 10 must reject.
 		let mut buf = Vec::new();
 		buf.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
 		buf.extend_from_slice(&26u32.to_le_bytes()); // msg_id (any modern)
@@ -886,11 +800,6 @@ mod tests {
 		);
 	}
 
-	// Property test: the modern Baichuan TCP parser must absorb any byte
-	// sequence the network can deliver without panicking. Camera firmware
-	// drift, lossy upstreams, on-path attackers, and compromised relay
-	// peers all produce unexpected bytes — every one must surface as
-	// `Ok` or `Err`, never panic / never hang.
 	use proptest::prelude::*;
 
 	proptest! {
@@ -913,9 +822,6 @@ mod tests {
 			use_rev in any::<bool>(),
 			tail in proptest::collection::vec(any::<u8>(), 0..4096),
 		) {
-			// Bias toward "looks like a real header": prepend a valid
-			// magic so the fuzzer walks deeper than uniform random into
-			// the body / extension / payload branches.
 			let magic = if use_rev { MAGIC_HEADER_REV } else { MAGIC_HEADER };
 			let mut bytes = magic.to_le_bytes().to_vec();
 			bytes.extend_from_slice(&tail);
@@ -925,8 +831,6 @@ mod tests {
 		}
 	}
 
-	/// A message with a modern header whose body is `body`, as a
-	/// payload with no extension.
 	fn modern_msg_bytes(body: &[u8]) -> Vec<u8> {
 		let bc = Bc {
 			meta: BcMeta {
@@ -946,8 +850,7 @@ mod tests {
 			.expect("serialize ok")
 	}
 
-	/// Bytes 20..24 of a modern header: the payload offset, which is the
-	/// extension's length.
+	/// Where a modern header holds the payload offset, which is the extension's length.
 	const PAYLOAD_OFFSET: std::ops::Range<usize> = 20..24;
 
 	/// Whether `logs` shows `SECRET`, as text or as a byte dump.
@@ -956,8 +859,7 @@ mod tests {
 			|| logs.contains(&format!("{:?}", b"SECRET").replace(['[', ']'], ""))
 	}
 
-	/// Deserialize `bytes` with debugging `debug`, returning whether it
-	/// failed and what it logged.
+	/// Returns whether it failed, and what it logged.
 	fn deserialize_logged(bytes: &[u8], debug: bool) -> (bool, String) {
 		let mut context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
 		if debug {
@@ -968,8 +870,6 @@ mod tests {
 		(result.is_err(), logs)
 	}
 
-	/// A payload that is not valid XML is passed on; the payload is
-	/// logged only when debugging.
 	#[test]
 	fn malformed_payload_xml_is_logged_without_secrets() {
 		let bytes = modern_msg_bytes(b"<HaCfg><url>http://example.com/hook/SECRET</ur");
@@ -982,8 +882,6 @@ mod tests {
 		}
 	}
 
-	/// An extension that is not valid XML is dropped; the buffer is
-	/// logged only when debugging.
 	#[test]
 	fn malformed_extension_xml_is_logged_without_secrets() {
 		let body = b"<Extension><userName>SECRET</user";

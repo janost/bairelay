@@ -1,27 +1,15 @@
-//! Camera login credentials. Carries the heap-plaintext password so it
-//! gets actively zeroed on drop — `String::drop` only frees the heap
-//! buffer, leaving the plaintext bytes recoverable until the allocator
-//! reuses the page. `Credentials::drop` runs `Zeroize::zeroize` first so
-//! the plaintext doesn't outlive the value.
-//!
-//! No `Default` impl: a baked-in factory password (`"123456"`) was a
-//! footgun — accidental `Credentials::default()` in a future call site
-//! would silently authenticate against the camera with the documented
-//! Reolink default credentials. Construct via [`Credentials::new`].
+//! Camera login credentials. No `Default` on purpose: it would log in with the factory password.
 
 use std::convert::TryInto;
 
 use zeroize::{Zeroize, Zeroizing};
 
-/// Camera login pair. Username is non-secret; password is wiped on
-/// drop. The `Drop` impl is the load-bearing piece — never replace
-/// `Credentials` with a derive that bypasses it.
+/// Camera login; the password is wiped on drop.
 #[derive(Clone)]
 pub struct Credentials {
 	/// The username to login to the camera with
 	pub username: String,
-	/// The password to use for login. Some cameras allow this to be
-	/// omitted (anonymous login). Zeroed on drop.
+	/// `None` for cameras that allow a login without a password.
 	pub password: Option<String>,
 }
 
@@ -50,19 +38,10 @@ impl Credentials {
 		}
 	}
 
-	/// This is a convience function to make an AES key from the login
-	/// password and the NONCE negotiated during login.
-	///
-	/// Intermediate plaintext (`key_phrase`, the cloned password) is
-	/// held in `Zeroizing` so it wipes on every early-return / scope
-	/// exit. Without this, the `format!("{}-{}", ...)` and the
-	/// `clone().unwrap_or_default()` would each spawn a heap String
-	/// that lingers until the allocator reuses the page.
+	/// The AES key from the password and the nonce of the login.
 	pub(crate) fn make_aeskey<T: AsRef<str>>(&self, nonce: T) -> [u8; 16] {
 		let password = Zeroizing::new(self.password.clone().unwrap_or_default());
 		let key_phrase = Zeroizing::new(format!("{}-{}", nonce.as_ref(), *password));
-		// `{:X}` already emits uppercase hex; `.to_uppercase()` was a
-		// no-op carried over from a lowercase variant in upstream code.
 		let key_phrase_hash = format!("{:X}\0", md5::compute(&*key_phrase)).into_bytes();
 		key_phrase_hash[0..16].try_into().unwrap()
 	}
@@ -87,26 +66,16 @@ mod tests {
 		let k1 = c.make_aeskey("nonce-abc");
 		let k2 = c.make_aeskey("nonce-abc");
 		assert_eq!(k1, k2);
-		// Different nonce -> different key.
 		let k3 = c.make_aeskey("nonce-xyz");
 		assert_ne!(k1, k3);
 	}
 
 	#[test]
 	fn zeroize_clears_the_inner_string_in_place() {
-		// Verifies the contract Drop relies on: `String::zeroize()`
-		// overwrites the heap buffer in place before the String drops.
-		// We can't observe the buffer after `drop(Credentials)` without
-		// reading freed memory (UB and allocator-dependent), so instead
-		// hold a `String`, capture its body, run zeroize, then read it
-		// back through the still-live `String` reference.
+		// Reading the buffer after a drop is undefined behaviour, so check `zeroize` on a live String.
 		let mut pw = String::from("hunter22hunter22hunter22");
 		let len = pw.len();
 		pw.zeroize();
-		// `String::zeroize` truncates length to 0 (per its docs); the
-		// capacity buffer is left zeroed but unobservable from safe
-		// Rust. Length-0 + capacity-preserved is the wire contract we
-		// rely on inside Drop.
 		assert_eq!(pw.len(), 0);
 		assert!(pw.capacity() >= len);
 	}

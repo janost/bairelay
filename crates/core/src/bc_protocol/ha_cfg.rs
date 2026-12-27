@@ -7,12 +7,8 @@ use crate::bc_protocol::connection::mock::{
 };
 
 impl BcCamera {
-	/// Read the camera's HTTP webhook configuration (`<HaCfg>`, cmd 806).
-	/// `None` means a 200 reply with an empty body or without a `<HaCfg>`
-	/// element. An error reply code is an `Err`; the binary's
-	/// `ha_cfg_support` retries the wake-time 400 and maps a persistent
-	/// error reply to "unsupported". No ability gate: `Support.webhook`
-	/// does not advertise HaCfg, so only a successful read proves support.
+	/// Read the camera's `<HaCfg>` webhook configuration; `None` if the 200 reply has none. No
+	/// ability check: `Support.webhook` does not cover it, only a good reply proves support.
 	pub async fn get_ha_cfg(&self) -> Result<Option<HaCfg>> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -53,9 +49,7 @@ impl BcCamera {
 		})
 	}
 
-	/// Write the webhook configuration (cmd 807), then read it back with
-	/// [`get_ha_cfg`](Self::get_ha_cfg) so the caller sees what the camera
-	/// stored. `None` means the read-back found no `<HaCfg>`.
+	/// Write the webhook configuration, then read back what the camera stored.
 	pub async fn set_ha_cfg(&self, cfg: &HaCfg) -> Result<Option<HaCfg>> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -115,7 +109,6 @@ mod tests {
 		)
 	}
 
-	/// The request must carry the channel in its extension.
 	fn assert_channel_extension(req: &Bc) {
 		let BcBody::ModernMsg(ModernMsg { extension, .. }) = &req.body else {
 			panic!("modern body expected");

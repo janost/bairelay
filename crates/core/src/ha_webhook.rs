@@ -1,25 +1,11 @@
 //! Parsers for the HTTP webhook a camera's `<HaCfg>` setting points at.
-//!
-//! A camera with an armed webhook POSTs a small JSON body to a URL the
-//! relay serves. [`parse_http_request`]
-//! parses one HTTP/1.x request from the bytes a listener has read so far,
-//! [`parse_webhook_body`] turns its
-//! body into a [`WebhookEvent`], and
-//! [`alarm_events_from_xml`]
-//! turns the XML of a forwarded cmd 33 push into the input of
-//! [`classify_alarm_events`](crate::bc_protocol::classify_alarm_events).
-//!
-//! [`random_hex_token`] makes the per-camera token in that URL's path.
-//!
-//! Every parser here is pure and panic-free on any input. Each input
-//! is size-bounded by a named limit before any parsing work.
+//! Pure and panic-free on any input; every input is size-bounded before it is parsed.
 
 use crate::bc::xml::{AlarmEvent, AlarmEventList, BcXml, parse_lossy_utf8};
 use rand::TryRng;
 use serde_json::{Map, Value};
 
-/// Largest accepted header block in bytes: the request line, every
-/// header line and the blank line ending them.
+/// Header block limit in bytes, including the closing blank line.
 pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 /// Largest accepted request body in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -30,8 +16,7 @@ pub const ALARM_CMD: u64 = 33;
 /// Length of a [`random_hex_token`] in hex digits.
 pub const TOKEN_HEX_LEN: usize = 32;
 
-/// A fresh 128-bit token as [`TOKEN_HEX_LEN`] lowercase hex digits: 16
-/// bytes from the operating system's random source (`SysRng`).
+/// A fresh 128-bit token in lowercase hex, from the operating system's random source.
 pub fn random_hex_token() -> String {
 	use std::fmt::Write as _;
 	let mut bytes = [0u8; TOKEN_HEX_LEN / 2];
@@ -86,18 +71,8 @@ pub enum HttpRequestError {
 	TransferEncoding,
 }
 
-/// Parse one HTTP/1.x request from the start of `buf`.
-///
-/// Returns [`HttpRequestError::Incomplete`] while `buf` holds a prefix of
-/// an acceptable request, so a listener calls it again after more bytes
-/// arrive: after each read while the header block is incomplete, and
-/// once the request's `needed` length is buffered after that.
-/// A `POST` requires `Content-Length`; `Transfer-Encoding`, a duplicate
-/// or non-numeric `Content-Length`, a header block over
-/// [`MAX_HEADER_BYTES`] and a body over [`MAX_BODY_BYTES`] are rejected.
-/// Lines end in CRLF; a bare CR or LF inside a line is rejected. Bytes
-/// after the body are ignored: a listener answers one request per
-/// connection.
+/// Parse one HTTP/1.x request from the start of `buf`; bytes after its body are ignored.
+/// On [`HttpRequestError::Incomplete`] read more bytes and call again.
 pub fn parse_http_request(buf: &[u8]) -> Result<HttpRequest<'_>, HttpRequestError> {
 	use HttpRequestError::*;
 
@@ -147,16 +122,12 @@ pub fn parse_http_request(buf: &[u8]) -> Result<HttpRequest<'_>, HttpRequestErro
 
 /// The blank line ending an HTTP header block.
 pub const HEADER_END: &[u8] = b"\r\n\r\n";
-/// An HTTP line ending.
 const CRLF: &[u8] = b"\r\n";
 
-/// Position of the first occurrence of `needle` in `hay`.
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 	hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Iterator over the CRLF-separated lines of a header block (which
-/// excludes the final blank line).
 struct CrlfLines<'a>(&'a [u8]);
 
 impl<'a> Iterator for CrlfLines<'a> {
@@ -182,12 +153,10 @@ fn is_tchar(b: u8) -> bool {
 	b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// A non-empty run of `tchar`s.
 fn is_token(s: &[u8]) -> bool {
 	!s.is_empty() && s.iter().copied().all(is_tchar)
 }
 
-/// Split `<method> <path> HTTP/1.x` into method and path.
 fn parse_request_line(line: &[u8]) -> Result<(&str, &str), HttpRequestError> {
 	let bad = HttpRequestError::BadRequestLine;
 	let mut parts = line.split(|&b| b == b' ');
@@ -208,7 +177,6 @@ fn parse_request_line(line: &[u8]) -> Result<(&str, &str), HttpRequestError> {
 	}
 }
 
-/// Split `<name>: <value>` into the name and the OWS-trimmed value.
 fn parse_header_line(line: &[u8]) -> Result<(&[u8], &[u8]), HttpRequestError> {
 	let bad = HttpRequestError::BadHeader;
 	let colon = line.iter().position(|&b| b == b':').ok_or(bad)?;
@@ -220,8 +188,7 @@ fn parse_header_line(line: &[u8]) -> Result<(&[u8], &[u8]), HttpRequestError> {
 	Ok((name, value.trim_ascii()))
 }
 
-/// Parse a `Content-Length` value. A numeral too large for `u64` is
-/// reported as [`HttpRequestError::BodyTooLarge`].
+/// A numeral too large for `u64` is [`HttpRequestError::BodyTooLarge`].
 fn parse_content_length(value: &[u8]) -> Result<u64, HttpRequestError> {
 	if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
 		return Err(HttpRequestError::BadContentLength);
@@ -264,19 +231,13 @@ pub enum WebhookEvent {
 	},
 }
 
-/// A webhook body [`parse_webhook_body`] rejects as malformed: not a
-/// JSON object within [`MAX_BODY_BYTES`], or a cmd 33 forward without
-/// a string `xml`.
+/// A webhook body that is no JSON object within [`MAX_BODY_BYTES`], or a cmd 33 forward
+/// without a string `xml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MalformedBody;
 
-/// Parse a webhook body into a [`WebhookEvent`].
-///
-/// Accepts the wake/sleep/test envelope (`event`, `reason`) under a
-/// `data` object or at the top level, and the command forward
-/// `{"cmd":33,"xml":"…"}` with `cmd` as a number or a numeric string.
-/// A JSON object naming no known event or command is `Ok(None)`; see
-/// [`MalformedBody`] for the errors.
+/// Parse a wake/sleep/test envelope or a `{"cmd":33,"xml":"…"}` command forward.
+/// `Ok(None)` is a JSON object that names no known event or command.
 pub fn parse_webhook_body(body: &[u8]) -> Result<Option<WebhookEvent>, MalformedBody> {
 	if body.len() > MAX_BODY_BYTES {
 		return Err(MalformedBody);
@@ -316,8 +277,6 @@ pub fn parse_webhook_body(body: &[u8]) -> Result<Option<WebhookEvent>, Malformed
 	})
 }
 
-/// A `cmd` value as a non-negative integer: a JSON integer or a string
-/// holding one.
 fn cmd_number(cmd: &Value) -> Option<u64> {
 	match cmd {
 		Value::Number(n) => n.as_u64(),
@@ -326,7 +285,6 @@ fn cmd_number(cmd: &Value) -> Option<u64> {
 	}
 }
 
-/// The `reason` of a wake envelope.
 fn wake_reason(envelope: &Map<String, Value>) -> WakeReason {
 	let reason = envelope
 		.get("reason")
@@ -348,13 +306,8 @@ fn wake_reason(envelope: &Map<String, Value>) -> WakeReason {
 	}
 }
 
-/// Parse the XML of a forwarded cmd 33 push into the events
-/// [`classify_alarm_events`](crate::bc_protocol::classify_alarm_events)
-/// takes.
-///
-/// Accepts `<AlarmEventList>` as the root or inside a `<body>` wrapper.
-/// Returns `None` when the XML does not parse or exceeds
-/// [`MAX_BODY_BYTES`].
+/// The events in the XML of a forwarded cmd 33 push; `<AlarmEventList>` may be the root or
+/// sit inside `<body>`. `None` when it does not parse or exceeds [`MAX_BODY_BYTES`].
 pub fn alarm_events_from_xml(xml: &str) -> Option<Vec<AlarmEvent>> {
 	if xml.len() > MAX_BODY_BYTES {
 		return None;
@@ -382,7 +335,6 @@ mod tests {
 	use proptest::prelude::*;
 	use std::time::Instant;
 
-	/// A `POST` to `/hook/abc` with `body` and a matching `Content-Length`.
 	fn post(body: &str) -> Vec<u8> {
 		format!(
 			"POST /hook/abc HTTP/1.1\r\nHost: 192.0.2.1:8780\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -391,8 +343,6 @@ mod tests {
 		.into_bytes()
 	}
 
-	/// A request with `head` (request line and headers, CRLF-joined
-	/// without the blank line) followed by the blank line and `body`.
 	fn raw(head: &str, body: &str) -> Vec<u8> {
 		format!("{head}\r\n\r\n{body}").into_bytes()
 	}
@@ -423,7 +373,6 @@ mod tests {
 
 	#[test]
 	fn accepted_request_table() {
-		// (request bytes, method, path, body)
 		let cases: &[(Vec<u8>, &str, &str, &[u8])] = &[
 			(
 				raw("POST /h HTTP/1.0\r\nContent-Length: 2", "{}"),
@@ -444,21 +393,18 @@ mod tests {
 				"/h",
 				b"{}",
 			),
-			// Zero-length body.
 			(
 				raw("POST /h HTTP/1.1\r\nContent-Length: 0", ""),
 				"POST",
 				"/h",
 				b"",
 			),
-			// Leading zeros are still a decimal number.
 			(
 				raw("POST /h HTTP/1.1\r\nContent-Length: 002", "{}"),
 				"POST",
 				"/h",
 				b"{}",
 			),
-			// Bytes after the body are ignored.
 			(
 				raw(
 					"POST /h HTTP/1.1\r\nContent-Length: 2",
@@ -472,14 +418,12 @@ mod tests {
 			// the listener can answer it with 405.
 			(raw("GET /h HTTP/1.1\r\nHost: x", ""), "GET", "/h", b""),
 			(raw("GET /h HTTP/1.1", ""), "GET", "/h", b""),
-			// Query strings and percent escapes are part of the path.
 			(
 				raw("POST /h?a=1&b=%20 HTTP/1.1\r\nContent-Length: 0", ""),
 				"POST",
 				"/h?a=1&b=%20",
 				b"",
 			),
-			// Header values may hold obs-text and tabs.
 			(
 				raw(
 					"POST /h HTTP/1.1\r\nUser-Agent: cam\t\u{e9}\r\nContent-Length: 0",
@@ -502,7 +446,6 @@ mod tests {
 	#[test]
 	fn rejected_request_table() {
 		let cases: &[(&[u8], HttpRequestError)] = &[
-			// Request line.
 			(
 				b"POST /h HTTP/2.0\r\nContent-Length: 0\r\n\r\n",
 				BadRequestLine,
@@ -550,7 +493,6 @@ mod tests {
 				BadRequestLine,
 			),
 			(b"\r\n\r\n", BadRequestLine),
-			// Bare LF / CR inside a line.
 			(
 				b"POST /h HTTP/1.1\nContent-Length: 0\r\n\r\n",
 				BadRequestLine,
@@ -563,7 +505,6 @@ mod tests {
 				b"POST /h HTTP/1.1\r\nX: a\rb\r\nContent-Length: 0\r\n\r\n",
 				BadHeader,
 			),
-			// Header lines.
 			(
 				b"POST /h HTTP/1.1\r\nNoColon\r\nContent-Length: 0\r\n\r\n",
 				BadHeader,
@@ -585,7 +526,6 @@ mod tests {
 				b"POST /h HTTP/1.1\r\nX: a\x7fb\r\nContent-Length: 0\r\n\r\n",
 				BadHeader,
 			),
-			// Content-Length.
 			(b"POST /h HTTP/1.1\r\nHost: x\r\n\r\n", MissingContentLength),
 			(b"POST /h HTTP/1.1\r\n\r\n", MissingContentLength),
 			(
@@ -624,7 +564,6 @@ mod tests {
 				b"POST /h HTTP/1.1\r\nContent-Length: 0x2\r\n\r\n{}",
 				BadContentLength,
 			),
-			// Transfer-Encoding, alone or with Content-Length.
 			(
 				b"POST /h HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 				TransferEncoding,
@@ -653,7 +592,6 @@ mod tests {
 		let buf = post(r#"{"data":{"event":"sleep"}}"#);
 		let body_start = find(&buf, HEADER_END).expect("blank line") + HEADER_END.len();
 		for n in 0..buf.len() {
-			// The total is known once the header block is complete.
 			let needed = (n >= body_start).then_some(buf.len());
 			assert_eq!(
 				parse_http_request(&buf[..n]),
@@ -671,7 +609,6 @@ mod tests {
 			MAX_BODY_BYTES + 1
 		);
 		assert_eq!(parse_http_request(head.as_bytes()), Err(BodyTooLarge));
-		// A numeral that overflows u64 is too large, not malformed.
 		let huge = "POST /h HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n";
 		assert_eq!(parse_http_request(huge.as_bytes()), Err(BodyTooLarge));
 	}
@@ -682,7 +619,6 @@ mod tests {
 		let buf = post(&body);
 		let req = parse_http_request(&buf).expect("body at the limit");
 		assert_eq!(req.body.len(), MAX_BODY_BYTES);
-		// One byte short of the declared length is still incomplete.
 		assert_eq!(
 			parse_http_request(&buf[..buf.len() - 1]),
 			Err(Incomplete {
@@ -691,8 +627,6 @@ mod tests {
 		);
 	}
 
-	/// A request whose header block (request line through the blank
-	/// line) is exactly `len` bytes, padded with one `X-Pad` header.
 	fn request_with_header_block(len: usize) -> Vec<u8> {
 		let fixed = "POST /h HTTP/1.1\r\nContent-Length: 0\r\nX-Pad: \r\n\r\n".len();
 		let pad = "p".repeat(len - fixed);
@@ -708,7 +642,6 @@ mod tests {
 		let over = request_with_header_block(MAX_HEADER_BYTES + 1);
 		assert_eq!(parse_http_request(&over), Err(HeaderTooLarge));
 
-		// An unterminated block is incomplete until it reaches the limit.
 		let open = vec![b'a'; MAX_HEADER_BYTES - 1];
 		assert_eq!(parse_http_request(&open), Err(Incomplete { needed: None }));
 		let full = vec![b'a'; MAX_HEADER_BYTES];
@@ -728,8 +661,6 @@ mod tests {
 			let _ = parse_http_request(&buf);
 		}
 
-		/// A reported total exceeds the bytes given, stays within the
-		/// limits, and completes the request whatever the body holds.
 		#[test]
 		fn incomplete_total_is_exact(
 			head_len in 0usize..200,
@@ -793,7 +724,6 @@ mod tests {
 			}))
 		};
 		let cases: &[(&str, Parsed)] = &[
-			// Envelope under `data`.
 			(
 				r#"{"data":{"event":"wake","reason":"doorbell"}}"#,
 				wake(WakeReason::Doorbell),
@@ -808,7 +738,6 @@ mod tests {
 			),
 			(r#"{"data":{"event":"sleep"}}"#, SLEEP),
 			(r#"{"data":{"event":"test"}}"#, TEST),
-			// Envelope at the top level.
 			(
 				r#"{"event":"wake","reason":"doorbell"}"#,
 				wake(WakeReason::Doorbell),
@@ -816,13 +745,11 @@ mod tests {
 			(r#"{"event":"wake","reason":"pir"}"#, wake(WakeReason::Pir)),
 			(r#"{"event":"sleep","reason":"other"}"#, SLEEP),
 			(r#"{"event":"test"}"#, TEST),
-			// Extra fields, case and whitespace are tolerated.
 			(
 				r#"{"uid":"x","data":{"event":" Wake ","reason":"DoorBell","ts":1}}"#,
 				wake(WakeReason::Doorbell),
 			),
 			(r#"{"event":"SLEEP"}"#, SLEEP),
-			// A wake reason is reduced to a short clean token.
 			(r#"{"event":"wake"}"#, other("")),
 			(r#"{"event":"wake","reason":7}"#, other("")),
 			(
@@ -835,13 +762,11 @@ mod tests {
 			),
 			// A non-object `data` leaves the top level as the envelope.
 			(r#"{"data":"x","event":"sleep"}"#, SLEEP),
-			// A JSON object naming no known event is ignored.
 			(r#"{"data":{"event":"reboot"}}"#, IGNORED),
 			(r#"{"data":{"reason":"pir"}}"#, IGNORED),
 			(r#"{"data":{"event":1}}"#, IGNORED),
 			(r#"{"event":null}"#, IGNORED),
 			(r#"{}"#, IGNORED),
-			// Command forward: numeric and string `cmd`.
 			(
 				r#"{"uid":"u","cmd":33,"xml":"<AlarmEventList/>","ext_xml":""}"#,
 				alarm("<AlarmEventList/>"),
@@ -849,7 +774,6 @@ mod tests {
 			(r#"{"cmd":"33","xml":"<a/>"}"#, alarm("<a/>")),
 			(r#"{"cmd":" 33 ","xml":"<a/>"}"#, alarm("<a/>")),
 			(r#"{"cmd":33,"xml":""}"#, alarm("")),
-			// Any other command is ignored.
 			(r#"{"cmd":34,"xml":"<a/>"}"#, IGNORED),
 			(r#"{"cmd":"34","xml":"<a/>"}"#, IGNORED),
 			(r#"{"cmd":-33,"xml":"<a/>"}"#, IGNORED),
@@ -858,10 +782,8 @@ mod tests {
 			(r#"{"cmd":null,"xml":"<a/>"}"#, IGNORED),
 			// A `cmd` field makes the body a command forward only.
 			(r#"{"cmd":34,"event":"sleep"}"#, IGNORED),
-			// A cmd 33 forward without string XML is malformed.
 			(r#"{"cmd":33}"#, MALFORMED),
 			(r#"{"cmd":33,"xml":5}"#, MALFORMED),
-			// Not a JSON object.
 			("", MALFORMED),
 			("not json", MALFORMED),
 			("[1,2]", MALFORMED),

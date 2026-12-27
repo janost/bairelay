@@ -6,12 +6,6 @@ use tokio::time::{Duration, interval};
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 
 impl BcCamera {
-	/// Helper to set the service state since they all share the same
-	/// code. Single-source-of-truth gate: every public `set_*` (HTTP,
-	/// HTTPS, RTSP, RTMP, ONVIF, ServerPort) flows through here, so
-	/// gating once gates the whole module. Captured Argus XML
-	/// (`tests/fixtures/<cam>.xml`) advertises `network/port_rw`,
-	/// which is the unified key all six service-port flavours share.
 	async fn set_services(&self, bcxml: BcXml) -> Result<()> {
 		self.has_ability_rw("port").await?;
 		let connection = self.get_connection();
@@ -43,12 +37,6 @@ impl BcCamera {
 		.await
 	}
 
-	/// Helper since they all send the same message. Single-source gate
-	/// for the public `get_*` accessors — `network/port_ro` (implied by
-	/// `port_rw` per `populate_abilities`) is the unified ability key
-	/// all six service-port flavours share. Note: `set_*` paths call
-	/// `get_services` first to read-modify-write — they trigger this
-	/// `_ro` gate before the stricter `_rw` gate in `set_services`.
 	async fn get_services(&self) -> Result<BcXml> {
 		self.has_ability_ro("port").await?;
 		let connection = self.get_connection();
@@ -78,7 +66,6 @@ impl BcCamera {
 			sub_get.send(get).await?;
 			let msg = sub_get.recv().await?;
 			if msg.meta.response_code == 400 {
-				// Retryable
 				if reties < 5 {
 					reties += 1;
 					continue;
@@ -94,7 +81,6 @@ impl BcCamera {
 					code: msg.meta.response_code,
 				});
 			} else {
-				// Valid message with response_code == 200
 				if let BcBody::ModernMsg(ModernMsg {
 					payload: Some(BcPayloads::BcXml(xml)),
 					..
@@ -199,7 +185,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Get the [`HttpPort`] XML
+	/// Get the [`HttpsPort`] XML
 	pub async fn get_https(&self) -> Result<HttpsPort> {
 		let bcxml = self.get_services().await?;
 		if let BcXml {
@@ -260,7 +246,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Set the http port
+	/// Set the rtsp port
 	pub async fn set_rtsp(&self, set_on: Option<bool>, set_port: Option<u32>) -> Result<()> {
 		let bcxml = self.get_services().await?;
 		if let BcXml {
@@ -383,8 +369,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_serverport_without_ability_returns_missing_ability() {
-		// Empty-abilities camera must short-circuit on the gate before
-		// any wire I/O — proves the gate added 2026-05-01 fires.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
@@ -395,9 +379,6 @@ mod tests {
 		assert!(matches!(err, Error::MissingAbility { .. }));
 	}
 
-	/// Helper: mock a `get_services` reply carrying `bcxml`. Installs
-	/// the `port` ability so the gate added 2026-05-01 doesn't short-
-	/// circuit before the wire mock fires.
 	async fn mock_get_services(bcxml: BcXml) -> BcCamera {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_SERVICE_PORTS)
@@ -520,7 +501,6 @@ mod tests {
 		assert_eq!(cam.get_onvif().await.expect("ok").port, 8000);
 	}
 
-	// Missing-XML error branches for each get_*.
 	#[tokio::test]
 	async fn get_http_missing_xml_returns_err() {
 		let cam = mock_get_services(BcXml::default()).await;
@@ -566,19 +546,6 @@ mod tests {
 		));
 	}
 
-	// set_*: happy path with both enable toggle and port updates.
-	//
-	// These tests pin the wire-shape of the read-modify-write round
-	// trip: the SET request must echo unchanged fields verbatim and
-	// land the requested update on the right service port. A naive
-	// `reply_with(reply_200_empty)` would let a regression that wrote
-	// the new port into the wrong service block (e.g. flipping
-	// http_port → https_port on the wire) still pass.
-
-	/// Two-step mock that runs an inspector closure on the SET request
-	/// payload before answering with `reply_200_empty`. Per-set test
-	/// uses this to pin which service block carries the update and
-	/// what its post-merge fields look like.
 	async fn mock_get_then_set_inspect<F>(bcxml: BcXml, inspect: F) -> BcCamera
 	where
 		F: FnOnce(&BcXml) + Send + Sync + 'static,
@@ -613,11 +580,7 @@ mod tests {
 				let sp = xml.server_port.as_ref().expect("server_port on SET");
 				assert_eq!(sp.port, 9001);
 				assert_eq!(sp.enable, Some(1));
-				// Other service blocks must NOT be set on the write —
-				// set_services takes a fresh BcXml per service so a
-				// regression that piggy-backed extra blocks would
-				// either confuse the camera or accidentally overwrite
-				// other service config.
+				// The SET must carry only the block that changes.
 				assert!(xml.http_port.is_none());
 				assert!(xml.https_port.is_none());
 			},
@@ -641,7 +604,6 @@ mod tests {
 			},
 			|xml| {
 				let p = xml.http_port.as_ref().expect("http_port on SET");
-				// enable flips to 0; port preserved verbatim.
 				assert_eq!(p.enable, Some(0));
 				assert_eq!(p.port, 80);
 			},
@@ -663,7 +625,6 @@ mod tests {
 			},
 			|xml| {
 				let p = xml.https_port.as_ref().expect("https_port on SET");
-				// port lands new value; enable preserved verbatim.
 				assert_eq!(p.port, 8443);
 				assert_eq!(p.enable, Some(1));
 			},
@@ -735,7 +696,6 @@ mod tests {
 		cam.set_onvif(None, Some(8080)).await.expect("ok");
 	}
 
-	// set_*: no xml received -> UnintelligibleXml before the set call.
 	#[tokio::test]
 	async fn set_serverport_missing_xml_returns_err() {
 		let cam = mock_get_services(BcXml::default()).await;
@@ -792,7 +752,6 @@ mod tests {
 		));
 	}
 
-	// set_services: non-200 reply surfaces CameraServiceUnavailable.
 	#[tokio::test]
 	async fn set_serverport_non_200_returns_err() {
 		let mock = MockConnection::new()
@@ -826,12 +785,9 @@ mod tests {
 		));
 	}
 
-	// get_services: 400 retryable up to 5 times, then surfaces error.
 	#[tokio::test]
 	async fn get_services_400_retries_then_fails() {
-		// Six 400 replies → exhausts the 5-retry budget and returns
-		// CameraServiceUnavailable. Use paused virtual clock so the
-		// 500 ms retry interval does not actually sleep.
+		// One reply more than the retry budget of 5.
 		tokio::time::pause();
 		let mut mock = MockConnection::new();
 		for _ in 0..6 {
@@ -844,7 +800,6 @@ mod tests {
 		cam.test_set_ability("port", true).await;
 
 		let task = tokio::spawn(async move { cam.get_http().await });
-		// Advance past 5 retry intervals plus a margin.
 		for _ in 0..6 {
 			tokio::time::advance(Duration::from_millis(600)).await;
 			tokio::task::yield_now().await;
@@ -856,7 +811,6 @@ mod tests {
 		));
 	}
 
-	// get_services: 200 OK with no payload at all -> UnintelligibleReply.
 	#[tokio::test]
 	async fn get_services_missing_payload_returns_unintelligible() {
 		let mock = MockConnection::new()
@@ -870,7 +824,6 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
-	// set_services: no reply at all -> 500 ms timeout returns Ok(()).
 	#[tokio::test]
 	async fn set_serverport_no_reply_returns_ok() {
 		let mock = MockConnection::new()

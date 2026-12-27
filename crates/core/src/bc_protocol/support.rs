@@ -5,8 +5,7 @@ use crate::bc::{model::*, xml::*};
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
 
 impl BcCamera {
-	/// Get the [Support] xml which contains the ptz/talk support
-	///
+	/// Get the [Support] xml: what the camera can do, such as PTZ and talk
 	pub async fn get_support(&self) -> Result<Support> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -98,7 +97,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_support_missing_payload_returns_unintelligible() {
-		// 200 reply but no Support xml → UnintelligibleReply path.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_SUPPORT)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))

@@ -1,6 +1,3 @@
-//! The BcUdp Model
-//!
-
 use super::xml::*;
 
 /// Top level udp packet
@@ -32,14 +29,9 @@ pub const MAGIC_HEADER_UDP_NEGO: u32 = 0x2a87cf3a;
 /// The Discovery packet is sent and received to init a connection
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct UdpDiscovery {
-	// The packet also contains these header fields not deserialized into this struct:
-	// 4 Bytes Magic
-	// 4 Byte payload size
-	// 4 Bytes unknown always `01000000`
+	// Not kept: the magic, the payload size, 4 bytes that are always `01000000`, and the checksum.
 	/// The transmission id is unique to a message and used as an encryption key
 	pub tid: u32,
-	// The checksum of the payload
-	// pub checksum: u32,
 	/// The payload
 	pub payload: UdpXml,
 }
@@ -47,43 +39,25 @@ pub struct UdpDiscovery {
 /// Magic for the UDP Ack packet
 pub const MAGIC_HEADER_UDP_ACK: u32 = 0x2a87cf20;
 
-/// Send to acknoledge a [`UdpData`] packet. If this is not sent then the camera will
-/// resend the packet
+/// Acknowledges [`UdpData`]; without it the camera sends the packet again
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct UdpAck {
-	/// The connection ID
-	///
-	/// This is negotiated during [`UdpDiscovery`] as cid for the client and did for the camera
-	///
-	/// When receiving from the camera it will be cid
-	///
-	/// When sending to the camera it should be did
-	///
-	/// We use i32 because when we send the connection id to the reolink
-	/// register and then download the same connection id from the register_address
-	/// it comes back in an xml that is encoded as i32 (i.e. can be negative string)
+	/// `cid` when received from the camera, `did` when sent to it. Signed, because Reolink's register
+	/// server returns the same id as an i32 in its XML.
 	pub connection_id: i32,
-	/// Unknown 4 bytes always 0 for normal ack or -1 for signalling no packets received yet
-	/// Tentativly assigned as a kinda group id
+	/// 0 in a normal ack, -1 when no packet was received yet
 	pub group_id: u32,
-	/// The ID of the last data packet [`UdpData`]
+	/// The last packet up to which nothing is missing
 	pub packet_id: u32,
-	/// Receiver's measured throughput in bytes/second: bytes received over
-	/// the trailing ~1 s, latched about once per second (neolink #428).
-	/// The camera's congestion controller uses it as its bandwidth
-	/// estimate, so under-reporting throttles the stream.
+	/// Bytes received in about the last second. The camera takes it as its bandwidth estimate, so a
+	/// value that is too low throttles the stream.
 	pub recv_bytes_per_sec: u32,
-	// 2 Bytes size of a payload
-	//
-	/// Payload of `00 01 01 01 01` where `01` is added after every repeat
-	///
-	/// This is a truth table of packets after `packet_id` that have not been received
+	/// One byte per packet after `packet_id`: 1 for received, 0 for missing
 	pub payload: Vec<u8>,
 }
 
 impl UdpAck {
-	/// Create an empty ack packet to signifiy no packets received yet
-	/// These are a little different in that they also set `group_id`
+	/// The ack to send before any packet has arrived; it also sets `group_id`
 	pub fn empty(connection_id: i32) -> Self {
 		Self {
 			connection_id,
@@ -101,17 +75,7 @@ pub const MAGIC_HEADER_UDP_DATA: u32 = 0x2a87cf10;
 /// Contains the data of a [`crate::bc::model::Bc`] packet
 #[derive(PartialEq, Eq, Clone)]
 pub struct UdpData {
-	/// The connection ID of the other party
-	///
-	/// This is negotiated during [`UdpDiscovery`] as cid for the client and did for the camera
-	///
-	/// When receiving from the camera it will be cid
-	///
-	/// When sending to the camera it should be did
-	///
-	/// We use i32 because when we send the connection id to the reolink
-	/// register and then download the same connection id from the register_address
-	/// it comes back in an xml that is encoded as i32 (i.e. can be negative string)
+	/// `cid` when received from the camera, `did` when sent to it; see [`UdpAck::connection_id`]
 	pub connection_id: i32,
 	// Unknown 4 bytes always 0
 	/// The ID of the data packet
@@ -146,7 +110,6 @@ mod model_unit_tests {
 		let s = format!("{:?}", d);
 		assert!(s.contains("connection_id"));
 		assert!(s.contains("packet_id"));
-		// Payload length is surfaced but the bytes themselves are not.
 		assert!(s.contains("payload_len"));
 		assert!(s.contains('6'), "payload_len=6 should appear");
 		assert!(!s.contains("de"), "raw payload bytes should not appear");

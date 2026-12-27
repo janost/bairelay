@@ -5,19 +5,8 @@ pub use super::xml::{BcPayloads, BcXml, Extension};
 use std::collections::HashSet;
 
 pub(super) const MAGIC_HEADER: u32 = 0x0abcdef0;
-/// "Reversed" magic header, accepted by the deserialiser identically to
-/// [`MAGIC_HEADER`]. Field-observed on certain replies (notably `snap`
-/// JPEG payloads) where every other header field is still little-endian
-/// — the byte-reversed magic appears to be a hint about *binary
-/// payload* endianness, NOT the header itself.
-///
-/// Today bairelay drops the hint: every consumer treats the payload as
-/// the codec / framing already specifies (JPEGs are JPEGs regardless,
-/// XML is UTF-8 text). If a future feature ever needs to honour the
-/// hint, the place to thread it through is `bc::de::bc_header` →
-/// `BcHeader` so the typed reply path can branch on it. Documenting the
-/// silence rather than removing the constant: the wire format includes
-/// it and we still need to accept it.
+/// Byte-reversed [`MAGIC_HEADER`], seen on some replies (e.g. `snap`). Only the magic is reversed:
+/// the other header fields stay little-endian.
 pub(super) const MAGIC_HEADER_REV: u32 = 0x0fedcba0;
 
 /// Login messages have this ID
@@ -62,13 +51,9 @@ pub const MSG_ID_PING: u32 = 93;
 pub const MSG_ID_GET_GENERAL: u32 = 104;
 /// Setting general system info (clock mostly) messages have this ID
 pub const MSG_ID_SET_GENERAL: u32 = 105;
-/// Read the camera's DST configuration. The reply body is `<Dst>`, often
-/// flagged binary on the wire even though the bytes are UTF-8 XML — see
-/// `BcCamera::get_dst` for the parse handling.
+/// Read the camera's DST configuration
 pub const MSG_ID_GET_DST: u32 = 106;
-/// Write the camera's DST configuration. Symmetric to `MSG_ID_GET_DST`;
-/// presumed but not yet exercised in the wild — bairelay does not write
-/// DST today.
+/// Write the camera's DST configuration (presumed, never sent)
 pub const MSG_ID_SET_DST: u32 = 107;
 /// Snapshot to get a jpeg image
 pub const MSG_ID_SNAP: u32 = 109;
@@ -140,34 +125,18 @@ pub struct Bc {
 	pub body: BcBody,
 }
 
-///
-///  The body of a bc message is either legacy or modern
-///
+/// A legacy or a modern message body
 #[derive(Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum BcBody {
-	/// Legacy is unsupported except for login where it is used
-	/// to negotiate the initial login and upgrade to modern
+	/// Only used for the login that upgrades to modern
 	LegacyMsg(LegacyMsg),
-	/// Modern is the current reolink protocol it is mostly
-	/// xml based
+	/// The current protocol, mostly XML
 	ModernMsg(ModernMsg),
 }
 
-/// Modern messages have two payloads split by the `payload_offset` in the header
-///
-/// The first payload is extension which describes the second payload. If the
-/// `payload_offset` is `0` then their is no `extension` (usually because it has
-/// already been negotiated in a previous message) and it is `None`
-///
-/// The second payload contains the actual data of interest and is all bytes after
-/// the `payload_offset` up to the `body_len`. If `payload_offset`
-/// equals `body_len` then there is not payload and it is `None`
-///
-/// If `payload_offset` is `0` and equal to `body_len` then there is neither
-/// `extension` or `payload` these are header only messages. This usually occurs to acknoledge receipt
-/// of a command. In such cases the header `response_code` should be checked.
-///
+/// `payload_offset` splits the body: the extension before it, the payload after it.
+/// Without either, the message usually acknowledges a command: check its `response_code`.
 #[derive(Debug, Default, PartialEq)]
 pub struct ModernMsg {
 	/// Extension describes the following payload such as which channel id it is for
@@ -179,15 +148,14 @@ pub struct ModernMsg {
 /// Legacy login formats. Only login is supported
 #[derive(Debug, PartialEq, Eq)]
 pub enum LegacyMsg {
-	/// Legacy login data is constructed from username and password
-	/// that will (usually but not always, depending on camera) be hashed
+	/// Username and password, on most cameras as MD5
 	LoginMsg {
 		/// Username for a legacy login
 		username: String,
 		/// Password for a legacy login
 		password: String,
 	},
-	/// Sent to upgrade to modern and not exposed the MD5 username/password
+	/// Asks for the upgrade to modern without sending the username and password hashes
 	LoginUpgrade,
 	/// Any other type of legacy message will be collected here
 	UnknownMsg,
@@ -205,49 +173,29 @@ pub(super) struct BcHeader {
 	pub payload_offset: Option<u32>,
 }
 
-/// The components of the Baichuan TLV header that are not
-/// descriptions of the Body (the application dictates these)
+/// The header without the lengths, which follow from the body
 #[derive(Debug, PartialEq, Eq)]
 pub struct BcMeta {
 	/// Message ID dictaes the major content of the message
 	pub msg_id: u32,
 	/// In most cases 0 but can be other values for NVRs
 	pub channel_id: u8,
-	/// In most cases this is unimportant but 0 means Clear Stream while 1 means Fluent stream
-	/// This is only really used during `[MSG_ID_VIDEO]` streams when the SD `subStreams` are requested
+	/// For [`MSG_ID_VIDEO`]: 0 is the clear stream, 1 the fluent stream
 	pub stream_type: u8,
-	/// On modern messages this is the response code
-	/// When sending a command it is set to `0`. The reply from the camera can be
-	///
-	/// - `200` for OK
-	///
-	/// - `400` for bad request
-	///
-	/// A malformed packet will return a `400` code
+	/// 0 in most requests. The camera replies 200 for OK and 400 for a bad or malformed request.
 	pub response_code: u16,
-	/// A message ID is used to match replies with requests. The camera will parrot back
-	/// this number in its reply
-	///
-	/// If there a message is too long to fit in one packet it will be split over multiple
-	/// messages all with the same `msg_num` (this can happing in video streams, talk and when
-	/// sending a firmware update)
+	/// Copied by the camera into its reply. A message too long for one packet continues in more
+	/// messages with the same number (video, talk, firmware update).
 	pub msg_num: u16,
-	/// The class is mostly an unknown quanitiy but does dictate the size of the header
-	/// know values are
-	///
-	/// - 0x6514: "legacy" 20 bytes
-	/// - 0x6614: "modern" 20 bytes
-	/// - 0x6414: "modern" 24 bytes
-	/// - 0x0000: "modern" 24 bytes
+	/// Decides the header length (20 or 24 bytes) and whether the body is legacy or modern
 	pub class: u16,
 }
 
 #[derive(Debug)]
 pub(crate) struct BcContext {
 	pub(crate) credentials: Credentials,
-	/// `(msg_id, msg_num)` pairs whose payloads are binary until the camera
-	/// sends `binaryData=0`. Cleared when we send a new request with the same
-	/// pair, since `msg_num` is a wrapping u16 and gets reused.
+	/// `(msg_id, msg_num)` pairs whose payloads are binary until the camera sends `binaryData=0`
+	/// or a new request reuses the pair (`msg_num` wraps).
 	pub(crate) in_bin_mode: HashSet<(u32, u16)>,
 	pub(crate) encryption_protocol: EncryptionProtocol,
 	pub(crate) debug: bool,
@@ -274,10 +222,7 @@ impl Bc {
 		Self::new(meta, Some(ext), Some(BcPayloads::BcXml(xml)))
 	}
 
-	/// General method to constructs a Bc message
-	///
-	/// Use this if your constructing a binary payload but otherwise the other constructors
-	/// are better suited to the task
+	/// For a binary payload; the other constructors cover the rest
 	pub fn new(meta: BcMeta, extension: Option<Extension>, payload: Option<BcPayloads>) -> Bc {
 		Bc {
 			meta,
@@ -299,8 +244,6 @@ impl BcContext {
 	#[allow(unused)] // Used in tests
 	pub(crate) fn new_with_encryption(encryption_protocol: EncryptionProtocol) -> BcContext {
 		BcContext {
-			// Anonymous-login shape — replaces the dropped
-			// `Credentials::default()` factory-password footgun.
 			credentials: super::super::bc_protocol::Credentials::new("", None::<String>),
 			in_bin_mode: HashSet::new(),
 			encryption_protocol,
@@ -330,23 +273,12 @@ impl BcContext {
 }
 
 impl BcHeader {
-	/// Check if this header corresponds to a known modern message class
 	pub fn is_modern(&self) -> bool {
-		// Most modern messages have an extra word at the end of the header; this
-		// serves as the start offset of the appended payload data, if any.
-		// A notable exception is the encrypted reply to the login message;
-		// in this case the message is modern (with XML encryption etc), but there is
-		// no extra word.
-		// Here are the message classes:
-		// 0x6514: legacy, no  bin offset (initial login message, encrypted or not)
-		// 0x6614: modern, no  bin offset (reply to encrypted 0x6514 login)
-		// 0x6414: modern, has bin offset, encrypted if supported (re-sent login message)
-		// 0x0000, modern, has bin offset (most modern messages)
+		// 0x6514: legacy, 20 bytes. 0x6614: modern, 20 bytes (the encrypted reply to the login).
+		// 0x6414 and 0x0000: modern, 24 bytes; the last 4 are the payload offset.
 		self.class != 0x6514
 	}
 
-	/// Converts a header into a `BcMeta` this mostly works by striping aspects that are
-	/// not desciptions of the data such as `msg_len`
 	pub fn to_meta(&self) -> BcMeta {
 		BcMeta {
 			msg_id: self.msg_id,
@@ -358,22 +290,6 @@ impl BcHeader {
 		}
 	}
 
-	/// Constuct a [`BcHeader`] from a [`BcMeta`]
-	///
-	/// This requires additional data such as the `body_len`
-	///
-	/// # Parameters
-	///
-	/// * `meta` - the [`BcMeta`] to convert
-	///
-	/// * `body_len` - The length of the body (extension and payload) in bytes
-	///
-	/// * `payload_offset` - The location in bytes where the payload starts and extension ends
-	///
-	/// # Returns
-	///
-	/// returns the new `BcHeader`
-	///
 	pub fn from_meta(meta: &BcMeta, body_len: u32, payload_offset: Option<u32>) -> BcHeader {
 		BcHeader {
 			payload_offset,
@@ -389,6 +305,6 @@ impl BcHeader {
 }
 
 pub(super) fn has_payload_offset(class: u16) -> bool {
-	// See BcHeader::is_modern() for a description of which packets have the bin offset
+	// The classes are listed in `BcHeader::is_modern`.
 	class == 0x6414 || class == 0x0000
 }

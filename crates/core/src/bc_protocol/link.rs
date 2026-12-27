@@ -8,9 +8,7 @@ use crate::bc_protocol::{
 };
 
 impl BcCamera {
-	/// Get the [LinkType] xml which contains the connection status of the camera
-	///
-	/// This is the same as `ping()` but with the return type
+	/// Get the [LinkType] xml, which says how the camera is connected
 	pub async fn get_linktype(&self) -> Result<LinkType> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -100,7 +98,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_linktype_missing_link_type_returns_unintelligible() {
-		// 200 reply but no link_type xml → UnintelligibleReply path.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PING)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
@@ -113,10 +110,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_probe_treats_unintelligible_as_ok() {
-		// Older firmware path: link-type query returns 200 with a
-		// payload missing `link_type`. `get_linktype` would surface
-		// `UnintelligibleReply`; `keepalive_probe` must swallow that
-		// and report the camera alive.
+		// Some firmwares answer without `link_type`; that still proves that the camera is alive.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PING)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
@@ -149,8 +143,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn keepalive_probe_forwards_other_errors() {
-		// Non-200 reply must not be swallowed by the lenient wrapper —
-		// only `UnintelligibleReply` gets the special treatment.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_PING)
 			.reply_with(|req| reply_err_code(req, 400))

@@ -84,8 +84,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn version_missing_ability_returns_err() {
-		// No ability granted; MissingAbility fires before a request
-		// is ever sent, so we build an empty-script mock.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
@@ -112,7 +110,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn version_missing_version_info_payload_returns_unintelligible() {
-		// 200 reply but no VersionInfo → UnintelligibleReply path.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_VERSION)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))

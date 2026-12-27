@@ -11,10 +11,7 @@ use nom::{
 
 type IResult<I, O, E = nom_language::error::VerboseError<I>> = Result<(I, O), nom::Err<E>>;
 
-/// Build a typed nom error for the dispatch fall-through arms below.
-/// Replaces `unreachable!()` so a future copy-paste drift between
-/// `verify` predicates and `match` arms surfaces as a parse error
-/// rather than a panic.
+/// For `match` arms that the `verify` before them already excludes.
 fn make_dispatch_error<I, E>(input: I, ctx: &'static str) -> nom::Err<E>
 where
 	I: Copy,
@@ -27,18 +24,13 @@ where
 	))
 }
 
-// PAD_SIZE: Media packets use 8 byte padding
 const PAD_SIZE: u32 = 8;
 
-/// Caps on the wire size fields of video frames. A 4K I-frame is a few MiB
-/// and the extra header a few bytes; anything above is corrupt or hostile,
-/// and without a cap the streaming `take()` returns Incomplete while the
-/// read buffer grows toward 4 GiB.
+/// A 4K I-frame is a few MiB. Without the caps, a corrupt size field lets the read buffer grow
+/// toward 4 GiB.
 const MAX_FRAME_PAYLOAD: u32 = 16 * 1024 * 1024;
 const MAX_ADDITIONAL_HEADER: u32 = 1024;
 
-/// The `payload_size` and `additional_header_size` fields of a video frame,
-/// both checked against their caps.
 fn frame_sizes(buf: &[u8]) -> IResult<&[u8], (u32, u32)> {
 	let (buf, payload_size) = context(
 		"Video payload size exceeds cap",
@@ -54,42 +46,8 @@ fn frame_sizes(buf: &[u8]) -> IResult<&[u8], (u32, u32)> {
 }
 
 impl BcMedia {
-	/// Parse a single [`BcMedia`] variant from the front of `buf`.
-	///
-	/// Consumes one on-wire Baichuan media frame: a little-endian
-	/// 32-bit magic header, the per-variant fixed header, the
-	/// payload, and any zero-byte padding used to round the payload
-	/// up to an 8-byte boundary. Each variant of [`BcMedia`] has its
-	/// own magic header; consult the variant's description for the
-	/// wire-format details. On success `buf` is advanced past the
-	/// parsed frame (i.e. by the total wire length of that frame).
-	///
-	/// If `buf` does not yet contain a complete frame the call returns
-	/// `Err(Error::NomIncomplete(..))`; `buf` is left untouched and
-	/// the caller should buffer more bytes and retry. Other `Err`
-	/// variants indicate a malformed or unrecognised frame.
-	///
-	/// # Examples
-	///
-	/// Streaming-loop over a framed byte buffer:
-	///
-	/// ```no_run
-	/// use bytes::BytesMut;
-	/// use bairelay_neolink_core::bcmedia::model::BcMedia;
-	/// use bairelay_neolink_core::Error;
-	///
-	/// # fn main() -> Result<(), Error> {
-	/// let mut buf = BytesMut::new();
-	/// // ... fill `buf` from a file or socket ...
-	/// loop {
-	///     match BcMedia::deserialize(&mut buf) {
-	///         Ok(_frame) => { /* handle the frame */ }
-	///         Err(Error::NomIncomplete(_)) => break, // need more bytes
-	///         Err(e) => return Err(e),
-	///     }
-	/// }
-	/// # Ok(()) }
-	/// ```
+	/// Parses one frame and advances `buf` past it and its padding. `Error::NomIncomplete` means that
+	/// more bytes are needed; every error leaves `buf` unchanged.
 	pub fn deserialize(buf: &mut BytesMut) -> Result<BcMedia, Error> {
 		let (result, len) = match consumed(bcmedia).parse(buf) {
 			Ok((_, (parsed_buff, result))) => Ok((result, parsed_buff.len())),
@@ -179,7 +137,6 @@ fn bcmedia_info_v1(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV1> {
 	Ok((
 		buf,
 		BcMediaInfoV1 {
-			// header_size,
 			video_width,
 			video_height,
 			fps,
@@ -226,7 +183,6 @@ fn bcmedia_info_v2(buf: &[u8]) -> IResult<&[u8], BcMediaInfoV2> {
 	Ok((
 		buf,
 		BcMediaInfoV2 {
-			// header_size,
 			video_width,
 			video_height,
 			fps,
@@ -282,11 +238,6 @@ fn bcmedia_iframe(buf: &[u8]) -> IResult<&[u8], BcMediaIframe> {
 		n => PAD_SIZE - n,
 	};
 	let (buf, _padding) = take(pad_size).parse(buf)?;
-	// `take(payload_size)` already guarantees `data_slice.len() ==
-	// payload_size`. The check is dead today; demoted from `assert_eq!`
-	// to `debug_assert_eq!` so a future combinator swap (streaming →
-	// non-streaming or custom `take`) doesn't turn the invariant into
-	// a panic vector reachable from network input.
 	debug_assert_eq!(payload_size as usize, data_slice.len());
 
 	let video_type = match video_type_str {
@@ -304,7 +255,6 @@ fn bcmedia_iframe(buf: &[u8]) -> IResult<&[u8], BcMediaIframe> {
 		buf,
 		BcMediaIframe {
 			video_type,
-			// payload_size,
 			microseconds,
 			time,
 			data: data_slice.to_vec(),
@@ -328,11 +278,6 @@ fn bcmedia_pframe(buf: &[u8]) -> IResult<&[u8], BcMediaPframe> {
 		n => PAD_SIZE - n,
 	};
 	let (buf, _padding) = take(pad_size).parse(buf)?;
-	// `take(payload_size)` already guarantees `data_slice.len() ==
-	// payload_size`. The check is dead today; demoted from `assert_eq!`
-	// to `debug_assert_eq!` so a future combinator swap (streaming →
-	// non-streaming or custom `take`) doesn't turn the invariant into
-	// a panic vector reachable from network input.
 	debug_assert_eq!(payload_size as usize, data_slice.len());
 
 	let video_type = match video_type_str {
@@ -350,7 +295,6 @@ fn bcmedia_pframe(buf: &[u8]) -> IResult<&[u8], BcMediaPframe> {
 		buf,
 		BcMediaPframe {
 			video_type,
-			// payload_size,
 			microseconds,
 			data: data_slice.to_vec(),
 		},
@@ -375,7 +319,6 @@ fn bcmedia_aac(buf: &[u8]) -> IResult<&[u8], BcMediaAac> {
 	Ok((
 		buf,
 		BcMediaAac {
-			// payload_size,
 			data: data_slice.to_vec(),
 		},
 	))
@@ -384,12 +327,7 @@ fn bcmedia_aac(buf: &[u8]) -> IResult<&[u8], BcMediaAac> {
 fn bcmedia_adpcm(buf: &[u8]) -> IResult<&[u8], BcMediaAdpcm> {
 	const SUB_HEADER_SIZE: u16 = 4;
 
-	// `payload_size` is a 4-byte sub-header (magic + half_block_size)
-	// followed by the ADPCM payload. A peer sending `payload_size < 4`
-	// underflows the u16 subtraction below — debug-build panic, release
-	// wraps to ~65 KiB which then drives `take()` into Incomplete and
-	// the bcmedia codec's strict mode bubbles the error. Reject
-	// explicitly with a typed parse error.
+	// `payload_size` counts the 4 byte sub-header: less would underflow the subtraction below.
 	let (buf, payload_size) = context(
 		"ADPCM payload_size shorter than sub-header",
 		verify(le_u16, |&n| n >= SUB_HEADER_SIZE),
@@ -401,8 +339,7 @@ fn bcmedia_adpcm(buf: &[u8]) -> IResult<&[u8], BcMediaAdpcm> {
 		verify(le_u16, |x| *x == MAGIC_HEADER_BCMEDIA_ADPCM_DATA),
 	)
 	.parse(buf)?;
-	// On some camera this value is just 2
-	// On other cameras is half the block size without the header
+	// 2 on some cameras; on others half the block size without its header.
 	let (buf, _half_block_size) = le_u16(buf)?;
 	let block_size = payload_size - SUB_HEADER_SIZE;
 	let (buf, data_slice) = take(block_size).parse(buf)?;
@@ -415,8 +352,6 @@ fn bcmedia_adpcm(buf: &[u8]) -> IResult<&[u8], BcMediaAdpcm> {
 	Ok((
 		buf,
 		BcMediaAdpcm {
-			// payload_size,
-			// block_size,
 			data: data_slice.to_vec(),
 		},
 	))
@@ -435,9 +370,7 @@ mod tests {
 	}
 
 	#[test]
-	// This method will test the decoding on swann cameras output
-	//
-	// Crucially this contains adpcm
+	// These samples contain ADPCM.
 	fn test_swan_deser() {
 		init();
 
@@ -457,16 +390,13 @@ mod tests {
 
 		let mut buf = BytesMut::from(&sample[..]);
 
-		// Should derealise all of this
 		loop {
 			let e = BcMedia::deserialize(&mut buf);
 			match e {
 				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					// Reach end of files
 					break;
 				}
 				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					// EOF still (but parser looking for next magic)
 					break;
 				}
 				Err(e) => {
@@ -479,9 +409,6 @@ mod tests {
 	}
 
 	#[test]
-	// This method will test the decoding of argus2 cameras output
-	//
-	// This packet has an extended iframe
 	fn test_argus2_iframe_extended() {
 		init();
 
@@ -495,16 +422,13 @@ mod tests {
 		.concat();
 
 		let mut buf = BytesMut::from(&sample[..]);
-		// Should derealise all of this
 		loop {
 			let e = BcMedia::deserialize(&mut buf);
 			match e {
 				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					// Reach end of files
 					break;
 				}
 				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					// EOF still (but parser looking for next magic)
 					break;
 				}
 				Err(e) => {
@@ -517,9 +441,6 @@ mod tests {
 	}
 
 	#[test]
-	// This method will test the decoding of argus2 cameras output
-	//
-	// This packet has an extended pframe
 	fn test_argus2_pframe_extended() {
 		init();
 
@@ -547,16 +468,13 @@ mod tests {
 
 		let mut buf = BytesMut::from(&sample[..]);
 
-		// Should derealise all of this
 		loop {
 			let e = BcMedia::deserialize(&mut buf);
 			match e {
 				Err(Error::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-					// Reach end of files
 					break;
 				}
 				Err(Error::NomIncomplete(_)) if buf.is_empty() => {
-					// EOF still (but parser looking for next magic)
 					break;
 				}
 				Err(e) => {
@@ -569,7 +487,6 @@ mod tests {
 	}
 
 	#[test]
-	// Tests the decoding of an info v1
 	fn test_info_v1() {
 		init();
 
@@ -669,18 +586,10 @@ mod tests {
 		}
 	}
 
-	// Property tests: exercise the deserialiser with arbitrary byte
-	// soup. The contract under test is "deserialize never panics and
-	// never hangs — it returns Ok or Err for every input". Camera
-	// firmware drift, lossy upstreams, and hostile peers can all
-	// produce unexpected bytes; the parser must absorb them safely.
 	use proptest::prelude::*;
 
 	proptest! {
 		#![proptest_config(ProptestConfig {
-			// Untrusted-input attack surface — every camera packet flows
-			// through this parser. 1024 cases per property still runs in
-			// well under a second on a modern host.
 			cases: 1024,
 			..ProptestConfig::default()
 		})]
@@ -688,10 +597,6 @@ mod tests {
 		#[test]
 		fn deserialize_never_panics_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
 			let mut buf = BytesMut::from(&bytes[..]);
-			// We don't care which arm hits — only that no panic / no
-			// infinite loop. nom's streaming combinators surface
-			// "need more bytes" as Err; truly malformed input also
-			// surfaces as Err. Everything else parses to Ok.
 			let _ = BcMedia::deserialize(&mut buf);
 		}
 
@@ -700,10 +605,6 @@ mod tests {
 			magic_idx in 0u8..6,
 			tail in proptest::collection::vec(any::<u8>(), 0..2048),
 		) {
-			// Bias the input toward "looks like a real header": pick
-			// one of the 6 valid magics, prepend it, then random tail.
-			// This walks the parser deeper into the per-variant
-			// branches than uniform random would.
 			const MAGICS: [u32; 6] = [
 				MAGIC_HEADER_BCMEDIA_INFO_V1,
 				MAGIC_HEADER_BCMEDIA_INFO_V2,
@@ -720,13 +621,7 @@ mod tests {
 	}
 
 	#[test]
-	// Hostile peer sends an ADPCM frame with `payload_size < SUB_HEADER_SIZE`.
-	// Pre-fix the u16 subtraction underflowed (debug panic / release wrap
-	// to ~65 KiB which then drove `take()` into Incomplete). Now the
-	// `verify` rejects at parse time.
 	fn adpcm_payload_size_below_sub_header_rejected() {
-		// MAGIC_HEADER_BCMEDIA_ADPCM (4 bytes) + payload_size = 3 (u16)
-		// + payload_size_b (u16) — short of legal minimum.
 		let mut buf = Vec::new();
 		buf.extend_from_slice(&MAGIC_HEADER_BCMEDIA_ADPCM.to_le_bytes());
 		buf.extend_from_slice(&3u16.to_le_bytes()); // payload_size = 3 (< 4)
@@ -741,8 +636,6 @@ mod tests {
 		);
 	}
 
-	/// A video frame header with `payload` and `additional_header` sizes,
-	/// and no body.
 	fn video_header(magic: u32, payload: u32, additional_header: u32) -> BytesMut {
 		let mut buf = Vec::new();
 		buf.extend_from_slice(&magic.to_le_bytes());
@@ -754,8 +647,7 @@ mod tests {
 	}
 
 	#[test]
-	// An oversized size field must fail outright: Incomplete would make
-	// the codec buffer toward 4 GiB waiting for the body.
+	// Incomplete would make the codec buffer toward 4 GiB.
 	fn video_size_fields_above_cap_rejected() {
 		for magic in [MAGIC_HEADER_BCMEDIA_IFRAME, MAGIC_HEADER_BCMEDIA_PFRAME] {
 			for (payload, header) in [(u32::MAX, 0), (0, u32::MAX)] {
@@ -766,7 +658,7 @@ mod tests {
 				);
 			}
 		}
-		// At the cap the header is fine; the body is just not there yet.
+		// At the cap the header is fine and only the body is missing.
 		let result = BcMedia::deserialize(&mut video_header(
 			MAGIC_HEADER_BCMEDIA_IFRAME,
 			16 * 1024 * 1024,

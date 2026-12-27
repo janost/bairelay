@@ -1,7 +1,4 @@
-//! This module handles discovery
-//!
-//! Given a UID find the associated IP
-//!
+//! Finds the address of a camera from its UID.
 use super::DiscoveryResult;
 use crate::bc::model::*;
 use crate::bc_protocol::{Md5Trunc, TcpSource, md5_string};
@@ -50,7 +47,6 @@ struct ConnectResult {
 	client_id: i32,
 	camera_id: i32,
 	sid: u32,
-	/// Transaction id the handshake used.
 	tid: u32,
 	/// sigV3 login nonce from the `D2C_C_R` handshake (account cameras only).
 	nc: Option<i64>,
@@ -78,19 +74,10 @@ const P2P_RELAY_HOSTNAMES: [&str; 12] = [
 	"p2p9.reolink.com",
 	"p2p10.reolink.com",
 	"p2p11.reolink.com",
-	// These following are all currently set to 127.0.0.1
-	// probably reserved for future use
-	// "p2p12.reolink.com",
-	// "p2p13.reolink.com",
-	// "p2p14.reolink.com",
-	// "p2p15.reolink.com",
-	// "p2p16.reolink.com",
+	// p2p12 to p2p16 exist, but resolve to 127.0.0.1.
 ];
-/// Maximum wait for a reply
 const MAXIMUM_WAIT: Duration = Duration::from_secs(15);
-/// Wait for tcp connections
 const TCP_WAIT: Duration = Duration::from_secs(4);
-/// How long to wait before resending
 const RESEND_WAIT: Duration = Duration::from_millis(500);
 
 type Subscriber = Arc<RwLock<BTreeMap<u32, Sender<Result<(UdpDiscovery, SocketAddr)>>>>>;
@@ -104,9 +91,7 @@ pub(crate) struct Discoverer {
 	handlers: Handlers,
 	local_addr: SocketAddr,
 	cancel: CancellationToken,
-	/// Account ("cloud") camera: advertise `lver=3` on the direct connect so
-	/// the camera issues the sigV3 login nonce. Off for every other camera —
-	/// they get a plain (no `<lver>`) connect.
+	/// Account ("cloud") camera: connect with `lver=3`, so that the camera issues the sigV3 nonce.
 	sigv3: bool,
 }
 
@@ -129,15 +114,8 @@ impl Discoverer {
 		let inner: ArcFramedSocket = UdpFramed::new(socket.clone(), BcUdpCodex::new());
 		let cancel = CancellationToken::new();
 
-		// Reader-only — outbound sends go directly through `socket`
-		// (see `Discoverer::send` below). The previous design routed
-		// every outbound packet through a single mpsc channel drained
-		// by one writer task; that introduced a head-of-line block
-		// where one stalled `send_to` (e.g. macOS 15 LNP gating
-		// broadcast sends from non-interactive launchd processes,
-		// which is what GitHub's macos-latest runner does) wedged
-		// every other queued send behind it. UDP `send_to` is
-		// per-call atomic; concurrent callers don't interfere.
+		// Sends bypass the framed socket: with a single writer, one stalled `send_to` (macOS holds
+		// back broadcasts of background processes) would block all the others.
 		let (_writer, mut reader) = inner.split();
 		let mut set = JoinSet::new();
 		let subsribers: Subscriber = Default::default();
@@ -157,13 +135,8 @@ impl Discoverer {
 								log::trace!("Got discovery {:?} for {}", bcudp, addr);
 								let tid = bcudp.tid;
 								let mut needs_removal = false;
-								// `try_send` rather than `send().await`: a hostile peer
-								// can flood the discoverer with `tid`-matching
-								// datagrams faster than the per-tid subscriber drains
-								// its bounded (10) channel; with `send().await` the
-								// reader parks and blocks every other in-flight
-								// discovery flow on this `Discoverer`. Drop on full —
-								// discovery is retry-tolerant.
+								// Never await here: a peer that floods one tid would block every other discovery flow.
+								// Discovery retries, so a dropped datagram does no harm.
 								if let (Some(sender), true) =
 									(thread_subscriber.read().await.get(&tid), tid > 0)
 								{
@@ -179,11 +152,7 @@ impl Discoverer {
 										}
 									}
 								} else {
-									// Snapshot handlers and drop the lock before
-									// sending. Previously `write().await` was held
-									// across the per-handler `send().await`s, so a
-									// slow handler stalled every subscribe /
-									// unsubscribe for the lock duration.
+									// Send without the lock, or a slow handler would stall every subscribe.
 									let snapshot: Vec<_> =
 										thread_handlers.read().await.clone();
 									for sender in snapshot {
@@ -201,7 +170,6 @@ impl Discoverer {
 								}
 							}
 							Some(Ok(bcudp)) => {
-								// Only discovery packets should be possible atm
 								log::debug!("Got non Discovery during discovery: {:?}", bcudp);
 							}
 							Some(Err(e)) => {
@@ -251,7 +219,6 @@ impl Discoverer {
 						occ.insert(tx);
 						Ok(rx)
 					} else {
-						// log::error!("Failed to subscribe in discovery to {:?}", tid);
 						Err(Error::SimultaneousSubscription {
 							msg_num: Some(tid as u16),
 						})
@@ -259,7 +226,6 @@ impl Discoverer {
 				}
 			}
 		} else {
-			// If tid is zero we listen to all!
 			let mut handlers = self.handlers.write().await;
 			let (tx, rx) = channel(10);
 			handlers.push(tx);
@@ -267,9 +233,7 @@ impl Discoverer {
 		}
 	}
 
-	/// Subsciber others is for messages that we did not initiate and are therefore
-	/// using an unknown tid
-	/// In this case we subscribe to tid 0
+	/// Wait for a message that we did not ask for, so its tid is unknown: tid 0 gets them all.
 	async fn handle_incoming<T, F>(&self, map: F) -> Result<T>
 	where
 		F: Fn(UdpDiscovery, SocketAddr) -> Option<T>,
@@ -289,11 +253,6 @@ impl Discoverer {
 	}
 
 	async fn send(&self, disc: BcUdp, addr: SocketAddr) -> Result<()> {
-		// Serialise + send_to directly. Concurrent callers on the
-		// same socket are fine — UDP `send_to` is per-call atomic at
-		// the kernel level. See the writer-side note in
-		// `Discoverer::new` for why we no longer route through a
-		// single drainer task.
 		let buf = disc.serialize(Vec::new())?;
 		self.socket.send_to(&buf, addr).await?;
 		Ok(())
@@ -308,7 +267,6 @@ impl Discoverer {
 		F: Fn(UdpDiscovery, SocketAddr) -> Option<T>,
 	{
 		let target_tid = if disc.tid == 0 {
-			// If 0 make a random one
 			let target_tid = generate_tid();
 			disc.tid = target_tid;
 			target_tid
@@ -324,7 +282,6 @@ impl Discoverer {
 
 		let result = tokio::select! {
 			v = async {
-				// Recv while channel is viable
 				while let Some(msg) = reply.next().await {
 					if let Ok((reply, addr)) = msg
 						&& let Some(result) = map(reply, addr) {
@@ -334,7 +291,6 @@ impl Discoverer {
 				Err(Error::DiscoveryIgnored)
 			} => {v},
 			v = async {
-				// Send every inter for ever or until channel is no longer viable
 				loop {
 					inter.tick().await;
 					if let Err(e) = self.send(msg.clone(), dest).await {
@@ -343,7 +299,6 @@ impl Discoverer {
 				}
 			} => {Err::<T, Error>(v)},
 			_ = {
-				// Sleep then emit Timeout
 				tokio::time::sleep(MAXIMUM_WAIT)
 			} => {
 				Err::<T, Error>(Error::DiscoveryTimeout)
@@ -355,7 +310,6 @@ impl Discoverer {
 
 	async fn send_and_forget(&self, mut disc: UdpDiscovery, dest: SocketAddr) -> Result<()> {
 		if disc.tid == 0 {
-			// If 0 make a random one
 			let target_tid = generate_tid();
 			disc.tid = target_tid;
 		}
@@ -390,9 +344,7 @@ impl Discoverer {
 				mtu: MTU,
 				debug: false,
 				os: "MAC".to_string(),
-				// Account ("cloud") cameras only: signal sigV3 (`lver=3`) so
-				// the camera issues the login nonce (`nc`) + ECDHE offer in its
-				// D2C_C_R reply. `0` is skipped on the wire (legacy connect).
+				// 0 is not written to the wire.
 				lver: if self.sigv3 { 3 } else { 0 },
 			}),
 		};
@@ -417,9 +369,6 @@ impl Discoverer {
 						}),
 				} if cid == client_id => {
 					log::debug!("D2cCr handshake: nc={:?} pl={:?}", nc, pl);
-					// Carry the sigV3 handshake nonce + ECDHE offer out to the
-					// login layer (the sigV3 login is keyed by these). No
-					// globals — they ride the per-camera DiscoveryResult.
 					Some((addr, did, nc, pl.clone()))
 				}
 				n => {
@@ -451,10 +400,7 @@ impl Discoverer {
 		Ok(result)
 	}
 
-	/// Resolve every P2P relay hostname to its socket address(es),
-	/// keeping each address tagged with the hostname it came from so a
-	/// caller can name a specific relay in diagnostics. Returns the
-	/// resolved `(host, addr)` pairs alongside any per-host DNS failures.
+	/// Resolve every relay host name: the addresses with their host, and the failures.
 	async fn resolve_relay_addrs(
 		&self,
 	) -> Result<(Vec<(&'static str, SocketAddr)>, Vec<(&'static str, String)>)> {
@@ -473,12 +419,7 @@ impl Discoverer {
 		trace!("Uid lookup to: {:?}", out.0);
 		Ok(out)
 	}
-	/// This function will contact the p2p relay servers
-	///
-	/// It will ask each of the servers for details on a specific UID
-	///
-	/// On success it will returns an async iter that yields the M2cQr that the p2p relay
-	/// server has about the UID
+	/// Ask one relay for the register and relay servers of a UID.
 	async fn uid_lookup(&self, uid: &str, addr: SocketAddr) -> Result<UidLookupResults> {
 		let msg = UdpDiscovery {
 			tid: 0,
@@ -509,8 +450,7 @@ impl Discoverer {
 		})
 	}
 
-	/// Register our local ip address with the reolink servers
-	/// This will be used for the device to contact us
+	/// Register our local address, so that the camera can contact us.
 	async fn register_address(
 		&self,
 		uid: &str,
@@ -518,11 +458,6 @@ impl Discoverer {
 		lookup: &UidLookupResults,
 	) -> Result<RegisterResult> {
 		let tid = generate_tid();
-		// Prefer the local interface whose subnet contains the relay.
-		// On a multi-homed host (Wi-Fi + Docker bridge + Tailscale) the
-		// legacy first-non-loopback pick could land on the Docker
-		// bridge, leaving the registered address unreachable from the
-		// camera. See `get_local_ip_for_target` for the rationale.
 		let local_ip = get_local_ip_for_target(Some(lookup.relay.ip()))?;
 		let local_addr = SocketAddr::new(local_ip, self.local_addr().port());
 		log::debug!("Registering {:?} to reolink", local_addr);
@@ -554,7 +489,6 @@ impl Discoverer {
 			trace!("Registering: {:?}", c2r_c);
 		}
 
-		// Send and await acceptance
 		let (sid, dev, dmap, relay) = self
 			.retry_send(msg, lookup.reg, |bc, socket| {
 				trace!("{}", socket.ip());
@@ -667,7 +601,6 @@ impl Discoverer {
 			.acquire_owned()
 			.await
 			.map_err(|_| Error::Other("Discovery already complete"))?;
-		// Send and await confirm
 		self.retry_send(msg, addr, |bc, _| {
 			trace!("msg: {:?}", bc);
 			match bc {
@@ -699,12 +632,10 @@ impl Discoverer {
 			client_id: register_result.client_id,
 			sid: register_result.sid,
 			camera_id: local_did,
-			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
 		};
 
-		// Confirm local to register
 		let msg = UdpDiscovery {
 			tid: 0,
 			payload: UdpXml::C2rCfm(C2rCfm {
@@ -782,7 +713,6 @@ impl Discoverer {
 			.acquire_owned()
 			.await
 			.map_err(|_| Error::Other("Discovery already complete"))?;
-		// Send and await confirm
 		self.retry_send(msg, addr, |bc, _| {
 			trace!("msg: {:?}", bc);
 			match bc {
@@ -814,12 +744,10 @@ impl Discoverer {
 			client_id: register_result.client_id,
 			sid: register_result.sid,
 			camera_id: local_did,
-			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
 		};
 
-		// Confirm map to register
 		let msg = UdpDiscovery {
 			tid: 0,
 			payload: UdpXml::C2rCfm(C2rCfm {
@@ -873,7 +801,6 @@ impl Discoverer {
 			client_id: register_result.client_id,
 			sid: register_result.sid,
 			camera_id: local_did,
-			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
 		};
@@ -884,7 +811,6 @@ impl Discoverer {
 			.acquire_owned()
 			.await
 			.map_err(|_| Error::Other("Discovery already complete"))?;
-		// Confirm local to register
 		let msg = UdpDiscovery {
 			tid: 0,
 			payload: UdpXml::C2rCfm(C2rCfm {
@@ -956,12 +882,10 @@ impl Discoverer {
 			client_id: register_result.client_id,
 			sid: register_result.sid,
 			camera_id: local_did,
-			// Relay/map/remote paths don't carry a sigV3 handshake.
 			nc: None,
 			pl: None,
 		};
 
-		// Confirm relay to register
 		let msg = UdpDiscovery {
 			tid: 0,
 			payload: UdpXml::C2rCfm(C2rCfm {
@@ -1017,8 +941,7 @@ impl Drop for Discoverer {
 	fn drop(&mut self) {
 		log::trace!("Drop Discoverer");
 		self.cancel.cancel();
-		// `try_current` so a Drop outside a Tokio runtime doesn't
-		// double-panic. Cancel fired above; the drain is best-effort.
+		// `Handle::current` would panic in a Drop outside a runtime.
 		let Ok(handle) = tokio::runtime::Handle::try_current() else {
 			return;
 		};
@@ -1044,8 +967,6 @@ impl Discovery {
 
 	pub(crate) async fn get_registration(&self, uid: &str) -> Result<RegisterResult> {
 		let (targets, dns_errors) = self.discoverer.resolve_relay_addrs().await?;
-		// DNS failures are a host-config problem (broken resolver), not a
-		// transient relay outage, so they warrant a warning of their own.
 		for (host, err) in &dns_errors {
 			log::warn!("Discovery: DNS lookup failed for {host}:9999 — {err}");
 		}
@@ -1054,11 +975,6 @@ impl Discovery {
 		let discoverer = &self.discoverer;
 		let client_id = self.client_id;
 
-		// One future per relay: look the UID up, then register against the
-		// reg server that relay points us at. Each failure is tagged with
-		// the originating hostname so a fully-failed round can name the
-		// unreachable servers in a single line (see the `Err` arm below)
-		// rather than emitting a wall of one-per-relay warnings.
 		let mut attempts = targets
 			.into_iter()
 			.map(|(host, addr)| {
@@ -1071,8 +987,6 @@ impl Discovery {
 					{
 						let mut checked = checked_reg.write().await;
 						if !checked.insert(lookup.reg) {
-							// Another relay already pointed us at this reg
-							// server; skip the duplicate registration.
 							return Err((host, "duplicate reg server".to_string()));
 						}
 					}
@@ -1096,9 +1010,6 @@ impl Discovery {
 			}
 		}
 
-		// Every relay failed this round. Fold the per-relay reasons into a
-		// single typed error the retry loop renders verbatim, so the
-		// operator sees exactly which servers are unreachable and why.
 		let detail = failures
 			.iter()
 			.map(|(host, why)| format!("{host} ({why})"))
@@ -1111,9 +1022,7 @@ impl Discovery {
 		}))
 	}
 
-	// Check if TCP is possible
-	//
-	// To do this we send a dummy login  and see if it replies with any BC packet
+	// Send a dummy login: any Bc packet in reply means that TCP works.
 	pub(crate) async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()> {
 		let username = "admin";
 		let password = Some("123456");
@@ -1148,7 +1057,6 @@ impl Discovery {
 		Ok(())
 	}
 
-	// Perform UDP broadcast lookup and connection
 	pub(crate) async fn local(
 		&self,
 		uid: &str,
@@ -1199,16 +1107,8 @@ impl Discovery {
 		})
 	}
 
-	// This will start remote discovery against the reolink p2p servers
-	//
-	// This works by registering our ip and intent to connect with the reolink
-	// servers
-	//
-	// We will then try to connect to the camera local ip address while the camera
-	// will also attempt to connec to ours
-	//
-	// This method is best when broadcasts are not possible but we can contact the camera
-	// directly
+	// Once we are registered, race connecting to the camera and being connected to by it.
+	// For networks where broadcasts do not reach the camera, but unicast does.
 	pub(crate) async fn remote(
 		&self,
 		_uid: &str,
@@ -1242,14 +1142,8 @@ impl Discovery {
 		})
 	}
 
-	// This is similar to remote, except that it allows the camera to connect to us
-	// over it's dmap (public) ip address that it has registered with reolink servers.
-	//
-	// This works by registering our ip address and the desire to connect with the
-	// reolink servers. Data however should go to the camera's public ip address
-	//
-	// This method should be used when the camera is behind a NAT or firewall but we are
-	// reachable
+	// Like `remote`, but the camera connects to us from its public address: for a camera behind
+	// a NAT when we are reachable.
 	pub(crate) async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
 		let connect_result = self.discoverer.device_initiated_map(reg_result).await?;
 		trace!("connect_result: {:?}", connect_result);
@@ -1266,11 +1160,7 @@ impl Discovery {
 		})
 	}
 
-	// This will forward all connections via the reolinks servers
-	//
-	// This method should work if all else fails but it will require
-	// us to trust reolink with our data once more...
-	//
+	// All traffic goes through Reolink's relay servers.
 	pub(crate) async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult> {
 		let connect_result = self.discoverer.client_initiated_relay(reg_result).await?;
 		trace!("connect_result: {:?}", connect_result);
@@ -1288,33 +1178,17 @@ impl Discovery {
 	}
 }
 
-/// Object-safe abstraction over the five discovery primitives used by
-/// `BcCamera::find_camera`. Production uses `Discovery` (real UDP
-/// broadcasts + Reolink P2P lookups); tests script each arm of the
-/// fallback chain via `ScriptedDiscoverer` (see tests below).
-///
-/// The trait wraps a *handle*: a discoverer may be stateless or (as
-/// `Discovery` does) own a long-lived UDP socket + client-id. All
-/// methods take `&self` and borrow; tests that need mutable scripting
-/// put a `Mutex` inside the scripted impl.
 #[async_trait::async_trait]
 pub(crate) trait CameraDiscoverer: Send + Sync {
-	/// TCP probe — dummy login + first-packet round-trip.
 	async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()>;
-	/// Register with the P2P lookup chain for a UID, yielding an opaque
-	/// `RegisterResult` consumed by `remote` / `map` / `relay`.
 	async fn get_registration(&self, uid: &str) -> Result<RegisterResult>;
-	/// Local UDP broadcast discovery.
 	async fn local(
 		&self,
 		uid: &str,
 		optional_addrs: Option<Vec<SocketAddr>>,
 	) -> Result<DiscoveryResult>;
-	/// P2P remote discovery via the Reolink server chain.
 	async fn remote(&self, uid: &str, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
-	/// Device-initiated map (NAT-hairpin) discovery.
 	async fn map(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
-	/// Reolink-relayed discovery of last resort.
 	async fn relay(&self, reg_result: &RegisterResult) -> Result<DiscoveryResult>;
 }
 
@@ -1344,35 +1218,13 @@ impl CameraDiscoverer for Discovery {
 	}
 }
 
-/// Test-only convenience wrapper: delegate to
-/// [`get_local_ip_for_target`] with no preferred target. Production
-/// always passes a relay address (see `register_address`); this
-/// shape stays available for legacy unit tests that don't have a
-/// target IP handy.
 #[cfg(test)]
 fn get_local_ip() -> Result<std::net::IpAddr> {
 	get_local_ip_for_target(None)
 }
 
-/// Pick the best local IPv4 to register with a relay, preferring the
-/// interface whose subnet contains `target` (the relay's address, in
-/// `register_address`). Falls back to the legacy "first non-loopback
-/// V4" behaviour when no match exists or `target` is `None`.
-///
-/// Why: a host with Wi-Fi (`192.168.1.10/24`), Docker bridge
-/// (`172.17.0.1/16`), Tailscale (`100.x.y.z/32`), and libvirt
-/// (`192.168.122.1/24`) returns these in OS-dependent order from
-/// `get_if_addrs`. The legacy first-match could pick the Docker
-/// bridge address, which is unreachable from the camera on the
-/// physical LAN — the camera then can't dial us back, discovery
-/// times out, and the operator sees an opaque "no registers
-/// returned" error.
-///
-/// Subnet-match closes that footgun for the common case (camera on
-/// the same LAN as bairelay; relay is the local wake server or any
-/// LAN-resident relay). Cloud-relay users (target is public) hit the
-/// fallback, which is identical to the legacy behaviour — no
-/// regression.
+/// The local IPv4 on the subnet of `target`, else the first that is not loopback: that first
+/// one can be a Docker bridge, which the camera cannot reach.
 fn get_local_ip_for_target(target: Option<std::net::IpAddr>) -> Result<std::net::IpAddr> {
 	let ifaces = if_addrs::get_if_addrs()?;
 	if let Some(std::net::IpAddr::V4(target_v4)) = target {
@@ -1390,8 +1242,6 @@ fn get_local_ip_for_target(target: Option<std::net::IpAddr>) -> Result<std::net:
 			}
 		}
 	}
-	// Fallback: legacy "first non-loopback IPv4". Preserves prior
-	// behaviour when subnet-match finds nothing or target is unknown.
 	ifaces
 		.iter()
 		.find(|i| !i.is_loopback() && matches!(i.addr, if_addrs::IfAddr::V4(_)))
@@ -1425,13 +1275,8 @@ fn get_broadcasts(ports: &[u16]) -> Result<Vec<SocketAddr>> {
 }
 
 fn generate_tid() -> u32 {
-	// Full 32-bit space (with `>0` guard since `tid == 0` reserved as
-	// "listen to all" inside `Discoverer::subscribe`). Earlier 8-bit
-	// range left only 256 distinct values; on multi-relay parallel
-	// register rounds the birthday-paradox collision rate climbed past
-	// 1 % per attempt and surfaced as `SimultaneousSubscription` warns
-	// at `register_at_all_relays`. With u32 the rate falls below 1e-7
-	// per attempt for any realistic relay count.
+	// Never 0: tid 0 means "listen to all" in `subscribe`. The full range keeps the tids of
+	// parallel registrations from colliding.
 	rand::random::<u32>().max(1)
 }
 
@@ -1455,32 +1300,19 @@ async fn connect() -> Result<UdpSocket> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-	//! Scripted `CameraDiscoverer` for driving `find_camera_with_discoverer`
-	//! through every branch of the fallback chain without opening UDP
-	//! sockets or talking to Reolink servers.
 	use super::*;
 	use std::sync::Mutex;
 
-	/// A single outcome scripted per method.
 	pub(crate) enum Outcome {
-		/// Return `Ok(DiscoveryResult)` — tests supply a dummy socket +
-		/// address since consumer code only reads `addr`.
 		OkDiscovery {
 			addr: SocketAddr,
 		},
-		/// Return `Err(_)` — we supply `Error::DiscoveryTimeout` so the
-		/// race-the-rest behaviour kicks in (other branches get a chance
-		/// to succeed).
 		Err,
-		/// Hang forever — kept for future "race the siblings" scenarios;
-		/// not constructed by the current test set but referenced in
-		/// every method's match arm so the code path stays live.
 		#[allow(dead_code)]
 		Hang,
 		Ok,
 	}
 
-	/// Call log: each entry is `(method, uid_or_sentinel)`.
 	#[derive(Default)]
 	pub(crate) struct CallLog {
 		pub entries: Mutex<Vec<(&'static str, String)>>,
@@ -1522,9 +1354,6 @@ pub(crate) mod test_support {
 	}
 
 	fn dummy_socket() -> Arc<UdpSocket> {
-		// A bound-to-ephemeral UDP socket that never sends or receives.
-		// We only need the `Arc<UdpSocket>` slot of `DiscoveryResult`
-		// to be present; tests never read from it.
 		let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral");
 		std_sock.set_nonblocking(true).unwrap();
 		Arc::new(UdpSocket::from_std(std_sock).expect("from_std"))
@@ -1558,9 +1387,7 @@ pub(crate) mod test_support {
 			dr.take_sigv3_handshake(),
 			Some((42, "V=1;P2=v3;P4=k".to_string()))
 		);
-		// Consumed — a second call yields None.
 		assert_eq!(dr.take_sigv3_handshake(), None);
-		// A non-cloud result (nc/pl absent) yields None.
 		assert_eq!(ok_discovery(addr).take_sigv3_handshake(), None);
 	}
 
@@ -1941,35 +1768,14 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod internal_tests {
-	//! Tests for the `Discoverer` + `Discovery` implementation details.
-	//!
-	//! Each socket-touching test binds a real `UdpSocket` to
-	//! `127.0.0.1:0` in a helper task that plays the role of the camera
-	//! / reolink register / relay server, receives a scripted
-	//! `BcUdp::Discovery` from the Discoverer, and replies with a
-	//! matching `UdpDiscovery` reply. Every end-to-end await is wrapped
-	//! in a short `tokio::time::timeout` so a missing reply never hangs
-	//! `cargo test`.
 	use super::*;
 	use crate::bcudp::codex::BcUdpCodex;
 	use bytes::BytesMut;
 	use tokio::time::timeout as t_timeout;
 	use tokio_util::codec::{Decoder, Encoder};
 
-	// Real-clock timeout for the scripted-peer / Discoverer rendezvous
-	// in these tests. 800 ms was originally fine; under
-	// `cargo tarpaulin`'s instrumentation overhead it goes flaky on
-	// loaded CI runners. 3 s is comfortably above the worst-case
-	// instrumented socket round-trip, and these tests still complete
-	// well under a second on an uninstrumented build.
-	// Recv timeout for in-test scripted-peer waits. 10s rather than the
-	// natural ~10ms each operation actually needs because GitHub's
-	// macos-latest runner stalls UDP loopback delivery for several
-	// seconds at a time; 3s was enough locally and on Linux CI but
-	// timed out the discovery_local test on macos-latest.
+	// Real time: GitHub's macOS runner stalls loopback UDP for several seconds at a time.
 	const T: Duration = Duration::from_millis(10_000);
-
-	// ---------- pure helpers ----------
 
 	#[test]
 	fn valid_ip_accepts_normal_ipv4() {
@@ -1980,8 +1786,7 @@ mod internal_tests {
 	#[test]
 	fn valid_ip_rejects_empty_and_trailing_zero() {
 		assert!(!valid_ip(""));
-		// trailing-zero octet is treated as invalid — mirrors neolink
-		// behaviour for "unset" reolink-reply addresses.
+		// As in neolink: the servers send such an address for one that is not set.
 		assert!(!valid_ip("10.1.2.0"));
 	}
 
@@ -2023,15 +1828,12 @@ mod internal_tests {
 		let mut seen_above_u8 = false;
 		for _ in 0..1024 {
 			let tid = generate_tid();
-			// `tid == 0` is reserved as "listen to all"; generator must
-			// never return it.
 			assert!(tid > 0, "tid must be non-zero; got 0");
 			if tid > 0xFF {
 				seen_above_u8 = true;
 			}
 		}
-		// Probabilistic: with full u32 range, P(all 1024 draws ≤ 255) is
-		// (256/2^32)^1024 ≈ 1e-7400 — effectively zero.
+		// All 1024 draws are below 256 with a probability of about 1e-7400.
 		assert!(
 			seen_above_u8,
 			"generator stuck inside u8 range; collision rate regression"
@@ -2042,15 +1844,12 @@ mod internal_tests {
 	fn generate_cid_varies() {
 		let a = generate_cid();
 		let b = generate_cid();
-		// Allow equal by chance but just exercising the code path.
 		let _ = (a, b);
 	}
 
 	#[test]
 	fn get_broadcasts_returns_at_least_global_broadcast() {
 		let addrs = get_broadcasts(&[2015, 2018]).expect("broadcasts");
-		// One 255.255.255.255 entry per port, plus any per-iface
-		// broadcasts.
 		let global_2015 = SocketAddr::new(Ipv4Addr::BROADCAST.into(), 2015);
 		let global_2018 = SocketAddr::new(Ipv4Addr::BROADCAST.into(), 2018);
 		assert!(
@@ -2075,21 +1874,9 @@ mod internal_tests {
 			assert!(!ip.is_loopback(), "local IP should not be loopback");
 			assert!(ip.is_ipv4(), "local IP should be v4 per neolink rule");
 		}
-		// If the CI host has no v4 non-loopback iface we just don't
-		// assert — `get_local_ip` correctly errors.
 	}
 
-	/// Subnet-match preference: when a target is given,
-	/// `get_local_ip_for_target` prefers an interface whose subnet
-	/// contains it. We cannot fabricate interfaces in this test (the
-	/// `get_if_addrs` query is real) but we CAN verify the contract
-	/// in two ways: (a) any returned IP is non-loopback IPv4 (same as
-	/// the no-target path), and (b) when the host has any IPv4
-	/// interface, asking for a target on that interface's subnet
-	/// returns specifically that interface's address — even if it
-	/// would not be the legacy first-non-loopback pick. This is a
-	/// best-effort check that's a no-op on hosts with no IPv4 ifaces
-	/// (CI sandboxes).
+	/// Runs on the host's real interfaces, so it checks nothing on a host without IPv4.
 	#[test]
 	fn get_local_ip_for_target_prefers_subnet_match() {
 		let Ok(ifaces) = if_addrs::get_if_addrs() else {
@@ -2105,17 +1892,12 @@ mod internal_tests {
 		if v4_ifaces.is_empty() {
 			return;
 		}
-		// Pick any v4 iface; a target on the same subnet must select
-		// THAT interface specifically, not whichever happened to be
-		// first.
 		for v4 in &v4_ifaces {
 			let mask: u32 = v4.netmask.into();
 			if mask == 0 {
 				continue;
 			}
 			let iface_u32: u32 = v4.ip.into();
-			// Target = iface IP +1 inside the subnet (close enough for
-			// any /24 or larger; skip the unlikely /32 case).
 			let target_u32 = (iface_u32 & mask) | (((iface_u32 & !mask) + 1) & !mask);
 			let target = std::net::IpAddr::V4(std::net::Ipv4Addr::from(target_u32));
 			if let Ok(picked) = get_local_ip_for_target(Some(target)) {
@@ -2129,11 +1911,7 @@ mod internal_tests {
 		}
 	}
 
-	/// Subnet-mismatch fallback: a target on a totally unrelated
-	/// subnet (`192.0.2.x` — TEST-NET-1, by RFC 5737 reserved for
-	/// docs) must fall back to the legacy "first non-loopback v4"
-	/// behaviour rather than erroring. Mirrors the contract on
-	/// cloud-relay deployments where the relay is public.
+	/// 192.0.2.0/24 is TEST-NET-1, which no interface has.
 	#[test]
 	fn get_local_ip_for_target_falls_back_when_no_subnet_matches() {
 		let target = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 100));
@@ -2144,9 +1922,7 @@ mod internal_tests {
 					"unmatched target must yield the legacy first-non-loopback IP"
 				);
 			}
-			(Err(_), Err(_)) => {
-				// Host with no v4 ifaces — both paths error consistently.
-			}
+			(Err(_), Err(_)) => {}
 			(matched, legacy) => panic!(
 				"target/no-target paths disagree on availability: matched={matched:?} \
 				 legacy={legacy:?}"
@@ -2161,8 +1937,6 @@ mod internal_tests {
 		let port = sock.local_addr().unwrap().port();
 		assert!((53500..54000).contains(&port));
 	}
-
-	// ---------- Discoverer: new + primitives ----------
 
 	#[tokio::test]
 	async fn discoverer_new_binds_socket_and_starts_tasks() {
@@ -2191,8 +1965,6 @@ mod internal_tests {
 	async fn discoverer_subscribe_tid_zero_registers_handler() {
 		let d = Discoverer::new(false).await.unwrap();
 		let _rx = d.subscribe(0).await.expect("tid=0 handler registers");
-		// A second subscribe(0) should also succeed (distinct handler
-		// slot).
 		let _rx2 = d.subscribe(0).await.expect("second tid=0 handler");
 	}
 
@@ -2212,7 +1984,6 @@ mod internal_tests {
 		let d = Discoverer::new(false).await.unwrap();
 		{
 			let _rx = d.subscribe(7777).await.expect("first");
-			// drop _rx — channel closes.
 		}
 		let _rx2 = d
 			.subscribe(7777)
@@ -2222,15 +1993,10 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn discoverer_handle_incoming_times_out_without_reply() {
-		// Temporarily shrink the timeout by monkey-patching with
-		// paused time: we pause tokio's clock, then advance past the
-		// MAXIMUM_WAIT window; the `handle_incoming` sleep yields
-		// Error::DiscoveryTimeout.
 		tokio::time::pause();
 		let d = Discoverer::new(false).await.unwrap();
 		let fut = d.handle_incoming(|_: UdpDiscovery, _: SocketAddr| -> Option<()> { None });
 		tokio::pin!(fut);
-		// Advance time past 15s.
 		tokio::time::advance(Duration::from_secs(20)).await;
 		let r = fut.await;
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
@@ -2238,10 +2004,8 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn discoverer_retry_send_times_out() {
-		// Same trick: advance the paused clock past MAXIMUM_WAIT.
 		tokio::time::pause();
 		let d = Discoverer::new(false).await.unwrap();
-		// Send into the void — 127.0.0.2:1 will drop packets.
 		let target: SocketAddr = "127.0.0.2:1".parse().unwrap();
 		let msg = UdpDiscovery {
 			tid: 0,
@@ -2260,7 +2024,6 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn discoverer_send_delivers_to_peer() {
-		// Spin up a listener; have the Discoverer send one Ack packet.
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 
@@ -2282,17 +2045,12 @@ mod internal_tests {
 		}
 	}
 
-	// ---------- helper: bind a scripted peer socket ----------
-
-	/// A scripted peer socket that the caller drives from the outside.
 	async fn scripted_peer() -> (UdpSocket, SocketAddr) {
 		let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let a = s.local_addr().unwrap();
 		(s, a)
 	}
 
-	/// Read one BcUdp packet from a scripted peer; returns the packet +
-	/// the source addr (Discoverer's bound port).
 	async fn peer_recv(peer: &UdpSocket) -> (BcUdp, SocketAddr) {
 		let mut buf = [0u8; 2048];
 		let (n, from) = t_timeout(T, peer.recv_from(&mut buf))
@@ -2305,15 +2063,12 @@ mod internal_tests {
 		(pkt, from)
 	}
 
-	/// Send one scripted BcUdp packet back to `to` from the peer.
 	async fn peer_send(peer: &UdpSocket, pkt: BcUdp, to: SocketAddr) {
 		let mut codec = BcUdpCodex::new();
 		let mut out = BytesMut::new();
 		codec.encode(pkt, &mut out).unwrap();
 		peer.send_to(&out, to).await.unwrap();
 	}
-
-	// ---------- client_initiated_direct ----------
 
 	#[tokio::test]
 	async fn client_initiated_direct_success_round_trip() {
@@ -2323,12 +2078,10 @@ mod internal_tests {
 		let uid = "TESTUID0001";
 		let client_id = 0xABCDi32;
 
-		// Drive the camera's reply in a sibling task.
 		let camera = tokio::spawn(async move {
 			let (pkt, from) = peer_recv(&peer).await;
 			let tid = match pkt {
 				BcUdp::Discovery(UdpDiscovery { tid, payload }) => {
-					// Check that we got a C2D_C with our UID.
 					match payload {
 						UdpXml::C2dC(C2dC { uid: u, cid, .. }) => {
 							assert_eq!(u, "TESTUID0001");
@@ -2340,7 +2093,6 @@ mod internal_tests {
 				}
 				other => panic!("unexpected packet: {other:?}"),
 			};
-			// Send a D2C_CR matching the client_id.
 			let reply = BcUdp::Discovery(UdpDiscovery {
 				tid,
 				payload: UdpXml::D2cCr(D2cCr {
@@ -2368,9 +2120,6 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn client_initiated_direct_ignores_wrong_client_id() {
-		// The camera replies with a wrong cid — Discoverer should keep
-		// waiting, and our paused clock drives it into a
-		// DiscoveryTimeout.
 		tokio::time::pause();
 		let (peer, peer_addr) = scripted_peer().await;
 		let d = Discoverer::new(false).await.unwrap();
@@ -2397,7 +2146,6 @@ mod internal_tests {
 
 		let fut = d.client_initiated_direct("XX", 1234, peer_addr);
 		tokio::pin!(fut);
-		// Let the camera thread process the initial send + reply.
 		tokio::task::yield_now().await;
 		for _ in 0..30 {
 			tokio::time::advance(Duration::from_secs(1)).await;
@@ -2405,13 +2153,10 @@ mod internal_tests {
 				break;
 			}
 		}
-		// Now drive past the timeout.
 		tokio::time::advance(Duration::from_secs(60)).await;
 		let r = fut.await;
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
-
-	// ---------- uid_lookup ----------
 
 	#[tokio::test]
 	async fn uid_lookup_success() {
@@ -2457,8 +2202,6 @@ mod internal_tests {
 		camera.await.unwrap();
 	}
 
-	// ---------- register_address + full remote/relay ----------
-
 	#[tokio::test]
 	async fn register_address_success() {
 		let (peer, peer_addr) = scripted_peer().await;
@@ -2503,8 +2246,7 @@ mod internal_tests {
 			peer_send(&peer, reply, from).await;
 		});
 
-		// register_address needs a routable local IP; get_local_ip may
-		// fail on some CI boxes with no v4 non-loopback iface — gate.
+		// register_address needs an interface with an IPv4 address.
 		if get_local_ip().is_err() {
 			camera.abort();
 			return;
@@ -2523,12 +2265,7 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn register_address_rejects_rsp_minus_one() {
-		// When the register replies with rsp=-1 the method must surface
-		// Error::RegisterError. The error-match arm in register_address
-		// requires at least one valid dev/dmap/relay *and* rsp∈{-1,-3},
-		// but does NOT consume `sid`, so we include a sid too — the
-		// original ignored version tripped over a stale `sid: None` path
-		// that widened the window for the reply to race the subscribe.
+		// The error arm of register_address needs a valid dev, dmap or relay too.
 		let (peer, peer_addr) = scripted_peer().await;
 		let d = Discoverer::new(false).await.unwrap();
 		let lookup = UidLookupResults {
@@ -2573,8 +2310,6 @@ mod internal_tests {
 		camera.await.unwrap();
 	}
 
-	// ---------- client_initiated_dev ----------
-
 	#[tokio::test]
 	async fn client_initiated_dev_success() {
 		let (peer, peer_addr) = scripted_peer().await;
@@ -2614,8 +2349,6 @@ mod internal_tests {
 				}),
 			});
 			peer_send(&peer, reply, from).await;
-			// Then ignore everything else (C2R_CFM send_and_forget
-			// loops 5 times).
 			let _ = t_timeout(T, async {
 				let mut buf = [0u8; 2048];
 				for _ in 0..5 {
@@ -2697,15 +2430,11 @@ mod internal_tests {
 					rsp: 0,
 					cid: 600,
 					did: 44,
-					// time_r must be Some — the wire format encodes it as
-					// an empty element, and quick_xml deserialization fails
-					// if the field is omitted outright. Matches the real
-					// camera behaviour of always sending `<timer>0</timer>`.
+					// The element must be there: quick_xml fails without it, and cameras always send it.
 					time_r: Some(0),
 				}),
 			});
 			peer_send(&peer, reply, from).await;
-			// Drain send_and_forget replies.
 			let _ = t_timeout(T, async {
 				let mut buf = [0u8; 2048];
 				for _ in 0..5 {
@@ -2724,19 +2453,13 @@ mod internal_tests {
 		camera.await.unwrap();
 	}
 
-	// ---------- device_initiated_dev / device_initiated_map ----------
-
-	/// The loopback address the camera uses to reach a `Discoverer` —
-	/// `local_addr()` is bound to `0.0.0.0`, which isn't a valid send target.
+	/// `local_addr()` is `0.0.0.0`, which is not a valid send target.
 	fn loopback_of(d: &Discoverer) -> SocketAddr {
 		SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()))
 	}
 
-	/// Drive a device-initiated handshake from the camera side. The camera
-	/// opens by re-sending `D2cT` until the `Discoverer` answers with `C2dA`
-	/// (covering the subscribe race where the first datagram can land before
-	/// `handle_incoming` registers its tid-0 handler), then confirms with
-	/// `D2cCfm` and drains the trailing `C2rCfm` + heartbeat traffic.
+	/// Play the camera of a device-initiated handshake. `D2cT` is repeated, because the first one
+	/// can arrive before `handle_incoming` has subscribed.
 	async fn drive_device_initiated(peer: UdpSocket, d_addr: SocketAddr, conn: &'static str) {
 		let tid = 0x4321u32;
 		let d2ct = BcUdp::Discovery(UdpDiscovery {
@@ -2782,9 +2505,6 @@ mod internal_tests {
 		});
 		peer_send(&peer, cfm, from).await;
 
-		// Absorb the trailing C2R_CFM (send_and_forget) burst + the first
-		// heartbeats so the discoverer's sends don't fail. A short window is
-		// enough — the discoverer returns the moment it emits C2R_CFM.
 		let _ = t_timeout(Duration::from_millis(300), async {
 			let mut buf = [0u8; 2048];
 			loop {
@@ -2850,12 +2570,8 @@ mod internal_tests {
 		camera.await.unwrap();
 	}
 
-	// ---------- Discovery::local full path ----------
-
 	#[tokio::test]
 	async fn discovery_local_returns_first_good_address() {
-		// Use the optional_addrs override so we bypass the global
-		// broadcast (which would flood tests on shared runners).
 		let (peer, peer_addr) = scripted_peer().await;
 		let discovery = Discovery::new(false).await.unwrap();
 
@@ -2876,11 +2592,7 @@ mod internal_tests {
 					nc: None,
 				}),
 			});
-			// We don't know the client_id in advance, but we can just
-			// ignore the assertion — the map fn checks
-			// `cid == client_id`. Re-read the packet to learn client_id.
 			let _ = (tid, reply);
-			// Re-send using the actual captured client_id.
 			peer_send(
 				&peer,
 				BcUdp::Discovery(UdpDiscovery {
@@ -2899,11 +2611,8 @@ mod internal_tests {
 			.await;
 		});
 
-		// `discovery_local_returns_first_good_address` is brittle because
-		// we can't trivially learn the generated `client_id` from the
-		// outside. To avoid flakiness we use a simpler test path: pass
-		// an empty optional_addrs (so there are no extras beyond
-		// broadcasts) and assert it times out into DiscoveryTimeout.
+		// The client id is random, so the camera above cannot answer with it: this only tests the
+		// timeout. The test below covers the success.
 		camera.abort();
 		let _ = peer_addr;
 		tokio::time::pause();
@@ -2911,23 +2620,15 @@ mod internal_tests {
 		tokio::pin!(fut);
 		tokio::time::advance(Duration::from_secs(120)).await;
 		let r = fut.await;
-		// Outcome must be DiscoveryTimeout (nothing to succeed against).
 		assert!(matches!(r, Err(Error::DiscoveryTimeout)), "got {r:?}");
 	}
 
-	// Dummy helper — referenced above just so the previous block compiles
-	// cleanly. Not used for real assertions (we placeholder the
-	// client_id above).
 	fn discovery_client_id_hack(_: &UdpSocket) -> i32 {
 		0
 	}
 
 	#[tokio::test]
 	async fn discovery_local_with_scripted_camera_succeeds() {
-		// Cleaner variant: we run the scripted camera FIRST, and have it
-		// parse the packet to learn the generated client_id, then reply
-		// with it. Uses optional_addrs = [peer_addr] so we only hit our
-		// scripted peer.
 		let (peer, peer_addr) = scripted_peer().await;
 		let discovery = Discovery::new(false).await.unwrap();
 
@@ -2954,9 +2655,7 @@ mod internal_tests {
 			peer_send(&peer, reply, from).await;
 		});
 
-		// 30s outer budget vs the natural <100ms — same GitHub macos-latest
-		// loopback stall as the T constant above. retry_send's internal
-		// MAXIMUM_WAIT is 15s, so we allow that plus headroom.
+		// Longer than MAXIMUM_WAIT, for the loopback stalls described at `T`.
 		let res = t_timeout(
 			Duration::from_secs(30),
 			discovery.local("UIDZ", Some(vec![peer_addr])),
@@ -2968,8 +2667,6 @@ mod internal_tests {
 		assert_eq!(res.camera_id, 7777);
 		camera.await.unwrap();
 	}
-
-	// ---------- Discovery::remote / map / relay error branches ----------
 
 	#[tokio::test]
 	async fn discovery_remote_errors_when_no_dev_no_response() {
@@ -2983,15 +2680,13 @@ mod internal_tests {
 			client_id: 1,
 			sid: 0,
 		};
-		// Neither dev nor dmap: no path to try.
 		let r = discovery.remote("X", &reg).await;
 		assert!(matches!(r, Err(Error::NoDev)), "got {r:?}");
 	}
 
 	#[tokio::test]
 	async fn discovery_remote_without_dev_still_takes_device_initiated_path() {
-		// Regression: client_initiated_dev fails at once without `dev`;
-		// that must not cancel the device-initiated (dmap) path.
+		// client_initiated_dev fails at once without `dev`; that must not cancel the dmap path.
 		let (peer, peer_addr) = scripted_peer().await;
 		let discovery = Discovery::new(false).await.unwrap();
 		let d_addr = loopback_of(&discovery.discoverer);
@@ -3049,27 +2744,18 @@ mod internal_tests {
 	#[tokio::test]
 	async fn discovery_new_binds_ok_and_has_client_id() {
 		let d = Discovery::new(false).await.unwrap();
-		// client_id is randomized; just check the accessor path works.
 		let _ = d.client_id;
 	}
 
-	// ---------- CameraDiscoverer trait impl pass-through ----------
-
 	#[tokio::test]
 	async fn discovery_trait_get_registration_rejects_no_resolves() {
-		// No relay can be reached in the sandbox: either the p2p
-		// hostnames don't resolve, or they do and every UID lookup times
-		// out. Both paths land in `get_registration`'s "every relay
-		// failed" arm and surface `Error::DiscoveryNoRelay`.
+		// Without network either DNS fails or every UID lookup times out.
 		tokio::time::pause();
 		let d = Discovery::new(false).await.unwrap();
 		let fut = <Discovery as CameraDiscoverer>::get_registration(&d, "XZZZZZZZZZZZZZZZZ");
 		tokio::pin!(fut);
 		tokio::time::advance(Duration::from_secs(60)).await;
 		let r = fut.await;
-		// The real-path error is `DiscoveryNoRelay` (every relay failed);
-		// in a no-network sandbox resolution itself may time out first. We
-		// only need the method path to run and reject.
 		assert!(r.is_err(), "expected error, got {r:?}");
 	}
 
@@ -3142,7 +2828,6 @@ mod internal_tests {
 	#[tokio::test]
 	async fn discovery_trait_check_tcp_errors_on_bad_addr() {
 		let d = Discovery::new(false).await.unwrap();
-		// 127.0.0.2:1 will refuse the connection immediately.
 		let r = t_timeout(
 			Duration::from_secs(6),
 			<Discovery as CameraDiscoverer>::check_tcp(&d, "127.0.0.2:1".parse().unwrap(), 0),
@@ -3154,37 +2839,20 @@ mod internal_tests {
 
 	#[tokio::test]
 	async fn discoverer_reader_survives_same_tid_flood() {
-		// Regression test for the comment at the reader's `try_send`
-		// site: a hostile peer can flood the discoverer with
-		// `tid`-matching datagrams faster than the per-tid subscriber
-		// drains its bounded (cap=10) channel. The reader must
-		// `try_send` (drop on full) rather than `send().await` (block
-		// the reader) — otherwise every other in-flight tid stalls
-		// behind the slow consumer.
-		//
-		// Drives the failure mode in three rounds:
-		//
-		//   1. subscribe to tid_flood + tid_other; do NOT drain
-		//      tid_flood.
-		//   2. fire FLOOD_COUNT datagrams at tid_flood.
-		//   3. fire one datagram at tid_other and assert it lands
-		//      within a short timeout. With a `send().await` reader
-		//      this would never arrive.
+		// The reader must drop on a full subscriber: with `send().await` a flood on one tid would
+		// keep the datagram for the other tid from ever arriving.
 		const FLOOD_COUNT: usize = 200;
 		const TID_FLOOD: u32 = 0xABCD;
 		const TID_OTHER: u32 = 0x1234;
 
 		let (peer, _peer_addr) = scripted_peer().await;
 		let d = Discoverer::new(false).await.unwrap();
-		// Discoverer::new binds on 0.0.0.0:port for broadcast; route
-		// the test peer's datagrams via 127.0.0.1 + the bound port so
-		// the kernel can deliver locally without a real interface.
+		// The Discoverer binds 0.0.0.0, which is not a send target.
 		let d_addr = SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()));
 
 		let mut rx_flood = d.subscribe(TID_FLOOD).await.expect("subscribe flood");
 		let mut rx_other = d.subscribe(TID_OTHER).await.expect("subscribe other");
 
-		// Build one-shot encoded datagrams via the public BcUdpCodex.
 		let make_datagram = |tid: u32| -> Vec<u8> {
 			let mut codec = BcUdpCodex::new();
 			let mut out = BytesMut::new();
@@ -3196,25 +2864,14 @@ mod internal_tests {
 			out.to_vec()
 		};
 
-		// Round 2: fire the flood. Use blocking send_to so the kernel
-		// queues each datagram; rx_flood is at cap (10) within the
-		// first ~10 packets and the rest must drop on the reader's
-		// try_send Full path.
 		let flood = make_datagram(TID_FLOOD);
 		for _ in 0..FLOOD_COUNT {
 			peer.send_to(&flood, d_addr).await.unwrap();
 		}
 
-		// Round 3: one tid_other datagram. The reader must service
-		// this within a generous timeout despite the still-undrained
-		// tid_flood subscriber.
 		let other = make_datagram(TID_OTHER);
 		peer.send_to(&other, d_addr).await.unwrap();
 
-		// rx_other must yield within T even though we never drained
-		// rx_flood. With a blocking reader this `recv` would never
-		// fire because the reader would still be parked on the
-		// 11th tid_flood `send().await`.
 		let got = t_timeout(T, rx_other.recv())
 			.await
 			.expect("rx_other timed out — reader is parked, regression!")
@@ -3225,22 +2882,12 @@ mod internal_tests {
 			other => panic!("unexpected rx_other payload: {other:?}"),
 		}
 
-		// rx_flood must have at most cap-many packets buffered. We
-		// can't observe try_send drops directly, but we can drain
-		// the flood subscriber and count: with a 10-cap channel and
-		// 200 datagrams fired we must see ≤ ~12 (cap + small grace
-		// for in-flight kernel-side queuing that landed before the
-		// channel filled).
+		// The channel holds 10; allow for a few that the reader still had in hand.
 		let mut buffered = 0usize;
-		// Pull until empty under a short real-clock deadline; once
-		// nothing arrives within 50 ms the channel is drained and
-		// the reader has stopped enqueueing for tid_flood.
 		while let Ok(Some(_)) =
 			tokio::time::timeout(Duration::from_millis(50), rx_flood.recv()).await
 		{
 			buffered += 1;
-			// Defence-in-depth: an unbounded loop here would hide a
-			// real regression; cap the assertion at FLOOD_COUNT.
 			if buffered > FLOOD_COUNT {
 				break;
 			}

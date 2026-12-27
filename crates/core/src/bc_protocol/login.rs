@@ -6,64 +6,37 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
 
-/// Legacy-login `response_code` byte the client sends to announce the
-/// highest encryption it's willing to negotiate. The camera replies
-/// with the actual encryption that will be used — never higher than the
-/// requested ceiling.
+/// The highest encryption we accept; the camera answers with the one it uses, never a higher one.
 const LEGACY_LOGIN_ENC_NONE: u16 = 0xdc00;
 const LEGACY_LOGIN_ENC_BCENCRYPT: u16 = 0xdc01;
 const LEGACY_LOGIN_ENC_AES: u16 = 0xdc12;
 
-/// Baichuan message-class bytes for the login exchange. Legacy login
-/// uses class `0x6514` (LegacyMsg body), the modern follow-up uses
-/// `0x6414` (ModernMsg body with the BcXml LoginUser/LoginNet payload).
-/// `0x6414` is the generic modern-msg class re-used across many other
-/// commands (abilityinfo, version, etc.); the constant name here pins
-/// its meaning at this call site.
 const MSG_CLASS_LEGACY_LOGIN: u16 = 0x6514;
 const MSG_CLASS_MODERN_LOGIN: u16 = 0x6414;
-/// The sigV3 direct login (cloud-bound / account cameras) is sent with Bc
-/// class `0x0000`, NOT `0x6414`. The camera routes `0x6414` to the
-/// legacy/modern-encryption login handler (which rejects the cloud token with
-/// 417) and `0x0000` to the sigV3 token handler. Verified on the wire against
-/// the official app + an end-to-end pure-client login. Both classes carry the
-/// payload-offset header (`has_payload_offset`).
+/// Selects the camera's sigV3 login handler. The handler for `0x6414` refuses the cloud token
+/// with 417.
 const MSG_CLASS_SIGV3_LOGIN: u16 = 0x0000;
 
-/// The requested encryption level to request
-/// to the camera
-///
-/// The camera may use a lower one depending on support
-///
-/// Note the reolink camera only encrypt the control messages
-/// the camera feed is always accessible
+/// The highest encryption to offer; the camera may choose a lower one.
 #[derive(Debug, Clone, Copy)]
 pub enum MaxEncryption {
 	/// No encryption
 	None,
-	/// BCEncrypt is a simple XOR algortirhm with a fixed key
-	/// used in many older models
+	/// XOR with a fixed key, on many older models
 	BcEncrypt,
-	/// AES is used in newer model
+	/// AES; some cameras also encrypt the start of each media payload
 	Aes,
 }
 
 impl BcCamera {
-	/// Login to the camera.
-	///
-	/// This should be called before most other commands
+	/// Log in with AES as the highest encryption. Most other commands need a login first.
 	pub async fn login(&self) -> Result<DeviceInfo> {
 		self.login_with_maxenc(MaxEncryption::Aes).await
 	}
-	/// Login to the camera.
-	///
-	/// This should be called before most other commands
+	/// Log in with `max_encryption` as the highest encryption.
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
-		// sigV3 direct login (cloud-bound camera): the P2P handshake (lver=3)
-		// already delivered the login nonce (`nc`) + ECDHE (`pl`). The sigV3
-		// login is sent DIRECTLY, keyed by that nonce — NO Bc LoginUpgrade
-		// (the camera does not answer a LoginUpgrade after the lver=3 sigV3
-		// handshake). See `login_sigv3`.
+		// After an lver=3 handshake the camera does not answer a LoginUpgrade: send the sigV3 login
+		// at once, with the nonce of the handshake.
 		let handshake_sigv3 = match &self.sigv3_handshake {
 			Some((nc, pl)) => {
 				super::login_sigv3::parse_pl(pl).map(|(cam_pub, iters)| (*nc, cam_pub, iters))
@@ -76,43 +49,16 @@ impl BcCamera {
 		}
 
 		let device_info;
-		// This { is here due to the connection and set_credentials both requiring a mutable borrow
 		{
 			let credentials = self.get_credentials();
 			let connection = self.get_connection();
 			let msg_num = self.new_message_num();
 			let mut sub_login = connection.subscribe(MSG_ID_LOGIN, msg_num).await?;
 
-			// Login flow is: Send legacy login message, expect back a modern message with Encryption
-			// details.  Then, re-send the login as a modern login message.  Expect back a device info
-			// congratulating us on logging in.
+			// The legacy message gets the Encryption details back, the modern one a DeviceInfo.
 
-			// In the legacy scheme, username/password are MD5'd if they are encrypted (which they need
-			// to be to "upgrade" to the modern login flow), then the hex of the MD5 is sent.
-			// Note: I suspect there may be a buffer overflow opportunity in the firmware since in the
-			// Baichuan library, these strings are capped at 32 bytes with a null terminator.  This
-			// could also be a mistake in the library, the effect being it only compares 31 chars, not 32.
-			// let md5_username = md5_string(&credentials.username, ZeroLast);
-			// let md5_password = credentials
-			//     .password
-			//     .as_ref()
-			//     .map(|p| md5_string(p, ZeroLast))
-			//     .unwrap_or_else(|| EMPTY_LEGACY_PASSWORD.to_owned());
-
-			// Refuse to log in with an absent / empty password under
-			// AES or BcEncrypt: the wire path silently wraps `None` to
-			// `""`, MD5s `format!("{}-{}", "", nonce)`, and the camera
-			// answers with a generic 401 — the operator has no way to
-			// tell that the misconfiguration is at THEIR end vs. a real
-			// auth failure. Anonymous-login (`None` encryption) is the
-			// only path where empty password is meaningful.
-			// A cloud ("account") camera authenticates with the minted cloud
-			// token, never a local password — so the empty-password refusal
-			// must NOT fire for it (it would reject before the camera can even
-			// advertise sigV3 over the Encryption negotiation). The cloud login
-			// is driven below once the negotiation reveals the sigV3 offer.
-			// Gate on `is_cloud` (discovery = "cloud"), NOT cloud_account —
-			// the account is propagated to every camera from the config root.
+			// Without a password the camera answers with a plain 401, which hides the config mistake.
+			// Test `is_cloud`, not cloud_account: the root config sets the account on every camera.
 			if !self.is_cloud {
 				match max_encryption {
 					MaxEncryption::Aes | MaxEncryption::BcEncrypt => {
@@ -156,9 +102,6 @@ impl BcCamera {
 
 			let nonce: String;
 			let sigv3: Option<(String, u32)>;
-			// Auth methods the camera advertises (`password` / `sigV1` /
-			// `sigV3` / `authLogin` / `getAccesskey`). Empty on older
-			// firmware. Drives the camera-local authLogin branch below.
 			let auth_types: Vec<String>;
 			match &legacy_reply.body {
 				BcBody::ModernMsg(ModernMsg {
@@ -175,9 +118,6 @@ impl BcCamera {
 						.as_ref()
 						.map(|l| l.auth_type.clone())
 						.unwrap_or_default();
-					// Newer firmware advertises an X25519 ECDHE block +
-					// sigVer=v3 and rejects the legacy plain-MD5 login (406).
-					// Capture the camera's offer so we send a signed login.
 					sigv3 = match (&encryption.ecdhe, encryption.sig_ver.as_deref()) {
 						(Some(ecdhe), Some("v3")) => {
 							log::info!(
@@ -204,28 +144,10 @@ impl BcCamera {
 				sigv3.is_some()
 			);
 
-			// Cloud ("account") camera reached over a path that did NOT capture
-			// the lver=3 discovery handshake — i.e. remote/map/relay discovery,
-			// or any connect where local broadcast didn't win (a server off the
-			// camera's broadcast domain but routed/VPN'd to it). The camera
-			// advertises sigV3 over this Encryption negotiation; mint the cloud
-			// token and send the signed login keyed to THIS nonce + ECDHE. This
-			// is what makes a cloud camera log in regardless of how it was
-			// found, instead of falling through to the password login it can't
-			// satisfy. Gate on `is_cloud` (discovery =
-			// "cloud"), NOT cloud_account — the account is propagated to every
-			// camera from the config root, so keying on it would hijack the
-			// login of ordinary password cameras in the same config.
+			// Discovery without the lver=3 handshake (remote, map, relay): the nonce and the key offer
+			// come with the Encryption reply instead.
 			if self.is_cloud {
-				// Cloud ("account") camera: the full cloud login machinery, and
-				// the ONLY place it runs. A cloud camera that advertises sigV3
-				// uses the signed cloud-token login; one that advertises
-				// getAccesskey without mandating sigV3 uses the camera-local
-				// authLogin handshake. The decision keys on discovery="cloud"
-				// (`is_cloud`), NOT on what the camera lists in its auth-type
-				// table — a normal local camera that merely *advertises* sigV3 /
-				// getAccesskey must not be dragged into a handshake it does not
-				// need (it logs in with the plain password login below).
+				// Only for `is_cloud`: other cameras advertise these methods too, but take the password.
 				if let Some((cam_pub, iters)) = sigv3.clone() {
 					drop(sub_login);
 					let bundle = self.mint_cloud_bundle().await?;
@@ -246,18 +168,8 @@ impl BcCamera {
 				)));
 			}
 
-			// In the modern login flow, the username/password are concat'd with the server's nonce
-			// string, then MD5'd, then the hex of this MD5 is sent as the password.  This nonce
-			// prevents replay attacks if the server were to require modern flow, but not rainbow table
-			// attacks (since  the plain user/password MD5s have already been sent).  The upshot is that
-			// you should use a very strong random password that is not found in a rainbow table and
-			// not feasibly crackable with John the Ripper.
+			// The nonce stops a replay, but not offline guessing: use a long random password.
 
-			// Non-cloud camera: the plain modern (MD5) password login, and the
-			// ONLY login a non-cloud camera performs. The special new-firmware
-			// paths (sigV3 cloud token, camera-local authLogin) are reserved for
-			// discovery="cloud" and handled above; a normal local camera that
-			// merely advertises them in its auth-type list still logs in here.
 			{
 				let modern_password = credentials.password.clone().unwrap_or_default();
 				let concat_username = format!("{}{}", credentials.username, nonce);
@@ -265,10 +177,6 @@ impl BcCamera {
 				let md5_username = md5_string(&concat_username, Truncate);
 				let md5_password = md5_string(&concat_password, Truncate);
 
-				// The cloud-token sigV3 login is handled exclusively by the
-				// direct handshake path (`run_sigv3_direct`, early-returned
-				// above). Here — the legacy/modern (LoginUpgrade) flow — only
-				// the plain MD5 login is sent.
 				let login_user = LoginUser {
 					version: xml_ver(),
 					user_name: md5_username,
@@ -293,10 +201,7 @@ impl BcCamera {
 					},
 				);
 
-				// A non-cloud camera that nonetheless advertises sigV3 wants the
-				// cloud-token login, which is only available via discovery="cloud".
-				// Send the plain login anyway (some firmware still accepts it) but
-				// hint the operator so a rejection is self-explanatory.
+				// Some firmware accepts the plain login although it advertises sigV3.
 				if sigv3.is_some() {
 					log::warn!(
 						"login: camera advertises sigV3 but is not configured \
@@ -329,7 +234,6 @@ impl BcCamera {
 							})),
 						..
 					}) => {
-						// Login succeeded!
 						self.logged_in.store(true, Ordering::Relaxed);
 						device_info = info;
 					}
@@ -355,28 +259,18 @@ impl BcCamera {
 			}
 		}
 
-		// Populate the list of abilities this user has with the camera
 		log::debug!("Populating abilities");
 		self.populate_abilities().await?;
 		Ok(device_info)
 	}
 
-	/// sigV3 direct login for cloud-bound cameras. The P2P handshake (lver=3)
-	/// already provided the login nonce `nc` and the ECDHE (`cam_pub` +
-	/// `iters`); send the signed `LoginUser` directly — no Bc LoginUpgrade.
-	/// The codec pins BCEncrypt for this signed login + the DeviceInfo reply,
-	/// then switches the session to AES once the camera accepts it. The cloud
-	/// token bundle is minted fresh here from the camera's account credentials.
+	/// sigV3 login with the nonce and the key offer from the discovery handshake.
 	async fn run_sigv3_direct(&self, nc: i64, cam_pub: &str, iters: u32) -> Result<DeviceInfo> {
 		let bundle = self.mint_cloud_bundle().await?;
 		self.run_sigv3_login(&nc.to_string(), cam_pub, iters, &bundle)
 			.await
 	}
 
-	/// Mint a fresh cloud token bundle for this connect from the camera's
-	/// account credentials (cached per-UID until shortly before it expires —
-	/// see `cloud::mint_bundle`). Shared by the lver=3-handshake path
-	/// (`run_sigv3_direct`) and the Encryption-negotiation path.
 	async fn mint_cloud_bundle(&self) -> Result<crate::cloud::Sigv3Bundle> {
 		let account = self
 			.cloud_account
@@ -400,10 +294,8 @@ impl BcCamera {
 		.await
 	}
 
-	/// Finish a successful cloud sigV3 login. Account cameras answer the
-	/// AbilityInfo query (msg 151) with 421 right after login; AbilityInfo is
-	/// advisory (a missing entry never means a feature is absent), so a failure
-	/// here must not sink an otherwise-successful login — log and carry on.
+	/// Account cameras answer the ability query right after the login with 421. The abilities are
+	/// advisory, so that must not fail the login.
 	async fn finish_cloud_login(&self, device_info: DeviceInfo) -> DeviceInfo {
 		if let Err(e) = self.populate_abilities().await {
 			log::warn!("sigV3: AbilityInfo unavailable ({e}); continuing without it");
@@ -411,9 +303,7 @@ impl BcCamera {
 		device_info
 	}
 
-	/// Build + send the sigV3 `LoginUser` from an already-minted `bundle` and
-	/// parse the camera's `DeviceInfo` reply. Split out of `run_sigv3_direct`
-	/// so the login itself is unit-testable without the cloud network mint.
+	/// Separate from the mint, so that tests need no network.
 	async fn run_sigv3_login(
 		&self,
 		nonce: &str,
@@ -426,13 +316,8 @@ impl BcCamera {
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(MSG_ID_LOGIN, msg_num).await?;
 
-		// Account-camera sigV3: the `password` field is md5(EMPTY + nonce) —
-		// the cloud token (cipherContent/tokenKey/certChain) authenticates,
-		// NOT the local device password. Verified against the app: its
-		// <password> == md5("" + nonce). userName stays md5(username + nonce).
-		// `nonce` is whichever the camera issued for this login — the lver=3
-		// handshake `nc` (direct path) or the `<Encryption>` nonce (negotiated
-		// path); both are equivalent inputs to the proof.
+		// The cloud token authenticates, not the password: like the official app, send
+		// md5("" + nonce).
 		let md5_username = md5_string(&format!("{}{}", credentials.username, nonce), Truncate);
 		let md5_password = md5_string(nonce, Truncate);
 		let unix_time = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -445,7 +330,7 @@ impl BcCamera {
 			&bundle.token_p,
 			&bundle.token_s,
 		)?;
-		// The codec arms the post-login AES switch from this (skipped) field.
+		// Never sent: the codec takes the AES key for the time after the login from it.
 		let session_aes = Some((extras.session_key, extras.session_iv));
 		let login_user = LoginUser {
 			version: xml_ver(),
@@ -511,10 +396,6 @@ impl BcCamera {
 		}
 	}
 
-	/// Camera-local `getAccesskey` + `authLogin` login for new-firmware
-	/// battery cameras that reject the legacy login (406) and advertise
-	/// `getAccesskey` in their authTypeList. Needs no Reolink cloud bundle
-	/// (unlike sigV3). Protocol + crypto live in `login_authlogin`.
 	async fn run_authlogin(
 		&self,
 		sub_login: &mut super::connection::BcSubscription<'_>,
@@ -527,9 +408,6 @@ impl BcCamera {
 			"login: using camera-local authLogin (camera offered getAccesskey; no cloud bundle needed)"
 		);
 
-		// Step 1: getAccesskey — prove password knowledge with
-		// authCode = md5(password+nonce); the camera replies with an
-		// AES-encrypted challenge.
 		let auth_code = super::login_authlogin::auth_code(&password, nonce);
 		let getaccesskey = Bc::new_from_xml(
 			BcMeta {
@@ -569,9 +447,6 @@ impl BcCamera {
 			challenge_reply.body
 		);
 
-		// The challenge is two AES-encrypted base64 tokens carried in the
-		// reply's binary payload. Log the raw bytes before parsing so an
-		// unexpected framing is diagnosable from the tester's log.
 		let payload: Vec<u8> = match &challenge_reply.body {
 			BcBody::ModernMsg(ModernMsg {
 				payload: Some(BcPayloads::Binary(bytes)),
@@ -612,7 +487,6 @@ impl BcCamera {
 			dec_b.len()
 		);
 
-		// Step 2: authLogin — final login keyed by md5(token+nonce).
 		let authlogin = Bc::new_from_xml(
 			BcMeta {
 				msg_id: MSG_ID_LOGIN,
@@ -674,8 +548,6 @@ impl BcCamera {
 	}
 }
 
-/// Hex preview of up to the first 64 bytes of a buffer, for diagnostic
-/// logging of an unexpected `getAccesskey` challenge framing.
 fn hex_preview(bytes: &[u8]) -> String {
 	use std::fmt::Write as _;
 	let mut s = String::new();
@@ -692,17 +564,8 @@ fn hex_preview(bytes: &[u8]) -> String {
 mod tests {
 	use super::*;
 
-	// A full login happy-path covers three scripted exchanges (legacy
-	// login -> encryption xml, modern login -> device_info, then
-	// MSG_ID_ABILITY_INFO for `populate_abilities`) plus valid md5
-	// nonce math. Out of scope for this harness — exercised via the
-	// real-hardware live-fire tests. We cover the legacy-reply-parse
-	// error path here instead.
-
 	#[tokio::test]
 	async fn login_legacy_reply_missing_encryption_returns_err() {
-		// Camera replies 200 but with no Encryption xml — login
-		// should report `UnintelligibleReply`.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
@@ -718,7 +581,6 @@ mod tests {
 
 	#[test]
 	fn max_encryption_enum_derives_debug_and_clone() {
-		// Lock the three-variant matchup and the derive trait set.
 		let a = MaxEncryption::None;
 		let _ = format!("{:?}", a);
 		let _b = a;
@@ -753,8 +615,6 @@ mod tests {
 		}
 	}
 
-	/// Encryption reply advertising sigV3 + an ECDHE offer, as a cloud camera
-	/// sends over the `LoginUpgrade` negotiation.
 	fn encryption_reply_sigv3(nonce: &str, cam_pub: &str) -> BcXml {
 		BcXml {
 			encryption: Some(Encryption {
@@ -778,11 +638,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_all_three_max_encryption_variants_hit_enc_byte_branch() {
-		// The enc_byte match has three arms. We don't need the full
-		// crypto flow — the legacy-reply step alone exercises the
-		// match. Fail-path in the legacy reply short-circuits before
-		// any crypto runs. Seed a non-empty password so the AES /
-		// BcEncrypt fail-fast (added 2026-05-01) doesn't intercept.
 		use crate::bc_protocol::Credentials;
 		for max_enc in [
 			MaxEncryption::None,
@@ -803,9 +658,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_modern_reply_non_200_returns_credential_error() {
-		// Legacy reply has an Encryption nonce → advance to modern
-		// step; modern reply comes back with response_code != 200 →
-		// CameraLoginFail.
 		use crate::bc_protocol::connection::mock::reply_err_code;
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
@@ -824,8 +676,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_modern_reply_empty_modern_msg_is_auth_failed() {
-		// Modern reply: ModernMsg { extension: None, payload: None } →
-		// AuthFailed branch.
 		use crate::bc_protocol::connection::mock::reply_200_empty;
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
@@ -844,10 +694,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_happy_path_full_three_exchange_round_trip() {
-		// Legacy → Encryption; Modern → DeviceInfo; then ability-info
-		// subscription for populate_abilities. This exercises the
-		// DeviceInfo success arm (lines 142-154) + the tail
-		// populate_abilities + Ok(device_info) return (lines 168-171).
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce-xyz")))
@@ -896,11 +742,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn non_cloud_camera_with_propagated_account_uses_normal_login() {
-		// Regression guard: `cloud_account`/`cloud_password` are propagated to
-		// EVERY camera from the config root, so an ordinary password camera
-		// (is_cloud = false, i.e. discovery != "cloud") can have them set. It
-		// must still take the normal modern login — NOT the cloud sigV3 branch,
-		// which would wrongly fail it with "cloud camera did not offer sigV3".
+		// The root config sets the account on every camera; that must not divert a password camera
+		// into the cloud login.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce-xyz")))
@@ -933,11 +776,9 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection(mock).await;
-		// Simulate top-level account propagation onto a non-cloud camera.
 		cam.cloud_account = Some("you@example.com".into());
 		cam.cloud_password = Some("pw".into());
 		cam.cloud_uid = Some("UID".into());
-		// is_cloud stays false — this camera is NOT discovery = "cloud".
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
 			.await
@@ -947,15 +788,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn non_cloud_camera_advertising_getaccesskey_uses_normal_login() {
-		// A non-cloud camera on new firmware advertises the full auth-type
-		// table — including `authLogin` + `getAccesskey` — yet must log in with
-		// the plain modern (MD5) password login. The getAccesskey
-		// *advertisement* must not divert a non-cloud login into the
-		// camera-local authLogin handshake (reserved for discovery="cloud").
-		// The second LOGIN reply here is a plain modern DeviceInfo, which the
-		// authLogin path would reject as a non-binary challenge — so a
-		// successful login proves the plain path was taken with a non-empty
-		// password and getAccesskey on offer.
+		// An advertised getAccesskey must not divert a password camera: authLogin would refuse this
+		// plain DeviceInfo as its challenge.
 		use crate::bc_protocol::Credentials;
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
@@ -1008,11 +842,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_default_calls_login_with_maxenc_aes() {
-		// `login()` is a thin delegate to login_with_maxenc(Aes). The
-		// legacy-reply-parse error short-circuits before crypto runs, so
-		// we just need a mock that replies with a 200 empty body. AES
-		// requires a non-empty password (fail-fast); seed one so we
-		// reach the wire.
 		use crate::bc_protocol::Credentials;
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
@@ -1027,10 +856,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_aes_with_no_password_fails_before_wire_io() {
-		// `password = None` under Aes used to silently MD5(nonce) and
-		// hand the camera an obviously-wrong digest. Now refused
-		// up-front with `AuthFailed`. Mock has no `expect_msg` — proves
-		// no MSG_ID_LOGIN was ever sent.
+		// The mock expects no message: the login must fail before anything is sent.
 		use crate::bc_protocol::Credentials;
 		let mock = MockConnection::new().build().await;
 		let creds = Credentials::new("admin", None::<String>);
@@ -1057,8 +883,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_none_with_empty_password_proceeds_to_wire() {
-		// Anonymous-login (None encryption) is the only path where
-		// empty password is meaningful — must not short-circuit.
 		use crate::bc_protocol::Credentials;
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
@@ -1071,25 +895,17 @@ mod tests {
 			.login_with_maxenc(MaxEncryption::None)
 			.await
 			.expect_err("legacy reply was empty → UnintelligibleReply");
-		// Reaches the wire, then dies on the missing Encryption xml —
-		// proves the fail-fast did NOT trigger for None encryption.
+		// The missing Encryption xml proves that the request was sent.
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
 	#[tokio::test]
 	async fn login_modern_reply_missing_device_info_returns_unintelligible() {
-		// Modern reply 200 but body is neither DeviceInfo nor empty
-		// (payload is Some but of a non-DeviceInfo shape) → matches
-		// the wildcard UnintelligibleReply branch.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
 			.expect_msg(MSG_ID_LOGIN)
-			.reply_with(|req| {
-				// A 200 reply with an unrelated xml payload (encryption)
-				// — not DeviceInfo and not empty → wildcard path.
-				reply_200_xml(req, encryption_reply("xyz"))
-			})
+			.reply_with(|req| reply_200_xml(req, encryption_reply("xyz")))
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
@@ -1100,8 +916,6 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
-	// ---- sigV3 direct login (account / "cloud" cameras) ----
-
 	fn test_bundle() -> crate::cloud::Sigv3Bundle {
 		crate::cloud::Sigv3Bundle {
 			token_p: "TOKENP".into(),
@@ -1111,8 +925,6 @@ mod tests {
 		}
 	}
 
-	// A real 32-byte X25519 camera pubkey (base64), so build_sigv3_extras runs
-	// the ECDHE for real without needing a live handshake.
 	const CAM_PUB: &str = "FkTDv8H1jQKkU/nZkWPfxT8A7JArl7OqWwNQ4jerHCw=";
 
 	#[tokio::test]
@@ -1160,7 +972,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_sigv3_login_rejects_non_device_info_200() {
-		// 200 but the payload is not a DeviceInfo -> UnintelligibleReply.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("nonce")))
@@ -1176,11 +987,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn cloud_camera_without_sigv3_offer_errors_clearly() {
-		// A cloud ("account") camera reached over a non-handshake path (no
-		// lver=3 nc/pl) does LoginUpgrade -> Encryption. If the camera does NOT
-		// advertise sigV3 (and offers no getAccesskey), the login fails with a
-		// clear Error::Cloud. (No sigV3 offer => no cloud-token mint => no
-		// network call.)
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_LOGIN)
 			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
@@ -1198,10 +1004,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn cloud_camera_logs_in_via_encryption_negotiation() {
-		// A cloud camera reached over a non-handshake path (no lver=3 `nc`/`pl`)
-		// does LoginUpgrade -> Encryption(sigV3) -> mint the cloud bundle ->
-		// signed login -> DeviceInfo. Seeding the per-UID bundle cache makes the
-		// mint return offline (no network).
+		// With a seeded cache the mint needs no network.
 		let uid = "9527000ENCNEGOTEST";
 		crate::cloud::seed_cache_for_test(
 			uid,
@@ -1261,12 +1064,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn cloud_camera_prefers_sigv3_over_getaccesskey() {
-		// Priority guard: a cloud camera advertising BOTH sigV3 and getAccesskey
-		// must take the sigV3 cloud-token login, not the camera-local authLogin
-		// handshake. Seeding the bundle cache lets the mint return offline. If
-		// the authLogin arm wrongly won, the second reply (a plain DeviceInfo)
-		// would be rejected as a non-binary challenge and login would fail — so
-		// a successful DeviceInfo proves sigV3 was chosen first.
+		// authLogin would refuse the plain DeviceInfo as its challenge, so success proves sigV3.
 		let uid = "9527000SIGV3PRIORITY";
 		crate::cloud::seed_cache_for_test(
 			uid,
@@ -1346,9 +1144,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn login_authlogin_path_full_round_trip() {
-		// Drive login_with_maxenc through the camera-local getAccesskey +
-		// authLogin path: legacy → Encryption{authTypeList: getAccesskey, no
-		// ECDHE} → getAccesskey (binary AES challenge) → authLogin → DeviceInfo.
 		use crate::bc::crypto::EncryptionProtocol;
 		use crate::bc_protocol::Credentials;
 		use crate::bc_protocol::connection::mock::reply_200_xml;
@@ -1358,7 +1153,6 @@ mod tests {
 		let nonce = "noncexyz";
 		let creds = Credentials::new("admin", Some("pw".to_string()));
 		let key = creds.make_aeskey(nonce);
-		// Encrypt the two challenge tokens exactly as the camera would.
 		let token = |plain: &[u8]| b64.encode(EncryptionProtocol::aes(key).encrypt(0, plain));
 		let (ta, tb) = (token(b"TOKENA"), token(b"TOKENB"));
 		let mut challenge = vec![0u8; 0x80];
@@ -1417,8 +1211,6 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		// authLogin runs only for cloud cameras (discovery="cloud"); one
-		// offering getAccesskey without sigV3 routes into it.
 		cam.is_cloud = true;
 		let info = cam
 			.login_with_maxenc(MaxEncryption::None)
@@ -1430,7 +1222,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_authlogin_rejects_non_binary_challenge() {
-		// getAccesskey reply that isn't a binary challenge -> CameraLoginFail.
 		use crate::bc_protocol::Credentials;
 		use crate::bc_protocol::connection::mock::reply_200_xml;
 		let nonce = "n";
@@ -1448,7 +1239,6 @@ mod tests {
 			.build()
 			.await;
 		let mut cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
-		// authLogin is reachable only for cloud cameras now.
 		cam.is_cloud = true;
 		let err = cam
 			.login_with_maxenc(MaxEncryption::None)
@@ -1459,9 +1249,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn run_sigv3_direct_errors_without_cloud_credentials() {
-		// from_mock_connection leaves cloud_account/uid None, so the mint
-		// pre-flight in run_sigv3_direct fails fast with a clear Cloud error
-		// (no network call).
+		// Fails before the network call: no cloud_account and no uid.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam

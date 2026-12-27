@@ -8,11 +8,7 @@ use crate::bc_protocol::connection::mock::{
 };
 
 impl BcCamera {
-	/// Returns all users configured in the camera. Captured Argus XML
-	/// advertises `security/user_rw`; gate matches that key. `add_user`,
-	/// `modify_user`, `delete_user` all flow through `get_users` first
-	/// (read-modify-write) before the stricter `_rw` gate in
-	/// `set_users` — failure-mode is ro vs rw cleanly distinguished.
+	/// Returns all users configured on the camera.
 	pub async fn get_users(&self) -> Result<UserList> {
 		self.has_ability_ro("user").await?;
 		let connection = self.get_connection();
@@ -48,7 +44,6 @@ impl BcCamera {
 			});
 		}
 
-		// Valid message with response_code == 200
 		if let BcBody::ModernMsg(ModernMsg {
 			payload: Some(BcPayloads::BcXml(BcXml {
 				user_list: Some(user_list),
@@ -66,14 +61,7 @@ impl BcCamera {
 		}
 	}
 
-	/// Add a new user.
-	///
-	/// `password` is wrapped in [`Zeroizing`] so the local copy is wiped
-	/// on every early-return / scope-exit path. The downstream `User`
-	/// struct + XML serialisation still hold plaintext copies on the
-	/// wire path; a fully end-to-end zeroized pipe would require typed
-	/// `Zeroizing<String>` on the trait + serializer paths and is out
-	/// of scope here.
+	/// Adds a user.
 	pub async fn add_user(
 		&self,
 		user_name: String,
@@ -99,8 +87,7 @@ impl BcCamera {
 		self.set_users(users).await
 	}
 
-	/// Modify a user. It seems the only property of a user that is
-	/// modifiable is the password.
+	/// Changes a user's password, which seems to be the only field that can be modified.
 	pub async fn modify_user(&self, user_name: String, password: String) -> Result<()> {
 		let password = Zeroizing::new(password);
 
@@ -130,8 +117,6 @@ impl BcCamera {
 		self.set_users(users).await
 	}
 
-	/// Helper method to send a UserList and wait for its
-	/// success/failure. Centralised `_rw` gate for add/modify/delete.
 	async fn set_users(&self, users: Vec<User>) -> Result<()> {
 		self.has_ability_rw("user").await?;
 		let bcxml = BcXml {
@@ -227,7 +212,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_users_missing_xml_returns_err() {
-		// 200 OK but no user_list -> UnintelligibleReply.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
 			.reply_with(|req| reply_200_xml(req, BcXml::default()))
@@ -239,9 +223,6 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
-	/// Mock `get_users` then a set_users reply (either 200 or error).
-	/// Installs the `user` ability so tests reach the wire mock instead
-	/// of short-circuiting on the gate added 2026-05-01.
 	async fn mock_get_then_set_users(existing: Vec<User>, set_reply: fn(&Bc) -> Bc) -> BcCamera {
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
@@ -266,10 +247,6 @@ mod tests {
 		cam
 	}
 
-	/// As `mock_get_then_set_users` but runs an inspector on the SET
-	/// request payload before answering with `reply_200_empty`. Used
-	/// by happy-path tests to pin the wire-shape of the
-	/// add / modify / delete round trip.
 	async fn mock_get_then_set_users_inspect<F>(existing: Vec<User>, inspect: F) -> BcCamera
 	where
 		F: FnOnce(&BcXml) + Send + Sync + 'static,
@@ -313,11 +290,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_happy_path() {
-		// Pin the wire-shape of the SET request: the existing admin
-		// user must be echoed verbatim and the new "guest" entry
-		// appended with user_set_state="add", password="pw",
-		// user_level=0. A regression that flipped the state string
-		// (e.g. "add" → "modify") would silently change semantics.
 		let cam = mock_get_then_set_users_inspect(vec![make_user("admin")], |xml| {
 			let list = xml.user_list.as_ref().expect("user_list on SET request");
 			let users = list
@@ -341,8 +313,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_existing_returns_err() {
-		// No set is attempted because add_user short-circuits once it
-		// sees the user exists.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
 			.reply_with(|req| {
@@ -384,8 +354,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_get_fails_propagates() {
-		// get_users fails → add_user reports the same error before any
-		// user-existence check.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
 			.reply_with(|req| reply_err_code(req, 500))
@@ -461,10 +429,7 @@ mod tests {
 			assert_eq!(users.len(), 1, "delete preserves the row, marks state");
 			let admin = &users[0];
 			assert_eq!(admin.user_name, "admin");
-			// The TODO flagged delete_user: it MUST send
-			// user_set_state="delete", not "remove" or anything else.
-			// A regression that mis-mapped the wire string would
-			// silently leave the user in place.
+			// With any other word the user silently stays on the camera.
 			assert_eq!(admin.user_set_state, "delete");
 		})
 		.await;
@@ -514,7 +479,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn delete_user_no_reply_returns_ok() {
-		// set_users wraps recv in a 500 ms timeout; no-reply → Ok.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
 			.reply_with(|req| {
@@ -542,8 +506,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn get_users_without_ability_returns_missing_ability() {
-		// Empty-abilities camera must short-circuit on the gate before
-		// any wire I/O — proves the gate added 2026-05-01 fires.
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
@@ -553,9 +515,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn add_user_when_user_list_field_absent() {
-		// UserList::user_list is Option<Vec<User>>; when None, add_user
-		// seeds with `unwrap_or(Vec::new())` — the SET request must
-		// then carry exactly the new user.
 		let cam = mock_get_then_set_users_inspect(vec![], |xml| {
 			let users = xml
 				.user_list

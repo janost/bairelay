@@ -1,7 +1,3 @@
-//! Handles sending and recieving messages as complete packets
-//!
-//! BcUdpCodex is used with a `[tokio_util::codec::Framed]` to form complete packets
-//!
 use crate::bcudp::model::*;
 use crate::{Error, Result};
 use bytes::BytesMut;
@@ -28,11 +24,8 @@ impl Encoder<BcUdp> for BcUdpCodex {
 	}
 }
 
-/// Each `UdpFramed` read hands this one datagram. A datagram that doesn't
-/// decode is dropped and never surfaces as an `Err`: `UdpFramed` keeps the
-/// buffer after an error and would return it forever, and the error
-/// carries no source address, so one junk packet from any LAN host would
-/// end the session or the shared discovery reader.
+/// Drops an undecodable datagram: `UdpFramed` would repeat an `Err` forever, and one junk packet
+/// from any LAN host would end the session.
 impl Decoder for BcUdpCodex {
 	type Item = BcUdp;
 	type Error = Error;
@@ -137,7 +130,6 @@ mod tests {
 	#[test]
 	fn decode_incomplete_returns_none() {
 		let mut codec = BcUdpCodex::new();
-		// Valid Ack magic but truncated body.
 		let mut buf = BytesMut::new();
 		buf.extend_from_slice(&0x2a87cf20u32.to_le_bytes());
 		buf.extend_from_slice(&[0u8; 4]);
@@ -181,8 +173,6 @@ mod tests {
 
 	#[test]
 	fn decode_c2d_disc_goes_through_ok_arm() {
-		// C2dDisc is Discovery but neither R2cDisc nor D2cDisc, so it
-		// takes the Ok(bc) arm of the decoder match.
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::new();
 		codec
@@ -199,7 +189,6 @@ mod tests {
 
 	#[test]
 	fn decode_c2d_s_takes_ok_arm() {
-		// Another plain-Discovery variant for the generic Ok-arm.
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::new();
 		codec

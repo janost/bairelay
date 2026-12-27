@@ -9,7 +9,7 @@ use crate::bc_protocol::connection::mock::{
 };
 
 impl BcCamera {
-	/// Listen on the flood light update messages and return their XMLs
+	/// Receive the floodlight states that the camera pushes
 	pub async fn listen_on_floodlight(&self) -> Result<Receiver<FloodlightStatusList>> {
 		let (tx, rx) = channel(3);
 		let connection = self.get_connection();
@@ -45,7 +45,7 @@ impl BcCamera {
 		Ok(rx)
 	}
 
-	/// Set the floodlight status using the [FloodlightManual] xml
+	/// Switch the floodlight on or off for `duration` seconds
 	pub async fn set_floodlight_manual(&self, state: bool, duration: u16) -> Result<()> {
 		let connection = self.get_connection();
 
@@ -182,12 +182,8 @@ impl BcCamera {
 		Ok(())
 	}
 
-	/// Convience function: Activate the Flood Light night mode
+	/// Switch the night mode of the floodlight on or off
 	pub async fn floodlight_tasks_enable(&self, state: bool) -> Result<()> {
-		// Single round trip: re-use the fetched state instead of
-		// calling `is_floodlight_tasks_enabled` (which itself
-		// calls `get_floodlight_tasks`) and then `get_floodlight_tasks`
-		// again.
 		let mut curr_state = self.get_floodlight_tasks().await?;
 		let want: u32 = u32::from(state);
 		if curr_state.enable != want {
@@ -197,7 +193,7 @@ impl BcCamera {
 		Ok(())
 	}
 
-	/// Convience function: Check if Flood Light tasks are enbabled
+	/// Whether the night mode of the floodlight is on
 	pub async fn is_floodlight_tasks_enabled(&self) -> Result<bool> {
 		let curr_state = self.get_floodlight_tasks().await?;
 		Ok(curr_state.enable == 1)
@@ -314,8 +310,6 @@ mod tests {
 					.floodlight_manual
 					.as_ref()
 					.expect("floodlight_manual on SET request");
-				// true → status=1 per the bool→u8 mapping in
-				// set_floodlight_manual; pin to catch a swap.
 				assert_eq!(m.status, 1);
 				assert_eq!(m.duration, 30);
 				assert_eq!(m.channel_id, 0);
@@ -337,7 +331,6 @@ mod tests {
 					.floodlight_manual
 					.as_ref()
 					.expect("floodlight_manual on SET request");
-				// false → status=0 — the bool→u8 mapping flips here.
 				assert_eq!(m.status, 0);
 				assert_eq!(m.duration, 30);
 				reply_200_empty(req)
@@ -378,7 +371,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn is_floodlight_tasks_enabled_true_and_false() {
-		// enable=1 branch
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
 			.reply_with(|req| {
@@ -398,7 +390,6 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		assert!(cam.is_floodlight_tasks_enabled().await.unwrap());
 
-		// enable=0 branch
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
 			.reply_with(|req| {
@@ -421,7 +412,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn floodlight_tasks_enable_short_circuits_when_already_correct() {
-		// Already enabled → get then no set.
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
 			.reply_with(|req| {
@@ -444,10 +434,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn floodlight_tasks_enable_drives_get_then_set() {
-		// Currently disabled, want enabled → one read + one write.
-		// (Pre-fix the path issued two reads via
-		// `is_floodlight_tasks_enabled` before the write; collapsed
-		// into a single fetch.)
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_FLOODLIGHT_TASKS_READ)
 			.reply_with(|req| {
@@ -468,9 +454,6 @@ mod tests {
 					.floodlight_task
 					.as_ref()
 					.expect("floodlight_task on the WRITE round-trip");
-				// The toggle write must flip enable to 1; a regression
-				// to writing `0` would still drive a write through the
-				// short-circuit but leave the camera disabled.
 				assert_eq!(task.enable, 1);
 				reply_200_empty(req)
 			})
@@ -487,12 +470,10 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let mut rx = cam.listen_on_floodlight().await.expect("register");
 
-		// Let the AddHandler command reach the poller.
+		// Let the poller install the handler.
 		tokio::task::yield_now().await;
 		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-		// Inject a status-list push frame; the closure should forward
-		// the parsed list into the mpsc receiver.
 		let push = Bc::new_from_xml(
 			BcMeta {
 				msg_id: MSG_ID_FLOODLIGHT_STATUS_LIST,
@@ -512,7 +493,6 @@ mod tests {
 		);
 		injector.push(push).await;
 
-		// Wait for the handler to forward via mpsc.
 		let got = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
 			.await
 			.expect("receives within timeout")

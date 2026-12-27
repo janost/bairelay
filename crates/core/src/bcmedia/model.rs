@@ -14,22 +14,15 @@ pub enum BcMedia {
 	/// Holds ADPCM audio
 	Adpcm(BcMediaAdpcm),
 }
-//
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V1: u32 = 0x31303031;
 
-/// The start of a BcMedia stream contains this message
-/// which describes the data to follow
+/// First message of a stream; describes the data that follows
 #[derive(Debug, Clone)]
 pub struct BcMediaInfoV1 {
-	// This is the size of the header so it's actually a fixed value
-	// The other messages have body size here so maybe that's why
-	// it's included
-	// pub header_size: u32,
 	/// Width of the video
 	pub video_width: u32,
 	/// Height of the video
 	pub video_height: u32,
-	// pub unknown: u8,
 	/// Frames per second. On older cameras this seems to be an index of the FPS on a lookup table
 	pub fps: u8,
 	/// Start year of the stream
@@ -56,24 +49,16 @@ pub struct BcMediaInfoV1 {
 	pub end_min: u8,
 	/// End seconds of the video probably only useful for the recorded files on the SD card
 	pub end_seconds: u8,
-	// unknown: u16
 }
-//
 pub(super) const MAGIC_HEADER_BCMEDIA_INFO_V2: u32 = 0x32303031;
 
-/// The start of a BcMedia stream contains this message
-/// which describes the data to follow
+/// First message of a stream; describes the data that follows
 #[derive(Debug, Clone)]
 pub struct BcMediaInfoV2 {
-	// This is the size of the header so it's actually a fixed value
-	// The other messages have body size here so maybe that's why
-	// it's included
-	// pub header_size: u32,
 	/// Width of the video
 	pub video_width: u32,
 	/// Height of the video
 	pub video_height: u32,
-	// pub unknown: u8,
 	/// Frames per second. On older cameras this seems to be an index of the FPS on a lookup table
 	pub fps: u8,
 	/// Start year of the stream
@@ -100,7 +85,6 @@ pub struct BcMediaInfoV2 {
 	pub end_min: u8,
 	/// End seconds of the video probably only useful for the recorded files on the SD card
 	pub end_seconds: u8,
-	// unknown: u16
 }
 
 // IFrame magics include the channel number in them
@@ -121,8 +105,6 @@ pub enum VideoType {
 pub struct BcMediaIframe {
 	/// "H264", or "H265"
 	pub video_type: VideoType,
-	// Size of payload after header in bytes
-	// pub payload_size: u32,
 	// unknown: u32, // NVR channel count? Known values 1-00/08 2-00 3-00 4-00
 	/// Timestamp in microseconds
 	pub microseconds: u32,
@@ -138,7 +120,6 @@ impl std::fmt::Debug for BcMediaIframe {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_map()
 			.entry(&"video_type", &self.video_type)
-			// .entry(&"payload_size", &self.payload_size)
 			.entry(&"microseconds", &self.microseconds)
 			.entry(&"time", &self.time)
 			.entry(
@@ -163,8 +144,6 @@ pub(super) const MAGIC_HEADER_BCMEDIA_PFRAME_LAST: u32 = 0x63643139;
 pub struct BcMediaPframe {
 	/// "H264", or "H265"
 	pub video_type: VideoType,
-	// Size of payload after header in bytes
-	// pub payload_size: u32,
 	// unknown: u32, // NVR channel count? Known values 1-00/08 2-00 3-00 4-00
 	/// Timestamp in microseconds
 	pub microseconds: u32,
@@ -177,7 +156,6 @@ impl std::fmt::Debug for BcMediaPframe {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_map()
 			.entry(&"video_type", &self.video_type)
-			// .entry(&"payload_size", &self.payload_size)
 			.entry(&"microseconds", &self.microseconds)
 			.entry(
 				&"data[0..20]",
@@ -197,10 +175,6 @@ pub(super) const MAGIC_HEADER_BCMEDIA_AAC: u32 = 0x62773530;
 /// This contains BcMedia audio data in AAC format
 #[derive(Debug, Clone)]
 pub struct BcMediaAac {
-	// Size of payload after header in bytes
-	// pub payload_size: u16,
-	// Size of payload after header in bytes exactly the same as before
-	// pub payload_size_b: u16,
 	/// Raw AAC data
 	pub data: Vec<u8>,
 }
@@ -209,15 +183,12 @@ impl BcMediaAac {
 	/// Read the ADTS header to learn the duration in micro secs
 	pub fn duration(&self) -> Option<u32> {
 		if self.data.len() < 8 {
-			// Too small for the header
 			return None;
 		}
 		if self.data[0] != 0b11111111 {
-			// Syncword incorrect
 			return None;
 		}
 		if (self.data[1] & 0b11110000) != 0b11110000 {
-			// Syncword incorrect
 			return None;
 		}
 		let frequency_index = (self.data[2] & 0b00111100) >> 2;
@@ -256,23 +227,7 @@ pub(super) const MAGIC_HEADER_BCMEDIA_ADPCM_DATA: u16 = 0x0100;
 /// This contains BcMedia audio data in ADPCM format
 #[derive(Debug, Clone)]
 pub struct BcMediaAdpcm {
-	// Size of payload after header in bytes
-	// pub payload_size: u16,
-	// Size of payload after header in bytes exactly the same as before
-	// pub payload_size_b: u16,
-	// more_magic: MAGIC_HEADER_BCMEDIA_ADPCM_DATA
-	// Adpcm sample_block_size in bytes
-	//
-	// These bytes (and the MAGIC_HEADER_BCMEDIA_ADPCM_DATA) are included as
-	// part of the payload_size. It may be more prudent to sealise them to
-	// another structure.
-	// pub sample_block_size: u16,
-	/// The raw adpcm data in DVI-4 layout.
-	///
-	/// One `data` should contain 4 bytes of the adpcm predictor state then one block
-	/// of adpcm samples
-	///
-	/// To calculate the block-align size simply remove 4 from the `len()`
+	/// DVI-4: 4 bytes of predictor state, then one block of samples
 	pub data: Vec<u8>,
 }
 
@@ -316,7 +271,6 @@ mod tests {
 
 	#[test]
 	fn video_type_debug_both_variants() {
-		// Only Debug impl covers the enum; exercise both arms.
 		let h264 = VideoType::H264;
 		let h265 = VideoType::H265;
 		assert!(format!("{:?}", h264).contains("H264"));
@@ -344,8 +298,6 @@ mod tests {
 		assert!(s.contains("data[-20..-1]"));
 	}
 
-	/// Build a minimal ADTS header with the given freq-index so
-	/// `BcMediaAac::duration` sees a valid syncword.
 	fn adts_header(freq_index: u8, frames_minus_one: u8) -> Vec<u8> {
 		// Byte layout per ADTS: sync=0xFFFX, then freq index bits in
 		// byte[2], then frames-1 in low 2 bits of byte[6].
@@ -386,7 +338,6 @@ mod tests {
 
 	#[test]
 	fn aac_duration_every_valid_freq_index() {
-		// Samples per frame is 1024; duration = samples * 1e6 / freq.
 		let expected: [(u8, u32); 13] = [
 			(0, 1_000_000 * 1024 / 96000),
 			(1, 1_000_000 * 1024 / 88200),

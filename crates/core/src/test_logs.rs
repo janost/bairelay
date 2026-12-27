@@ -1,10 +1,5 @@
-//! The unit tests' `log` logger: `env_logger` output, plus per-thread
-//! capture so a test can assert on what it logged.
-//!
-//! `log` takes one logger per process and every unit test in this crate
-//! shares the process, so each test module's `init` installs this one.
-//! A capture collects the records its own thread logs, at every level,
-//! while other tests run alongside.
+//! The unit tests' `log` logger: `env_logger` output plus per-thread capture.
+//! `log` takes one logger per process, and all unit tests of this crate share it.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
@@ -12,7 +7,6 @@ use std::thread::{self, ThreadId};
 
 use log::{LevelFilter, Log, Metadata, Record};
 
-/// `env_logger`, with the lines each capturing thread has logged.
 pub(crate) struct TestLogger {
 	inner: env_logger::Logger,
 	captures: Mutex<HashMap<ThreadId, Vec<String>>>,
@@ -23,9 +17,7 @@ impl TestLogger {
 		self.captures.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Every level while any thread captures, else `env_logger`'s own
-	/// filter. Called with the capture map locked, so it matches the
-	/// map.
+	/// Called with the capture map locked, so the level always matches the map.
 	fn set_max_level(&self, captures: &HashMap<ThreadId, Vec<String>>) {
 		log::set_max_level(if captures.is_empty() {
 			self.inner.filter()
@@ -56,8 +48,6 @@ impl Log for TestLogger {
 static LOGGER: OnceLock<TestLogger> = OnceLock::new();
 static INSTALL: Once = Once::new();
 
-/// Install the logger once per process: `RUST_LOG`, else `info`, to
-/// the test harness's captured output.
 pub(crate) fn init() -> &'static TestLogger {
 	INSTALL.call_once(|| {
 		let logger = LOGGER.get_or_init(|| TestLogger {

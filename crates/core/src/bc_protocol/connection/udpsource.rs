@@ -50,8 +50,7 @@ impl UdpSource {
 		password: Option<U>,
 		debug: bool,
 	) -> Result<Self> {
-		// Ensure that the discovery keep alive are all stopped here
-		// We now handle all coms in UdpSource
+		// Discovery is over; only it sends broadcasts.
 		discovery.socket.set_broadcast(false)?;
 		Self::new_from_socket(
 			discovery.socket,
@@ -176,10 +175,8 @@ impl Sink<(BcUdp, SocketAddr)> for BcUdpSource {
 	}
 }
 
-/// Receive throughput reported in [`UdpAck::recv_bytes_per_sec`]. The
-/// camera's CUBIC sender reads that field as its bandwidth estimate, so
-/// it must be the real receive rate: an under-report throttles the
-/// stream (neolink #428 saw 4 Mbit/s capped at ~340 kbit/s).
+/// Feeds [`UdpAck::recv_bytes_per_sec`]. The camera takes it as its bandwidth estimate, so an
+/// under-report throttles the stream (neolink #428).
 #[derive(Default)]
 struct RecvRate {
 	window_start: Option<Instant>,
@@ -190,10 +187,8 @@ struct RecvRate {
 impl RecvRate {
 	const WINDOW: Duration = Duration::from_secs(1);
 
-	/// Count `bytes` received at `now`. Once a window of at least 1 s
-	/// closes its rate is latched. A window longer than 2 s spans an idle
-	/// gap and is discarded so the last real rate is held; reporting the
-	/// diluted rate would make the camera ramp up from near zero.
+	/// Latches the rate of each window of at least 1 s. One longer than 2 s spans an idle gap: it
+	/// is discarded, or the camera would ramp up again from near zero.
 	fn record(&mut self, now: Instant, bytes: usize) {
 		let start = *self.window_start.get_or_insert(now);
 		let elapsed = now.saturating_duration_since(start);
@@ -220,9 +215,7 @@ impl Drop for UdpPayloadSource {
 	fn drop(&mut self) {
 		log::trace!("Drop UdpPayloadSource");
 		self.cancel_token.cancel();
-		// `try_current` so a Drop outside a Tokio runtime (panic unwind,
-		// runtime shutdown) doesn't double-panic. Cancel fired above; the
-		// drain is best-effort.
+		// `Handle::current` would panic in a Drop outside a runtime, and abort during an unwind.
 		let Ok(handle) = tokio::runtime::Handle::try_current() else {
 			return;
 		};
@@ -235,44 +228,18 @@ impl Drop for UdpPayloadSource {
 	}
 }
 
-/// Recv reorder window, in packets past `packets_want`. Ids further ahead
-/// are rejected, which also bounds `received` to this many entries (a
-/// hostile peer could otherwise grow it without limit). `packets_want`
-/// itself is always inside the window, so the buffer can always drain.
+/// Reorder window in packets past `packets_want`. It also bounds `received`, which a hostile
+/// peer could grow without limit.
 pub const REORDER_CAP: usize = 1024;
 
-/// How long buffered packets wait on a missing `packets_want` before we
-/// give up on it and skip to the lowest buffered id. Without the skip a
-/// packet the camera never resends stalls the stream for good.
+/// How long delivery waits on a missing packet. Without the skip a packet that the camera
+/// never resends stalls the stream for good.
 const GAP_SKIP_AFTER: Duration = Duration::from_millis(500);
 
-/// Max entries in an outgoing ack's truth table. See `build_send_ack`.
 const ACK_BITMAP_CAP: u32 = 200;
 
-/// Pure-state slice of the UDP send/recv flow, extracted from
-/// `UdpPayloadInner` so the per-packet decision table is unit-testable
-/// and fuzz-drivable without spinning up the async coordination tasks.
-/// Holds:
-///
-/// - `client_id` / `camera_id`: connection identifiers, immutable.
-/// - `packets_sent` / `packets_want`: counters that wrap on `u32::MAX`;
-///   every comparison against them uses serial (wrapping) arithmetic.
-/// - `sent`: outgoing packets awaiting ack.
-/// - `received`: out-of-order recv packets pending in-order delivery.
-/// - `delivered_any`: false until the first in-order delivery; until
-///   then acks use the "nothing received" form.
-/// - `stalled_since`: when `received` first sat behind a gap.
-/// - `recv_rate`: receive throughput reported in outgoing acks.
-///
-/// All methods are pure-state — no I/O, no spawn, no timers; time-aware
-/// methods take `now` from the caller. The caller
-/// (production: `UdpPayloadInner::run`; fuzz: the harness) drives the
-/// state by calling these with bytes off the wire and reading back the
-/// resulting outgoing UdpData / UdpAck packets.
-///
-/// Visibility: the type is `pub` so the `fuzz-api` feature can re-export
-/// it from `crate::fuzz_api`. Without the feature the parent module
-/// (`udpsource`) is private, so the type is effectively crate-only.
+/// Send and receive state of one UDP session, without I/O or timers, so that tests and the
+/// fuzzer can drive it. Packet ids wrap: compare them with wrapping arithmetic only.
 pub struct UdpFlowState {
 	client_id: i32,
 	camera_id: i32,
@@ -286,8 +253,7 @@ pub struct UdpFlowState {
 }
 
 impl UdpFlowState {
-	/// Construct a fresh flow with both counters at 0 and empty
-	/// `sent` / `received` BTreeMaps.
+	/// A session without packets.
 	pub fn new(client_id: i32, camera_id: i32) -> Self {
 		Self {
 			client_id,
@@ -302,10 +268,7 @@ impl UdpFlowState {
 		}
 	}
 
-	/// App→Camera: chunk `payload` into MTU-sized [`UdpData`] packets,
-	/// stamp each with the next id, stash a copy in `sent` for resend,
-	/// and return the packets to feed onto the wire. Caller is
-	/// responsible for the actual socket write — this is pure state.
+	/// Split `payload` into packets, keep a copy of each for resending, and return them.
 	pub fn enqueue_send(&mut self, payload: &[u8]) -> Vec<UdpData> {
 		let mut out = Vec::new();
 		for chunk in payload.chunks(MTU - UDPDATA_HEADER_SIZE) {
@@ -321,18 +284,14 @@ impl UdpFlowState {
 		out
 	}
 
-	/// Camera→App: fold an inbound [`UdpData`] received at `now` into the
-	/// recv reorder buffer. Returns `true` when the packet was inserted and
-	/// the caller should refresh the outgoing ack via [`build_send_ack`];
-	/// `false` when it was rejected (mismatched connection_id, already
-	/// delivered, or beyond the reorder window).
+	/// Buffer a packet from the camera. `false` when it is for another session, already delivered
+	/// or beyond the reorder window.
 	pub fn handle_data(&mut self, data: UdpData, now: Instant) -> bool {
 		if data.connection_id != self.client_id {
 			return false;
 		}
 		let packet_id = data.packet_id;
-		// Serial distance: ids behind `packets_want` (already delivered)
-		// wrap to huge offsets and fall outside the window too.
+		// Ids already delivered wrap to huge offsets and fall outside the window too.
 		let offset = packet_id.wrapping_sub(self.packets_want);
 		if offset >= REORDER_CAP as u32 {
 			if offset < 1 << 31 {
@@ -348,13 +307,11 @@ impl UdpFlowState {
 		true
 	}
 
-	/// Camera→App: process an inbound [`UdpAck`]. Marks every acked
-	/// packet_id as removable from `sent`.
+	/// Drop the packets that the camera has received from the resend buffer.
 	pub fn handle_ack(&mut self, ack: UdpAck) {
 		let start = ack.packet_id;
 		if start != 0xffffffff {
-			// -1 means havent got anything yet
-			// Keep ids serially after `start`; `sent` never spans 2^31 ids.
+			// `start` is u32::MAX while the camera has nothing. `sent` never spans 2^31 ids.
 			self.sent.retain(|&k, _| (k.wrapping_sub(start) as i32) > 0);
 			for (idx, &value) in ack.payload.iter().enumerate() {
 				if value > 0 {
@@ -366,14 +323,8 @@ impl UdpFlowState {
 		log::trace!("sent: {}", self.sent.len());
 	}
 
-	/// Drain the contiguous-from-`packets_want` prefix of the recv
-	/// reorder buffer, advancing `packets_want` past each delivered
-	/// payload. Caller forwards the returned bytes to its consumer
-	/// (production: `thread_stream`).
-	///
-	/// If buffered packets have waited on a gap for [`GAP_SKIP_AFTER`]
-	/// as of `now`, the missing ids are given up and delivery resumes at
-	/// the lowest buffered id.
+	/// Take the payloads that are next in order. After [`GAP_SKIP_AFTER`] on a gap the missing
+	/// ids are given up and delivery goes on at the lowest buffered one.
 	pub fn drain_contiguous(&mut self, now: Instant) -> Vec<Vec<u8>> {
 		let mut out = self.drain_in_order();
 		if out.is_empty() && !self.received.is_empty() {
@@ -410,8 +361,7 @@ impl UdpFlowState {
 		out
 	}
 
-	/// Build the outgoing ack packet that reflects the current recv
-	/// reorder state.
+	/// The ack for what has been received so far.
 	pub fn build_send_ack(&self) -> UdpAck {
 		if !self.delivered_any {
 			return UdpAck::empty(self.camera_id);
@@ -424,13 +374,10 @@ impl UdpFlowState {
 			.received
 			.contains_key(&want.wrapping_add(first_missing))
 		{
-			// Happens if we have received but not consumed yet.
 			first_missing += 1;
 		}
-		// Truth table for the ids after the ack's `packet_id`: `01`
-		// received, `00` missing, up to the last id we hold. Capped at 200
-		// entries as nodelink-js does: some cameras disconnect once it
-		// grows to ~205 bytes.
+		// One entry per id after `packet_id`: 1 received, 0 missing. Capped as in nodelink-js,
+		// because some cameras disconnect at about 205 entries.
 		let end = self
 			.received
 			.keys()
@@ -444,7 +391,6 @@ impl UdpFlowState {
 
 		UdpAck {
 			connection_id: self.camera_id,
-			// Last id we hold contiguously.
 			packet_id: want.wrapping_add(first_missing).wrapping_sub(1),
 			group_id: 0,
 			recv_bytes_per_sec: self.recv_rate.bytes_per_sec,
@@ -452,35 +398,29 @@ impl UdpFlowState {
 		}
 	}
 
-	/// Snapshot of every still-outstanding `sent` entry, for the
-	/// resend tick to feed back onto the wire.
+	/// The packets that the camera has not acknowledged.
 	pub fn resend_packets(&self) -> Vec<UdpData> {
 		self.sent.values().cloned().collect()
 	}
 
-	/// Current size of the recv reorder buffer. Bounded by
-	/// [`REORDER_CAP`] via the reorder window in `handle_data`.
+	/// Packets in the reorder buffer, at most [`REORDER_CAP`].
 	pub fn received_len(&self) -> usize {
 		self.received.len()
 	}
 
-	/// Current size of the outgoing-not-yet-acked map. Used by tests
-	/// and fuzz-target invariants to confirm acks shrink the map.
+	/// Packets that the camera has not acknowledged.
 	#[cfg(any(test, feature = "fuzz-api"))]
 	pub fn sent_len(&self) -> usize {
 		self.sent.len()
 	}
 
-	/// Next packet_id this flow is waiting for from the camera.
-	/// Wraps on `u32::MAX`.
+	/// The next packet id to deliver.
 	pub fn packets_want(&self) -> u32 {
 		self.packets_want
 	}
 }
 
-/// See `UdpPayloadInner::recv_deadline`. The keepalive probe elicits a
-/// camera reply every few seconds, so a healthy idle session stays well
-/// inside this.
+/// The keepalive probe makes the camera reply every few seconds, also while it is idle.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Minimum gap between C2D_A answers to repeated D2C_T, as in nodelink-js.
@@ -494,17 +434,11 @@ struct UdpPayloadInner {
 	thread_stream: PollSender<IoResult<Vec<u8>>>,
 	thread_sink: ReceiverStream<Vec<u8>>,
 	flow: UdpFlowState,
-	/// Offical Client does ack every 10ms if we don't also do this the camera
-	/// seems to think we have a poor connection and will abort
-	/// This `ack_interval` controls how ofen we do this
-	/// Offical Client does resend every 500ms
-	/// This `resend_interval` controls how ofen we do this
+	/// The official client resends every 500 ms.
 	resend_interval: Interval,
-	/// Session ends with `BcUdpTimeout` when no data is delivered in order
-	/// for [`RECV_TIMEOUT`]. Heartbeats, acks and stray datagrams don't
-	/// extend it: they don't prove the stream is moving.
+	/// The session ends when no data is delivered in order for [`RECV_TIMEOUT`]. Heartbeats and
+	/// acks do not extend it: they do not prove that the stream moves.
 	recv_deadline: Pin<Box<Sleep>>,
-	/// When we last answered a post-connect D2C_T.
 	last_c2d_a: Option<Instant>,
 	cancel: CancellationToken,
 	set: JoinSet<Result<()>>,
@@ -521,16 +455,11 @@ impl UdpPayloadInner {
 		let mut set = JoinSet::new();
 		let camera_addr = inner.addr;
 		let cancel = CancellationToken::new();
-		// Data in this needs to be passed into the socket regularly
-		// especially the ACK packets on UDP. The thread must not lock
-		// and MUST send ACK packets or else be dropped by the camera.
-		// In order to achieve this we use dedicated threads for ACK
-		// and the socket
+		// Acks and the socket have their own tasks: the camera drops a client whose acks are late.
 
 		let (socket_in_tx, socket_in_rx) = channel::<BcUdp>(500);
 		let (socket_out_tx, socket_out_rx) = channel::<(BcUdp, SocketAddr)>(500);
 
-		// Send/Recv on the socket
 		let send_cancel = cancel.clone();
 		let mut socket_in_rx = ReceiverStream::new(socket_in_rx);
 		let thread_camera_addr = camera_addr;
@@ -550,8 +479,7 @@ impl UdpPayloadInner {
                                 let packet = packet.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))??;
                                 match socket_out_tx.try_send(packet) {
                                     Ok(()) => {}
-                                    // A datagram flood (from any host) must not end the
-                                    // session; drop like the network would.
+                                    // A datagram flood from any host must not end the session.
                                     Err(TrySendError::Full(_)) => log::debug!("BcUdp recv queue full; dropping datagram"),
                                     Err(e @ TrySendError::Closed(_)) => {
                                         return Err(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))));
@@ -566,16 +494,11 @@ impl UdpPayloadInner {
                                     }
                                     Err(_) => {
                                         log::trace!("Socket Error, attempting reconnect over a new one");
-                                        // Socket is (maybe) broken
-                                        // Seems to happen with network reconnects like over
-                                        // a lossy cellular network
+                                        // Happens when the network reconnects, for example over a lossy cellular link.
                                         let stream = Arc::new(tokio::time::timeout(tokio::time::Duration::from_millis(250), connect_try_port(inner.inner.get_ref().local_addr()?.port())).await.map_err(|_| Error::BcUdpReconnectTimeout)??);
                                         inner = tokio::time::timeout(tokio::time::Duration::from_millis(250), BcUdpSource::new_from_socket(stream, inner.addr)).await.map_err(|_| Error::BcUdpReconnectTimeout)??;
 
-                                        // Inform the camera that we are the same client
-                                        //
-                                        // At least I think that is what this is for.
-                                        // Might also have to do this for the relay but not sure
+                                        // Meant to tell the camera that the new socket is the same client; not verified.
                                         let msg = BcUdp::Discovery(UdpDiscovery {
                                             tid,
                                             payload: UdpXml::C2dHb(C2dHb {
@@ -597,7 +520,6 @@ impl UdpPayloadInner {
             result
         });
 
-		// Queue up ack packets
 		let ack_cancel = cancel.clone();
 		let mut ack_interval = interval(Duration::from_millis(10)); // Offical Client does ack every 10ms
 		ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -611,7 +533,6 @@ impl UdpPayloadInner {
 				v = async {
 					loop {
 						ack_interval.tick().await;
-						// Send an ack packet
 						log::trace!("send ack");
 						let ack_packet = BcUdp::Ack(ack_rx.borrow().clone());
 						ack_socket_in_tx.send(ack_packet).await?;
@@ -620,7 +541,6 @@ impl UdpPayloadInner {
 			}
 		});
 
-		// Queue up Hb packets
 		let thread_client_id = client_id;
 		let thread_camera_id = camera_id;
 		let thread_sender = socket_in_tx.clone();
@@ -676,8 +596,6 @@ impl UdpPayloadInner {
 			},
 			v = self.thread_sink.next() => {
 				log::trace!("App->Camera");
-				// Incomming from application
-				// Outgoing on socket
 				let item = v.ok_or(Error::BcUdpDropSender)?;
 
 				for udp_data in self.flow.enqueue_send(&item) {
@@ -687,8 +605,6 @@ impl UdpPayloadInner {
 			}
 			v = self.socket_out.next() => {
 				log::trace!("Camera->App");
-				// Incomming from socket
-				// Outgoing to application
 				let (item, addr) = v.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))?;
 				if addr == camera_addr {
 					match item {
@@ -706,8 +622,7 @@ impl UdpPayloadInner {
 								log::info!("Camera sent different device ID in HB");
 							}
 						},
-						// Disconnects only count for this session: a D2C_DISC
-						// for other ids may be stale or for another client.
+						// Another id is a stale disconnect or one for another client.
 						BcUdp::Discovery(UdpDiscovery {
 							payload: UdpXml::D2cDisc(D2cDisc { cid, did }),
 							..
@@ -718,9 +633,8 @@ impl UdpPayloadInner {
 							payload: UdpXml::R2cDisc(_),
 							..
 						}) => return Err(Error::RelayTerminate),
-						// The camera repeats D2C_T until it sees C2D_A; left
-						// unanswered after connect it sends D2C_DISC 5-10 s
-						// later (nodelink-js). Answer with the same tid.
+						// The camera repeats D2C_T until it sees C2D_A; without an answer it disconnects after
+						// 5-10 s (nodelink-js).
 						BcUdp::Discovery(UdpDiscovery {
 							tid,
 							payload: UdpXml::D2cT(D2cT { sid, conn, cid, did }),
@@ -775,8 +689,7 @@ impl Drop for UdpPayloadInner {
 	fn drop(&mut self) {
 		log::trace!("Drop UdpPayloadInner");
 		self.cancel.cancel();
-		// `try_current` so a Drop outside a Tokio runtime doesn't
-		// double-panic. Cancel fired above; the drain is best-effort.
+		// `Handle::current` would panic in a Drop outside a runtime.
 		let Ok(handle) = tokio::runtime::Handle::try_current() else {
 			return;
 		};
@@ -821,7 +734,6 @@ impl UdpPayloadSource {
 							Ok(()) => {}
 							Err(e) => {
 								log::trace!("UDP Error. Connection will Drop: {:?}", e);
-								// Pass error up
 								let _ = payload_inner
 									.thread_stream
 									.send(Err(IoError::other(e.clone())))
@@ -935,11 +847,6 @@ async fn connect_try_port(port: u16) -> Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
-	//! Tests for the UDP transport layer. Every socket-touching test binds
-	//! a real `UdpSocket` to `127.0.0.1:0`; the same test acts as the peer
-	//! (camera/relay) by recv_from/send_to on a sibling socket. Hang
-	//! protection: every end-to-end await is wrapped in a short
-	//! `tokio::time::timeout`.
 	use super::*;
 	use crate::bcudp::xml::{C2dHb, UdpXml};
 	use bytes::BytesMut;
@@ -975,9 +882,7 @@ mod tests {
 		})
 	}
 
-	// Both tests take their port from the OS rather than a fixed number:
-	// parallel tests call `connect_try_port`, which binds random ports in
-	// 53500..54000, so any fixed port in that range can be taken first.
+	// No fixed ports: parallel tests bind random ones in 53500..54000.
 
 	#[tokio::test]
 	async fn connect_try_port_prefers_given_port_if_free() {
@@ -991,14 +896,11 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		// The just-released port is free, so it's tried (and won) first.
 		assert_eq!(sock.local_addr().unwrap().port(), port);
 	}
 
 	#[tokio::test]
 	async fn connect_try_port_falls_back_if_port_taken() {
-		// Hold an OS-assigned port so connect_try_port must fall back to
-		// the shuffled 53500..54000 range.
 		let hold = UdpSocket::bind("0.0.0.0:0").await.unwrap();
 		let held = hold.local_addr().unwrap().port();
 		let sock = tokio::time::timeout(T, connect_try_port(held))
@@ -1011,7 +913,6 @@ mod tests {
 		drop(hold);
 	}
 
-	/// Round-trip a BcUdp ack packet between two client+server sockets.
 	#[tokio::test]
 	async fn bcudp_source_sink_stream_roundtrip_ack() {
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1031,7 +932,6 @@ mod tests {
 			.unwrap();
 		assert_eq!(from, client_addr);
 
-		// Decode with the same codec used by the sink.
 		let mut codec = BcUdpCodex::new();
 		let mut bytes = BytesMut::from(&buf[..n]);
 		let got = codec.decode(&mut bytes).unwrap().unwrap();
@@ -1052,7 +952,6 @@ mod tests {
 			.await
 			.unwrap();
 
-		// Push one packet from the server-side.
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::new();
 		codec.encode(ack_packet(9, 1), &mut buf).unwrap();
@@ -1080,16 +979,9 @@ mod tests {
 			.await
 			.unwrap();
 		let (low, _high) = source.size_hint();
-		// UdpFramed does not set a nonzero lower bound, but we just want
-		// to exercise the delegate path.
 		let _ = low;
 	}
 
-	/// End-to-end: spin up a "camera" echo thread that acks every data
-	/// packet and emit the same payload back, driven by a full
-	/// `UdpSource`. Verifies that UdpPayloadSource resequences, that the
-	/// codec decodes the echoed bytes, and that the sink-plumbing reaches
-	/// the socket.
 	#[tokio::test]
 	async fn udp_source_ack_echo_from_scripted_camera() {
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1099,8 +991,6 @@ mod tests {
 		let client_id = 100i32;
 		let camera_id = 200i32;
 
-		// Scripted camera: ack every inbound data packet + track that we
-		// received at least one heartbeat.
 		let (hb_tx, mut hb_rx) = mpsc::channel::<()>(4);
 		let camera = tokio::spawn(async move {
 			let mut buf = [0u8; 2048];
@@ -1121,7 +1011,6 @@ mod tests {
 				};
 				match pkt {
 					BcUdp::Data(d) => {
-						// Ack it.
 						let mut out = BytesMut::new();
 						codec
 							.encode(ack_packet(client_id, d.packet_id), &mut out)
@@ -1149,7 +1038,6 @@ mod tests {
 		)
 		.await;
 
-		// Let the heartbeat thread tick at least once.
 		let got_hb = tokio::time::timeout(Duration::from_millis(1_500), hb_rx.recv()).await;
 		assert!(got_hb.is_ok(), "no heartbeat observed within 1.5s");
 
@@ -1158,8 +1046,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn udp_source_new_from_socket_constructs_ok() {
-		// Exercise the public UdpSource::new_from_socket wrapper; this
-		// chains BcUdpSource -> UdpPayloadSource -> Framed<_, BcCodex>.
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1183,7 +1069,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn udp_source_new_from_socket_with_debug_flag() {
-		// Same as above but hits the debug branch of the constructor.
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1229,16 +1114,11 @@ mod tests {
 		.unwrap()
 		.unwrap();
 
-		// new_from_discovery should have turned broadcast off.
 		assert!(!sock.broadcast().unwrap());
 	}
 
 	#[tokio::test]
 	async fn udp_payload_source_heartbeat_and_ack_tasks_tick() {
-		// Drive UdpPayloadSource::new with scripted camera that replies
-		// with at least one data packet. Verifies: Stream yields the
-		// payload bytes, ack task sends a non-empty ack afterwards, and
-		// the heartbeat task ticks.
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1247,13 +1127,10 @@ mod tests {
 		let client_id = 77i32;
 		let camera_id = 88i32;
 
-		// Camera thread: send one data packet to the client once we see
-		// the first heartbeat (which confirms the client is running).
 		let camera = tokio::spawn(async move {
 			let mut buf = [0u8; 2048];
 			let mut codec = BcUdpCodex::new();
 
-			// Wait for heartbeat.
 			let _ = tokio::time::timeout(Duration::from_millis(1_500), async {
 				loop {
 					let (n, _) = server.recv_from(&mut buf).await.unwrap();
@@ -1269,8 +1146,6 @@ mod tests {
 			})
 			.await;
 
-			// Push one data packet with connection_id = client_id (what
-			// UdpPayloadInner expects from the camera side).
 			let mut out = BytesMut::new();
 			codec
 				.encode(data_packet(client_id, 0, vec![0xaa, 0xbb]), &mut out)
@@ -1289,7 +1164,6 @@ mod tests {
 		)
 		.await;
 
-		// The framed read should yield the 2-byte payload.
 		let bytes = tokio::time::timeout(Duration::from_millis(2_500), psource.next())
 			.await
 			.unwrap()
@@ -1297,7 +1171,6 @@ mod tests {
 			.unwrap();
 		assert_eq!(bytes, vec![0xaa, 0xbb]);
 
-		// Drop and let camera task terminate.
 		camera.abort();
 	}
 
@@ -1422,8 +1295,6 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn payload_source_times_out_without_data_despite_heartbeats() {
-		// The camera answers every heartbeat but never sends data; that
-		// must not keep the session alive.
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1470,7 +1341,6 @@ mod tests {
 
 	#[tokio::test]
 	async fn bcudp_source_sink_sends_c2d_hb() {
-		// Round-trip a C2D_HB discovery packet (the keepalive).
 		let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let server_addr = server.local_addr().unwrap();
 		let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1499,14 +1369,6 @@ mod tests {
 			other => panic!("unexpected {other:?}"),
 		}
 	}
-
-	// ---------- UdpFlowState pure-state tests ----------
-	//
-	// These pin the per-packet decision table extracted from
-	// `UdpPayloadInner::run` so the bounded-state guards (REORDER_CAP,
-	// u32::MAX wrap-protection on both packet_id and ack range) survive
-	// future refactors. The same invariants are also exercised under
-	// arbitrary input by the `udp_flow_state` fuzz target in `fuzz/`.
 
 	const CID: i32 = 0xABCD;
 	const DID: i32 = 0x1234;
@@ -1543,10 +1405,8 @@ mod tests {
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(2), now()));
 		assert!(s.handle_data(data_pkt(1), now()));
-		// Gap at 0 → nothing drains.
 		assert!(s.drain_contiguous(now()).is_empty());
 		assert_eq!(s.packets_want(), 0);
-		// Fill the gap; everything contiguous flushes.
 		assert!(s.handle_data(data_pkt(0), now()));
 		let drained = s.drain_contiguous(now());
 		assert_eq!(drained.len(), 3);
@@ -1565,13 +1425,10 @@ mod tests {
 	#[test]
 	fn handle_data_bounds_reorder_window_but_always_takes_want() {
 		let mut s = fresh();
-		// Skip 0 so nothing drains; fill the rest of the window.
 		for i in 1..(REORDER_CAP as u32) {
 			assert!(s.handle_data(data_pkt(i), now()));
 		}
-		// First id past the window: dropped.
 		assert!(!s.handle_data(data_pkt(REORDER_CAP as u32), now()));
-		// The missing packets_want is still accepted and drains everything.
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert_eq!(s.drain_contiguous(now()).len(), REORDER_CAP);
 		assert_eq!(s.received_len(), 0);
@@ -1582,13 +1439,11 @@ mod tests {
 		let mut s = fresh();
 		s.packets_want = u32::MAX - 1;
 		s.delivered_any = true;
-		// Out of order across the wrap.
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert!(s.handle_data(data_pkt(u32::MAX - 1), now()));
 		assert!(s.handle_data(data_pkt(u32::MAX), now()));
 		assert_eq!(s.drain_contiguous(now()).len(), 3);
 		assert_eq!(s.packets_want(), 1);
-		// Pre-wrap ids are now behind packets_want.
 		assert!(!s.handle_data(data_pkt(u32::MAX), now()));
 		assert!(s.handle_data(data_pkt(3), now()));
 		let ack = s.build_send_ack();
@@ -1617,8 +1472,6 @@ mod tests {
 		assert!(s.handle_data(data_pkt(0), now()));
 		assert!(s.handle_data(data_pkt(1), now()));
 		s.drain_contiguous(now());
-		// Now packets_want=2; an old packet_id=0 must drop, not
-		// re-insert and not panic.
 		assert!(!s.handle_data(data_pkt(0), now()));
 		assert_eq!(s.received_len(), 0);
 	}
@@ -1628,7 +1481,6 @@ mod tests {
 		let s = fresh();
 		let ack = s.build_send_ack();
 		assert_eq!(ack.connection_id, DID);
-		// UdpAck::empty zeroes the body; just check no panic + same shape.
 		assert!(ack.payload.is_empty());
 	}
 
@@ -1644,9 +1496,7 @@ mod tests {
 
 	#[test]
 	fn handle_data_rejects_far_ahead_packet() {
-		// Regression for the udp_flow_state fuzz target's first crash
-		// (OOM): one Data packet with packet_id ≫ packets_want used to
-		// drive a multi-GiB ack bitmap. It's now outside the window.
+		// Found by the udp_flow_state fuzz target: such an id used to build a multi-GiB ack.
 		let mut s = fresh();
 		assert!(s.handle_data(data_pkt(0), now()));
 		s.drain_contiguous(now());
@@ -1670,17 +1520,13 @@ mod tests {
 	#[test]
 	fn build_send_ack_marks_received_and_missing() {
 		let mut s = fresh();
-		// Ingest 0 (consumed), then 2 + 4 with gaps at 3.
 		s.handle_data(data_pkt(0), now());
 		s.drain_contiguous(now());
 		s.handle_data(data_pkt(2), now());
 		s.handle_data(data_pkt(4), now());
 		let ack = s.build_send_ack();
-		// first_missing = 1 (packets_want=1 after drain; 1 not in
-		// received). packet_id = first_missing - 1 = 0.
+		// Ids 1 and 3 are missing.
 		assert_eq!(ack.packet_id, 0);
-		// payload covers [first_missing..=end] = [1, 2, 3, 4]:
-		//   1 missing → 0, 2 received → 1, 3 missing → 0, 4 received → 1.
 		assert_eq!(ack.payload, vec![0, 1, 0, 1]);
 	}
 
@@ -1696,7 +1542,6 @@ mod tests {
 	fn ack_reports_receive_rate_per_second() {
 		let t0 = now();
 		let mut s = fresh();
-		// 10 × 1000 B inside the first second; nothing latched yet.
 		for i in 0..10 {
 			assert!(s.handle_data(
 				data_bytes(i, 1000),
@@ -1705,7 +1550,6 @@ mod tests {
 		}
 		s.drain_contiguous(now());
 		assert_eq!(s.build_send_ack().recv_bytes_per_sec, 0);
-		// The first packet past the 1 s mark closes the window.
 		s.handle_data(data_bytes(10, 1000), t0 + Duration::from_secs(1));
 		s.drain_contiguous(now());
 		assert_eq!(s.build_send_ack().recv_bytes_per_sec, 10_000);
@@ -1719,7 +1563,6 @@ mod tests {
 	#[test]
 	fn handle_ack_minus_one_is_no_op() {
 		let mut s = fresh();
-		// Stash an outgoing packet so we can prove it isn't disturbed.
 		let _ = s.enqueue_send(b"hello");
 		assert_eq!(s.sent_len(), 1);
 		s.handle_ack(UdpAck {
@@ -1735,13 +1578,11 @@ mod tests {
 	#[test]
 	fn handle_ack_drops_acked_outgoing_packets() {
 		let mut s = fresh();
-		// Send 4 small payloads → 4 outstanding packet IDs (0..=3).
 		for _ in 0..4 {
 			let _ = s.enqueue_send(b"x");
 		}
 		assert_eq!(s.sent_len(), 4);
-		// ack.packet_id = 1: retain k > 1, so packet_ids 0 and 1 are
-		// dropped. payload [1, 1] also acks packet_ids 2 and 3.
+		// `packet_id` acks everything up to 1, the bitmap 2 and 3.
 		s.handle_ack(UdpAck {
 			connection_id: DID,
 			packet_id: 1,
@@ -1759,8 +1600,7 @@ mod tests {
 		for _ in 0..4 {
 			let _ = s.enqueue_send(b"x");
 		}
-		// Outstanding: MAX-1, MAX, 0, 1. Ack through MAX-1, plus 0 via the
-		// bitmap; the post-wrap ids must survive the retain.
+		// Ack through MAX-1, plus 0 in the bitmap: MAX and 1 stay.
 		s.handle_ack(UdpAck {
 			connection_id: DID,
 			packet_id: u32::MAX - 1,
@@ -1781,7 +1621,6 @@ mod tests {
 		assert_eq!(pkts[0].packet_id, 0);
 		assert_eq!(pkts[1].packet_id, 1);
 		assert_eq!(pkts[2].packet_id, 2);
-		// Each packet's connection_id is the camera's id (DID).
 		for p in &pkts {
 			assert_eq!(p.connection_id, DID);
 		}
