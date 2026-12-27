@@ -145,8 +145,6 @@ pub fn build_bc_opts(cfg: &CameraConfig, power: Power) -> BcCameraOpt {
 			ConnectionProtocol::TcpUdp
 		},
 		discovery,
-		// With backoff (1, 2, 4, 8, 16 s): enough for a late registration or a waking camera.
-		max_discovery_retries: 5,
 		credentials: Credentials {
 			username: cfg.username.clone(),
 			password: cfg.password.clone(),
@@ -224,7 +222,6 @@ mod tests {
 		assert_eq!(opts.port, Some(9000));
 		assert!(matches!(opts.protocol, ConnectionProtocol::TcpUdp));
 		assert!(matches!(opts.discovery, DiscoveryMethods::Relay));
-		assert_eq!(opts.max_discovery_retries, 5);
 		assert_eq!(opts.credentials.username, "admin");
 		assert_eq!(opts.credentials.password.as_deref(), Some("s3cret"));
 		assert!(!opts.debug);

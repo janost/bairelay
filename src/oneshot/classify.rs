@@ -46,7 +46,7 @@ fn classify_core(err: &CoreError) -> i32 {
 		| CoreError::DroppedConnection
 		| CoreError::ConnectionShutdown
 		| CoreError::ConnectionUnavailable
-		| CoreError::CannotInitCamera
+		| CoreError::CameraNotFound(_)
 		| CoreError::RelayTerminate
 		| CoreError::CameraTerminate
 		| CoreError::AddrResolutionError
@@ -92,9 +92,13 @@ mod tests {
 	}
 
 	#[test]
-	fn classify_dropped_connection_is_connection() {
-		let e: anyhow::Error = CoreError::DroppedConnection.into();
-		assert_eq!(classify(&e), EXIT_CONNECTION);
+	fn classify_no_connection_is_connection() {
+		for e in [
+			CoreError::DroppedConnection,
+			CoreError::CameraNotFound("192.0.2.1:9000: no answer in time".into()),
+		] {
+			assert_eq!(classify(&e.into()), EXIT_CONNECTION);
+		}
 	}
 
 	#[test]

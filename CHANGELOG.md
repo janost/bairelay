@@ -114,6 +114,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - the credential of `cloud-authorise` is used for its 90 days, not only for 30 (a file from an older version keeps its date); when Reolink refuses the refresh token, the password and the trust token are tried
 - errors of the cloud login name the cause (DNS, certificate, timeout) and the HTTP status, and none quotes an access token
 - network errors read as plain text, such as `Connection refused (os error 111)` and `no answer in time`; they were printed as Rust debug values or as `Timeout`
+- a camera that is not found gives the reason for each way that was tried, such as `192.168.1.5:9000: Connection refused (os error 111)`; the log and the one-shots said only `Timed out while waiting for camera reply` or `Cannot contact camera at given address`
 - login failures retry on a 5–30 min backoff instead of stopping the camera; the daemon only exits on shutdown
 - session setup requests time out; keepalive drops a dead connection on the first probe; connect backoff resets only after a stable session
 - video RTP timestamps stay monotonic across the camera's 71.6 min µs wrap; codec seeded from the BcMedia tag

@@ -17,7 +17,7 @@ pub mod udpsource;
 
 pub(crate) use self::{
 	bcconn::BcConnection, bcconn::*, bcsub::BcSubscription, discovery::CameraDiscoverer,
-	discovery::Discovery, tcpsource::TcpSource, udpsource::UdpSource,
+	discovery::Discovery, discovery::RegisterResult, tcpsource::TcpSource, udpsource::UdpSource,
 };
 
 #[derive(Debug)]

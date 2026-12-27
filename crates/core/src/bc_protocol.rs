@@ -1,7 +1,8 @@
 use crate::bc;
 use crate::cloud::Sigv3Bundle;
 use crate::redact::UidTail;
-use futures::stream::StreamExt;
+use futures::future::{BoxFuture, FutureExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use log::*;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
@@ -10,6 +11,7 @@ use std::{
 	sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use tokio::sync::{Mutex, RwLock};
+use tokio::time::{Duration, sleep, timeout};
 
 use Md5Trunc::*;
 
@@ -67,7 +69,10 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 /// A live relay answers in well under a second. Without this limit a dead one holds the round for
 /// its 15 s socket timeout.
-const REGISTRATION_ROUND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const REGISTRATION_ROUND_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// With pauses of 1, 2, 4, 8 and 16 s: enough for a late registration or a waking camera.
+const REGISTRATION_RETRIES: u32 = 5;
 
 enum ReadKind {
 	ReadOnly,
@@ -112,8 +117,6 @@ pub struct BcCameraOpt {
 	pub protocol: ConnectionProtocol,
 	/// Discovery method to allow
 	pub discovery: DiscoveryMethods,
-	/// Maximum number of retries for discovery
-	pub max_discovery_retries: usize,
 	/// Credentials for login
 	pub credentials: Credentials,
 	/// Reolink account e-mail, only used with [`DiscoveryMethods::Cloud`]
@@ -263,6 +266,111 @@ pub(crate) fn pick_udp_sockets(addrs: &[IpAddr], port: Option<u16>) -> Vec<Socke
 	sockets
 }
 
+/// `Err` holds one `way: reason` for each way that was tried.
+type Search = std::result::Result<CameraLocation, Vec<String>>;
+
+/// The first way that finds the camera ends the search, a failed one does not.
+async fn first_found(ways: Vec<BoxFuture<'_, Search>>) -> Search {
+	let mut ways: FuturesUnordered<_> = ways.into_iter().collect();
+	let mut failures = vec![];
+	while let Some(outcome) = ways.next().await {
+		match outcome {
+			Ok(location) => return Ok(location),
+			Err(mut why) => failures.append(&mut why),
+		}
+	}
+	Err(failures)
+}
+
+async fn attempt(
+	name: &str,
+	uid: &str,
+	path: SessionPath,
+	method: impl Future<Output = Result<DiscoveryResult>>,
+) -> Search {
+	let way = path.as_str();
+	info!("{name}: Trying {way} discovery");
+	match method.await {
+		Ok(result) => {
+			// Info logs end up in bug reports, so they show only the tail of the UID.
+			info!(
+				"{name}: {way} discovery success {} at {}",
+				UidTail(uid),
+				result.get_addr()
+			);
+			Ok(CameraLocation::Udp { result, path })
+		}
+		Err(e) => Err(vec![format!("{way}: {e}")]),
+	}
+}
+
+/// Registers with Reolink's servers, then asks for the camera in every allowed way at once.
+async fn through_servers(
+	name: &str,
+	uid: &str,
+	flags: resolution::DiscoveryFlags,
+	reg_factory: &RegFactory,
+) -> Search {
+	let (disc, registered) = register_with_retry(name, uid, reg_factory)
+		.await
+		.map_err(|why| vec![format!("Reolink's servers: {why}")])?;
+	let mut ways = vec![];
+	if flags.remote {
+		let method = disc.remote(uid, &registered);
+		ways.push(attempt(name, uid, SessionPath::Remote, method).boxed());
+	}
+	if flags.map {
+		let method = disc.map(&registered);
+		ways.push(
+			async {
+				sleep(Duration::from_millis(250)).await;
+				attempt(name, uid, SessionPath::Map, method).await
+			}
+			.boxed(),
+		);
+	}
+	if flags.relay {
+		let method = disc.relay(&registered);
+		ways.push(
+			async {
+				sleep(Duration::from_millis(500)).await;
+				attempt(name, uid, SessionPath::Relay, method).await
+			}
+			.boxed(),
+		);
+	}
+	first_found(ways).await
+}
+
+/// Reolink updates a registration only when someone tries to connect, so the first rounds can fail.
+async fn register_with_retry(
+	name: &str,
+	uid: &str,
+	reg_factory: &RegFactory,
+) -> std::result::Result<(Arc<dyn CameraDiscoverer>, RegisterResult), String> {
+	let mut retry = 0;
+	loop {
+		// Each round needs a new client id.
+		let disc = reg_factory().await.map_err(|e| e.to_string())?;
+		let round = disc.get_registration(uid);
+		let why = match timeout(REGISTRATION_ROUND_TIMEOUT, round).await {
+			Ok(Ok(registered)) => return Ok((disc, registered)),
+			Ok(Err(why)) => why,
+			Err(_) => "no answer in time".to_string(),
+		};
+		if retry == REGISTRATION_RETRIES {
+			return Err(why);
+		}
+		let pause = 1 << retry;
+		retry += 1;
+		info!(
+			"{name}: discovery attempt {retry}/{} failed ({why}); retrying in {pause}s",
+			REGISTRATION_RETRIES + 1
+		);
+		sleep(Duration::from_secs(pause)).await;
+	}
+}
+
 impl BcCamera {
 	async fn find_camera(options: &BcCameraOpt) -> Result<CameraLocation> {
 		// Account ("cloud") cameras advertise sigV3 (`lver=3`) on the connect.
@@ -286,158 +394,50 @@ impl BcCamera {
 		discovery: std::sync::Arc<dyn CameraDiscoverer>,
 		reg_factory: RegFactory,
 	) -> Result<CameraLocation> {
+		let name = &options.name;
+		let mut failures = vec![];
+
 		if let ConnectionProtocol::Tcp | ConnectionProtocol::TcpUdp = options.protocol {
-			let mut sockets = pick_tcp_sockets(&options.addrs, options.port);
-			if !sockets.is_empty() {
-				info!("{}: Trying TCP discovery", options.name);
-				for socket in sockets.drain(..) {
-					let channel_id: u8 = options.channel_id;
-					if let Ok(addr) = discovery.check_tcp(socket, channel_id).await.map(|_| {
-						info!("{}: TCP Discovery success at {:?}", options.name, socket);
-						socket
-					}) {
-						return Ok(CameraLocation::Tcp(addr));
+			for socket in pick_tcp_sockets(&options.addrs, options.port) {
+				info!("{name}: Trying TCP discovery at {socket}");
+				match discovery.check_tcp(socket, options.channel_id).await {
+					Ok(()) => {
+						info!("{name}: TCP discovery success at {socket}");
+						return Ok(CameraLocation::Tcp(socket));
+					}
+					Err(e) => {
+						debug!("{name}: no camera at {socket}: {e}");
+						failures.push(format!("{socket}: {e}"));
 					}
 				}
 			}
 		}
 
 		if let (Some(uid), ConnectionProtocol::Udp | ConnectionProtocol::TcpUdp) =
-			(options.uid.as_ref(), options.protocol)
+			(&options.uid, options.protocol)
 		{
-			let sockets = pick_udp_sockets(&options.addrs, options.port);
+			debug!("{name}: UDP discovery for UID {uid}");
 			let flags = resolution::discovery_flags_for(options.discovery);
-			let (allow_local, allow_remote, allow_map, allow_relay) =
-				(flags.local, flags.remote, flags.map, flags.relay);
-			// Info logs end up in bug reports, so they show only the tail of the UID.
-			debug!("{}: UDP discovery for UID {}", options.name, uid);
-
-			let res = tokio::select! {
-				Ok(v) = async {
-					let uid_local = uid.clone();
-					info!("{}: Trying local discovery", options.name);
-					let result = discovery.local(&uid_local, Some(sockets)).await;
-					match result {
-						Ok(disc) => {
-							info!(
-								"{}: Local discovery success {} at {}",
-								options.name,
-								UidTail(&uid_local),
-								disc.get_addr()
-							);
-							Ok(CameraLocation::Udp { result: disc, path: SessionPath::Local })
-						},
-						Err(e) => Err(e)
-					}
-				}, if allow_local => Ok(v),
-				Ok(v) = async {
-					let mut reg_disc = reg_factory().await?;
-					let reg_result;
-					// Reolink updates a registration only when someone tries to connect, so the first rounds can fail.
-					let mut retry = 0;
-					let max_retry: usize = options.max_discovery_retries;
-					loop {
-						tokio::task::yield_now().await;
-						let round = tokio::time::timeout(
-							REGISTRATION_ROUND_TIMEOUT,
-							reg_disc.get_registration(uid),
-						)
-						.await;
-						let round_err = match round {
-							Ok(Ok(result)) => {
-								reg_result = result;
-								break;
-							}
-							Ok(Err(e)) => e,
-							Err(_) => Error::DiscoveryTimeout,
-						};
-						if retry >= max_retry && max_retry > 0 {
-							return Err(round_err);
-						}
-						// A flat 1 s gap would use up the retries before Reolink or a sleeping camera is ready.
-						let backoff = (1u64 << (retry.min(5) as u32)).min(30);
-						log::info!(
-							"{}: discovery attempt {}/{} failed ({round_err}); retrying in {backoff}s",
-							options.name,
-							retry + 1,
-							if max_retry > 0 {
-								format!("{max_retry}")
-							} else {
-								"infinite".to_string()
-							}
-						);
-						retry += 1;
-						tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-						// New discovery to get new client IDs
-						reg_disc = reg_factory().await?;
-					};
-					tokio::select! {
-						Ok(v) = async {
-							let uid_remote = uid.clone();
-							info!("{}: Trying remote discovery", options.name);
-							let result = reg_disc
-								.remote(&uid_remote, &reg_result)
-								.await;
-							match result {
-								Ok(disc) => {
-									info!(
-										"{}: Remote discovery success {} at {}",
-										options.name,
-										UidTail(&uid_remote),
-										disc.get_addr()
-									);
-									Ok(CameraLocation::Udp { result: disc, path: SessionPath::Remote })
-								},
-								Err(e) => Err(e)
-							}
-						}, if allow_remote => Ok(v),
-						Ok(v) = async {
-							let uid_map = uid.clone();
-							tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
-							info!("{}: Trying map discovery", options.name);
-							let result = reg_disc.map(&reg_result).await;
-							match result {
-								Ok(disc) => {
-									info!(
-										"{}: Map success {} at {}",
-										options.name,
-										UidTail(&uid_map),
-										disc.get_addr()
-									);
-									Ok(CameraLocation::Udp { result: disc, path: SessionPath::Map })
-								},
-								Err(e) => Err(e),
-							}
-						}, if allow_map => Ok(v),
-						Ok(v) = async {
-							let uid_relay = uid.clone();
-							tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-							info!("{}: Trying relay discovery", options.name);
-							let result = reg_disc.relay(&reg_result).await;
-							match result {
-								Ok(disc) => {
-									info!(
-										"{}: Relay success {} at {}",
-										options.name,
-										UidTail(&uid_relay),
-										disc.get_addr()
-									);
-									Ok(CameraLocation::Udp { result: disc, path: SessionPath::Relay })
-								},
-								Err(e) => Err(e),
-							}
-						}, if allow_relay => Ok(v),
-						else => Err(Error::DiscoveryTimeout),
-					}
-				}, if allow_remote || allow_map || allow_relay => Ok(v),
-				else => Err(Error::DiscoveryTimeout),
-			}?;
-
-			return Ok(res);
+			let mut ways = vec![];
+			if flags.local {
+				let sockets = pick_udp_sockets(&options.addrs, options.port);
+				let method = discovery.local(uid, Some(sockets));
+				ways.push(attempt(name, uid, SessionPath::Local, method).boxed());
+			}
+			if flags.remote || flags.map || flags.relay {
+				ways.push(through_servers(name, uid, flags, &reg_factory).boxed());
+			}
+			match first_found(ways).await {
+				Ok(location) => return Ok(location),
+				Err(mut why) => failures.append(&mut why),
+			}
 		}
 
-		info!("{}: Discovery failed", options.name);
-		Err(Error::CannotInitCamera)
+		Err(Error::CameraNotFound(if failures.is_empty() {
+			"no address and no uid to try".to_string()
+		} else {
+			failures.join("; ")
+		}))
 	}
 
 	async fn mint_cloud_bundle(options: &BcCameraOpt) -> Result<Sigv3Bundle> {
@@ -848,7 +848,6 @@ mod find_camera_tests {
 	};
 	use ConnectionProtocol::{Tcp, TcpUdp, Udp};
 	use DiscoveryMethods::{Cellular, Cloud, Local, Map, None as NoUdp, Relay, Remote};
-	use std::time::Duration;
 
 	fn opts(protocol: ConnectionProtocol, discovery: DiscoveryMethods) -> BcCameraOpt {
 		BcCameraOpt {
@@ -859,7 +858,6 @@ mod find_camera_tests {
 			port: None,
 			protocol,
 			discovery,
-			max_discovery_retries: 5,
 			credentials: Credentials::new("admin", Some("pw")),
 			cloud_account: None,
 			cloud_password: None,
@@ -887,7 +885,7 @@ mod find_camera_tests {
 			log: log.clone(),
 			on_check_tcp: next(Error::DroppedConnection),
 			on_local: next(Error::DiscoveryTimeout),
-			on_get_registration: next(Error::DiscoveryNoRelay("p2p (refused)".into())),
+			on_get_registration: next(Error::RegisterError),
 			on_remote: next(Error::NoDev),
 			on_map: next(Error::CameraTerminate),
 			on_relay: next(Error::RelayTerminate),
@@ -897,7 +895,7 @@ mod find_camera_tests {
 			let disc = same.clone();
 			Box::pin(async move { Ok(disc) })
 		});
-		let found = tokio::time::timeout(
+		let found = timeout(
 			Duration::from_secs(100),
 			BcCamera::find_camera_with_discoverer(opts, disc, factory),
 		)
@@ -938,31 +936,37 @@ mod find_camera_tests {
 				Tcp,
 				Relay,
 				"-xxxxx",
-				Err("Cannot contact camera at given address"),
+				Err("camera not found: 192.0.2.1:9000: Dropped connection"),
 			),
 			(
 				Udp,
 				Local,
 				"x-xxxx",
-				Err("Timed out while waiting for camera reply"),
+				Err("camera not found: udp-local: Timed out while waiting for camera reply"),
 			),
 			(
 				TcpUdp,
 				Relay,
 				"---xxx",
-				Err("Timed out while waiting for camera reply"),
+				Err("camera not found: 192.0.2.1:9000: Dropped connection; \
+				 udp-local: Timed out while waiting for camera reply; \
+				 Reolink's servers: Register refuses to accept us"),
 			),
 			(
 				TcpUdp,
 				Relay,
 				"--+---",
-				Err("Timed out while waiting for camera reply"),
+				Err("camera not found: 192.0.2.1:9000: Dropped connection; \
+				 udp-local: Timed out while waiting for camera reply; \
+				 udp-remote: Cannot perform lookup with this camera against reolink servers; \
+				 udp-map: Camera terminated the connection; \
+				 udp-relay: Relay terminated the connection"),
 			),
 			(
 				Udp,
 				NoUdp,
 				"xxxxxx",
-				Err("Timed out while waiting for camera reply"),
+				Err("camera not found: no address and no uid to try"),
 			),
 		];
 		for (protocol, discovery, outcomes, wanted) in rows {
@@ -1003,7 +1007,7 @@ mod find_camera_tests {
 			assert!(
 				match err {
 					Error::Cloud(_) => stops_at_token,
-					Error::CannotInitCamera => !stops_at_token,
+					Error::CameraNotFound(_) => !stops_at_token,
 					_ => false,
 				},
 				"{discovery:?}: {err:?}"
@@ -1148,7 +1152,6 @@ mod bccamera_opt_tests {
 			port: Some(9000),
 			protocol: ConnectionProtocol::Tcp,
 			discovery: resolution::DiscoveryMethods::Local,
-			max_discovery_retries: 3,
 			credentials: Credentials::new("admin".to_string(), None::<String>),
 			cloud_account: None,
 			cloud_password: None,
@@ -1170,7 +1173,6 @@ mod bccamera_opt_tests {
 			port: Some(9000),
 			protocol: ConnectionProtocol::Tcp,
 			discovery: resolution::DiscoveryMethods::Local,
-			max_discovery_retries: 3,
 			credentials: Credentials::new("admin".to_string(), Some("hunter2".to_string())),
 			cloud_account: None,
 			cloud_password: None,

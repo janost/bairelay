@@ -965,8 +965,13 @@ impl Discovery {
 		})
 	}
 
-	pub(crate) async fn get_registration(&self, uid: &str) -> Result<RegisterResult> {
-		let (targets, dns_errors) = self.discoverer.resolve_relay_addrs().await?;
+	/// `Err` says for each server why it did not help.
+	pub(crate) async fn get_registration(
+		&self,
+		uid: &str,
+	) -> std::result::Result<RegisterResult, String> {
+		let resolved = self.discoverer.resolve_relay_addrs().await;
+		let (targets, dns_errors) = resolved.map_err(|e| e.to_string())?;
 		for (host, err) in &dns_errors {
 			log::warn!("Discovery: DNS lookup failed for {host}:9999 — {err}");
 		}
@@ -1015,11 +1020,11 @@ impl Discovery {
 			.map(|(host, why)| format!("{host} ({why})"))
 			.collect::<Vec<_>>()
 			.join(", ");
-		Err(Error::DiscoveryNoRelay(if detail.is_empty() {
+		Err(if detail.is_empty() {
 			"no relays resolved".to_string()
 		} else {
 			detail
-		}))
+		})
 	}
 
 	// Send a dummy login: any Bc packet in reply means that TCP works.
@@ -1053,7 +1058,7 @@ impl Discovery {
 
 		let _bc: Bc = timeout(TCP_WAIT, tcp_source.next())
 			.await?
-			.ok_or(Error::CannotInitCamera)??; // Successful recv should mean a Bc packet if not then deser will fail
+			.ok_or(Error::DroppedConnection)??; // Successful recv should mean a Bc packet if not then deser will fail
 		Ok(())
 	}
 
@@ -1078,21 +1083,14 @@ impl Discovery {
 			})
 		}
 
-		let connect_result;
-		loop {
+		let mut failure = Error::DiscoveryTimeout;
+		let connect_result = loop {
 			match futures.next().await {
-				Some(Ok(good_result)) => {
-					connect_result = good_result;
-					break;
-				}
-				Some(Err(_)) => {
-					continue;
-				}
-				None => {
-					return Err(Error::DiscoveryTimeout);
-				}
+				Some(Ok(good_result)) => break good_result,
+				Some(Err(e)) => failure = e,
+				None => return Err(failure),
 			}
-		}
+		};
 		drop(futures);
 
 		let socket = self.discoverer.get_socket().await;
@@ -1181,7 +1179,7 @@ impl Discovery {
 #[async_trait::async_trait]
 pub(crate) trait CameraDiscoverer: Send + Sync {
 	async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()>;
-	async fn get_registration(&self, uid: &str) -> Result<RegisterResult>;
+	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String>;
 	async fn local(
 		&self,
 		uid: &str,
@@ -1197,7 +1195,7 @@ impl CameraDiscoverer for Discovery {
 	async fn check_tcp(&self, addr: SocketAddr, channel_id: u8) -> Result<()> {
 		Discovery::check_tcp(self, addr, channel_id).await
 	}
-	async fn get_registration(&self, uid: &str) -> Result<RegisterResult> {
+	async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
 		Discovery::get_registration(self, uid).await
 	}
 	async fn local(
@@ -1409,13 +1407,14 @@ pub(crate) mod test_support {
 				.push(("check_tcp", String::new()));
 			self.on_check_tcp.resolve(()).await
 		}
-		async fn get_registration(&self, uid: &str) -> Result<RegisterResult> {
+		async fn get_registration(&self, uid: &str) -> std::result::Result<RegisterResult, String> {
 			self.log
 				.entries
 				.lock()
 				.unwrap()
 				.push(("get_registration", uid.to_string()));
-			self.on_get_registration.resolve(dummy_reg_result()).await
+			let outcome = self.on_get_registration.resolve(dummy_reg_result());
+			outcome.await.map_err(|e| e.to_string())
 		}
 		async fn local(
 			&self,

@@ -85,10 +85,6 @@ pub enum Error {
 	#[error("no answer in time")]
 	Timeout(#[source] std::sync::Arc<tokio::time::error::Elapsed>),
 
-	/// Raised when a camera cannot be connected to ay any of the given addresses
-	#[error("Cannot contact camera at given address")]
-	CannotInitCamera,
-
 	/// Raised when failed to login to the camera
 	#[error("Credential error")]
 	AuthFailed,
@@ -119,9 +115,9 @@ pub enum Error {
 	#[error("Timed out while waiting for camera reply")]
 	DiscoveryTimeout,
 
-	/// Raised when every P2P relay refused or failed; carries the reason per relay
-	#[error("no relay accepted registration — {0}")]
-	DiscoveryNoRelay(String),
+	/// No way to the camera worked; carries each one that was tried with its reason
+	#[error("camera not found: {0}")]
+	CameraNotFound(String),
 
 	/// Raised during a (de)seralisation error
 	#[error("cannot encode the request: {0}")]
@@ -379,10 +375,6 @@ mod tests {
 			"BcUDP reconnect timeout"
 		);
 		assert_eq!(format!("{}", Error::TokioBcSendError), "Send Error");
-		assert_eq!(
-			format!("{}", Error::CannotInitCamera),
-			"Cannot contact camera at given address"
-		);
 		assert_eq!(format!("{}", Error::AuthFailed), "Credential error");
 		assert_eq!(
 			format!("{}", Error::AddrResolutionError),
@@ -395,13 +387,6 @@ mod tests {
 		assert_eq!(
 			format!("{}", Error::DiscoveryTimeout),
 			"Timed out while waiting for camera reply"
-		);
-		assert_eq!(
-			format!(
-				"{}",
-				Error::DiscoveryNoRelay("p2p.reolink.com (query failed: Timeout)".to_string())
-			),
-			"no relay accepted registration — p2p.reolink.com (query failed: Timeout)"
 		);
 		assert_eq!(
 			format!("{}", Error::ConnectionUnavailable),
