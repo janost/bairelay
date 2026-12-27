@@ -35,6 +35,12 @@ pub mod wake_lock;
 pub mod watchdog;
 pub mod webhook_listener;
 
+/// The nightly workflow sets `BAIRELAY_VERSION` to a version that names the commit.
+pub const VERSION: &str = match option_env!("BAIRELAY_VERSION") {
+	Some(version) => version,
+	None => env!("CARGO_PKG_VERSION"),
+};
+
 #[cfg(test)]
 pub(crate) mod test_logs {
 	use std::sync::{Arc, Mutex};

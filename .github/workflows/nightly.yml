@@ -9,11 +9,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# A newer push supersedes an in-flight nightly; the next run re-uploads
-# every asset, so cancelling mid-publish is harmless.
+# A cancelled publish would leave a download missing. Of the runs that wait,
+# GitHub keeps only the newest.
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -74,7 +74,17 @@ jobs:
         with:
           key: nightly-${{ matrix.name }}
 
+      - name: Name the commit in the version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          echo "BAIRELAY_VERSION=${version}+nightly-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
       - run: cargo build --locked --release --bin bairelay
+
+      - name: Check that the binary names the commit
+        shell: bash
+        run: target/release/bairelay --version | grep -F "+nightly-${GITHUB_SHA::7}"
 
       - name: Package (tar.gz)
         if: runner.os != 'Windows'

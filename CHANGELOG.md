@@ -45,6 +45,7 @@ Two-way audio (talk), ported from the neolink talk client:
 - hassio: apply `talk_dir`, `cloud_account`, `cloud_password` and `[cameras.talk_config]` from the TOML overlay; they were ignored
 - docs: the examples for `[push_listener]`, the add-on's `config.toml` and `users add` were refused by bairelay; they work as written now
 - docs: README.md and the add-on documentation name the stream addresses and say that a renewed certificate needs a restart
+- nightly binaries name their commit in `--version`, the start-up log and Home Assistant, as `1.1.2+nightly-abc1234`; all of them called themselves 1.1.2
 - set-time: keep `loginLock`, `lockTime`, `allowedTimes` and `deviceId`, which each run dropped from the camera's settings
 
 - talk: `talk` one-shot and `control/talk` topic

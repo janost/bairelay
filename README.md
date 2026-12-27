@@ -491,7 +491,7 @@ By default each camera's `status/preview` topic publishes a base64-encoded JPEG 
 
 ### Build version
 
-Bairelay's version is `[workspace.package].version` in the root `Cargo.toml`, exposed via `bairelay --version`. Release cuts happen via `scripts/release.sh <version>` — it bumps the manifest, refreshes the lockfile, drafts a CHANGELOG entry, commits, tags `v<version>`, and pushes; the `release.yml` workflow then matrix-builds the binaries. Between releases every build of a given commit produces an identical binary — see `docs/architecture.md` § Reproducible builds.
+Bairelay's version is `[workspace.package].version` in the root `Cargo.toml`, exposed via `bairelay --version`; a nightly binary adds its commit, as in `X.Y.Z+nightly-abc1234`. Release cuts happen via `scripts/release.sh <version>` — it bumps the manifest, refreshes the lockfile, drafts a CHANGELOG entry, commits, tags `v<version>`, and pushes; the `release.yml` workflow then matrix-builds the binaries. Between releases every build of a given commit produces an identical binary — see `docs/architecture.md` § Reproducible builds.
 
 ### Test rig
 

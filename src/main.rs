@@ -93,7 +93,7 @@ async fn async_main() -> Result<()> {
 		std::process::exit(code);
 	}
 
-	info!(version = %env!("CARGO_PKG_VERSION"), "bairelay starting");
+	info!(version = %bairelay::VERSION, "bairelay starting");
 
 	let config_path = cli.config_path();
 	let config = load_config(config_path)?;
@@ -184,7 +184,7 @@ async fn async_main() -> Result<()> {
 				topic_prefix.clone(),
 				d.topic.clone(),
 				d.features.clone(),
-				env!("CARGO_PKG_VERSION").to_string(),
+				bairelay::VERSION.to_string(),
 			)
 		}),
 		_ => None,

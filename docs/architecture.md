@@ -305,7 +305,7 @@ Bairelay release artefacts are bit-for-bit reproducible from `(commit, target tr
 
 - `Cargo.lock` is committed; every CI and release `cargo`/`cross` invocation passes `--locked`.
 - No `git = "..."` dependencies — everything resolves through `crates.io` or workspace `path =`.
-- `build.rs` is absent. The version comes from `env!("CARGO_PKG_VERSION")`, sourced from `[workspace.package].version`.
+- `build.rs` is absent. The version comes from `env!("CARGO_PKG_VERSION")`, sourced from `[workspace.package].version`, unless the build sets `BAIRELAY_VERSION`; the nightly workflow sets it to `<version>+nightly-<commit>`.
 - No build-time wall-clock timestamps, hostnames, usernames, or absolute build paths are embedded. Every `SystemTime::now()` / `OffsetDateTime::now_utc()` in the tree is runtime.
 - `[profile.release]` sets `strip = "symbols"`. The release workflow additionally exports `RUSTFLAGS=--remap-path-prefix=...` to rewrite the cargo registry + workspace paths that otherwise leak into panic strings. Cargo's `trim-paths` profile key, stable since 1.101, could replace it.
 - `SOURCE_DATE_EPOCH` is not consulted because no build date is embedded; the contract is the env-var-free baseline. Any future build-time date must go through `SOURCE_DATE_EPOCH` rather than `SystemTime::now()`.

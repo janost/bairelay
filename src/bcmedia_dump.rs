@@ -174,7 +174,7 @@ pub(crate) fn write_meta_sidecar(
 		"camera": camera,
 		"stream_kind": kind.to_string(),
 		"capture_started_at": format_utc_iso8601(SystemTime::now()),
-		"bairelay_version": env!("CARGO_PKG_VERSION"),
+		"bairelay_version": crate::VERSION,
 	});
 	let mut file = File::create(path)?;
 	file.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?;
@@ -360,10 +360,7 @@ mod tests {
 
 		assert_eq!(parsed["camera"].as_str(), Some("living-room"));
 		assert_eq!(parsed["stream_kind"].as_str(), Some("main"));
-		assert_eq!(
-			parsed["bairelay_version"].as_str(),
-			Some(env!("CARGO_PKG_VERSION"))
-		);
+		assert_eq!(parsed["bairelay_version"].as_str(), Some(crate::VERSION));
 
 		let captured = parsed["capture_started_at"]
 			.as_str()
