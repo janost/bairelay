@@ -71,16 +71,18 @@ fn merge_tables(base: &mut Table, overlay: Table) {
 	}
 }
 
-fn merge_cameras(base: &mut Vec<Value>, overlay: Vec<Value>) {
-	for camera in overlay {
-		let same = base
-			.iter_mut()
-			.find(|b| b.get("name") == camera.get("name"));
-		match (same, camera) {
-			(Some(Value::Table(base)), Value::Table(camera)) => merge_tables(base, camera),
-			(_, camera) => base.push(camera),
+/// A camera of the form takes one camera of the file. A second one with its name stays, so that
+/// `validate_config` refuses it.
+fn merge_cameras(base: &mut Vec<Value>, mut overlay: Vec<Value>) {
+	for camera in base.iter_mut().filter_map(Value::as_table_mut) {
+		let same = overlay
+			.iter()
+			.position(|o| o.get("name") == camera.get("name"));
+		if let Some(Value::Table(same)) = same.map(|i| overlay.remove(i)) {
+			merge_tables(camera, same);
 		}
 	}
+	base.append(&mut overlay);
 }
 
 #[cfg(test)]
@@ -167,6 +169,19 @@ mod tests {
 				no_user,
 				"[[cameras]]\nname = 'Hallway'\nidle_disc = true",
 				"[[cameras]]\nname = 'Hallway'\nuid = 'U'\nusername = 'admin'\npassword = 'pw'\nidle_disconnect = true",
+			),
+			// A name that the file has twice.
+			(
+				false,
+				"[]",
+				"[[cameras]]\nname = 'New'\naddress = '192.0.2.11'\n[[cameras]]\nname = 'New'\naddress = '192.0.2.12'",
+				"[[cameras]]\nname = 'New'\naddress = '192.0.2.11'\nusername = 'admin'\n[[cameras]]\nname = 'New'\naddress = '192.0.2.12'\nusername = 'admin'",
+			),
+			(
+				false,
+				no_user,
+				"[[cameras]]\nname = 'Hallway'\nuid = 'V'\n[[cameras]]\nname = 'Hallway'\nuid = 'W'",
+				"[[cameras]]\nname = 'Hallway'\nuid = 'V'\nusername = 'admin'\npassword = 'pw'\n[[cameras]]\nname = 'Hallway'\nuid = 'W'\nusername = 'admin'",
 			),
 		] {
 			let want: Table = toml::from_str(want).unwrap();
