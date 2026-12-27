@@ -1,7 +1,5 @@
-//! Middleman UDP loop on port 9999 (default). Handles `C2M_Q` (clients)
-//! and `D2M_Q` (cameras) queries and replies pointing the peer at our
-//! register listener. Its only state is the session anchors it issues
-//! for configured cameras.
+//! UDP loop on port 9999 (default): sends clients (`C2M_Q`) and cameras (`D2M_Q`) on to the
+//! register loop.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -60,10 +58,6 @@ async fn handle(
 			return;
 		}
 	};
-	// Resolve which local IP we should advertise to this peer. When
-	// `bind` is `0.0.0.0` we ask the kernel which interface IP it would
-	// use to reach `src`; advertising the wildcard makes Argus firmware
-	// silently reject the reply.
 	let advertise = advertise_ip(cfg.bind, src).to_string();
 	let reg_port = register_addr.port();
 	match payload {
@@ -104,18 +98,13 @@ async fn handle(
 				debug!(%src, uid = %q.uid, "D2M_Q for unconfigured UID; dropping packet");
 				return;
 			}
-			// Verified shape from a real Reolink cloud capture (			// live-verify): reg + log addresses, empty `<timer/>` and
-			// `<retry/>` markers, rsp/token/ac. Token + ac are
-			// session-bound; the cloud generates fresh values per query,
-			// so we do too. Stash the pair under the camera UID so the
-			// register loop can echo `ac` back in the matching
-			// `R2D_R_R` (cameras anchor to that value).
+			// The fields match a capture of Reolink's cloud, which also makes a new token and
+			// `ac` for each query. The register loop echoes the `ac`.
 			let token = rand::random::<u64>();
 			let ac = rand::random::<u32>();
 			// Tokio's clock, like the register loop's purge and lookup.
 			let now = tokio::time::Instant::now().into_std();
 			if !anchors.issue(&q.uid, token, ac, now) {
-				// Full UID is in the D2M_Q debug line above.
 				warn!(
 					%src, uid = %UidTail(&q.uid),
 					cap = crate::registry::MAX_MAP_ENTRIES,

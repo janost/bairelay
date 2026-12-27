@@ -1,13 +1,9 @@
-//! Operator-facing configuration for the wake server.
-
 use bairelay_neolink_core::redact::UidTail;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 use crate::registry::{MIN_UID_LEN, uid_matches};
 
-/// Operator-facing config block. Bind IP is inherited from the top-level
-/// `bind_addr`, not duplicated here.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WakeServerConfig {
@@ -26,9 +22,6 @@ pub struct WakeServerConfig {
 	#[serde(default = "default_stale_after_ms")]
 	pub stale_after_ms: u64,
 
-	/// Bind IP, populated from the top-level `bind_addr` when the binary
-	/// constructs a `RuntimeConfig` (see [`RuntimeConfig::from_block`]).
-	/// Skipped at TOML parse time so operators never set it directly.
 	#[serde(skip)]
 	pub bind: Option<IpAddr>,
 }
@@ -59,9 +52,6 @@ fn default_stale_after_ms() -> u64 {
 	80000
 }
 
-/// Validated runtime view consumed by `run()`. Constructed by the binary
-/// from a `WakeServerConfig`, the top-level `bind_addr` and the
-/// configured camera UIDs.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
 	pub bind: IpAddr,
@@ -69,16 +59,12 @@ pub struct RuntimeConfig {
 	pub register_port: u16,
 	pub heartbeat_ms: u32,
 	pub stale_after_ms: u64,
-	/// Configured (short, sticker) camera UIDs. `D2M_Q` and `D2R_HB` for
-	/// any other UID are dropped, so an unauthenticated LAN peer can't
-	/// fill the registry or anchor maps. See [`Self::allows_uid`].
+	/// UIDs as on the sticker. Packets for any other UID are dropped, because the sender needs no
+	/// credentials.
 	pub allowed_uids: Vec<String>,
 }
 
 impl RuntimeConfig {
-	/// Build a runtime config from a parsed `[wake_server]` block, a
-	/// resolved bind IP and the configured camera UIDs. Returns `Err(_)`
-	/// with a human-readable message on validation failure.
 	pub fn from_block(
 		block: &WakeServerConfig,
 		bind: IpAddr,
@@ -128,8 +114,6 @@ impl RuntimeConfig {
 		})
 	}
 
-	/// True if `reported`, a UID from a camera's `D2M_Q` / `D2R_HB`,
-	/// belongs to a configured camera (see [`uid_matches`]).
 	pub fn allows_uid(&self, reported: &str) -> bool {
 		self.allowed_uids.iter().any(|c| uid_matches(reported, c))
 	}

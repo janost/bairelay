@@ -1,6 +1,4 @@
-//! Register UDP loop on port 58200 (default). Handles D2R_HB, C2R_C,
-//! D2R_DISC, D2R_C_R, C2R_CFM. The wake burst is fire-and-forget, at
-//! most one in flight per camera.
+//! UDP loop on port 58200 (default): registrations, heartbeats and wake requests.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,19 +21,16 @@ use crate::registry::{CameraRegistry, SessionAnchors};
 
 const WAKE_BURST_COUNT: usize = 10;
 const WAKE_BURST_INTERVAL: Duration = Duration::from_millis(100);
-/// How long a burst lasts. A `C2R_C` for a camera whose burst started
-/// within this window joins it instead of starting another.
+/// A `C2R_C` that comes this soon after a burst began joins that burst.
 const WAKE_BURST_WINDOW: Duration = WAKE_BURST_INTERVAL.saturating_mul(WAKE_BURST_COUNT as u32);
 
-/// The most recent wake burst per camera address. `C2R_C` is
-/// unauthenticated; without coalescing every packet would spawn its own
-/// 10-packet burst at the camera.
+/// The last wake burst per camera. `C2R_C` is unauthenticated: without this, every packet would
+/// set off its own burst.
 #[derive(Default)]
 struct Bursts(HashMap<SocketAddr, (std::time::Instant, u32)>);
 
 impl Bursts {
-	/// `(sid, true)` for a new burst to `cam` the caller must start, or
-	/// `(sid, false)` with the sid of the burst already in flight.
+	/// The burst's sid, and whether the caller has to start it.
 	fn join_or_start(&mut self, cam: SocketAddr, now: std::time::Instant) -> (u32, bool) {
 		let live = |started: std::time::Instant| {
 			now.saturating_duration_since(started) < WAKE_BURST_WINDOW
@@ -45,8 +40,6 @@ impl Bursts {
 		{
 			return (sid, false);
 		}
-		// Only registered (configured) cameras get here, so this stays
-		// small; drop finished bursts anyway.
 		self.0.retain(|_, (started, _)| live(*started));
 		let sid = random_sid();
 		self.0.insert(cam, (now, sid));
@@ -140,11 +133,8 @@ async fn handle(
 	}
 }
 
-/// Handle the `D2R_R` registration request the camera sends straight after
-/// receiving our `M2D_Q_R`. Echo back the `<ac>` we issued during the
-/// preceding `M2D_Q_R`; cameras anchor to that value before they will
-/// proceed to `D2R_HB`. Cloud observed to send `<rsp>-4</rsp>` here
-/// (informational, not fatal) — we mirror that.
+/// The camera sends `D2R_HB` only after it got back the `ac` from our `M2D_Q_R`. Reolink's cloud
+/// answers with `<rsp>-4</rsp>`, so we do too.
 async fn handle_register(
 	sock: &UdpSocket,
 	anchors: &Arc<SessionAnchors>,
@@ -153,16 +143,11 @@ async fn handle_register(
 	tid: u32,
 	r: D2rR,
 ) {
-	// `D2R_R` follows `M2D_Q_R` within moments, and every heartbeat
-	// purges anchors older than `stale_after` anyway.
 	let now = tokio::time::Instant::now().into_std();
 	let ac = match anchors.lookup(&r.uid, now, stale_after) {
 		Some(a) if a.token == r.token => a.ac,
 		Some(a) => {
-			// Token mismatch: someone is replaying or guessing. Drop
-			// silently rather than reply with the stored `ac` — the
-			// reply would otherwise confirm the (correct) ac to the
-			// peer, leaking session state.
+			// A replay or a guess. No reply: it would give away the stored `ac`.
 			debug!(
 				%src, uid = %r.uid,
 				expected_token = a.token, got_token = r.token,
@@ -171,11 +156,7 @@ async fn handle_register(
 			return;
 		}
 		None => {
-			// No `M2D_Q_R` anchor for this UID — the camera (or, more
-			// likely, a hostile peer) is sending `D2R_R` without
-			// completing the documented handshake. Drop silently;
-			// don't synthesise an ac that would let an on-LAN
-			// attacker drive a real camera's state machine.
+			// Only a peer that went through `M2D_Q_R` gets an `ac`.
 			debug!(%src, uid = %r.uid, "D2R_R for unseen UID; dropping packet");
 			return;
 		}
@@ -198,8 +179,7 @@ async fn handle_connect(
 	cancel: &CancellationToken,
 ) {
 	debug!(%src, uid = %c.uid, cid = c.cid, "C2R_C");
-	// Tokio's `Instant::now()` honours `tokio::time::pause` / `advance`,
-	// which lets unit tests drive stale-eviction without sleeping.
+	// Tokio's clock, so that tests can pause and advance it.
 	let now = tokio::time::Instant::now().into_std();
 	let cam = registry.lookup_fresh(&c.uid, now, stale_after);
 	match cam {
@@ -219,24 +199,16 @@ async fn handle_connect(
 		}
 		Some(entry) => {
 			let cam_addr = entry.addr;
-			// A burst already in flight keeps its sid and cli; this
-			// client still gets the replies, so it can reach the camera
-			// once that burst wakes it.
+			// A burst in flight keeps its sid and client address. This client still gets the
+			// replies, so it can reach the camera once it is awake.
 			let (sid, start_burst) = bursts.join_or_start(cam_addr, now);
 			if !start_burst {
 				debug!(%src, %cam_addr, sid, "C2R_C joins the wake burst in flight");
 			}
-			// Spawn the wake burst before replying so the client has the
-			// strongest chance of seeing the camera awake by the time it
-			// tries TCP 9000.
+			// Before the replies, so that the camera is likely awake when the client tries it.
 			let burst_sock = Arc::clone(sock);
-			// `c.cli` is the client's self-reported "talk back to me at
-			// this address" hint, but we replace its IP with the actual
-			// UDP source IP — otherwise a malicious or buggy client can
-			// direct the camera at an arbitrary host (small UDP-
-			// reflection vector via R2D_C). The client's port is kept
-			// intact: a legitimate client may listen on a different
-			// port for the camera's response than for the wake request.
+			// The IP is the UDP source, not `c.cli`: a client could aim the camera at any host.
+			// The port stays: a client may listen on another one.
 			let cli_src_ip = src.ip().to_string();
 			if c.cli.ip != cli_src_ip {
 				warn!(
@@ -252,12 +224,7 @@ async fn handle_connect(
 				ip: cli_src_ip,
 				port: src.port(),
 			};
-			// Resolve the local IP we should advertise as our relay
-			// address. When `bind = 0.0.0.0` we derive it from each peer
-			// per-direction: cameras need our LAN IP, clients need
-			// whatever local IP the OS would use to reach them. A bare
-			// `cfg.bind.to_string()` would write `0.0.0.0` into the
-			// reply, which Argus firmware silently rejects.
+			// Each side gets the local address that routes to it.
 			let relay_ip_for_camera = crate::route::advertise_ip(cfg.bind, cam_addr).to_string();
 			let relay_ip_for_client = crate::route::advertise_ip(cfg.bind, src).to_string();
 			let relay = IpPort {
@@ -267,12 +234,7 @@ async fn handle_connect(
 			let cid = c.cid;
 			let cancel = cancel.clone();
 			if start_burst {
-				// Outer supervisor task: spawns the burst, awaits its
-				// JoinHandle, and surfaces any panic at warn level. Without
-				// this, a panic inside the burst (e.g. encode_discovery
-				// regression, future contributor's `unwrap`) is silently
-				// swallowed by tokio — operators see "wake commands
-				// intermittently fail" with no log signal.
+				// The outer task only logs a panic of the burst; tokio would swallow it.
 				tokio::spawn(async move {
 					let burst = tokio::spawn(async move {
 						for i in 0..WAKE_BURST_COUNT {
@@ -318,7 +280,6 @@ async fn handle_connect(
 				});
 			}
 
-			// R2C_C_R reply to the client.
 			let cam_ip = entry.addr.ip().to_string();
 			let cam_port = entry.addr.port();
 			let reply = UdpXml::R2cCr(R2cCr {
@@ -342,7 +303,6 @@ async fn handle_connect(
 			});
 			send_reply(sock, src, tid, reply, "register: encode R2C_C_R").await;
 
-			// R2C_T reply to the client (matches reference).
 			let r2t = UdpXml::R2cT(R2cT {
 				dev: Some(IpPort {
 					ip: cam_ip.clone(),
@@ -395,13 +355,9 @@ async fn handle_heartbeat(
 		debug!(%src, uid = %hb.uid, "D2R_HB for unconfigured UID; dropping packet");
 		return;
 	}
-	// CRITICAL: use the UDP source addr, not hb.dev (which is the camera's
-	// own LAN IP — useless for sending a reply back to a NAT'd camera).
-	// Tokio's `Instant::now()` honours `tokio::time::pause` / `advance`,
-	// which lets unit tests drive stale-eviction without sleeping.
+	// Reply to the UDP source, not to `hb.dev`: that is the camera's address behind its NAT.
 	let now = tokio::time::Instant::now().into_std();
-	// Info / warn lines show only the UID tail (they end up in bug
-	// reports); the full UID is logged at debug.
+	// Info and warn lines end up in bug reports, so they show only the UID tail.
 	match registry.upsert(&hb.uid, src, hb.token, now) {
 		Some(true) => {
 			info!(%src, uid = %UidTail(&hb.uid), "wake-server registered camera");
@@ -418,15 +374,11 @@ async fn handle_heartbeat(
 			return;
 		}
 	}
-	// Heartbeats are the most reliable sweep trigger: every camera the
-	// wake server cares about emits one every ~20 s, so a stale peer is
-	// detected within one heartbeat cycle of its TTL. No background task.
+	// Every camera sends one about every 10 s, so the purge needs no task of its own.
 	for evicted in registry.purge_stale(now, stale_after) {
 		info!(uid = %UidTail(&evicted), "wake-server deregistered stale camera");
 		debug!(uid = %evicted, "wake-server deregistered stale camera (full UID)");
 	}
-	// Same hot-path purge for session anchors so a flood of D2M_Q with
-	// random UIDs cannot grow the anchor map past stale_after.
 	for evicted in anchors.purge_stale(now, stale_after) {
 		debug!(uid = %evicted, "wake-server purged stale session anchor");
 	}

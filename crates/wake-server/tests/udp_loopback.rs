@@ -1,7 +1,3 @@
-//! Integration tests for the wake-server crate. All sockets bind to
-//! `127.0.0.1:0` so the OS picks an ephemeral port; tests parallelise
-//! cleanly without colliding on the well-known 9999 / 58200.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -78,7 +74,6 @@ async fn recv_one(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
 async fn middleman_replies_to_c2m_q_with_register_addr() {
 	let cancel = CancellationToken::new();
 
-	// Bind both sockets first so we know the ephemeral ports for assertions.
 	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let middleman_addr = middleman.local_addr().unwrap();
@@ -101,7 +96,6 @@ async fn middleman_replies_to_c2m_q_with_register_addr() {
 		cancel.clone(),
 	));
 
-	// Fake client.
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let q = encode_discovery(
 		0xaabbccdd,
@@ -221,7 +215,6 @@ async fn heartbeat_without_needrsp_records_silently() {
 	.unwrap();
 	cam.send_to(&hb, reg_addr).await.unwrap();
 
-	// Nothing should come back.
 	let mut buf = vec![0u8; 4096];
 	let res = tokio::time::timeout(Duration::from_millis(100), cam.recv_from(&mut buf)).await;
 	assert!(res.is_err(), "expected no reply when needrsp is absent");
@@ -253,7 +246,6 @@ async fn c2r_c_for_known_uid_emits_burst_and_replies() {
 		cancel.clone(),
 	));
 
-	// Camera registers via heartbeat so its address is known.
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let cam_addr = cam.local_addr().unwrap();
 	let hb = encode_discovery(
@@ -269,7 +261,6 @@ async fn c2r_c_for_known_uid_emits_burst_and_replies() {
 	cam.send_to(&hb, reg_addr).await.unwrap();
 	let _ = recv_one(&cam).await; // R2D_HB_R
 
-	// Client requests wake.
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let c2r = encode_discovery(
 		0xabc,
@@ -293,7 +284,6 @@ async fn c2r_c_for_known_uid_emits_burst_and_replies() {
 	.unwrap();
 	client.send_to(&c2r, reg_addr).await.unwrap();
 
-	// Two replies are expected at the client side: R2C_C_R then R2C_T.
 	let (r1, _) = recv_one(&client).await;
 	let (_, p1) = decode_discovery(&r1).unwrap();
 	let sid = match p1 {
@@ -318,7 +308,6 @@ async fn c2r_c_for_known_uid_emits_burst_and_replies() {
 		other => panic!("expected R2cT, got {other:?}"),
 	}
 
-	// Camera-side: 10 R2D_C wake packets within ~1.1 s, at >= 80 ms gaps.
 	let mut wake_ts = Vec::new();
 	for _ in 0..10 {
 		let mut buf = vec![0u8; 4096];
@@ -473,8 +462,7 @@ async fn stale_uid_reads_as_unknown() {
 		cancel.clone(),
 	));
 
-	// Camera registers (no needrsp: avoids awaiting a reply under paused
-	// virtual time).
+	// No `needrsp`: under paused time nothing can wait for the reply.
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let hb = encode_discovery(
 		0x1,
@@ -487,16 +475,13 @@ async fn stale_uid_reads_as_unknown() {
 	)
 	.unwrap();
 	cam.send_to(&hb, reg_addr).await.unwrap();
-	// Yield so the register loop has a real chance to record the
-	// heartbeat before we advance virtual time past the TTL.
+	// Let the register loop record the heartbeat before time moves past the TTL.
 	for _ in 0..20 {
 		tokio::task::yield_now().await;
 	}
 
-	// Advance virtual time past the TTL.
 	tokio::time::advance(Duration::from_secs(10)).await;
 
-	// Client tries to wake.
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let c2r = encode_discovery(
 		0x2,
@@ -535,7 +520,6 @@ async fn stale_uid_reads_as_unknown() {
 	let (_, p) = decode_discovery(&buf[..n]).unwrap();
 	assert!(matches!(p, UdpXml::R2cCr(R2cCr { rsp: -1, .. })));
 
-	// No wake packet should reach the (stale) camera socket.
 	let mut buf2 = vec![0u8; 4096];
 	let mut wake_seen = false;
 	for _ in 0..50 {
@@ -553,10 +537,6 @@ async fn stale_uid_reads_as_unknown() {
 
 #[tokio::test]
 async fn loopback_self_call_succeeds() {
-	// The "bairelay reaches its own wake server" guard. Both sockets
-	// bound to 127.0.0.1; one process opens a client socket and queries
-	// C2M_Q; the M2C_Q_R response must arrive at the configured register
-	// ephemeral port.
 	let cancel = CancellationToken::new();
 	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -638,7 +618,6 @@ async fn bad_packets_do_not_crash_listener() {
 		attacker.send_to(junk, reg_addr).await.unwrap();
 	}
 
-	// Listener still alive: a valid C2M_Q after the junk still gets a reply.
 	let q = encode_discovery(
 		0x77,
 		UdpXml::C2mQ(C2mQ {
@@ -659,8 +638,7 @@ async fn bad_packets_do_not_crash_listener() {
 
 #[tokio::test]
 async fn run_binds_configured_ports_and_cancels_cleanly() {
-	// Capture two ephemeral ports by binding then dropping; then ask the
-	// production `run()` driver to bind those same ports itself.
+	// `run()` has to bind these ports itself, so only find free ones here.
 	let middleman_probe = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register_probe = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let mid_port = middleman_probe.local_addr().unwrap().port();
@@ -683,7 +661,7 @@ async fn run_binds_configured_ports_and_cancels_cleanly() {
 		cancel.clone(),
 	));
 
-	// Give the spawned task a chance to bind both sockets before we cancel.
+	// Time to bind both sockets.
 	tokio::time::sleep(Duration::from_millis(50)).await;
 	cancel.cancel();
 	let res = tokio::time::timeout(Duration::from_millis(500), handle)
@@ -695,9 +673,7 @@ async fn run_binds_configured_ports_and_cancels_cleanly() {
 
 #[tokio::test]
 async fn run_returns_bind_error_on_register_port_collision() {
-	// Hold the register port (second bind attempt inside `run()`) so the
-	// register-side bind path errors. Middleman gets a fresh port so the
-	// first bind succeeds and the failure is provably the register one.
+	// The first bind in `run()` succeeds, so the error is the register socket's.
 	let mid_probe = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let mid_port = mid_probe.local_addr().unwrap().port();
 	drop(mid_probe);
@@ -726,8 +702,6 @@ async fn run_returns_bind_error_on_register_port_collision() {
 
 #[tokio::test]
 async fn cancel_during_wake_burst_aborts_remaining_packets() {
-	// Trigger a wake burst, then cancel before all 10 packets have been
-	// emitted. Exercises the cancel branch inside the burst loop.
 	let cancel = CancellationToken::new();
 	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -749,7 +723,6 @@ async fn cancel_during_wake_burst_aborts_remaining_packets() {
 		cancel.clone(),
 	));
 
-	// Camera registers so its UID is fresh.
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let hb = encode_discovery(
 		0x1,
@@ -787,26 +760,22 @@ async fn cancel_during_wake_burst_aborts_remaining_packets() {
 	.unwrap();
 	client.send_to(&c2r, reg_addr).await.unwrap();
 
-	// Drain first wake packet so we're sure the burst started.
+	// The first wake packet shows that the burst has started.
 	let mut buf = vec![0u8; 4096];
 	let _ = tokio::time::timeout(Duration::from_millis(500), cam.recv_from(&mut buf))
 		.await
 		.expect("first wake packet")
 		.expect("recv ok");
 
-	// Cancel during the inter-packet sleep so the burst loop hits the
-	// `cancelled()` branch.
 	cancel.cancel();
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
 #[tokio::test]
 async fn run_returns_bind_error_on_port_collision() {
-	// Hold the middleman port open so `run()` cannot bind to it.
 	let occupier = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let occupied_port = occupier.local_addr().unwrap().port();
 
-	// Capture a fresh port for the register socket.
 	let reg_probe = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let reg_port = reg_probe.local_addr().unwrap().port();
 	drop(reg_probe);
@@ -990,12 +959,7 @@ async fn middleman_drops_non_c2m_q_xml() {
 
 #[tokio::test]
 async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
-	// Defence-in-depth: register UID-X via heartbeat, then send C2R_C
-	// for a different UID from the *same* source IP. The reply must
-	// be rsp=-1 with sid/dev unset — registry lookup keys on UID, not
-	// on source addr, so the wrong-UID query must not surface UID-X's
-	// recorded address. Pin this so a future "speed up by indexing on
-	// IP" optimisation can't quietly cross-leak.
+	// Camera and client share one source IP: the lookup must go by UID, never by address.
 	let cancel = CancellationToken::new();
 	let middleman = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let register = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
@@ -1017,16 +981,13 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 		cancel.clone(),
 	));
 
-	// The camera registers its long-form UID from its own socket.
 	let cam = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	cam.send_to(&heartbeat(0x1, CAM_LONG), reg_addr)
 		.await
 		.unwrap();
 	let _ = recv_one(&cam).await; // drain R2D_HB_R
 
-	// A client (different socket, same loopback IP) asks to wake a UID
-	// that was never registered, then an empty one: a prefix of every
-	// UID. Each reply must be rsp=-1 with no sid/dev of the camera.
+	// A UID that never registered, then an empty one, which is a prefix of every UID.
 	let client = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	for uid in ["9527000TESTCAMBB", ""] {
 		client
@@ -1046,7 +1007,6 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 		}
 	}
 
-	// The camera must NOT have received a wake burst for either request.
 	let mut buf = vec![0u8; 4096];
 	let res = tokio::time::timeout(Duration::from_millis(200), cam.recv_from(&mut buf)).await;
 	assert!(
@@ -1058,13 +1018,6 @@ async fn c2r_c_for_unknown_uid_does_not_leak_other_uids_address() {
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
-/// Bad-CRC regression: a hostile UDP packet whose CRC doesn't match
-/// the payload bytes must not panic the listener. Pre-fix,
-/// `assert_eq!(checksum, actual_checksum)` in
-/// `crates/core/src/bcudp/de.rs:75` killed the spawned task on any
-/// crafted packet, taking both wake-server listeners with it via the
-/// JoinHandle race in `run_with_sockets`. Single packet → service
-/// dead.
 #[tokio::test]
 async fn bad_crc_packet_does_not_crash_listener() {
 	let cancel = CancellationToken::new();
@@ -1088,10 +1041,7 @@ async fn bad_crc_packet_does_not_crash_listener() {
 		cancel.clone(),
 	));
 
-	// Craft a discovery packet with a deliberately wrong CRC by taking
-	// a valid one and flipping the checksum bytes (offset 16..20:
-	// magic[0..4] | payload_size[4..8] | unknown_a[8..12] | tid[12..16]
-	// | checksum[16..20] | payload).
+	// The checksum is at offset 16..20.
 	let attacker = UdpSocket::bind((LOOPBACK, 0)).await.unwrap();
 	let valid = encode_discovery(
 		0x12345678,
@@ -1106,7 +1056,6 @@ async fn bad_crc_packet_does_not_crash_listener() {
 	attacker.send_to(&wire, mid_addr).await.unwrap();
 	attacker.send_to(&wire, reg_addr).await.unwrap();
 
-	// Listener still alive: a follow-up valid C2M_Q gets a reply.
 	let q = encode_discovery(
 		0x77,
 		UdpXml::C2mQ(C2mQ {
@@ -1125,10 +1074,6 @@ async fn bad_crc_packet_does_not_crash_listener() {
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
-/// Oversized-UID regression: an inbound payload with a kilobyte-long
-/// `<uid>...</uid>` element must be rejected by `decode_discovery` so
-/// the registry / anchor maps can't be bloated by a hostile peer
-/// stuffing oversized UIDs.
 #[tokio::test]
 async fn oversized_uid_in_d2m_q_is_rejected() {
 	use bairelay_neolink_core::bcudp::xml::D2mQ;
@@ -1166,8 +1111,6 @@ async fn oversized_uid_in_d2m_q_is_rejected() {
 	.unwrap();
 	attacker.send_to(&pkt, mid_addr).await.unwrap();
 
-	// No reply within a short window — the server should drop the
-	// oversized-UID packet at decode time.
 	let mut buf = vec![0u8; 4096];
 	let recv = tokio::time::timeout(Duration::from_millis(150), attacker.recv_from(&mut buf)).await;
 	assert!(
@@ -1175,7 +1118,6 @@ async fn oversized_uid_in_d2m_q_is_rejected() {
 		"server replied to oversized-UID D2M_Q (should have been dropped)",
 	);
 
-	// Listener still alive — a normal-sized UID still works.
 	let normal = encode_discovery(
 		0x9a,
 		UdpXml::D2mQ(D2mQ {
@@ -1193,10 +1135,7 @@ async fn oversized_uid_in_d2m_q_is_rejected() {
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
-/// Anchor-required regression: a `D2R_R` for a UID that has not gone
-/// through `M2D_Q_R` first must be silently dropped — pre-fix the
-/// server replied with a synthesised random `ac`, leaking session
-/// state to anyone who could send a `D2R_R` to the wake port.
+/// A reply would hand an `ac` to a peer that never got an `M2D_Q_R`.
 #[tokio::test]
 async fn d2r_r_with_no_anchor_is_dropped() {
 	use bairelay_neolink_core::bcudp::xml::D2rR;
@@ -1272,9 +1211,7 @@ async fn cancel_returns_promptly() {
 	inner.expect("inner Result should be Ok");
 }
 
-/// `D2M_Q` and `D2R_HB` for an unconfigured UID are dropped: no reply,
-/// no anchor, no registry entry. A configured one sent right after is
-/// answered, which also proves the first was processed.
+/// The configured UID goes second: its answer proves that the first was processed.
 #[tokio::test]
 async fn unconfigured_uids_are_ignored() {
 	use bairelay_neolink_core::bcudp::xml::D2mQ;
@@ -1332,8 +1269,6 @@ async fn unconfigured_uids_are_ignored() {
 	let _ = tokio::time::timeout(Duration::from_millis(500), server_handle).await;
 }
 
-/// Wake requests for a camera whose burst is still in flight join it:
-/// one 10-packet burst, and every client gets the same sid.
 #[tokio::test(start_paused = true)]
 async fn concurrent_wake_requests_share_one_burst() {
 	let cancel = CancellationToken::new();
@@ -1389,7 +1324,6 @@ async fn concurrent_wake_requests_share_one_burst() {
 	assert_eq!(sids.len(), 3);
 	assert!(sids.iter().all(|&s| s == sids[0]), "one sid: {sids:?}");
 
-	// Let the burst run to completion, then count what reached the camera.
 	tokio::time::sleep(Duration::from_secs(2)).await;
 	let wakes = try_recv_all(&cam).await;
 	assert_eq!(wakes.len(), 10);

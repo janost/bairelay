@@ -1,7 +1,5 @@
-//! Local replacement for Reolink's P2P cloud servers — wakes battery cameras over the LAN.
-//!
-//! Wire-level reverse-engineering and operator-facing details live in
-//! `docs/cloud-interception.md` § Part I.
+//! Local stand-in for Reolink's P2P cloud servers; wakes battery cameras over the LAN.
+//! Protocol: `docs/cloud-interception.md`, Part I.
 
 pub mod config;
 pub mod packet;
@@ -16,30 +14,23 @@ use std::net::SocketAddr;
 
 pub use config::WakeServerConfig;
 
-/// Public error type at the library boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum WakeServerError {
-	/// Surfaces port conflicts at startup so the operator sees which port is taken.
 	#[error("wake server failed to bind to {addr}: {source}")]
 	Bind { addr: SocketAddr, source: io::Error },
 
-	/// Wraps unrecoverable post-bind socket I/O so callers can distinguish it from framing errors.
 	#[error("wake server socket error: {0}")]
 	Socket(#[from] io::Error),
 
-	/// Signals corrupt or truncated BcUdp framing so we can drop the packet instead of crashing.
 	#[error("BcUdp framing error: {0}")]
 	Frame(#[from] bairelay_neolink_core::Error),
 
-	/// Signals XML payloads that don't match the BcUdp schema so malformed peers never panic the loop.
 	#[error("BcUdp XML error: {0}")]
 	Xml(#[from] quick_xml::de::DeError),
 
-	/// Carries config-validation and join-error messages without leaking internal types.
 	#[error("invalid wake-server config: {0}")]
 	Config(String),
 
-	/// Flags BcUdp packet kinds we don't expect on a given listener so we can log and drop.
 	#[error("wake server received unexpected BcUdp packet kind: {kind}")]
 	UnexpectedPacketKind { kind: &'static str },
 }
@@ -48,19 +39,10 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
-/// Build a fresh `Arc<CameraRegistry>` for the binary to share between
-/// the wake server and downstream consumers.
-/// Tests can call this too — keeps registry construction in one place.
 pub fn make_registry() -> Arc<registry::CameraRegistry> {
 	Arc::new(registry::CameraRegistry::new())
 }
 
-/// Internal entrypoint used by both production `run` and integration tests.
-/// Tests bind sockets to ephemeral ports first; production binds based on
-/// `RuntimeConfig`. Returns `Ok(())` on graceful cancellation.
-///
-/// `registry` is supplied by the caller so other tasks (e.g. the
-/// push-listener that reads source IPs out of the same map) can share state.
 pub async fn run_with_sockets(
 	cfg: config::RuntimeConfig,
 	registry: Arc<registry::CameraRegistry>,
@@ -71,18 +53,14 @@ pub async fn run_with_sockets(
 	let middleman_sock = Arc::new(middleman_sock);
 	let register_sock = Arc::new(register_sock);
 
-	// Per-UID `(token, ac)` map shared between the middleman (which
-	// issues anchors during `M2D_Q_R`) and the register loop (which
-	// echoes the `ac` back in `R2D_R_R`).
+	// `(token, ac)` per UID: issued by the middleman, checked and echoed by the register loop.
 	let anchors = Arc::new(registry::SessionAnchors::new());
 
 	let register_local = register_sock
 		.local_addr()
 		.map_err(WakeServerError::Socket)?;
 
-	// Spawn middleman + register loops; race against cancellation. The
-	// first listener that exits (success or error) takes the result; the
-	// other is cancelled by sharing the same token.
+	// The first loop to exit gives the result and cancels the other.
 	let mid = {
 		let sock = Arc::clone(&middleman_sock);
 		let cancel = cancel.clone();
@@ -115,10 +93,6 @@ pub async fn run_with_sockets(
 	res
 }
 
-/// Production entrypoint: binds the configured sockets and runs the
-/// listener pair until the cancellation token fires. The caller supplies
-/// the `Arc<CameraRegistry>` so it can be shared with the push-listener
-/// and any future readers.
 pub async fn run(
 	cfg: config::RuntimeConfig,
 	registry: Arc<registry::CameraRegistry>,

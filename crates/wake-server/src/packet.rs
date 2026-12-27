@@ -1,5 +1,3 @@
-//! Thin helpers wrapping `bairelay_neolink_core::bcudp` framing for the wake server.
-
 use bairelay_neolink_core::bcudp::{
 	model::{BcUdp, UdpDiscovery},
 	xml::UdpXml,
@@ -8,25 +6,10 @@ use bytes::BytesMut;
 
 use crate::WakeServerError;
 
-/// Hard cap on the UID field length we accept on any inbound BcUdp
-/// payload. Real Argus UIDs are 16-char base + 4-char firmware suffix
-/// (= 20 chars). 64 is a generous upper bound that still rejects the
-/// memory-amplification vector where a hostile peer floods D2M_Q with
-/// kilobyte-long UIDs to bloat the registry / anchor map.
+/// Cameras report 20 characters: 16 from the sticker plus a 4-character firmware suffix.
 const MAX_UID_LEN: usize = 64;
 
-/// Decode a UDP datagram into a typed `UdpXml`. Anything that isn't a
-/// `Discovery` packet (i.e. ack / data — those carry Baichuan stream
-/// payload, not what the wake server speaks) is reported as
-/// `WakeServerError::UnexpectedPacketKind` with a label identifying which
-/// kind appeared.
-///
-/// Variants that carry a UID field are bounds-checked at
-/// `MAX_UID_LEN`. The XOR cipher in `bcudp::xml_crypto` is symmetric
-/// over the full byte domain, so without this guard a peer can stuff
-/// any printable bytes into a `<uid>...</uid>` element of arbitrary
-/// size, get them deserialized into a String, and have them stored
-/// indefinitely in the registry / session-anchors map.
+/// Also refuses a UID longer than `MAX_UID_LEN`.
 pub fn decode_discovery(buf: &[u8]) -> Result<(u32, UdpXml), WakeServerError> {
 	let mut bm = BytesMut::from(buf);
 	let pkt = BcUdp::deserialize(&mut bm)?;
@@ -40,10 +23,6 @@ pub fn decode_discovery(buf: &[u8]) -> Result<(u32, UdpXml), WakeServerError> {
 	}
 }
 
-/// Reject UDP payloads whose UID field exceeds `MAX_UID_LEN`. Returns
-/// `Err(WakeServerError::UnexpectedPacketKind)` (with a "uid-too-long"
-/// label) so the caller's existing log path fires uniformly with
-/// other bad-packet rejections.
 fn validate_uid_bounds(payload: &UdpXml) -> Result<(), WakeServerError> {
 	let uid: Option<&str> = match payload {
 		UdpXml::C2mQ(q) => Some(q.uid.as_str()),
@@ -63,7 +42,6 @@ fn validate_uid_bounds(payload: &UdpXml) -> Result<(), WakeServerError> {
 	Ok(())
 }
 
-/// Encode a `UdpXml` payload into a complete BcUdp Discovery datagram.
 pub fn encode_discovery(tid: u32, payload: UdpXml) -> Result<Vec<u8>, WakeServerError> {
 	let pkt = BcUdp::Discovery(UdpDiscovery { tid, payload });
 	let buf = Vec::<u8>::new();
@@ -71,7 +49,6 @@ pub fn encode_discovery(tid: u32, payload: UdpXml) -> Result<Vec<u8>, WakeServer
 	Ok(buf)
 }
 
-/// Mint a random session ID for `R2D_C` / `R2C_C_R`.
 pub fn random_sid() -> u32 {
 	rand::random()
 }

@@ -1,84 +1,46 @@
-//! In-memory UID → address registry populated by `D2R_HB` heartbeats,
-//! plus a per-UID session-state map populated by `M2D_Q_R` issuance.
-//!
-//! Lazy stale-on-lookup — entries are never proactively swept. A registry
-//! lookup that finds an entry older than `stale_after` reads as `None`,
-//! which is what the wake-handler treats as "camera not registered".
-//!
-//! Session-state is the bookkeeping the camera-side handshake needs:
-//! when the middleman issues a `M2D_Q_R`, it stores the `(token, ac)`
-//! pair we put in the reply so the register loop can echo back the same
-//! `ac` in the subsequent `R2D_R_R` (live-verify proved cameras
-//! anchor to that value).
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Hard cap on each in-memory map (registered cameras + session
-/// anchors). At design scale the realistic deployment has 1-100
-/// cameras; 1024 leaves headroom for unusual fleets without giving an
-/// attacker who can reach the wake-server's UDP ports an unbounded
-/// memory-amplification vector. Inserts above the cap are refused
-/// (logged at `warn` once per overflow).
+/// Per map; bounds memory against a flood from the LAN.
 pub const MAX_MAP_ENTRIES: usize = 1024;
 
-/// Length of a Reolink UID as printed on the sticker and configured in
-/// bairelay (`9527000XXXXXXXXX`). Wake requests for shorter UIDs are
-/// refused.
+/// Length of the UID on a camera's sticker. Wake requests with a shorter one are refused.
 pub const MIN_UID_LEN: usize = 16;
 
-/// Firmware-version suffix Argus firmware appends to the sticker UID in
-/// `D2M_Q` / `D2R_HB` / `D2R_R` (`docs/cloud-interception.md` § I.6.2).
+/// Argus firmware appends this many characters to its UID in `D2M_Q`, `D2R_HB` and `D2R_R`.
 pub const UID_SUFFIX_LEN: usize = 4;
 
-/// True if `long`, a UID as a camera reports it, is `short` exactly or
-/// `short` plus the [`UID_SUFFIX_LEN`]-character firmware suffix. Any
-/// looser prefix match would let an empty or truncated UID select an
-/// arbitrary camera.
+/// `long` as the camera reports it, `short` as configured. A looser prefix match would let an
+/// empty or truncated UID select any camera.
 pub fn uid_matches(long: &str, short: &str) -> bool {
 	long == short || (long.len() == short.len() + UID_SUFFIX_LEN && long.starts_with(short))
 }
 
-/// Token + ac pair issued during `M2D_Q_R` and echoed in `R2D_R_R`.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionAnchor {
 	/// Echoed back by the camera in `D2R_R`.
 	pub token: u64,
 	/// Echoed back by the server in `R2D_R_R`.
 	pub ac: u32,
-	/// When this anchor was created — used for housekeeping (rotate on
-	/// re-issue, drop on stale).
 	pub issued_at: Instant,
 }
 
-/// Shared session-anchor map. Keyed by camera UID (long form including
-/// the firmware suffix).
+/// By UID with its firmware suffix.
 #[derive(Default)]
 pub struct SessionAnchors {
 	by_uid: Mutex<HashMap<String, SessionAnchor>>,
 }
 
 impl SessionAnchors {
-	/// Empty constructor for [`std::sync::Arc::new`] sites.
 	pub fn new() -> Self {
 		Self::default()
 	}
 
-	/// Issue or refresh the `(token, ac)` pair for a given UID. Called
-	/// during `M2D_Q_R`. Repeated calls overwrite — the camera always
-	/// uses the latest pair from the most-recent `M2D_Q_R` it saw.
-	///
-	/// Returns `true` if the anchor was stored (or refreshed an
-	/// existing entry), `false` if the map was already at
-	/// [`MAX_MAP_ENTRIES`] AND the UID was new — in that case the
-	/// caller should log a warn and drop the request rather than
-	/// growing memory unbounded under a flood.
+	/// `false` if the map is full and the UID is new.
 	pub fn issue(&self, uid: &str, token: u64, ac: u32, now: Instant) -> bool {
 		let mut map = self.by_uid.lock().expect("SessionAnchors mutex poisoned");
-		// Refreshing an existing UID is always allowed (no size growth).
-		// Only new inserts are bounded.
 		if map.len() >= MAX_MAP_ENTRIES && !map.contains_key(uid) {
 			return false;
 		}
@@ -93,10 +55,6 @@ impl SessionAnchors {
 		true
 	}
 
-	/// Drop entries past `stale_after` and return the evicted UIDs.
-	/// Mirrors [`CameraRegistry::purge_stale`]. Lazy: callers invoke
-	/// from a hot path (e.g. heartbeat handler) so the map size never
-	/// drifts past the rate of stale entries created.
 	pub fn purge_stale(&self, now: Instant, stale_after: Duration) -> Vec<String> {
 		let mut map = self.by_uid.lock().expect("SessionAnchors mutex poisoned");
 		let stale: Vec<String> = map
@@ -110,9 +68,6 @@ impl SessionAnchors {
 		stale
 	}
 
-	/// Look up the anchor for a UID. Returns `None` if no `M2D_Q_R` has
-	/// been issued for this UID, OR if the anchor is older than the
-	/// supplied TTL (caller decides the policy).
 	pub fn lookup(&self, uid: &str, now: Instant, stale_after: Duration) -> Option<SessionAnchor> {
 		self.by_uid
 			.lock()
@@ -122,7 +77,6 @@ impl SessionAnchors {
 			.filter(|a| now.saturating_duration_since(a.issued_at) <= stale_after)
 	}
 
-	/// Total number of anchors currently held; observability helper.
 	pub fn len(&self) -> usize {
 		self.by_uid
 			.lock()
@@ -136,42 +90,27 @@ impl SessionAnchors {
 	}
 }
 
-/// Snapshot of a camera's most recent heartbeat — what the wake handler needs
-/// to forward `R2C_T` toward the device.
 #[derive(Debug, Clone)]
 pub struct CameraEntry {
-	/// Source address the heartbeat arrived from; where wake replies are sent.
+	/// The heartbeat's UDP source; the wake burst goes here.
 	pub addr: SocketAddr,
-	/// Camera-supplied session token echoed back to operators / future ops
-	/// (currently observability only).
 	pub token: u64,
-	/// Wall-clock-free timestamp used for stale-on-lookup eviction.
 	pub last_seen: Instant,
 }
 
-/// Concurrent UID → `CameraEntry` table. Cheap to share across tasks; all
-/// access is mutex-guarded internally.
 #[derive(Default)]
 pub struct CameraRegistry {
 	cameras: Mutex<HashMap<String, CameraEntry>>,
 }
 
 impl CameraRegistry {
-	/// Empty registry; populated as `D2R_HB` heartbeats arrive.
 	pub fn new() -> Self {
 		Self::default()
 	}
 
-	/// Insert or overwrite. Refreshes `last_seen` to `now`. Returns
-	/// `Some(true)` if the UID was newly registered, `Some(false)` if
-	/// this refreshed an existing entry, and `None` if the map was
-	/// full ([`MAX_MAP_ENTRIES`]) and the UID was new — in that case
-	/// the caller should log a warn and drop the request. The cap
-	/// stops a flood of D2R_HB-with-random-UIDs from growing memory
-	/// unbounded.
+	/// `Some(true)` for a new UID, `Some(false)` for a refresh, `None` if full and the UID is new.
 	pub fn upsert(&self, uid: &str, addr: SocketAddr, token: u64, now: Instant) -> Option<bool> {
 		let mut map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
-		// Refreshes never grow the map; only new inserts are bounded.
 		if map.len() >= MAX_MAP_ENTRIES && !map.contains_key(uid) {
 			return None;
 		}
@@ -186,11 +125,6 @@ impl CameraRegistry {
 		Some(prev.is_none())
 	}
 
-	/// Drop entries past `stale_after` and return the evicted UIDs.
-	/// Callers log info on each eviction so operators see deregistration.
-	/// Lazy: the registry has no background sweeper, so call this from
-	/// hot paths (heartbeat / connect handlers) whenever there's
-	/// something to log against.
 	pub fn purge_stale(&self, now: Instant, stale_after: Duration) -> Vec<String> {
 		let mut map = self.cameras.lock().expect("CameraRegistry mutex poisoned");
 		let stale: Vec<String> = map
@@ -204,15 +138,8 @@ impl CameraRegistry {
 		stale
 	}
 
-	/// Lookup honouring `stale_after`. Entries older than `stale_after`
-	/// from `now` read as `None`.
-	///
-	/// **Suffix fallback:** Argus firmware reports UIDs in their long
-	/// form (config UID + 4-char firmware suffix) on `D2R_HB`, while
-	/// `C2R_C` from bairelay-itself / neolink sends the short configured
-	/// UID. If exact match fails, look for the stored UID that is `uid`
-	/// plus a firmware suffix ([`uid_matches`]). `C2R_C` is
-	/// unauthenticated, so UIDs shorter than [`MIN_UID_LEN`] never match.
+	/// `uid` may lack the firmware suffix that the camera registered with. `C2R_C` is
+	/// unauthenticated, so a UID shorter than [`MIN_UID_LEN`] never matches.
 	pub fn lookup_fresh(
 		&self,
 		uid: &str,
@@ -232,12 +159,7 @@ impl CameraRegistry {
 			.map(|(_, e)| e.clone())
 	}
 
-	/// Reverse lookup: find the UID + entry whose `D2R_HB` source IP
-	/// matches `ip`. Used by the push-listener: the camera's
-	/// motion-time TCP connection to `pushx.reolink.com` carries the
-	/// same source IP as its UDP heartbeats — different ephemeral port,
-	/// same host — so an IP match is the link from "TCP accept on :443"
-	/// to "this UID's CameraHandle". Stale entries are excluded.
+	/// A camera's push connection comes from the IP of its heartbeats.
 	pub fn lookup_by_ip(
 		&self,
 		ip: std::net::IpAddr,
@@ -252,7 +174,6 @@ impl CameraRegistry {
 			.map(|(uid, e)| (uid.clone(), e.clone()))
 	}
 
-	/// Total registered UID count; used by tests + observability.
 	pub fn len(&self) -> usize {
 		self.cameras
 			.lock()
@@ -299,9 +220,6 @@ mod tests {
 		);
 	}
 
-	/// The short configured UID finds the long form a camera registered
-	/// under; an empty or truncated UID finds nothing, whatever is
-	/// registered.
 	#[test]
 	fn lookup_short_uid_matches_only_its_suffixed_long_form() {
 		let reg = CameraRegistry::new();
@@ -424,15 +342,11 @@ mod tests {
 		assert_eq!(reg.upsert("UID2", addr("10.0.0.2:2"), 3, t), Some(true));
 	}
 
-	/// Once the registry is at MAX_MAP_ENTRIES, new UIDs are rejected
-	/// (returns None). Refreshes of existing UIDs still succeed —
-	/// otherwise legitimate cameras would lose their slot under
-	/// attack.
+	/// Under a flood, cameras that are already registered keep their slot.
 	#[test]
 	fn upsert_rejects_new_uid_when_at_capacity_but_allows_refresh() {
 		let reg = CameraRegistry::new();
 		let t = now();
-		// Fill to capacity.
 		for i in 0..MAX_MAP_ENTRIES {
 			let uid = format!("UID{i}");
 			assert_eq!(
@@ -440,9 +354,7 @@ mod tests {
 				Some(true)
 			);
 		}
-		// New UID is rejected.
 		assert_eq!(reg.upsert("OVERFLOW", addr("10.0.0.1:1"), 1, t), None);
-		// Existing UID can still refresh (legitimate camera survives).
 		assert_eq!(
 			reg.upsert("UID0", addr("10.0.0.1:1"), 99, t + Duration::from_secs(1)),
 			Some(false)
