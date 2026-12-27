@@ -23,16 +23,7 @@ impl Orchestrator {
 		cancel: CancellationToken,
 		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
 	) -> Self {
-		Self::with_bcmedia_dump(config, cancel, mqtt_client, None)
-	}
-
-	pub fn with_bcmedia_dump(
-		config: Config,
-		cancel: CancellationToken,
-		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
-		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
-	) -> Self {
-		Self::with_bcmedia_dump_and_discovery(config, cancel, mqtt_client, bcmedia_dump, None)
+		Self::with_bcmedia_dump_and_discovery(config, cancel, mqtt_client, None, None)
 	}
 
 	pub fn with_bcmedia_dump_and_discovery(
@@ -114,20 +105,12 @@ impl Orchestrator {
 		self.cameras.len()
 	}
 
-	pub fn get_camera(&self, name: &str) -> Option<&Arc<CameraHandle>> {
-		self.cameras.get(name)
-	}
-
 	pub fn cameras(&self) -> impl Iterator<Item = &Arc<CameraHandle>> {
 		self.cameras.values()
 	}
 
 	pub fn cameras_arc(&self) -> Arc<HashMap<String, Arc<CameraHandle>>> {
 		Arc::clone(&self.cameras)
-	}
-
-	pub fn cancel_token(&self) -> &CancellationToken {
-		&self.cancel
 	}
 
 	/// Returns only after shutdown is requested: an early exit 0 would defeat `Restart=on-failure`.
@@ -179,10 +162,9 @@ mod tests {
 		disabled.enabled = false;
 		cfg.cameras.push(disabled);
 		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
-		assert_eq!(orch.camera_count(), 2);
-		assert!(orch.get_camera("alpha").is_some());
-		assert!(orch.get_camera("beta").is_some());
-		assert!(orch.get_camera("gamma").is_none());
+		let mut names: Vec<_> = orch.cameras.keys().collect();
+		names.sort();
+		assert_eq!(names, ["alpha", "beta"]);
 	}
 
 	#[test]
@@ -199,7 +181,7 @@ mod tests {
 			discovery: None,
 		});
 		let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
-		assert_eq!(orch.get_camera("alpha").unwrap().topic_prefix(), "myprefix");
+		assert_eq!(orch.cameras["alpha"].topic_prefix(), "myprefix");
 	}
 
 	#[tokio::test]
@@ -225,7 +207,7 @@ mod tests {
 		.unwrap();
 		let orch = Orchestrator::new(config.clone(), CancellationToken::new(), None);
 		for (camera, want) in config.cameras.iter().zip([Some("owner@example.com"), None]) {
-			let handle = orch.get_camera(&camera.name).unwrap();
+			let handle = &orch.cameras[&camera.name];
 			let daemon = handle.connect_options().await.unwrap();
 			let oneshot = crate::oneshot::runner::connect_options(&config, camera).await;
 			for (way, opts) in [("daemon", daemon), ("one-shot", oneshot.unwrap())] {
@@ -270,7 +252,7 @@ mod tests {
 			cfg.cameras[0].power = Some(power);
 			let name = cfg.cameras[0].name.clone();
 			let orch = Orchestrator::new(cfg, CancellationToken::new(), None);
-			let grace = orch.get_camera(&name).unwrap().stream_prune_grace();
+			let grace = orch.cameras[&name].stream_prune_grace();
 			assert_eq!(grace.as_secs(), secs, "{setting:?} {power:?}");
 		}
 	}

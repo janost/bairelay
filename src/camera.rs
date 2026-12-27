@@ -40,10 +40,6 @@ impl CameraState {
 		matches!(self, CameraState::Disconnected)
 	}
 
-	pub fn is_connecting(&self) -> bool {
-		matches!(self, CameraState::Connecting)
-	}
-
 	pub fn is_connected(&self) -> bool {
 		matches!(self, CameraState::Connected)
 	}
@@ -161,22 +157,13 @@ impl CameraHandle {
 		parent_cancel: CancellationToken,
 		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
 	) -> Self {
-		Self::with_bcmedia_dump(config, parent_cancel, mqtt_client, None)
-	}
-
-	pub fn with_bcmedia_dump(
-		config: CameraConfig,
-		parent_cancel: CancellationToken,
-		mqtt_client: Option<bairelay_mqtt::SharedMqttClient>,
-		bcmedia_dump: Option<Arc<BcMediaDumpConfig>>,
-	) -> Self {
 		Self::with_bcmedia_dump_and_prefix(
 			config,
 			None,
 			parent_cancel,
 			mqtt_client,
 			"bairelay".to_string(),
-			bcmedia_dump,
+			None,
 		)
 	}
 
@@ -555,10 +542,6 @@ impl CameraHandle {
 	pub(crate) fn try_now(&self) {
 		// Not `notify_one`: its permit would shorten a later pause.
 		self.try_now.notify_waiters();
-	}
-
-	pub fn is_cancelled(&self) -> bool {
-		self.cancel.is_cancelled()
 	}
 
 	pub fn name(&self) -> &str {
@@ -1993,7 +1976,7 @@ mod tests {
 				let _lock = handle.wake_lock().acquire(Linger::Viewer);
 				tokio::time::timeout(
 					Duration::from_secs(5),
-					state.wait_for(CameraState::is_connecting),
+					state.wait_for(|state| *state == CameraState::Connecting),
 				)
 				.await
 				.unwrap_or_else(|_| panic!("{name}: a wake lock must start a connect"))
