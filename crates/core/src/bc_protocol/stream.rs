@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 #[cfg(test)]
-use crate::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_err_code};
+use crate::bc_protocol::connection::mock::{
+	MockConnection, inspect_xml, reply_200_empty, reply_err_code,
+};
 
 /// The streams of a camera
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -440,39 +442,28 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn start_video_sends_the_codes_of_the_stream_and_stops_it() {
-		/// (msg_id, stream_type, handle, name)
-		type Request = (u32, u8, u32, Option<String>);
-
 		// Values of a B800.
 		for (kind, stream_type, handle, name) in [
 			(StreamKind::Main, 0, 0, "mainStream"),
 			(StreamKind::Sub, 1, 256, "subStream"),
 			(StreamKind::Extern, 0, 1024, "externStream"),
 		] {
-			// Not checked in the reply: a panic there is lost, because `shutdown` drops errors.
-			let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel::<Request>();
-			let record = move |req: &Bc, xml: &BcXml| {
-				let p = xml.preview.as_ref().expect("preview");
-				let (meta, name) = (&req.meta, p.stream_type.clone());
-				let _ = tx.send((meta.msg_id, meta.stream_type, p.handle, name));
-				reply_200_empty(req)
-			};
-			let mock = MockConnection::new()
+			let mut mock = MockConnection::new()
 				.expect_msg(MSG_ID_VIDEO)
-				.reply_with_xml(record.clone())
+				.reply_with(reply_200_empty)
 				.expect_msg(MSG_ID_VIDEO_STOP)
-				.reply_with_xml(record)
+				.reply_with(reply_200_empty)
 				.build()
 				.await;
+			let script = mock.script();
 			let cam = BcCamera::from_mock_connection(mock).await;
 			let mut stream = cam.start_video(kind, 4).await.expect("ok");
 			stream.shutdown().await.expect("shutdown");
-			let start = (MSG_ID_VIDEO, stream_type, handle, Some(name.to_string()));
-			let stop = (MSG_ID_VIDEO_STOP, stream_type, handle, None);
-			for want in [start, stop] {
-				let got =
-					tokio::time::timeout(tokio::time::Duration::from_secs(5), requests.recv());
-				assert_eq!(got.await.expect("a request"), Some(want));
+			let sent = script.finished().await;
+			for (request, name) in sent.iter().zip([Some(name), None]) {
+				let p = inspect_xml(request).preview.as_ref().expect("preview");
+				let got = (request.meta.stream_type, p.handle, p.stream_type.as_deref());
+				assert_eq!(got, (stream_type, handle, name));
 			}
 		}
 	}
@@ -481,20 +472,20 @@ mod tests {
 	/// keeps on until its session times out.
 	#[tokio::test]
 	async fn start_video_handshake_failure_still_sends_stop_video() {
-		let mock = MockConnection::new()
+		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_VIDEO)
 			.reply_with(|req| reply_err_code(req, 500))
 			.expect_msg(MSG_ID_VIDEO_STOP)
 			.reply_with(reply_200_empty)
 			.build()
 			.await;
+		let script = mock.script();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_set_ability("preview", true).await;
 		let mut sd = cam
 			.start_video(StreamKind::Main, 4)
 			.await
 			.expect("start_video task spawn ok");
-		// The task ends only after the stop exchange, so the stop was sent.
 		let err = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
 			loop {
 				if let Err(e) = sd.get_data().await {
@@ -505,24 +496,36 @@ mod tests {
 		.await
 		.expect("task should finish after both scripted exchanges");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }), "{err:?}");
+		script.finished().await;
 	}
 
 	#[tokio::test]
-	async fn stream_data_get_data_returns_frame_when_pushed() {
+	async fn a_frame_from_the_camera_reaches_the_reader() {
+		let frame = || {
+			let data = vec![0xFF, 0xF1, 0x60, 0x40, 0x01, 0x3F, 0xFC, 0x21];
+			BcMedia::Aac(BcMediaAac { data })
+		};
 		let mock = MockConnection::new()
 			.expect_msg(MSG_ID_VIDEO)
-			.reply_with(reply_200_empty)
-			.expect_msg(MSG_ID_VIDEO_STOP)
-			.reply_with(reply_200_empty)
+			.reply_with_many(move |req| {
+				let binary = Extension {
+					binary_data: Some(1),
+					..Default::default()
+				};
+				let bytes = BcPayloads::Binary(frame().serialize(vec![]).unwrap());
+				let mut media = reply_200_empty(req);
+				media.body = BcBody::ModernMsg(ModernMsg {
+					extension: Some(binary),
+					payload: Some(bytes),
+				});
+				vec![reply_200_empty(req), media]
+			})
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("preview", true).await;
-		let mut sd = cam.start_video(StreamKind::Main, 4).await.expect("ok");
-		let _ = tokio::time::timeout(tokio::time::Duration::from_millis(800), async {
-			while sd.get_data().await.is_ok() {}
-		})
-		.await;
+		let mut stream = cam.start_video(StreamKind::Main, 4).await.expect("ok");
+		let got = tokio::time::timeout(tokio::time::Duration::from_secs(5), stream.get_data());
+		assert_eq!(got.await.expect("in time").unwrap().unwrap(), frame());
 	}
 
 	#[tokio::test]

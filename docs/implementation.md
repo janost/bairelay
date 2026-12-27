@@ -466,7 +466,9 @@ Three reply helpers:
 
 `reply_with_many(|req| vec![Bc, Bc, ...])` scripts multi-reply exchanges (e.g. snap.rs binary chunks). `reply_none()` drops the request silently — emulates a camera that ack'd via msg-id match but doesn't answer; pair with `tokio::time::timeout(Duration::from_millis(200), op)` so the test doesn't hang. `MockInjector` (`mock.injector()`) supports unsolicited inbound messages for `subscribe_to_id` push-semantics tests.
 
-`reply_with_xml(|req, xml| ...)` and `reply_with_xml_opt(|req, xml| ...)` deserialise the request's `BcXml` payload and hand a borrowed reference to the closure before it builds the reply. Use these for set / control tests that need to pin the wire-shape of the request payload — without them, a regression that mapped (e.g.) `LightState::On` → `"close"` instead of `"open"` would still pass a shallow `reply_200_empty` test. Panics if the request is header-only or carries a binary payload — those shapes are caller errors when the test is trying to inspect a set/control request.
+`reply_with_xml(|req, xml| ...)` hands the request's `BcXml` payload to the closure before it builds the reply. Use it for set / control tests that need to pin the wire-shape of the request payload — without it, a regression that mapped (e.g.) `LightState::On` → `"close"` instead of `"open"` would still pass a shallow `reply_200_empty` test. Panics if the request is header-only or carries a binary payload — those shapes are caller errors when the test is trying to inspect a set/control request.
+
+A closure runs in the task of the mock, so its panic fails a test only through the missing reply. For a command that waits for no reply (`logout`, `start_video`, the keepalive answer, the audio of `talk`) take `mock.script()` before `from_mock_connection`; its `finished().await` returns the requests and panics when one is missing or wrong.
 
 ### `bairelay_mqtt::test_support::mock_client()`
 

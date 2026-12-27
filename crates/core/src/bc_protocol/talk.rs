@@ -354,37 +354,16 @@ mod tests {
 	#[tokio::test]
 	async fn talk_sends_the_config_the_audio_and_a_stop() {
 		let adpcm: Vec<u8> = (0..32).collect();
-		let sent = adpcm.clone();
-		let mock = MockConnection::new()
+		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_TALKCONFIG)
 			.reply_with_xml(accept_config)
 			.expect_msg(MSG_ID_TALK)
-			.reply_with_opt(move |req| {
-				let BcBody::ModernMsg(ModernMsg {
-					extension:
-						Some(Extension {
-							channel_id: Some(0),
-							binary_data: Some(1),
-							..
-						}),
-					payload: Some(BcPayloads::Binary(payload)),
-				}) = &req.body
-				else {
-					panic!("no audio in {req:?}");
-				};
-				let mut payload = bytes::BytesMut::from(&payload[..]);
-				for block in sent.chunks(8) {
-					let frame = BcMedia::deserialize(&mut payload).expect("a frame");
-					let data = block.to_vec();
-					assert_eq!(frame, BcMedia::Adpcm(BcMediaAdpcm { data }));
-				}
-				assert!(payload.is_empty(), "{payload:?}");
-				None
-			})
+			.reply_none()
 			.expect_msg(MSG_ID_TALKRESET)
 			.reply_with(reply_200_empty)
 			.build()
 			.await;
+		let script = mock.script();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.test_abilities_reported().await;
 		let talk = cam.talk(&adpcm, short_talk_config());
@@ -392,6 +371,26 @@ mod tests {
 			.await
 			.expect("no hang")
 			.expect("talk ok without the ability");
+		let sent = script.finished().await;
+		let BcBody::ModernMsg(ModernMsg {
+			extension:
+				Some(Extension {
+					channel_id: Some(0),
+					binary_data: Some(1),
+					..
+				}),
+			payload: Some(BcPayloads::Binary(payload)),
+		}) = &sent[1].body
+		else {
+			panic!("no audio in {:?}", sent[1]);
+		};
+		let mut payload = bytes::BytesMut::from(&payload[..]);
+		for block in adpcm.chunks(8) {
+			let frame = BcMedia::deserialize(&mut payload).expect("a frame");
+			let data = block.to_vec();
+			assert_eq!(frame, BcMedia::Adpcm(BcMediaAdpcm { data }));
+		}
+		assert!(payload.is_empty(), "{payload:?}");
 	}
 
 	/// 100 payloads of 2.25 ms. With the 1 ms timer, relative sleeps would take 300 ms, not 225.

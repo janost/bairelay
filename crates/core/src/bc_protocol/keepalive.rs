@@ -31,15 +31,12 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_keepalive_is_answered_with_its_number() {
-		let (answered, answer) = tokio::sync::oneshot::channel();
-		let mock = MockConnection::new()
+		let mut mock = MockConnection::new()
 			.expect_msg(MSG_ID_UDP_KEEP_ALIVE)
-			.reply_with_opt(move |reply| {
-				let _ = answered.send((reply.meta.msg_num, reply.meta.response_code));
-				None
-			})
+			.reply_none()
 			.build()
 			.await;
+		let script = mock.script();
 		let injector = mock.injector();
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.keepalive().await.expect("keepalive registers");
@@ -53,7 +50,7 @@ mod tests {
 			class: 0x6414,
 		};
 		injector.push(Bc::new(ask, None, None)).await;
-		let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer);
-		assert_eq!(answer.await, Ok(Ok((42, 200))));
+		let answer = &script.finished().await[0].meta;
+		assert_eq!((answer.msg_num, answer.response_code), (42, 200));
 	}
 }
