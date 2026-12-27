@@ -71,10 +71,6 @@ impl Orchestrator {
 		self.cameras.len()
 	}
 
-	pub fn cameras(&self) -> impl Iterator<Item = &Arc<CameraHandle>> {
-		self.cameras.values()
-	}
-
 	pub fn cameras_arc(&self) -> Arc<HashMap<String, Arc<CameraHandle>>> {
 		Arc::clone(&self.cameras)
 	}
@@ -197,7 +193,7 @@ mod tests {
 			let mut cfg = crate::config::test_helpers::two_camera_config();
 			cfg.webhook = webhook.clone();
 			let orch = Orchestrator::new(&cfg, CancellationToken::new(), None);
-			for cam in orch.cameras() {
+			for cam in orch.cameras.values() {
 				assert_eq!(cam.webhook_target().is_some(), want, "{webhook:?}");
 			}
 		}

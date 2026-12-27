@@ -79,6 +79,8 @@ pub struct Prepared {
 	/// `None` also when `[mqtt]` is set but the mode runs no MQTT.
 	pub broker: Option<bairelay_mqtt::MqttConfig>,
 	pub rtsp_tls: Option<bairelay_rtsp::server::TlsConfig>,
+	/// `None` when it is off.
+	pub wake_server: Option<bairelay_wake_server::config::RuntimeConfig>,
 }
 
 /// Every check of the config that can stop the daemon, and its warnings. A mode does not fail over the
@@ -126,10 +128,16 @@ pub fn prepare(path: &Path, services: Services) -> Result<Prepared, LoadError> {
 	} else {
 		None
 	};
+	let wake_server = config.wake_server.as_ref().filter(|w| w.enable).map(|w| {
+		let enabled = config.cameras.iter().filter(|c| c.enabled);
+		let uids = enabled.filter_map(|c| c.uid.clone());
+		bairelay_wake_server::config::RuntimeConfig::from_block(w, config.bind_addr, uids)
+	});
 	Ok(Prepared {
 		config,
 		broker,
 		rtsp_tls,
+		wake_server,
 	})
 }
 
@@ -556,6 +564,8 @@ discovery = "cloud"
 		const LISTENERS_OFF: &str =
 			"WARN bairelay::run_support: [push_listener] and [webhook] report";
 		const PLAIN_PORT: &str = "RTSP on bind_port 8554 shows every camera";
+		const CAMERA: &str =
+			"[[cameras]]\nname = 'c'\nusername = 'a'\npassword = 'p'\nuid = '9527000TESTCAM01'\n";
 
 		let pki = crate::tls_load::test_pki::Pki::generate();
 		let dir = tempfile::tempdir().unwrap();
@@ -571,7 +581,7 @@ discovery = "cloud"
 		);
 
 		let run = |mqtt, rtsp, toml: &[&str]| {
-			let path = write_config(dir.path(), &toml.concat());
+			let path = write_config(dir.path(), &(toml.concat() + CAMERA));
 			let logs = crate::test_logs::capture_at(tracing::Level::INFO);
 			let prepared = prepare(&path, Services { mqtt, rtsp });
 			(prepared, logs.text())
@@ -704,6 +714,9 @@ password = "x"
 		let toml = r#"
 tokio_console = true
 
+[wake_server]
+enable = true
+
 [webhook]
 enable = true
 webhook_advertise = "127.0.0.1:8780"
@@ -711,6 +724,7 @@ webhook_advertise = "127.0.0.1:8780"
 [[cameras]]
 name = "front"
 address = "10.0.0.10:9000"
+uid = "952700"
 username = "admin"
 password = "x"
 debug = true
@@ -734,6 +748,7 @@ timeout = 9.0
 			"pause.timeout",
 			"[cameras] debug",
 			"webhook_advertise",
+			"uid shorter than 16 characters",
 		] {
 			assert!(logs.contains(says), "{says}: {logs}");
 		}

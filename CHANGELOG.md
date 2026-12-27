@@ -236,7 +236,7 @@ Per-camera power source. Bairelay was built for battery cameras and ran battery 
 - snapshot: a large picture over a slow link is no longer cut off after 10 s. A snapshot fails when the camera sends nothing for 10 s
 - snapshot: two requests for a picture at the same time, such as the preview and `query/preview`, wait for each other; the second one used to fail with `Simultaneous subscription`
 - wake server: a sender that knows one camera's UID can no longer fill the table of cameras, which kept battery cameras asleep until a restart; queries for a UID that is not configured get no answer, and a camera whose address changes is logged once
-- wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start; before, only its wake requests were refused
+- wake server: a camera with a `uid` shorter than 16 characters is ignored, with a warning at start and in `check-config`; before, only its wake requests were refused
 - wake server: a camera whose `uid` is not in the config, for example after a typing error, is named once in the log; text from a packet is quoted there, so a sender can no longer write lines of its own
 - wake server: a wake request for a camera that sends no heartbeats is logged once, with the time since the last one; it was refused without a word
 - wake server: a camera that asks for its place twice can register with either answer; the second question used to make the first answer void, so a host that knows the UID could keep a camera from registering

@@ -92,6 +92,7 @@ async fn async_main() -> Result<()> {
 		config,
 		broker,
 		rtsp_tls,
+		wake_server,
 	} = prepare(config_path, services)?;
 
 	info!(
@@ -266,15 +267,7 @@ async fn async_main() -> Result<()> {
 	{
 		let registry = bairelay_wake_server::make_registry();
 
-		if let Some(ws_block) = config.wake_server.as_ref().filter(|w| w.enable) {
-			let uids = orchestrator
-				.cameras()
-				.filter_map(|c| c.config().uid.clone());
-			let runtime = bairelay_wake_server::config::RuntimeConfig::from_block(
-				ws_block,
-				config.bind_addr,
-				uids,
-			);
+		if let Some(runtime) = wake_server {
 			let middleman_addr = SocketAddr::new(runtime.bind, runtime.middleman_port);
 			let register_addr = SocketAddr::new(runtime.bind, runtime.register_port);
 			let middleman_sock = tokio::net::UdpSocket::bind(middleman_addr)
