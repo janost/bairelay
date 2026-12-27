@@ -162,7 +162,9 @@ mod tests {
 		let secret = StaticSecret::from(<[u8; 32]>::try_from(secret).unwrap());
 		let public = B64.encode(PublicKey::from(&secret).as_bytes());
 		let nonce = "6a2da8d0-IuDIFGJQenDTaXFxRm7w";
-		let e = build_sigv3_extras(nonce, &public, 1000, 1_700_000_000, "PPP", "SSS").unwrap();
+		let (e, logs) = crate::test_logs::capture(|| {
+			build_sigv3_extras(nonce, &public, 1000, 1_700_000_000, "PPP", "SSS").unwrap()
+		});
 
 		let theirs = B64.decode(&e.public_key).unwrap();
 		let theirs = PublicKey::from(<[u8; 32]>::try_from(theirs).unwrap());
@@ -172,6 +174,11 @@ mod tests {
 		let mut derived = [0u8; 32];
 		pbkdf2::pbkdf2_hmac::<Sha256>(&padded, shared.as_bytes(), 1000, &mut derived);
 		assert_eq!([e.session_key, e.session_iv].concat(), derived);
+		for key in [shared.as_bytes(), &derived] {
+			let start = |n: usize| format!("{:02x?}", &key[..n]).replace(']', "");
+			assert!(logs.contains(&start(4)), "{logs}");
+			assert!(!logs.contains(&start(5)), "{logs}");
+		}
 
 		let mut json = B64.decode(&e.cipher_content).unwrap();
 		cfb_mode::Decryptor::<aes::Aes128>::new_from_slices(&derived[..16], &derived[16..])

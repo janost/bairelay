@@ -268,8 +268,11 @@ fn bc_header(buf: &[u8]) -> IResult<&[u8], BcHeader> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::Credentials;
+	use crate::bc::codex::BcCodex;
 	use crate::bc::xml::*;
 	use assert_matches::assert_matches;
+	use tokio_util::codec::Decoder;
 
 	fn init() {
 		crate::test_logs::init();
@@ -731,12 +734,8 @@ mod tests {
 
 	/// Returns whether it failed, and what it logged.
 	fn deserialize_logged(bytes: &[u8], debug: bool) -> (bool, String) {
-		let mut context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
-		if debug {
-			context.debug_on();
-		}
-		let (result, logs) =
-			crate::test_logs::capture(|| Bc::deserialize(&context, &mut BytesMut::from(bytes)));
+		let mut codex = BcCodex::new(Credentials::new("admin", None::<String>), debug);
+		let (result, logs) = crate::test_logs::capture(|| codex.decode(&mut BytesMut::from(bytes)));
 		(result.is_err(), logs)
 	}
 
